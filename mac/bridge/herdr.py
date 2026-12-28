@@ -14,6 +14,7 @@ import time
 
 import ansi_text
 import arbiter
+import codex_sessions
 import prompts
 from wire import AGENTS, TERMINAL, Reject, encode, require
 
@@ -86,9 +87,16 @@ async def subscribe(ids):
 def snapshot(timeout=2.5):
     obj = api("session.snapshot", timeout=timeout)["snapshot"]
     panes = _panes(obj)
+    # An observed exit ends the argv cache even if the next Codex process
+    # starts in the same terminal inside its two-second lifetime.
+    for key in list(_seen):
+        if key[2] == "codex" and panes.get(key[0], {}).get("kind") != "codex":
+            _seen.pop(key, None)
     for p in panes.values():
         if p["kind"] in _RESUME and not p["agent_session"]:
             p["agent_session"] = _resumed(p)
+    # Reserve every authoritative id (including argv) before trying titles.
+    codex_sessions.repair(panes, _codex_screen)
     return panes
 
 
@@ -234,14 +242,29 @@ def state(p):
     return "idle"
 
 
-def read(p, source, lines):
+def read(p, source, lines, *, timeout=2.5):
     # ANSI is passive even for alternate-screen programs. Derive plain text from
     # the same frame so the parser never compares two different screens.
-    obj = api("pane.read", pane_id=p["pane_id"], source=source,
+    obj = api("pane.read", pane_id=p["pane_id"], source=source, timeout=timeout,
               format="ansi", lines=lines)["read"]
     require(obj.get("pane_id", p["pane_id"]) == p["pane_id"] and
             obj.get("source", source) == source and obj.get("format") == "ansi", "unavailable")
     return obj
+
+
+def _codex_screen(p):
+    # A tie is not worth waiting behind an action, or reading old scrollback.
+    if (p.get("scroll") or {}).get("offset_from_bottom"):
+        return ""
+    try:
+        with arbiter.record(p["terminal_id"], background=True):
+            frame = read(p, "visible", 120, timeout=.05)
+        if not frame.get("truncated"):
+            ansi, _ = prompts.undock(frame["text"], "codex")
+            return plain(prompts.unfill(ansi))
+    except (OSError, ApiError, Reject, KeyError, ValueError):
+        pass
+    return ""
 
 
 def parser_text(s):

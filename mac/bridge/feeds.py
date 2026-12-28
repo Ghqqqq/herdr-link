@@ -242,6 +242,12 @@ class Feeds:
         elif reader.pool is not pool:
             reader = reader.move(pool)
         self.cache[tid] = reader
+        # A different daemon title arrived during the index cooldown.
+        # Keep the subscription until the inbox can check that title.
+        if p.get("codex_retry"):
+            if opening:
+                self.worker.inbox.resync.set()
+            return
         async with reader.lock:
             if self.cache.get(tid) is not reader:
                 return
@@ -252,6 +258,8 @@ class Feeds:
                 request = (resume or active) if opening else peek
                 if active and reader.empty_gen:
                     request = dict(limit=active["limit"])
+                if p.get("feed_reason") == "ambiguous":
+                    raise feed.FeedUnavailable("ambiguous")
                 data = await reader.run(reader.read, p, request)
             except Exception as exc:
                 if active and self.active is active:

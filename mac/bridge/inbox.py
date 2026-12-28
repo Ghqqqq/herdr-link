@@ -615,7 +615,15 @@ class Inbox:
                     self.apply(panes, current)
                     delay = .1
                     try:
-                        await asyncio.wait_for(self.resync.wait(), 8)
+                        # A daemon-side /resume or rename need not change
+                        # agent_status. Revisit a throttled title when due.
+                        wait = 8
+                        for p in panes.values():
+                            if p.get("codex_watch"):
+                                wait = min(wait, 2)
+                            if "codex_retry" in p:
+                                wait = min(wait, max(0, p["codex_retry"] - time.monotonic()))
+                        await asyncio.wait_for(self.resync.wait(), wait)
                     except TimeoutError:
                         pass
                     if reader.done():
