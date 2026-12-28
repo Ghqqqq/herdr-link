@@ -11,7 +11,7 @@ import struct
 import zlib
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-SCENE = json.load(open(os.path.join(HERE, "..", "scene.json")))
+SCENE = json.load(open(os.path.join(HERE, "..", "..", "..", "assets", "scene.json")))
 BAYER = ((0, 8, 2, 10), (12, 4, 14, 6), (3, 11, 1, 9), (15, 7, 13, 5))
 PIXEL = 8
 # sky from the zenith to the horizon, two ranges (top, foot), the crest of a range, the meadow (top, foot, edge),
