@@ -46,6 +46,10 @@
 	<string>你打开的网页要求录像或录音时使用。</string>
 	<key>NSLocalNetworkUsageDescription</key>
 	<string>通过 Tailscale 私网连接已授权的 Mac，查看和操作 Herdr 会话。</string>
+	<key>UIBackgroundModes</key>
+	<array>
+		<string>audio</string>
+	</array>
 	<key>UIApplicationSceneManifest</key>
 	<dict>
 		<key>UIApplicationSupportsMultipleScenes</key>

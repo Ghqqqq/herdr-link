@@ -85,6 +85,17 @@ final class LinkTimer {
     /// Files are on their way. They make every answer late, and a message that
     /// waits for them still goes out when the phone was locked right after it.
     var carries: () -> Bool = { false }
+    /// For how long it may stay behind other apps. Nil: the app goes on there, and so does this.
+    var lingers: () -> TimeInterval? = { 3 }
+    var isKept: Bool { !foreground && lingers() == nil }
+    var isInFront: Bool { foreground }
+    var isConnected: Bool { online }
+    /// The app is on its way to the front. The line is asked already, and nothing else happens yet.
+    private var isComing: Bool { cameAt != nil }
+    private var cameAt: Date?
+    private static let beat: TimeInterval = 10
+    /// Behind other apps, where nobody looks at the delay and every word costs power.
+    private static let slowBeat: TimeInterval = 30
 
     var pathChanged: (() -> Void)?
     var handshakeLimit: () -> TimeInterval = { 12 }
@@ -99,7 +110,16 @@ final class LinkTimer {
     var disconnected: (() -> Void)?
     var received: ((HostMessage) -> Void)?
     var waitingForHerdr: Bool { online && herdrStaleSince != nil }
-    var writable: Bool { online && herdrStaleSince == nil && (foreground || carries()) && foregroundProbe == nil }
+    /// The last list was only what the Mac remembers. That stays true when the line ends as well.
+    var isUnsure: Bool { herdrStaleSince != nil }
+    var writable: Bool { delivers && foreground }
+    /// Behind other apps only this: what the Mac says is followed, and what the user has sent goes out.
+    /// No key, no answer and no start, whoever has begun it.
+    var delivers: Bool { online && herdrStaleSince == nil && foregroundProbe == nil && (foreground || isKept || carries()) }
+    /// How much may go out: nothing, what the user has sent, everything.
+    private var level: Int { writable ? 2 : delivers ? 1 : 0 }
+    private var settled = 0
+    private static let quiet: Set<String> = ["send", "outcome", "file.put", "feed.open", "feed.close", "feed.peek"]
 
     init(clock: LinkClock, path: LinkPath, jitter: @escaping () -> Double) {
         self.clock = clock
@@ -146,21 +166,71 @@ final class LinkTimer {
             foreground = false
             resetRetry()
             clearProbes()
-            grace = clock.after(carries() ? 25 : 3) { [weak self] in self?.detach() }
+            cameAt = nil
+            stay()
+            settle()
+        case .inactive:
+            // Between the last look and this one nobody knows what has become of the line. The Mac is
+            // asked while the app still flies in, so that hardly anybody has to wait for it.
+            guard !foreground, !isComing, !refused, create != nil else { return }
+            cameAt = clock.now
+            grace = nil
+            resetRetry()
+            // A line that was still being made may be as old as the last look. Only a new one proves something.
+            if online { check() } else { restart() }
+            settle()
         case .active:
-            let returning = !foreground
+            guard !foreground else { return }
+            // Something held it up on the way. What the Mac said before that is old.
+            if let cameAt, abs(clock.now.timeIntervalSince(cameAt)) > 5 { self.cameAt = nil }
+            if !isComing { scene(.inactive) }
+            cameAt = nil
             foreground = true
             grace = nil
-            guard returning, !refused, create != nil else { return }
-            resetRetry()
-            if online {
-                probe(foregroundCheck: true)
-                scheduleHeartbeat()
-            } else {
-                restart()
-            }
+            guard online else { return }
+            scheduleHeartbeat()
+            settle()
         default: break
         }
+    }
+
+    /// Whenever more may go out than a moment ago, everything that waited for it is looked at again:
+    /// an answer that came too early, a file that arrived meanwhile, a timer that ran out.
+    private func settle() {
+        let before = settled
+        settled = level
+        if settled > before { connected?() }
+    }
+
+    /// Behind other apps: for as long as the app runs there, or for a moment.
+    private func stay() {
+        guard let time = lingers() else {
+            grace = nil
+            if online { scheduleHeartbeat() } else if socket == nil { restart() }
+            return
+        }
+        grace = clock.after(carries() ? max(25, time) : time) { [weak self] in self?.detach() }
+    }
+
+    /// The app may go on behind others now, or may not any more.
+    func lingersChanged() {
+        guard !foreground, !refused, create != nil else { return }
+        // On the way back the question to the Mac stands, whatever happens to the sound.
+        if !isComing {
+            clearProbes()
+            stay()
+        }
+        settle()
+    }
+
+    /// Nothing is taken before the Mac has answered exactly this.
+    private func check() {
+        clearProbes()
+        sequence += 1
+        probes[sequence] = clock.now
+        foregroundProbe = sequence
+        deadline = clock.after(2.5) { [weak self] in self?.failed(nil) }
+        socket?.write(PhoneMessage(type: "ping", t: sequence))
     }
 
     private func showConnecting() {
@@ -175,7 +245,7 @@ final class LinkTimer {
     }
 
     private func connect() {
-        guard foreground, !refused, let create, socket == nil else { return }
+        guard foreground || isKept || isComing, !refused, let create, socket == nil else { return }
         showConnecting()
         let candidate = create()
         handshake = clock.after(handshakeLimit()) { [weak self] in self?.failed(nil) }
@@ -201,10 +271,9 @@ final class LinkTimer {
     private func accept(_ event: HostMessage) {
         switch event.type {
         case "welcome", "inbox":
-            let wasStale = herdrStaleSince != nil
             if event.type == "inbox" {
                 if event.stale == true {
-                    if !wasStale { herdrStaleSince = clock.now }
+                    if herdrStaleSince == nil { herdrStaleSince = clock.now }
                 } else {
                     guard event.sessions != nil, event.usage != nil else { return }
                     herdrStaleSince = nil
@@ -221,47 +290,49 @@ final class LinkTimer {
             else { changed?(.online(route)) }
             received?(event)
             if first { scheduleHeartbeat() }
-            if (first || wasStale) && writable { connected?() }
+            settle()
         case "pong":
             guard let t = event.t, let start = probes[t] else { return }
             let rtt = clock.now.timeIntervalSince(start) * 1000
+            if let expected = foregroundProbe {
+                // An old answer says nothing about the line of today.
+                guard t == expected else { probes[t] = nil; return }
+                foregroundProbe = nil
+            }
             route.rtt = Int(max(1, min(rtt.rounded(), 60_000)))
             probes.removeAll()
             deadline = nil
             if !waitingForHerdr { changed?(.online(route)) }
-            if foregroundProbe != nil {
-                foregroundProbe = nil
-                if writable { connected?() }
-            }
+            settle()
         default: received?(event)
         }
     }
 
     @discardableResult func send(_ command: PhoneMessage, ping: Bool = false) -> Bool {
-        // Pages of the Mac do not need Herdr.
-        let isFree = command.type == "term.close" || command.type.hasPrefix("web.")
+        // Pages of the Mac do not need Herdr. Behind other apps they rest, only files still need the way.
+        let isFree = command.type == "term.close" || command.type == "web.open" || (command.type == "web.watch" && command.on == false)
+            || (command.type.hasPrefix("web.") && foreground)
             || (command.type == "node.allow" && foreground && foregroundProbe == nil)
-        guard writable || (online && isFree), socket?.offer(command) == true else { return false }
+        guard writable || (online && isFree) || delivers && Self.quiet.contains(command.type), socket?.offer(command) == true else { return false }
         if ping { probe() }
         return true
     }
 
     private func scheduleHeartbeat() {
-        guard online, foreground else { return }
-        heartbeat = clock.after(10) { [weak self] in
+        guard online, foreground || isKept else { return }
+        heartbeat = clock.after(foreground ? Self.beat : Self.slowBeat) { [weak self] in
             self?.probe()
             self?.scheduleHeartbeat()
         }
     }
 
-    private func probe(foregroundCheck: Bool = false) {
-        guard online, foreground else { return }
+    private func probe() {
+        guard online, foreground || isKept else { return }
         sequence += 1
         probes[sequence] = clock.now
-        if foregroundCheck { foregroundProbe = sequence }
         // More typing must never postpone the oldest unanswered ping.
         if deadline == nil {
-            let timeout = foregroundCheck ? 2.5 : max(carries() ? 15 : 3, Double(route.rtt) * 0.004)
+            let timeout = max(carries() ? 15 : 3, Double(route.rtt) * 0.004)
             deadline = clock.after(timeout) { [weak self] in self?.failed(nil) }
         }
         socket?.write(PhoneMessage(type: "ping", t: sequence))
@@ -274,12 +345,21 @@ final class LinkTimer {
         foregroundProbe = nil
     }
 
+    /// The app is about to stop behind others. A line that nobody serves only costs time later.
+    func part() {
+        guard !foreground, !isComing else { return }
+        grace = nil
+        resetRetry()
+        detach()
+    }
+
     private func detach() {
         handshake = nil
         clearProbes()
         let old = socket
         socket = nil
         online = false
+        settled = 0
         old?.end()
         if old != nil { disconnected?() }
     }
@@ -293,10 +373,12 @@ final class LinkTimer {
             changed?(.refused("这部设备未获授权，请在 Mac 上重新允许连接"))
             return
         }
-        guard foreground, !refused else { return }
+        guard foreground || isKept || isComing, !refused else { return }
         showConnecting()
         let delays = [0.0, 0.5, 1, 2, 4, 8]
-        let delay = retry < delays.count ? delays[retry] : 15 + jitter()
+        var delay = retry < delays.count ? delays[retry] : 15 + jitter()
+        // The Mac may sleep all night, and nobody is looking.
+        if isKept, retry >= delays.count { delay = retry < delays.count + 5 ? 60 : 300 }
         retry += 1
         if delay == 0 { connect() }
         else { reconnect = clock.after(delay) { [weak self] in self?.connect() } }

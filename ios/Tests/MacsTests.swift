@@ -76,6 +76,11 @@ import WebKit
 
     private func rig() -> TwoMacs { let rig = TwoMacs(); kept.append(rig); return rig }
 
+    /// Which Mac and which folder were chosen last stays on the simulator, also from another test.
+    override func setUp() async throws {
+        for key in UserDefaults.standard.dictionaryRepresentation().keys where key == "lastTaskMac" || key.hasPrefix(Launches.placeKey) { UserDefaults.standard.removeObject(forKey: key) }
+    }
+
     // MARK: One list
 
     func testBothStandInOneListAndKeepTheirNamesApart() async throws {
@@ -717,7 +722,6 @@ import WebKit
     /// What stood under the finger is what starts, whatever has opened meanwhile.
     func testAQuickStartGoesWhereItSaid() async throws {
         let r = rig(), macs = try await r.both(), app = AppModel(store: macs, options: LaunchOptions([]))
-        defer { for key in ["lastTaskMac", Launches.placeKey] { UserDefaults.standard.removeObject(forKey: key) } }
         let plan = try XCTUnwrap(app.launches.quick)
         XCTAssertTrue(plan.words.contains("Studio Mac"))
         app.router.open(macs.sessions[1].id)

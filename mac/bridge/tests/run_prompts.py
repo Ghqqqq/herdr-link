@@ -1446,6 +1446,18 @@ class ComposerTests(unittest.TestCase):
         self.assertFalse(prompts.framed("claude", self.claude(mode, field="❯ 1. Yes")))
         self.assertFalse(prompts.framed("claude", self.claude("esc to cancel")))
 
+    def test_claude_slash_hints(self):
+        prefix = "⏵⏵ bypass permissions on (shift+tab to cycle) · "
+        hint = "/tasks to see subagents"
+        for part in [hint, "/jobs to view running jobs", "/view-more to show details",
+                     *(hint[:i] + "…" for i in range(len(hint)+1))]:
+            screen = self.claude(prefix + part)
+            self.assertEqual(composer("claude", screen), "", part)
+            self.assertTrue(clear("claude", screen), part)
+        for part in ("/tasks", "/tasks to delete everything?", "/tasks to see · esc to cancel",
+                     "/jobs to see esc to stop", "/tasks to see 1. Yes", "/tasks to see enter to confirm"):
+            self.assertIsNone(composer("claude", self.claude(prefix + part)), part)
+
     def test_notes_above_the_status(self):
         """Pinned notices and the person's own status line stand between the editor and the status."""
         mode = "⏵⏵ bypass permissions on"

@@ -1,19 +1,22 @@
 """Thread-affine feed handles. Only bounded batches leave the reader thread."""
 import asyncio
-from collections import OrderedDict
+from collections import OrderedDict, namedtuple
 from copy import copy
 import hashlib
+import json
 import os
 from pathlib import Path
 import re
 
 import feed
+import engine
 import herdr
 from terminal import links
 from wire import encode, require
 
 # Leave space for the envelope and any nonce labels added after projection.
 BUDGET = 512 * 1024
+EngineSource = namedtuple("EngineSource", "offset turn command at")
 
 
 def bounded(batch, sizes=None):
@@ -135,8 +138,23 @@ class Reader:
     def summary(self, batch, snapshot):
         card = dict(feed="ready") if snapshot else dict(self.card, feed="ready")
         card.pop("engine", None)
+        card.pop("_engine_source", None)
         if observed := getattr(self.handle, "engine", None):
             card["engine"] = observed.copy()
+            if getattr(self.handle, "_claude", False):
+                from feed._shared import timestamp
+                # The feed already located the newest evidence, even on a
+                # backwards page. Read only its provenance on this same handle.
+                offset = max(self.handle._engine_at.values())
+                source = self.card.get("_engine_source")
+                if not source or source.offset != offset or snapshot:
+                    row = json.loads(self.handle._log.line(offset))
+                    command = engine.record("claude", row) if row["type"] == "user" else None
+                    turn = row.get("turnId")
+                    if command and source and not (batch and batch.reset):
+                        turn = source.turn  # a local command isn't a new assistant turn
+                    source = EngineSource(offset, turn if isinstance(turn, str) else None, command, timestamp(row))
+                card["_engine_source"] = source
         urls = [] if snapshot else self.urls
         first = self.first_user
         if batch:

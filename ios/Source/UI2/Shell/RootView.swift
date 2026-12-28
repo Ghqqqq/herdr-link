@@ -45,7 +45,7 @@ struct RootView: View {
         .onChange(of: app.store.isRestoring, initial: true) { _, restoring in 
             guard !restoring else { return }
             app.takeOverEarlierMac()
-            app.router.restore(ReturnPoint.load())
+            app.restored(ReturnPoint.load())
         }
         .onChange(of: app.store.bestSteadyLink) { old, new in linkChanged(old, new) }
         .onChange(of: app.store.all.contains(where: \.fallingBack)) { _, fallback in

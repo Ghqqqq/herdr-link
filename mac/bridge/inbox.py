@@ -45,6 +45,7 @@ class Inbox:
         self.newborn = {}  # assistants that started under our eyes, with the time they are busy since
         self.pages = {}
         self.footers = {}
+        self.old_notices = {}
         self.appearances = {}
         self.folded = {}
         self.versions = {}
@@ -158,10 +159,11 @@ class Inbox:
 
     def command_active(self, p):
         tid = p["terminal_id"]
-        if p["agent_status"] not in ("idle", "done", "blocked") or p.get("launch_pending"):
+        command = self.commands.get(tid)
+        during = p["kind"] == "claude" and turn(p) and command and command[1] == "working"
+        if (not during and p["agent_status"] not in ("idle", "done", "blocked")) or p.get("launch_pending"):
             return False
         shown = self.panes.get(tid)
-        command = self.commands.get(tid)
         # Only the wait for the first panel expires. Loading and scrolling
         # can change an open page long after its command was submitted.
         return bool(command and same_command(command[0], command_binding(p))
@@ -186,15 +188,17 @@ class Inbox:
             return
         tid = p["terminal_id"]
         if view:
-            self.note_engine(p, engine.screen(p["kind"], view))
+            self.screen_engine(p, view)
         command = self.commands.get(tid)
         navigation = None
         if command:
             _, state, text, at = command
-            if p["agent_status"] == "working" and self.starting(tid):
+            during = (p["kind"] == "claude" and state == "working" and turn(p)
+                      and view and prompts.claude_modal(view))
+            if p["agent_status"] == "working" and not during and self.starting(tid):
                 self.turned.add(tid)
                 self.due[tid] = time.monotonic() + .2
-            elif self.command_active(p):
+            elif self.command_active(p) and (p["agent_status"] != "working" or during):
                 # After a turn, however short, a list can be the assistant's
                 # question. A page only ever takes Esc.
                 if not (parsed and tid in self.turned):
@@ -259,27 +263,74 @@ class Inbox:
             self.prompts[tid] = prompt
             self.changed.set()
 
-    def note_engine(self, p, value):
+    def engine_evidence(self, p):
+        tid = p["terminal_id"]
+        card = self.worker.feeds.summary(p) if self.worker else {}
+        recorded, source = card.get("engine"), card.get("_engine_source")
+        seen, baseline, held = self.footers.get(tid, ({}, None, None))
+        if held is not None:
+            # A running Claude turn continues to log its original settings,
+            # including its last rows after Herdr reports completion.
+            start, next_turn, verified_at = held
+            if source and source != start and source.command:
+                # Reading a previously unseen offset is not a clock. A
+                # delayed local command can predate our verified save.
+                at = getattr(source, "at", None)
+                if verified_at and (not at or at <= verified_at):
+                    return seen, recorded, source
+                if "model" in source.command and source.command["model"] != seen.get("model"):
+                    seen = {}
+                seen = {**seen, **source.command}
+                self.footers[tid] = seen, recorded, (source, False, at or verified_at)
+            elif source and source != start and (next_turn or (
+                    start and source.turn and start.turn and source.turn != start.turn)):
+                self.footers.pop(tid, None)
+                seen = {}
+            elif source and not start:
+                self.footers[tid] = seen, recorded, (source, False, verified_at)
+        elif baseline != recorded:
+            seen = {}
+        return seen, recorded, source
+
+    def screen_engine(self, p, view):
+        value = engine.screen(p["kind"], view)
+        tid = p["terminal_id"]
+        if tid in self.old_notices:
+            # A verified mark or newer command can precede the matching
+            # notice by several seconds. A covered screen says nothing.
+            if value and any(engine.meets(old, value) for old in self.old_notices[tid]):
+                return {}
+            if value or (view and prompts.composer("claude", view) == ""):
+                self.old_notices.pop(tid)
+        self.note_engine(p, value)
+        return value
+
+    def note_engine(self, p, value, *, verified_at=None):
         tid = p["terminal_id"]
         if not value:
             return
-        recorded = self.worker.feeds.summary(p).get("engine") if self.worker else None
-        old, baseline = self.footers.get(tid, ({}, None))
-        if baseline == recorded and ("model" not in value or old.get("model") == value["model"]):
+        old, recorded, source = self.engine_evidence(p)
+        if "model" not in value or old.get("model") == value["model"]:
             value = {**old, **value}
-        if (value, recorded) != (old, baseline):
-            self.footers[tid] = value, recorded
+        held = None
+        if p["kind"] == "claude":
+            previous = self.footers.get(tid, (None, None, None))[2]
+            if verified_at:
+                held = source, False, verified_at
+            elif old and old == value and previous:
+                held = previous  # a lingering notice can outlast the turn
+            elif turn(p):
+                held = source, False, previous[2] if previous else None
+        if (value, recorded, held) != self.footers.get(tid):
+            self.footers[tid] = value, recorded, held
             self.changed.set()
 
     def engine(self, p):
         tid = p["terminal_id"]
-        recorded = self.worker.feeds.summary(p).get("engine")
-        seen, baseline = self.footers.get(tid, ({}, None))
+        seen, recorded, _ = self.engine_evidence(p)
         # An overlay can temporarily hide the footer. A later record
         # supersedes that observation, even without a new visible footer.
         current = recorded or {}
-        if baseline != recorded:
-            seen = {}
         if seen.get("model", current.get("model")) != current.get("model"):
             current = {}
         data = {**current, **seen}
@@ -317,6 +368,7 @@ class Inbox:
                     **herdr.project_labels(p),
                     state=state, stateAt=self.states[tid][1], feed="none")
         card.update(self.worker.feeds.summary(p))
+        card.pop("_engine_source", None)
         if p["kind"] != "shell":
             card["turn"] = turn
             if value := self.engine(p):
@@ -417,6 +469,13 @@ class Inbox:
                 completed = ((new["completion_seq"] is not None and new["completion_seq"] != old["completion_seq"])
                              or (new["agent_status"] == "done" and old["agent_status"] != "done")
                              or (new["agent_status"] == "idle" and old["agent_status"] == "working"))
+                if started and (completed or old["agent_status"] in ("idle", "done")) and tid in self.footers:
+                    # Some Claude records omit turnId. Wait for a new engine
+                    # row, not just a status transition or a question closing.
+                    seen, recorded, held = self.footers[tid]
+                    if held is not None:
+                        source = self.worker.feeds.summary(new).get("_engine_source")
+                        self.footers[tid] = seen, recorded, (source, True, held[2])
                 command = self.commands.get(tid)
                 counted = command and not same_command(command[0], command_binding(new))
                 if (started or counted) and self.starting(tid):
@@ -433,6 +492,7 @@ class Inbox:
             if not new or herdr.identity(old) != herdr.identity(new) or old["agent_name"] != new["agent_name"]:
                 self.invalidate(tid)
                 self.footers.pop(tid, None)
+                self.old_notices.pop(tid, None)
                 self.states.pop(tid, None)
                 self.worker.feeds.replaced(tid)
             if not new or binding(old) != binding(new):

@@ -15,6 +15,8 @@ import SwiftUI
     private(set) var isAutomatic = false
     /// How high the terminal was left over each conversation.
     @ObservationIgnored private var shares: [SessionID: CGFloat] = [:]
+    /// Nobody looks at the app. What opens by itself meanwhile does not count as read.
+    @ObservationIgnored var isBehind = false
     @ObservationIgnored private let store: Macs
     @ObservationIgnored let pages: WebPages
 
@@ -53,7 +55,7 @@ import SwiftUI
             if terminal { shownTerminal = id }
         }
         route = Route(session: id, isShell: isShell, terminal: terminal && !isShell, share: shares[id] ?? Drawer.half)
-        if !automatic { store.markRead(id) }
+        if !automatic, !isBehind { store.markRead(id) }
         pages.warm()
     }
 
@@ -68,7 +70,7 @@ import SwiftUI
     /// Whatever arrives in the session in front of the user counts as read.
     /// Not in the background, and not in a session nobody asked for.
     func markVisible() {
-        guard !isAutomatic, let id = route.session else { return }
+        guard !isAutomatic, !isBehind, let id = route.session else { return }
         store.markRead(id)
     }
 

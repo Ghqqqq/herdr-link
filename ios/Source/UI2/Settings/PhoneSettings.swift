@@ -28,6 +28,9 @@ import SwiftUI
     var sky: SceneModel.Choice { didSet { defaults.set(sky.rawValue, forKey: "sky") } }
     var paper: Wallpaper.Choice { didSet { defaults.set(paper.rawValue, forKey: "paper") } }
     var touches: Bool { didSet { defaults.set(touches, forKey: Haptic.key); Haptic.isOn = touches } }
+    /// Goes on behind other apps while something runs, see `Awake`.
+    var staysAwake: Bool { didSet { defaults.set(staysAwake, forKey: "staysAwake") } }
+    var notices: Herald.Choice { didSet { defaults.set(notices.rawValue, forKey: "notices") } }
     /// What is said again and again, in the order of the user.
     var phrases: [String] { didSet { defaults.set(phrases, forKey: Phrases.key) } }
     @ObservationIgnored private let defaults: UserDefaults
@@ -39,6 +42,8 @@ import SwiftUI
         sky = defaults.string(forKey: "sky").flatMap(SceneModel.Choice.init(rawValue:)) ?? .sessions
         paper = defaults.string(forKey: "paper").flatMap(Wallpaper.Choice.init(rawValue:)) ?? .mac
         touches = defaults.object(forKey: Haptic.key) as? Bool ?? true
+        staysAwake = defaults.object(forKey: "staysAwake") == nil || defaults.bool(forKey: "staysAwake")
+        notices = defaults.string(forKey: "notices").flatMap(Herald.Choice.init(rawValue:)) ?? .waiting
         phrases = defaults.stringArray(forKey: Phrases.key) ?? Phrases.first
     }
 }

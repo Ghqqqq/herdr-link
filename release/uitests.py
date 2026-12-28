@@ -33,7 +33,7 @@ BUILT, TREE = (os.path.join(CACHE, k+os.path.basename(HERE)) for k in ("ui-", "t
 KINDS = {"17": ("iPhone-17", "iPhone-17-Pro"), "duo": ("iPhone-Duo",)}
 FIRST = {"17": "HL-Foundation-17", "duo": "HL-Foundation-Duo"}      # these run what must run alone
 USUAL = ("InboxUITests", "AccessUITests", "CloseUITests", "ClearCrewUITests", "ShellUITests", "Shell2UITests", "Shell3UITests",
-         "WalkUITests", "WebUITests", "MacsUITests")
+         "WalkUITests", "WebUITests", "MacsUITests", "AwakeUITests")
 ALONE = ("WalkUITests/", "InboxUITests/testAnsweredCardWaitsForTheFinger", "InboxUITests/testShortOutageMovesNothing")
 DONE = re.compile(r"Test Case '-\[\w+\.(\w+) (\w+)\]' (passed|failed|skipped) \(([\d.]+)")
 WRONG = re.compile(r"error: -\[\w+\.(\w+) (\w+)\] : (.*)")

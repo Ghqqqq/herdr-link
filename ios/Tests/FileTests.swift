@@ -173,6 +173,35 @@ final class FileTests: XCTestCase {
         XCTAssertEqual(chat.items.first?.nonce, sent.nonce, "Also when it comes again")
     }
 
+    /// The app can be closed while a file is still on its way. What was sent is not a draft again then.
+    @MainActor func testAWaitingMessageIsOnTheDisk() throws {
+        let rig = Rig(), (store, chat) = try online(rig), picture = file(UUID().uuidString)
+        try put(store, picture, in: rig.id)
+        XCTAssertFalse(store.isBusy)
+        XCTAssertTrue(chat.send(.submit))
+        XCTAssertEqual(rig.disk.record?.outbox.map { $0.files?.map(\.id) }, [[picture.id]])
+        XCTAssertNil(rig.disk.record?.attached?[rig.id]?.first)
+        XCTAssertTrue(store.isBusy, "There is something to wait for")
+    }
+
+    /// Behind other apps: what has begun may end, nothing new begins.
+    @MainActor func testUploadsBehindOtherApps() throws {
+        let rig = Rig(), (store, _) = try online(rig), files = (0..<4).map { _ in file(UUID().uuidString) }
+        store.lingers = { nil }
+        rig.current.emit(HostMessage(type: "web.ready", nonce: rig.current.sent("web.open").last?.nonce, port: 43_120, ticket: String(repeating: "a", count: 48)))
+        for one in files { try put(store, one, in: rig.id) }
+        XCTAssertEqual(rig.current.sent("file.put").count, 3)
+        store.scene(.background)
+        let first = try XCTUnwrap(rig.current.sent("file.put").first?.file?.nonce)
+        rig.current.emit(HostMessage(type: "file.ready", nonce: first, token: token))
+        rig.current.emit(HostMessage(type: "file.done", token: token))
+        XCTAssertEqual(store.desk.progress.count, 2, "The other two go on")
+        XCTAssertEqual(rig.current.sent("file.put").count, 3)
+        store.scene(.active)
+        rig.current.emit(HostMessage(type: "pong", t: rig.current.sent("ping").last?.t))
+        XCTAssertEqual(rig.current.sent("file.put").count, 4)
+    }
+
     @MainActor func testAPictureAloneAndTheWayBack() async throws {
         let rig = Rig(), (store, chat) = try online(rig)
         let picture = file(UUID().uuidString)

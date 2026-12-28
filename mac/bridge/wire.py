@@ -200,15 +200,17 @@ def _send_preview(nonce, tid, code):
     return {}
 
 
-def result(nonce, status, code="", tid=None, *, kind=None, screen=None, draft=None, can_close=False, engine=None):
+def result(nonce, status, code="", tid=None, *, kind=None, screen=None, draft=None, can_close=False, engine=None,
+           agent=None):
     record = dict(type="result", nonce=nonce, status=status, code=code,
                   message=MESSAGES.get(code, ""))
     if kind == "engine.set":
         if engine is not None:
             record["engine"] = engine
         if status == "queued":
-            record["message"] = "这一轮结束后生效。"
-    if ((kind == "send" and status == "rejected" or kind == "engine.set")
+            record["message"] = "等 Mac 上空出来就立即生效。" if agent == "claude" else "这一轮结束后生效。"
+    if ((kind == "send" and (status == "rejected" or status == "unknown" and code == "draft")
+         or kind == "engine.set")
             and code in ("draft", "bottom", "prompt_pending", "prompt_changed", "unavailable")):
         preview = _send_preview(nonce, tid, code)
         if draft is not None:
@@ -240,6 +242,8 @@ def result(nonce, status, code="", tid=None, *, kind=None, screen=None, draft=No
         record["message"] = "只创建了终端，登录命令行尚未就绪，助手未启动。"
     if status == "unknown" and (kind == "send" or (kind == "launch" and tid)):
         record["message"] = "发送结果未确认，文字可能还在输入框里，请在终端中查看。"
+        if kind == "send" and code == "draft" and "draft" in record:
+            record["message"] = "未能核对粘贴的文字，没有按回车。请在终端中查看输入框。"
     return record
 
 

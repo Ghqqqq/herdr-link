@@ -27,6 +27,8 @@ struct LaunchOptions: Equatable {
     var webOffset = 0
     /// `--second-port <n>`: one more test host, as a second Mac.
     var secondPort: UInt16?
+    /// `--awake`: goes on behind other apps, and asks for notices like the real one.
+    var staysAwake = false
     #endif
 
     init(_ arguments: [String] = []) {
@@ -50,6 +52,7 @@ struct LaunchOptions: Equatable {
         fixturePort = value("--fixture-port").flatMap(UInt16.init)
         webOffset = value("--web-offset").flatMap(Int.init) ?? 0
         secondPort = value("--second-port").flatMap(UInt16.init)
+        staysAwake = arguments.contains("--awake")
         #endif
     }
 
@@ -67,6 +70,7 @@ struct LaunchOptions: Equatable {
         try? store.pair("100.64.0.1")
         // It is there already when the test starts the app again.
         if second != nil, !store.several { _ = try? store.add("100.64.0.2") }
+        if staysAwake { store.awake = AppModel.awake(phone) }
         WebPages.fixtureHost = "127.0.0.1"
         LocalTunnel.fixtureOffset = webOffset
         return store

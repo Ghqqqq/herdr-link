@@ -1,4 +1,5 @@
 """Build a tested snapshot without using mac/phone/bin or touching an installed app."""
+import ast
 from concurrent.futures import ThreadPoolExecutor
 import json
 import os
@@ -16,6 +17,14 @@ from probe import Failure, PYTHON, require, scratch
 
 def run(*args, cwd=HERE, limit=180):
     subprocess.run(args, cwd=cwd, check=True, timeout=limit)
+
+
+def parts(file, count):
+    """One long suite as several short ones that can run at once. Together they name every test."""
+    names = [f"{group.name}.{test.name}" for group in ast.parse(file.read_text()).body if isinstance(group, ast.ClassDef)
+             for test in group.body if isinstance(test, (ast.FunctionDef, ast.AsyncFunctionDef)) and test.name.startswith("test")]
+    require(len(names) >= count and len(set(names)) == len(names), "测试无法分组。")
+    return [[PYTHON, "-I", "-B", file, *names[i::count]] for i in range(count)]
 
 
 def desktop_suites(mac):
@@ -71,7 +80,7 @@ def build():
     jobs.extend((cmd, mac) for cmd in desktop_suites(mac))
     for folder in (mac / "bridge/tests", mac / "desktop/desk/tests"):
         for file in sorted(folder.glob("run*.py")):
-            jobs.append(([PYTHON, "-I", "-B", file], mac))
+            jobs.extend((cmd, mac) for cmd in (parts(file, 6) if file.name == "run_engine.py" else [[PYTHON, "-I", "-B", file]]))
         if any(folder.glob("test*.py")):
             jobs.append(([PYTHON, "-I", "-B", "-m", "unittest", "discover", "-s", folder], mac))
     require(all((mac / "bridge/tests" / name).is_file() for name in

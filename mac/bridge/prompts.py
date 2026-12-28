@@ -2446,6 +2446,74 @@ _MAX_NOTICE = ("May use excessive tokens resulting in long response times or ove
                "Use sparingly for the hardest tasks.")
 
 
+def _claude_layout(screen, lines):
+    """Give the two panel renderings the same boundary and controls.
+
+    A solid rule alone is also common in answers and code. Only promote it
+    with the inset bold title and painted navigation footer at the live end.
+    Never strip an ordinary editor to look for a menu in the transcript.
+    """
+    if not lines or screen.scrolled:
+        return lines
+    backdrop = engine.claude_backdrop(lines, screen.ansi)
+    end = backdrop if backdrop is not None else len(lines)
+    while end and not lines[end-1]:
+        end -= 1
+    if not end or not re.search(r"(?:back|close|cancel|exit)$", lines[end-1]):
+        return lines
+    top = next((i for i in range(end-1, -1, -1) if re.fullmatch("─{10,}|▔{10,}", lines[i])), None)
+    if (top is None or top+3 >= end or not lines[top+1].startswith("  ")
+            or lines[top+1].strip().startswith(("Ask ", "Planning: "))):
+        return lines
+    start = end-1
+    while start > top+1 and lines[start-1] and end-start < 3:
+        start -= 1
+    footer = _words(lines[start:end])
+    if (lines[start-1] or not re.search(r"(?:^| · )esc to (?:go back|close|cancel|exit)$", footer)
+            or not all(not s or s.startswith("  ") for s in lines[top+1:end])):
+        return lines
+    if lines[top].startswith("▔") and backdrop is None:
+        return lines[:start] + ["  " + footer] if start < end-1 else lines
+    # Herdr's cols can be stale after a phone resize. The panel must
+    # actually fit inside its rule, independent of that metadata.
+    if not screen.ansi or any(_cells(s) > len(lines[top]) for s in lines[top+1:end]):
+        return lines
+    raw = screen.ansi.replace("\r\n", "\n").split("\n")
+    try:
+        if not re.match(r"^  (?:\x1b\[0m)?\x1b\[1m", raw[top+1]):
+            return lines
+        warning = lines[top+1] == "  Switch model?"
+        rail = _ink(raw[top])[0][2]
+        if (warning and (not rail or _ink(raw[top+1])[2][2] != rail)) or (not warning and rail):
+            return lines
+        color = _ink(raw[start])[2][2]
+        if not color or any(_ink(raw[i])[2][2] != color for i in range(start, end)):
+            return lines
+        if backdrop is not None:
+            # The chevron loses its tint at turn end, but never acquires
+            # an inverse cursor. The status is just the mode and a notice.
+            field = _ink(raw[backdrop+1])
+            edge = _ink(raw[backdrop])[0][2]
+            status = _claude_status_row(lines[backdrop+3:], len(lines[top]))
+            if (lines[top] != lines[backdrop] or lines[backdrop+1] != "❯" or not edge or edge == color
+                    or _ink(raw[backdrop+2])[0][2] != edge or not _CLAUDE_MODE.fullmatch(status)
+                    or _ink(raw[backdrop+3])[2][2] != color or field[0][2] not in ("", color)
+                    or any(reverse for _, reverse, _ in field)):
+                return lines
+    except (IndexError, _Unsafe):
+        return lines
+    return lines[:top] + ["▔" * len(lines[top])] + lines[top+1:start] + ["  " + footer]
+
+
+def claude_modal(screen):
+    """Only the painted panel over a passive editor can own a mid-turn page."""
+    try:
+        lines = _lines(screen, dialog=True)
+        return engine.claude_backdrop(lines, screen.ansi) is not None and _claude_layout(screen, lines) is not lines
+    except _Unsafe:
+        return False
+
+
 def _claude_panel(lines):
     top = next((i for i in range(len(lines)-1, -1, -1) if re.fullmatch(r"▔{10,}", lines[i])), None)
     _require(top is not None)
@@ -2460,8 +2528,14 @@ def _claude_panel(lines):
     return panel
 
 
+# The keys of the list of old conversations. A narrow one leaves out the most obvious.
+_RESUME = re.compile(r"(?:(?:↑/↓ to navigate · )?space to preview · enter to resume|space to preview)"
+                     r" · ctrl\+a to show all projects · ctrl\+b to only show current branch"
+                     r" · ctrl\+r to rename · esc to close")
+
+
 def _claude_picker(lines):
-    if len(lines) > 1 and lines[-2].strip().startswith("space to preview · enter to resume · "):
+    if len(lines) > 1 and _RESUME.fullmatch(_words(lines[-2:])):
         lines = lines[:-2] + [_words(lines[-2:])]
     footer = lines[-1].strip()
     _require(re.search(r" · esc to (?:go )?[a-z]+$", footer, re.I))
@@ -2475,7 +2549,8 @@ def _claude_picker(lines):
     menu = _Picker("claude", title, footer)
     menu.note = _words(head[1:])
     menu.context = head[1:]
-    if footer.startswith("space to preview · enter to resume · "):
+    if title == "Resume session":
+        _require(_RESUME.fullmatch(footer))
         rows = [row for group in groups for row in group]
         _require(rows and rows[0].startswith("⌕ "))
         menu.context.append(rows.pop(0))
@@ -2642,9 +2717,12 @@ def model_panel(agent, screen):
     layout must never become an answerable menu or a general page."""
     try:
         lines = _lines(screen, dialog=True)
+        if agent == "claude":
+            lines = _claude_layout(screen, lines)
         footer = lines[-1].strip()
         if agent == "claude":
             body = _claude_panel(lines)
+            _require(not any(_RULE.fullmatch(row) for row in body))
             _require(footer == "esc to cancel" or footer.endswith(" · esc to cancel"))
         elif agent == "agy":
             _require(_AGY_COMPOSER.fullmatch(footer))
@@ -2673,6 +2751,39 @@ def model_panel(agent, screen):
         return None
 
 
+def claude_model_identity(parsed, screen):
+    """The offered models, independent of cursor, slider and status notes.
+    For an unfamiliar picker require its entire panel body to stay put."""
+    panel = model_panel("claude", screen)
+    if not panel:
+        return None
+    if parsed:
+        if parsed.prompt["kind"] == "menu" and parsed.prompt["title"] == panel[0]:
+            return panel[0], parsed.menu_rows
+        return None
+    lines = _claude_layout(screen, _lines(screen, dialog=True))
+    return panel[0], tuple(_claude_panel(lines))
+
+
+def claude_incomplete(screen):
+    """Only a fragment without a usable input surface can bridge two looks."""
+    rows = screen.text.rstrip().splitlines()
+    if not rows or screen.scrolled:
+        return True
+    if len(rows) == 1:
+        return not looks_open("claude", screen)
+    # A picker repaint may be cut before its controls. Never skip an
+    # intact editor, a different panel or an overlay attached below it.
+    edge = next((i for i in range(len(rows)-1, -1, -1)
+                 if re.fullmatch("─{10,}|▔{10,}", rows[i].rstrip())), None)
+    if edge is None:
+        return False
+    tail = rows[edge+1:]
+    return (not tail or (tail[0].strip() in ("Select model", "Switch model?")
+                         and all(not s.strip() or s.startswith("  ") for s in tail)
+                         and not _HOLDS_INPUT.search(_words(tail[-3:]))))
+
+
 _TRANSCRIPT = re.compile(r"Browsing transcript · ↑↓/jk scroll · ←→/hl prompts · "
                          r"(?:⌃t details · )?(?:↵ rewind · )?esc back(?:  +.*)?", re.I)
 _SETTINGS = re.compile(r"Settings +Status +Config +Usage +Stats")
@@ -2682,7 +2793,10 @@ _METER = re.compile(r"[⠁-⣿✢✳✶✻✽✦✧✷✸✹✺✼✾✿❋◐�
 
 def page(agent, screen):
     """An overlay with navigation controls, including those without safe rows."""
-    rows = [s.strip() for s in screen.text.splitlines() if s.strip()]
+    lines = screen.text.rstrip().splitlines()
+    if agent == "claude":
+        lines = _claude_layout(screen, [s.rstrip() for s in lines])
+    rows = [s.strip() for s in lines if s.strip()]
     if not rows:
         return False
     if agent == "claude":
@@ -2693,7 +2807,8 @@ def page(agent, screen):
         if not re.search(r"(?:^| · )esc (?:to )?(?:go back|back|close|cancel|exit)$", rows[-1], re.I):
             return False
         if (any(re.fullmatch(r"▔{10,}", s) for s in rows) and
-                re.match(r"(?:↑/↓|↓|←/→|space to (?:preview|change)|ctrl\+b|enter to add|esc to) ", rows[-1])):
+                re.match(r"(?:↑/↓|↓|←/→|space to (?:preview|change|toggle)|ctrl\+b|enter to (?:add|view)|"
+                         r"s to use this session only|esc to) ", rows[-1])):
             return True
         # Rewind can be opened with Esc twice, without a command. The
         # rule editor takes text, so doesn't have a navigation footer.
@@ -2750,6 +2865,8 @@ def navigation(agent, parsed, screen, *, command=False):
     try:
         _require(command or page(agent, screen))
         rows = _lines(screen, dialog=True)
+        if agent == "claude":
+            rows = _claude_layout(screen, rows)
         if command:
             return _command_page(agent, screen, rows)
         if agent == "claude":
@@ -2911,6 +3028,13 @@ def recognize(agent: str, screen: Screen) -> Parsed | ClaudePlan | None:
             return _codex(panel, screen.cols, screen)
         return _agy(panel, screen.ansi, screen.cols)
     except _Unsafe:
+        if agent == "claude":
+            lines = _claude_layout(screen, lines)
+            if "  Switch model?" in lines and lines[-1:] == ["  enter to confirm · esc to cancel"]:
+                try:
+                    return _claude_switch(lines)
+                except _Unsafe:
+                    return None
         return _picker(agent, lines)
 
 
@@ -2962,15 +3086,16 @@ _MARKER = {"claude": "❯", "codex": "›", "agy": ">"}
 # a sub-agent that is open, and then the editor writes to that one.
 _CLAUDE_MODE = re.compile(r"(?:⏸ (?:manual|plan) mode|⏵⏵ (?:accept edits|auto mode|bypass permissions|"
                           r"don['’]t ask)) on(?: \(shift\+tab to cycle\))?")
+_CLAUDE_HINT = r"/[a-z][a-z0-9:_-]* to [A-Za-z]+(?: [A-Za-z]+)*"
 _CLAUDE_PART = re.compile(
     r"\? for shortcuts|esc to interrupt|paste again to expand|"
     r"\d+ (?:background )?(?:shell|task|monitor|agent|teammate|workflow)s?|"
     r"← (?:\d+ agents?|for agents)|↓ to manage|enter to view tasks|ctrl\+t to (?:show|hide) tasks|"
-    r"↑/↓ to select|ctrl\+x ctrl\+k to stop all agents")
+    r"↑/↓ to select|ctrl\+x ctrl\+k to stop all agents|" + _CLAUDE_HINT)
 _CLAUDE_PARTS = ("? for shortcuts", "esc to interrupt", "← 0 agents", "↓ to manage", "enter to view tasks",
                  "← for agents", "0 shells", "0 tasks", "0 background tasks", "0 monitors", "0 agents",
                  "ctrl+t to show tasks", "ctrl+t to hide tasks", "↑/↓ to select", "ctrl+x ctrl+k to stop all agents",
-                 "(shift+tab to cycle)")
+                 "(shift+tab to cycle)", "/tasks to see subagents")
 _CLAUDE_AWAY = re.compile(r"(?:^| · )(?:enter to view tasks|↑/↓ to select)(?: · |$)")
 
 
@@ -2987,11 +3112,15 @@ def _claude_status(row):
         known = re.sub(r"\d+", "0", known)
         # `esc to …` can be the end of a sub-agent's `esc to stop`.
         unsure = known and "esc to stop".startswith(known)
-        last = None if not unsure and any(s.startswith(known) for s in _CLAUDE_PARTS) else last
+        if not unsure and any(s.startswith(known) for s in _CLAUDE_PARTS):
+            last = None
+        elif known.startswith("/") and re.fullmatch(_CLAUDE_HINT, known):
+            last = known
     parts += [last] if last is not None else []
     if parts and _CLAUDE_MODE.fullmatch(parts[0]):
         del parts[0]
-    return all(_CLAUDE_PART.fullmatch(s) for s in parts)
+    return all(_CLAUDE_PART.fullmatch(s) and not (s.startswith("/") and (
+        _HOLDS_INPUT.search(s) or re.search(r"\besc\b", s, re.I))) for s in parts)
 
 
 # At most this many rows between the editor and the status: the person's own
@@ -3013,16 +3142,30 @@ def _claude_start(rows):
     return 0
 
 
-def _claude_footer(rows):
+def _claude_status_row(rows, width):
+    """Only the left column identifies the editor. Passive notices can
+    wrap to a row of their own, ending two cells short of the rail."""
+    status, _, notice = rows[0].strip().partition("    ")
+    if len(rows) > 1:
+        _require(len(rows) == 2 and not notice and rows[1].startswith("  ")
+                 and _input_width(rows[1]) == width - 2)
+        notice = rows[1]
+    note = notice.strip()
+    _require(not (_HOLDS_INPUT.search(note) or _DIALOG_HEAD.match(note) or _SECRET_FIELD.match(note)
+                  or re.match(r"[❯›▸>◯⏺]|\d+[.)] |\[[ x✔]\]|[─━╌┄┈═-]{6,}", note)
+                  or re.search(r"\besc\b|Message @|[?？]$|↑/↓ to select|enter to view tasks", note, re.I)))
+    return status
+
+
+def _claude_footer(rows, width):
     """The status, and below it the list of agents while some are running."""
-    # A notice can stand at the right edge of the same row.
-    status, _, notice = re.sub(r" {4,}", "\t", rows[0].strip()).partition("\t")
-    _require(_claude_status(status) and not _HOLDS_INPUT.search(notice)
-             and not re.search(r"\besc to|Message @", notice))
-    agents = [s.strip().removeprefix("❯ ").strip() for s in rows[1:] if s.strip()]
-    if agents:
+    first = next((i for i, s in enumerate(rows[1:], 1)
+                  if s.strip().removeprefix("❯ ").strip() == "⏺ main"), None)
+    if first is not None:
         # The filled mark says whose conversation the editor belongs to.
-        _require(agents[0] == "⏺ main" and all(s.startswith("◯ ") for s in agents[1:]))
+        _require(all(s.strip().removeprefix("❯ ").strip().startswith("◯ ") for s in rows[first+1:] if s.strip()))
+        rows = rows[:1] + [s for s in rows[1:first] if s.strip()]
+    _require(_claude_status(_claude_status_row(rows, width)))
 
 
 def away(agent, screen):
@@ -3053,7 +3196,7 @@ def elsewhere(agent, screen):
 def framed(agent, screen):
     """An editor between its rules, whatever stands below it. Not enough to
     write there, but no request either while Herdr sees none."""
-    if agent != "claude" or page(agent, screen):
+    if agent != "claude" or page(agent, screen) or engine.claude_backdrop(screen.text.rstrip().splitlines(), screen.ansi) is not None:
         return False
     rows = screen.text.splitlines()
     rules = [i for i, s in enumerate(rows) if _RULE.fullmatch(s.rstrip()) or _SESSION_RULE.fullmatch(s.rstrip())]
@@ -3130,12 +3273,31 @@ def _dialog_controls(agent, rows):
     return False
 
 
+def _claude_examples(rows):
+    """Remove only complete pictures of command panels in the history of
+    an active editor. Individual controls and real questions still count."""
+    start = None
+    for i, row in enumerate(rows):
+        text = row.strip(" >│┃║")
+        if re.fullmatch(r"─{10,}|▔{10,}", text):
+            start = i if i+1 < len(rows) and re.match(
+                r"(?:Select model$|Switch model\?$|Settings +Status +Config|Resume session\b|"
+                r"(?:Permissions|MCP servers|Help|Theme|Hooks|Memory|Plugins|Effort|Background)\b)",
+                rows[i+1].strip(" >│┃║")) else None
+        elif start is not None and i+1 < len(rows) and re.search(r"(?:back|cancel|close|exit)$", text):
+            footer = " ".join(s.strip(" >│┃║") for s in rows[max(start+2, i-2):i+1])
+            if re.search(r"\besc to (?:go back|cancel|close|exit)$", footer):
+                rows = rows[:start] + [""] * (i+1-start) + rows[i+1:]
+                start = None
+    return rows
+
+
 def _status(agent, rows, width):
     # No free-form rows after the status. In particular Codex keeps the
     # entire ordinary field on screen during reverse search and help.
     if agent == "claude":
         _require(rows)
-        return _claude_footer(rows)
+        return _claude_footer(rows, width)
     _require(1 <= len(rows) <= 3 and all(s.strip() for s in rows))
     status = [re.sub(" +", " ", s.strip()) for s in rows]
     if agent == "agy":
@@ -3217,6 +3379,10 @@ def _typed_row(line, raw, agent):
     _require(not (body.endswith(("↑", "↓")) and styles[-1][0]))
     _require(not re.fullmatch(r"[↑↓] \d+ more lines?", body))
     end = len(body)
+    if agent == "claude" and raw.endswith(" ") and raw.rstrip(" ").endswith("\x1b[7m \x1b[0m"):
+        # A queued-message suggestion can leave unstyled cells AFTER the
+        # inverse cursor. Spaces typed before that cursor are still text.
+        end -= len(raw) - len(raw.rstrip(" "))
     while end:
         dim, inverse, color = styles[end-1]
         if inverse or not (dim or color in ("grey", "5;8", "2;168;168;168", "2;154;160;166")):
@@ -3298,7 +3464,12 @@ def _completion(agent, field, prefix, footer, width):
             _require(all(re.fullmatch(r"    [+◇] \S.*", s) for s in footer[1:]))
         else:
             _require(field.startswith("/") and footer[0].split()[1] == field)
-            _require(all(re.fullmatch(r"    [/…]\S+(?:  +\S.*)?", s) for s in footer[1:]))
+            # Narrow completion descriptions wrap in the same column.
+            first = re.fullmatch(r"  ❯ /\S+  +(\S.*)", footer[0])
+            for row in footer[1:]:
+                if not re.fullmatch(r"    [/…]\S+(?:  +\S.*)?", row):
+                    _require(first and len(row) - len(row.lstrip(" ")) == first.start(1)
+                             and not row.lstrip().startswith(("❯", "/", "…")))
         _require(not _dialog_controls(agent, footer))
         return prefix
     if agent == "agy" and len(footer) > 1:
@@ -3352,6 +3523,10 @@ def _input(agent, screen, *, after_paste=False):
     _require(_RULE.fullmatch(lines[bottom]) and _cells(lines[top]) == width and top+1 < bottom)
     footer = lines[bottom+1:]
     if agent == "claude":
+        _require(engine.claude_backdrop(lines, screen.ansi) is None)
+        # Do not pass a panel touching the unpainted field to
+        # _claude_examples, even during a mixed repaint with leftover text.
+        _require("\x1b[7m" in raw[top+1] or not engine.claude_panel_above(lines, top))
         footer = footer[_claude_start(footer):]
     first = lines[top+1]
     shell = first.startswith("!")
@@ -3375,7 +3550,12 @@ def _input(agent, screen, *, after_paste=False):
             count = _AGY_MEDIA.fullmatch(note)
             _require(count)
             media = int(count[1])
-    if field and not any(re.search(r"\x1b\[(?:[1-9]|0;)", s) for s in raw[top:bottom+1]):
+    # A plain bottom can retain the blank cell under Claude's cursor.
+    # _status below still verifies the complete hint or its clipped prefix.
+    status = footer[0].strip().partition("    ")[0]
+    hint = agent == "claude" and re.search(r"(?:^| · )/", status)
+    if field and not (hint and field == " ") and not any(
+            re.search(r"\x1b\[(?:[1-9]|0;)", s) for s in raw[top:bottom+1]):
         # Antigravity's plain live-bottom draft drops the shortcuts hint.
         model = r"(?:auto · )?" + _MODEL if media else _MODEL
         _require(agent == "agy" and re.fullmatch(model, footer[0].strip()))
@@ -3384,6 +3564,8 @@ def _input(agent, screen, *, after_paste=False):
     if not field.strip():
         rows, field = [""], ""
     prefix = _without_news(agent, lines)[:top]
+    if agent == "claude" and ("\x1b[7m" in raw[top+1] or engine.claude_editor_hint(footer[0])):
+        prefix = _claude_examples(prefix)
     if shell:
         _require(after_paste and field.strip())
         if agent == "claude":
@@ -3402,7 +3584,7 @@ def _input(agent, screen, *, after_paste=False):
     if agent == "claude":
         # In the list below the editor the cursor is there instead. The first
         # letter brings it back, and Return is only pressed after a look.
-        aside = not field and _CLAUDE_AWAY.search(re.sub(" +", " ", footer[0].strip()))
+        aside = not field and _CLAUDE_AWAY.search(re.sub(" +", " ", status))
         # Claude Code paints no cursor at all while its terminal has no focus:
         # another pane is in front, or nobody is at the Mac. If the keys went
         # somewhere else, the look after the paste finds no text and nothing
@@ -3412,7 +3594,7 @@ def _input(agent, screen, *, after_paste=False):
         if "\x1b[" in raw[bottom]:
             _require(aside or dark or any("\x1b[7m" in s for s in raw[top+1:bottom]))
         if not field and "\x1b[7m" not in raw[top+1]:
-            _require(dark or "? for shortcuts" in footer[0] or "esc to interrupt" in footer[0] or aside)
+            _require(dark or "? for shortcuts" in status or "esc to interrupt" in status or aside or hint)
     agy_streaming = agent == "agy" and footer[0].strip().startswith("esc to cancel")
     if agent == "codex" and screen.codex_side and not field and not first[1:].strip():
         # /diff can own the keys while the editor remains visible.
@@ -3425,7 +3607,7 @@ def _input(agent, screen, *, after_paste=False):
     _require(not (re.search(r"\s@\S*$", field) and any(s.startswith("+ ") for s in above)))
     if shell or field.startswith(("!", "/", "@")):
         _require(not _dialog_controls(agent, prefix))
-    chip = (agent == "claude" and "paste again to expand" in footer[0]
+    chip = (agent == "claude" and "paste again to expand" in status
             # Codex uses cyan for both images and folded text.
             or agent == "codex" and "\x1b[38;5;6m" in raw[top+1] and bool(_CONTENT.search(field))
             or agent == "agy" and bool(_PASTE.fullmatch(field.lstrip(" ") if agy_streaming else field)))
@@ -3446,6 +3628,54 @@ def composer(agent: str, screen: Screen) -> str | None:
         return _input(agent, screen).value()
     except _Unsafe:
         return None
+
+
+def claude_model_command(screen):
+    """After holds('/model'), require Claude's own selected command beside the editor.
+    A plain draft, a similarly named plugin or a transcript example cannot authorize Return.
+    """
+    rows = [s.rstrip() for s in screen.text.splitlines()]
+    rules = [i for i, s in enumerate(rows) if _RULE.fullmatch(s) or _SESSION_RULE.fullmatch(s)]
+    if len(rules) < 2:
+        return False
+    top, bottom = rules[-2:]
+    if bottom + 1 < len(rows) and rows[bottom+1].startswith("  ❯ /"):
+        start, end = bottom + 1, len(rows)
+    else:
+        # Only the list touching the upper rail can own Return.
+        end = top
+        while end and rows[end-1].startswith("    "):
+            end -= 1
+        if not end:
+            return False
+        start, end = end - 1, top
+    selected = re.fullmatch(r"  ❯ /model  +(\S.*)", rows[start])
+    if not selected:
+        return False
+    # Claude highlights the command in both the list and the editor. A
+    # plain transcript example can have the very same words and indentation.
+    raw = (screen.ansi or screen.text).splitlines()
+    try:
+        color = _ink(raw[start])[4][2]
+        if not color or color != _ink(raw[top+1])[2][2]:
+            return False
+    except (_Unsafe, IndexError):
+        return False
+    column = selected.start(1)
+    description = selected[1]
+    other = False
+    for row in rows[start+1:end]:
+        if row.startswith(("    /", "    …")):
+            other = True
+        elif len(row) - len(row.lstrip(" ")) != column:
+            return False
+        elif not other:
+            description += " " + row[column:]
+    if description.endswith("…"):
+        prefix = description[:-1].rstrip()
+        return prefix.startswith("Switch model") and any(
+            f"Switch model (currently {name})".startswith(prefix) for name, _ in engine.CLAUDE.values())
+    return bool(re.fullmatch(r"Switch model \(currently " + engine.CLAUDE_NAME + r"\)", description))
 
 
 def draft(agent, screen):
@@ -3557,6 +3787,8 @@ def safe_to_paste(agent, screen):
     """An explicit override waives only recognition of the editor."""
     if screen.scrolled or screen.codex_side or elsewhere(agent, screen) or page(agent, screen):
         return False
+    if agent == "claude" and engine.claude_backdrop(screen.text.rstrip().splitlines(), screen.ansi) is not None:
+        return False
     tail = _input_tail(agent, screen.text)
     for row in tail[-14:]:
         s = re.sub(r"^[›❯>]\s*", "", row)
@@ -3621,6 +3853,13 @@ def clear(agent: str, screen: Screen) -> bool:
         return False
     if agent == "codex" and _folded(rows):
         return False
+    if agent == "claude" and composer(agent, screen) is not None:
+        rules = [i for i, row in enumerate(rows) if _RULE.fullmatch(row) or _SESSION_RULE.fullmatch(row)]
+        top, bottom = rules[-2:]
+        if ("\x1b[7m" in (screen.ansi or screen.text).splitlines()[top+1]
+                or any(engine.claude_editor_hint(s) for s in rows[bottom+1:])):
+            rows = _claude_examples(rows[:top]) + rows[top:]
+        return not _dialog_controls(agent, rows)
     return not _dialog_controls(agent, rows) and (
         bool(_WORK[agent].fullmatch(rows[-1].strip())) or composer(agent, screen) is not None)
 
@@ -3672,6 +3911,8 @@ def looks_open(agent: str, screen: Screen) -> bool:
     if agent not in _MARKER:
         return False
     if page(agent, screen):
+        return True
+    if agent == "claude" and engine.claude_backdrop(screen.text.rstrip().splitlines(), screen.ansi) is not None:
         return True
     if agent == "codex" and _ANSWER in screen.text and _folded([s.rstrip() for s in screen.text.splitlines()]):
         return True

@@ -189,6 +189,14 @@ class Action:
                 self.pasted_at = now()
             if mark:
                 self.worker.loop.call_soon_threadsafe(mark, self.pasted_at)
+            if self.kind == "engine.set" and self.agent == "claude" and commits:
+                if params.get("text") == paste("/model"):
+                    self.check_paste_time()
+                    self.pasted, self.command_seen = True, False
+                elif params.get("keys") == ["enter"] and self.check_editor:
+                    self.opening = True
+                elif params.get("text") == "s" or params.get("keys") == ["enter"]:
+                    self.committed_at = now()
             self.issued |= commits
             self.tick_issued |= tick
 
@@ -262,21 +270,41 @@ class Action:
             self.look, self.reload = await looks.request(self.worker, self)
             return
         if self.kind == "send":
-            await self.worker.engines.before_send(self)
+            while True:
+                await self.worker.engines.before_send(self)
+                async with arbiter.active(self.worker, self.tid), AsyncExitStack() as sending:
+                    try:
+                        await sending.enter_async_context(arbiter.hold(self.worker, self.tid))
+                    except Reject as exc:
+                        # A peer can take longer than one lock timeout in
+                        # the picker. Retry only acquisition, never a send.
+                        if (str(exc) != "busy" or self.data["agent"] != "claude" or
+                                not await self.worker.io(arbiter.engine_waiting, self.tid)):
+                            raise
+                        self.check_time()
+                        continue
+                    self.connected()
+                    self.check_time()
+                    p = await self.worker.io(herdr.resolve, self.tid)
+                    self.connected()
+                    self.check_recipient(p)
+                    if not await self.worker.io(arbiter.engine_waiting, self.tid):
+                        return await self.send(p)
+                    require(p["kind"] == "claude", "busy")
+                # A peer (or a change that started while we acquired the
+                # lock) still owns a staged /model. Let it clear the draft.
+                self.worker.acting.discard(self)
+                await asyncio.sleep(.1)
+                self.check_time()
         if self.kind != "launch":
             await activity.enter_async_context(arbiter.active(self.worker, self.tid))
         async with arbiter.hold(self.worker, self.tid):
             self.connected()
-            if self.kind == "send":
-                self.check_time()
             if self.kind == "launch":
                 await self.launch(activity)
                 return
             p = await self.worker.io(herdr.resolve, self.tid)
             self.connected()
-            if self.kind == "send":
-                self.check_recipient(p)
-                require(not await self.worker.io(arbiter.engine_waiting, self.tid), "busy")
             if self.page:
                 return await self.close_page(p)
             first = await getattr(self, self.kind)(p)
@@ -292,8 +320,10 @@ class Action:
         extra = {}
         if self.kind == "engine.set" and status in ("delivered", "queued"):
             extra["engine"] = self.observed
-        if ((self.kind == "send" and status == "rejected" or self.kind == "engine.set")
-                and self.last_view):
+            extra["agent"] = self.data["agent"]
+        draft_after_paste = (self.kind == "send" and self.data["agent"] == "claude" and self.text_issued
+                             and status == "unknown" and code == "draft")
+        if (self.kind == "send" and status == "rejected" or draft_after_paste or self.kind == "engine.set") and self.last_view:
             if code == "draft" and self.last_draft is not None:
                 extra["draft"] = herdr.display(self.last_draft)
             elif code in ("bottom", "prompt_pending", "unavailable", "prompt_changed"):
@@ -374,6 +404,13 @@ class Action:
             raise
         self.last_view = view
         require(view.text.strip(), "bottom")
+        if self.kind == "engine.set" and p["kind"] == "claude":
+            if not self.saved:
+                self.remember_screen(view)
+            elif dismiss is None and not self.check_editor:
+                # A verification paste still requires the same ordinary
+                # main editor at the writing boundary.
+                require(self.check_frame("editor", parsed, view, claimed=stamp[2]) == "editor", "bottom")
         if self.kind == "stop" and p["kind"] == "codex":
             if self.leave_queue:
                 require(parsed and not stamp[2] and parsed.prompt["fp"] == self.leave_queue
@@ -387,6 +424,8 @@ class Action:
             if self.left_queue:
                 require(prompts.composer("codex", view) == "", "bottom")
         if navigating and pending:
+            if command and p["kind"] == "claude" and turn(p):
+                command = prompts.claude_modal(view)
             self.navigation = prompts.navigation(p["kind"], parsed, view, command=command)
         if self.page and not self.issued:
             token = self.inbox.page_token(tid, stamp, self.navigation)
@@ -394,7 +433,13 @@ class Action:
                     and self.inbox.pages.get(tid) == (token, self.navigation), "stale")
         if dismiss is not None and self.kind == "engine.set":
             expected, panel = dismiss
-            require(not turn(p) and stamp == expected and prompts.model_panel(p["kind"], view) == panel and
+            identity = prompts.claude_model_identity(parsed, view) if p["kind"] == "claude" else stamp
+            if p["kind"] == "claude":
+                claimed = stamp[2] and (not self.claim or record.data.get("owner") != self.claim)
+                if self.check_frame("picker", parsed, view, claimed=claimed) == "cut":
+                    raise Redraw("prompt_pending")
+            require((not turn(p) or p["kind"] == "claude") and identity and identity == expected and
+                    prompts.model_panel(p["kind"], view) == panel and
                     (not stamp[2] or (self.claim and record.data.get("owner") == self.claim)) and
                     (not parsed or (parsed.prompt["kind"] == "menu" and parsed.prompt["title"] == panel[0])),
                     "prompt_changed")
@@ -420,7 +465,7 @@ class Action:
             self.aside = aside
         elif p["kind"] != "shell":
             if self.kind == "engine.set":
-                require(not prompts.elsewhere(p["kind"], view), "bottom")
+                require(not prompts.elsewhere(p["kind"], view) and not prompts.away(p["kind"], view), "bottom")
             if self.first:
                 require(not herdr.startup_splash(p, view), "bottom")
             if self.data.get("sure"):
@@ -433,6 +478,13 @@ class Action:
                 self.check_editor(p, view)
             elif self.text_issued:
                 if not prompts.holds(p["kind"], view, self.message):
+                    if self.kind == "send" and p["kind"] == "claude":
+                        self.last_draft = prompts.draft("claude", view)
+                        if self.last_draft == "":
+                            # Still showing the pre-paste ghost. Wait for
+                            # paint, never repeat the paste or accept an
+                            # identical queued message above the rails.
+                            raise Redraw("draft")
                     raise Reject("bottom" if prompts.composer(p["kind"], view) is None else "draft")
             elif not self.data.get("sure") or self.data.get("close"):
                 self.last_draft = prompts.draft(p["kind"], view)
@@ -443,7 +495,11 @@ class Action:
         latest = herdr.resolve(tid)
         self.check_target(initial, latest)
         if self.kind == "engine.set" and dismiss is None:
-            require(p["agent_status"] in ("idle", "done") and latest["agent_status"] in ("idle", "done"), "busy")
+            require(self.editor_status(p) and self.editor_status(latest), "busy")
+            if self.check_editor and not turn(p) and turn(latest):
+                # A turn started during the look. Return now needs the
+                # working editor's proof that this is a local command.
+                self.check_editor(latest, view)
         if dismiss is not None:
             if any(latest[k] != p[k] for k in ("agent_status", "sequence", "completion_seq")):
                 raise Redraw("stale" if self.page else "prompt_pending")
@@ -518,6 +574,16 @@ class Action:
                     prepare = False
                 return await self.write(method, pane_id=p["pane_id"], guard=guard, **params)
             except Reject as exc:
+                if (self.kind == "engine.set" and p["kind"] == "claude" and dismiss is not None
+                        and (isinstance(exc, Redraw) or str(exc) == "bottom") and time.monotonic() < deadline):
+                    # A repaint or turn end during the final observation.
+                    # The guard declined Esc. Recheck the same panel.
+                    await asyncio.sleep(.05)
+                    continue
+                if self.kind == "engine.set" and p["kind"] == "claude" and dismiss is None and not self.erase_until:
+                    # The change owns the queue. Release the terminal for
+                    # answers instead of waiting through an overlay here.
+                    raise
                 if closing and str(exc) == "prompt_pending" and self.navigation is not None:
                     # A settings search can consume Esc without changing
                     # the title. Allow time to repaint before another
@@ -583,6 +649,12 @@ class Action:
                         await self.worker.io(self.no_prompt, p)
                         if not self.last_draft:
                             return
+                        if self.kind == "engine.set" and p["kind"] == "claude":
+                            # /model is one line. A stale repaint only
+                            # warrants another look, never Backspace into
+                            # a shortened command or a local edit.
+                            require(self.last_draft == expected, "draft")
+                            continue
                         if not codex:
                             expected = self.last_draft
                             key = "backspace" if key == "ctrl+u" else "ctrl+u"
@@ -832,7 +904,15 @@ class Action:
         # A write-in can already have claimed this appearance for its
         # paste. Only its own next step may continue that claim.
         ours = self.issued and record.data.get("owner") == self.claim
-        require(parsed and current[:2] == stamp[:2] and (not current[2] or ours), "prompt_changed")
+        # Only our /model picker is owned across passive observations. A
+        # cut frame or a stale pane key can rotate an unclaimed appearance.
+        # Still require the exact focus, slider and controls at the write.
+        changing = self.kind == "engine.set" and p["kind"] == "claude"
+        picker = changing and self.picker and first.prompt["kind"] == "menu"
+        if changing:
+            self.check_frame("picker" if picker else "switch", parsed, view,
+                             switch=first.switch_model, claimed=current[2] and not ours)
+        require(parsed and (picker or current[:2] == stamp[:2]) and (not current[2] or ours), "prompt_changed")
         if index:
             require(prompts.ready(first, parsed, step, self.data.get("text")), "prompt_changed")
         else:
@@ -852,7 +932,21 @@ class Action:
         latest = herdr.resolve(self.tid)
         if self.kind == "engine.set":
             self.check_target(p, latest)
-            require(not turn(latest), "busy")
+            require(not turn(latest) or p["kind"] == "claude", "busy")
+            if p["kind"] == "claude":
+                # A notice can first appear in the final observation
+                # before an arrow, session save or switch confirmation.
+                self.remember_screen(view)
+            if p["kind"] == "claude" and any(
+                    latest[k] != p[k] for k in ("agent_status", "sequence", "completion_seq")):
+                # The switch warning can become blocked between the two
+                # looks. Verify the identical appearance under that status.
+                again, _, checked, latest_view = herdr.inspect_dialog(latest, record=record)
+                self.remember_screen(latest_view)
+                self.check_frame("picker" if picker else "switch", again, latest_view,
+                                 switch=first.switch_model, claimed=checked[2])
+                require(again and checked == current and again.prompt["fp"] == first.prompt["fp"],
+                        "prompt_changed")
         require(herdr.identity(latest) == herdr.identity(p) and
                 latest["agent_name"] == p["agent_name"], "prompt_changed")
         if self.startup:
@@ -867,6 +961,10 @@ class Action:
         try:
             require(herdr.foreground(latest) == group, "prompt_changed")
         except Reject:
+            if picker:
+                # A foreground takeover is final even if the same group
+                # is back by the time cleanup would inspect the picker.
+                self.picker = False
             raise Reject("prompt_changed")
         self.connected()
         return parsed, latest

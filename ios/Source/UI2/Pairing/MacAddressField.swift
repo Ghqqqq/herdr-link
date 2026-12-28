@@ -14,6 +14,7 @@ struct MacAddressField: View {
     var problem: String?
     var focused: FocusState<Bool>.Binding
     let connect: () -> Void
+    @Environment(AppModel.self) private var app
     @State private var phone = PhoneNetwork.now
     /// The system greys its button out when there is nothing to paste. Then it is not shown.
     @State private var canPaste = UIPasteboard.general.hasStrings
@@ -70,9 +71,10 @@ struct MacAddressField: View {
                     .accessibilityIdentifier("phoneNetwork")
             }
         }
-        .task {
-            while !Task.isCancelled {
+        .task(id: app.isBehind) {
+            while !Task.isCancelled, !app.isBehind {
                 try? await Task.sleep(for: .seconds(1))
+                guard !Task.isCancelled, !app.isBehind else { return }
                 // Asks only whether there is text, never for the text.
                 if canPaste != UIPasteboard.general.hasStrings { canPaste.toggle() }
                 let now = PhoneNetwork.now

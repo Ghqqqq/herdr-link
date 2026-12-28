@@ -212,25 +212,28 @@ import WebKit
     /// Waits until the Mac can be reached, or says on the page why it cannot.
     func reachMac(for page: WebPage?) async -> Bool {
         if store.isDemo { page?.fail(.demo); return false }
+        // The way back tries it again.
+        if isAway { page?.fail(.offline); return false }
         beginMac()
         store.openWeb()
         // Connecting takes a moment. After that the page says what is missing.
         for _ in 0..<60 {
             if Task.isCancelled { return false }
+            if isAway { break }
             if store.webLease != nil { return true }
             if store.hasWeb == false { page?.fail(.old); return false }
             if case .connecting = store.link {} else if case .online = store.link {} else { break }
             try? await Task.sleep(for: .milliseconds(50))
         }
-        if store.webLease != nil { return true }
-        if case .online = store.link { page?.fail(.unreachable) } else { page?.fail(.offline) }
+        if store.webLease != nil, !isAway { return true }
+        if case .online = store.link, !isAway { page?.fail(.unreachable) } else { page?.fail(.offline) }
         return false
     }
 
     /// The Mac did not take a connection. Right after the app came back that only
     /// means that the old lease is over and the new one is on its way.
     func waitForLease(after old: WebLease?) async -> Bool {
-        for _ in 0..<80 where !Task.isCancelled {
+        for _ in 0..<80 where !Task.isCancelled && !isAway {
             if store.webLease != old, store.webLease != nil { return true }
             try? await Task.sleep(for: .milliseconds(50))
         }
@@ -240,6 +243,7 @@ import WebKit
     /// The port is open on the phone and the Mac is there.
     func reach(_ port: UInt16, for page: WebPage?) async -> Bool {
         if store.isDemo { page?.fail(.demo); return false }
+        if isAway { page?.fail(.offline); return false }
         beginMac()
         // First the port, so that it is there while the Mac is still on its way.
         async let isFree = tunnel.open(port)
@@ -263,7 +267,7 @@ import WebKit
     }
 
     private func beginMac() {
-        guard isOpen else { return }
+        guard isOpen, !isAway else { return }
         if !usesMac {
             usesMac = true
             lease = store.webLease
@@ -340,6 +344,8 @@ import WebKit
     #endif
 
     private func macChanged() {
+        // Nothing is opened behind other apps. The way back looks at it again.
+        guard !isAway else { return }
         guard usesMac else { return getReady() }
         if lease != store.webLease {
             lease = store.webLease
@@ -366,13 +372,17 @@ import WebKit
     func scene(_ phase: ScenePhase) {
         switch phase {
         case .background:
+            guard !isAway else { return }
             isAway = true
             tunnel.pause()
+            if usesMac { store.watchWeb(false) }
             getReady()
         case .active:
             guard isAway else { return }
             isAway = false
             tunnel.resume()
+            if usesMac { store.watchWeb(true) }
+            macChanged()
             getReady()
             if isOpen { current?.returned() }
         default: break

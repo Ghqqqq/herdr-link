@@ -131,6 +131,8 @@ class Ledger:
         if kind == "engine.set" and status in ("queued", "delivered"):
             saved = self.db.execute("SELECT value FROM engines WHERE nonce=?", (nonce,)).fetchone()
             if saved:
+                if status == "queued":
+                    return result(nonce, status, tid=tid, kind=kind, engine=json.loads(saved[0]), agent=code)
                 return result(nonce, status, code, tid, kind=kind, engine=json.loads(saved[0]))
         if kind == "look.set" and status == "delivered":
             record = dict(result(nonce, status), reload=code == "reload")
@@ -191,6 +193,10 @@ class Ledger:
 
     def complete(self, record, code, action):
         digest = self.digest(action)
+        if action["type"] == "engine.set" and record["status"] == "queued":
+            # Queued results have no wire code. Keep the agent for replay
+            # of the same waiting message until the final result arrives.
+            code = action["agent"]
         self.unflushed[record["nonce"]] = record, code, digest
         self.flush(record, code)
 

@@ -44,6 +44,10 @@ import SwiftUI
         store.webChanged = { [weak self, weak store] in if let self, self.front === store { self.webChanged?() } }
         store.restored = { [weak self] in self?.tidy() }
         store.ended = { [weak self] in self?.ending = UUID() }
+        store.lingers = { [weak self] in
+            guard let awake = self?.awake, awake.isAway else { return 3 }
+            return awake.lingers
+        }
     }
 
     private func make(_ name: String, in shelf: MacShelf) -> AppStore {
@@ -178,7 +182,25 @@ import SwiftUI
 
     func forget() { forget(front) }
 
-    func scene(_ phase: ScenePhase) { for store in stores + closed { store.scene(phase) } }
+    /// Keeps the app running behind others. Nil in tests and rehearsals.
+    @ObservationIgnored var awake: Awake? {
+        didSet {
+            awake?.ended = { [weak self] in self?.stores.forEach { $0.part() } }
+            awake?.changed = { [weak self] in self?.stores.forEach { $0.lingersChanged() } }
+        }
+    }
+
+    /// There is something to wait for. A Mac that cannot be reached does not count: it may sleep all night.
+    var isBusy: Bool { !front.isDemo && all.contains { $0.isConnected && $0.isBusy } }
+
+    func scene(_ phase: ScenePhase) {
+        // It decides first whether the connections may stay.
+        if phase == .background, !front.isDemo, all.contains(where: \.isWithinReach) { awake?.leave(isWanted: isBusy) }
+        for store in stores + closed { store.scene(phase) }
+        // The system had no time for it at all.
+        if phase == .background, awake?.isAway == true, awake?.isOver == true { stores.forEach { $0.part() } }
+        if phase == .active { awake?.comeBack() }
+    }
     func refresh() { for store in all { store.refresh() } }
 
     func startDemo(latency: Duration, state: DemoState = .normal) {

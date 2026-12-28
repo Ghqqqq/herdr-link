@@ -214,7 +214,14 @@ final class TalkHost {
 
     private var inbox: Message { ["type": "inbox", "rev": 12, "sessions": cards, "usage": [Message](), "route": "direct", "rtt": 20] }
 
+    /// How often the phone has come, and when it was heard last.
+    var visits: Int { queue.sync { came } }
+    var heard: Date { queue.sync { spoke } }
+    private var came = 0
+    private var spoke = Date.distantPast
+
     private func accept(_ new: NWConnection) {
+        came += 1
         link?.cancel()
         guard !isClosed else { new.cancel(); return }
         link = new
@@ -342,6 +349,7 @@ final class TalkHost {
     }
 
     private func handle(_ message: Message) {
+        spoke = Date()
         let id = message["id"] as? String ?? "", nonce = message["nonce"] as? String ?? ""
         switch message["type"] as? String {
         case "hello":

@@ -19,6 +19,7 @@ import SwiftUI
     let homeLink = LinkWatch()
     let sky = Sky()
     let terminals: TerminalRack
+    let herald: Herald
     let options: LaunchOptions
     let panes = Dictionary(uniqueKeysWithValues: Column.allCases.map { ($0, Pane($0)) })
 
@@ -30,7 +31,15 @@ import SwiftUI
     /// One for each Mac, and one node for all of them.
     static func macs() -> Macs {
         let phone = PhoneSettings(), node = NodeHub(NativeNode())
-        return Macs(.files { AppStore(disk: $0, phone: phone, driver: node.seat(), scope: $1) })
+        let macs = Macs(.files { AppStore(disk: $0, phone: phone, driver: node.seat(), scope: $1) })
+        macs.awake = awake(phone)
+        return macs
+    }
+
+    static func awake(_ phone: PhoneSettings) -> Awake {
+        let awake = Awake()
+        awake.isAllowed = { phone.staysAwake }
+        return awake
     }
 
     init(store: Macs? = nil, options: LaunchOptions = LaunchOptions()) {
@@ -47,10 +56,14 @@ import SwiftUI
         tuning = SessionEngines(store: store, toaster: toaster)
         terminals = TerminalRack(store: store)
         router.terminalLeft = { [terminals] in terminals.rest($0) }
+        herald = Herald()
+        herald.choice = { [phone = store.phone] in phone.notices }
+        herald.opened = { [weak self] in self?.show($0) }
         store.turning = { [weak router] in router?.pages.forget() }
         target = options.target
         ScenePainter.warmUp()
         if options.demo { startDemo(latency: options.latency) }
+        watch()
     }
 
     func pane(_ column: Column) -> Pane { panes[column] ?? Pane(column) }
@@ -58,7 +71,13 @@ import SwiftUI
     /// Opens the session of `--screen` or `--session` once the inbox has it.
     @ObservationIgnored private var target: SessionID?
 
+    /// The session of the notice that was tapped last, and when.
+    @ObservationIgnored private var called: (id: SessionID, at: Date)?
+    /// Later nobody expects the app to go anywhere by itself.
+    static let patience: TimeInterval = 30
+
     func openTarget() {
+        openCalled()
         guard let id = target, store.sessions.contains(where: { $0.id == id }) else { return }
         target = nil
         router.open(id, terminal: options.screen == .terminal)
@@ -67,9 +86,63 @@ import SwiftUI
     /// Counts how often everything on the screen has lost its Mac.
     private(set) var era = 0
 
+    /// A notice was tapped. The app may still be on its way, or may only have been started by it.
+    func show(_ id: SessionID, now: Date = Date()) {
+        called = (id, now)
+        openCalled(now)
+    }
+
+    /// Everything on the phone was read. A notice that has started the app leads somewhere else than back,
+    /// also when its session is not in the list yet.
+    func restored(_ point: ReturnPoint?, now: Date = Date()) {
+        guard let (id, at) = called, now.timeIntervalSince(at) < Self.patience else { return router.restore(point, now: now) }
+        for mac in store.all {
+            guard let old = mac.focus, old != id else { continue }
+            mac.conversation(old).close()
+            mac.focus = nil
+        }
+        openTarget()
+    }
+
+    private func openCalled(_ now: Date = Date()) {
+        guard let (id, at) = called, !isBehind, !store.isRestoring else { return }
+        guard now.timeIntervalSince(at) < Self.patience else { called = nil; return }
+        guard let card = store.sessions.first(where: { $0.id == id }) else { return }
+        called = nil
+        // The question stands in the conversation, below a page and behind a terminal.
+        let isThere = router.route.session == id && router.route.page == nil && (card.agent == .shell || !router.route.showsTerminal)
+        if isThere { router.engage() } else { router.open(id) }
+    }
+
+    @ObservationIgnored private var heard: [SessionID: SessionCard] = [:]
+
+    /// Goes on behind other apps, where no view is drawn.
+    private func watch() {
+        withObservationTracking {
+            let sessions = store.sessions
+            let sure = sessions.filter { !store.of($0.id).isUnsure }, known = Set(sure.map(\.id))
+            herald.follow(sessions) { known.contains($0) }
+            // A Mac that comes and goes tells the same again. That is no news.
+            store.awake?.change(isWanted: store.isBusy, hasNews: sure.contains { heard[$0.id] != $0 })
+            heard = Dictionary(sessions.compactMap { card in (known.contains(card.id) ? card : heard[card.id]).map { (card.id, $0) } }) { first, _ in first }
+            if isInFront { askForNotices() }
+        } onChange: { [weak self] in
+            Task { @MainActor in self?.watch() }
+        }
+    }
+
+    /// Asked once, when there is something that could be worth a notice.
+    @ObservationIgnored private var hasAsked = false
+    private func askForNotices() {
+        guard !hasAsked, store.awake != nil, store.isBusy else { return }
+        hasAsked = true
+        Task { await herald.ask() }
+    }
+
     /// Nothing of one Mac is left when another one, or the demo, takes its place.
     func purge() {
         era += 1
+        called = nil
         router.reset()
         router.pages.forget()
         terminals.forget()
@@ -142,22 +215,36 @@ import SwiftUI
 
     /// Where the user was when the app went into the background.
     @ObservationIgnored private var left: ReturnPoint?
+    /// From the moment in which it left until it stands in front again.
+    private(set) var isBehind = false
+    @ObservationIgnored private var isInFront = false
 
     func sceneChanged(_ phase: ScenePhase, now: Date = Date()) {
-        if phase == .background {
+        if phase != .active { isInFront = false }
+        if phase == .background, !isBehind {
+            isBehind = true
+            router.isBehind = true
             var point = router.returnPoint
             point.at = now
             left = point
             if !store.isDemo { point.save() }
-        } else if let point = left {
+            herald.leave(store.sessions)
+        } else if phase != .background, let point = left {
             // Before the store hears of it: it takes up again whatever is open.
-            left = nil
+            if phase == .active { left = nil }
             router.wake(point, now: now)
             if router.route.session == nil { router.adapt(to: pane(.inbox).mode) }
         }
         store.scene(phase)
         router.pages.scene(phase)
         guard phase == .active else { return }
+        if isBehind { isBehind = false }
+        router.isBehind = false
+        herald.comeBack()
+        isInFront = true
+        askForNotices()
+        // What was only on its way out of sight has not been read.
+        openCalled(now)
         router.markVisible()
         // The user may come back from allowing this phone on the Mac.
         for mac in store.all { if case .refused = mac.steadyLink { reconnect(mac) } }

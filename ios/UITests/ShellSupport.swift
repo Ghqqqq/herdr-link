@@ -79,7 +79,7 @@ class WalkCase: XCTestCase {
 
     /// Drags the content of a panel up, slowly, until this can be touched above the keyboard.
     func reach(_ id: String, file: StaticString = #filePath, line: UInt = #line) {
-        for _ in 0..<8 where !item(id).isHittable {
+        for _ in 0..<16 where !item(id).isHittable {
             let bar = item("panelDone").frame
             let start = app.coordinate(withNormalizedOffset: .zero).withOffset(CGVector(dx: app.frame.midX - 60, dy: bar.maxY + 50))
             start.press(forDuration: 0.05, thenDragTo: start.withOffset(CGVector(dx: 0, dy: -60)), withVelocity: .slow, thenHoldForDuration: 0.2)

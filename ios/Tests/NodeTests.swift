@@ -248,6 +248,27 @@ private final class TestNode: NodeDriver {
         withExtendedLifetime(action) {}
     }
 
+    /// Behind other apps the node only works for a line that goes over it.
+    func testTheNodeRestsUnlessItCarriesTheLine() throws {
+        for isKnown in [true, false] {
+            let r = NodeRig(), store = try r.make(known: isKnown)
+            store.lingers = { nil }
+            if isKnown { r.driver.respond("running", id: r.id) } else { r.phone.connectionWay = .builtIn }
+            r.mac.welcome()
+            r.mac.inbox([r.rig.card()])
+            if !isKnown { r.driver.respond("approval") }
+            XCTAssertEqual(store.usingWay, isKnown ? .builtIn : .external)
+            store.scene(.background)
+            r.mac.onWrite = { [weak mac = r.mac] in if $0.type == "ping" { mac?.emit(HostMessage(type: "pong", t: $0.t)) } }
+            let before = r.driver.actions.count
+            r.rig.clock.advance(31_000)
+            XCTAssertEqual(r.driver.actions.count - before, isKnown ? 1 : 0)
+            // It has to hear of another network only then, too.
+            store.node.pathChanged()
+            XCTAssertEqual(r.driver.actions.count > before, isKnown)
+        }
+    }
+
     func testLoginExpiryAndDiscardingStaleWork() throws {
         let driver = TestNode(), clock = ManualClock()
         let node = NodeOwner(clock: clock, driver: driver)

@@ -35,17 +35,18 @@ struct WorkerPanel: View {
         }
         .scrollBounceBehavior(.basedOnSize)
         .scrollIndicators(.hidden)
-        .task(id: TaskKey(id: id, state: worker?.state, round: worker?.round)) {
+        .task(id: TaskKey(id: id, state: worker?.state, round: worker?.round, isBehind: app.isBehind)) {
+            guard !app.isBehind else { return }
             // Follows a running worker calmly, not with every line it writes.
             repeat {
                 await load()
                 try? await Task.sleep(for: .seconds(3))
-            } while !Task.isCancelled && worker?.state == .running
+            } while !Task.isCancelled && !app.isBehind && worker?.state == .running
         }
         .task { try? await Task.sleep(for: .milliseconds(400)); waits = true }
     }
 
-    private struct TaskKey: Equatable { var id: String; var state: Worker.State?; var round: Int? }
+    private struct TaskKey: Equatable { var id: String; var state: Worker.State?; var round: Int?; var isBehind: Bool }
 
     // MARK: Head
 

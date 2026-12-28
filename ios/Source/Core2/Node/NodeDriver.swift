@@ -95,9 +95,12 @@ private enum NodeIdentity {
     static func directory() throws -> URL {
         var dir = URL.applicationSupportDirectory.appending(path: "NodeIdentity", directoryHint: .isDirectory)
         let fm = FileManager.default
-        let protection: [FileAttributeKey: Any] = [.protectionKey: FileProtectionType.complete]
+        // The node goes on behind a locked screen and has to be able to write there. What it writes
+        // is sealed with a key from the Keychain, which only an unlocked phone gives out.
+        let protection: [FileAttributeKey: Any] = [.protectionKey: FileProtectionType.completeUntilFirstUserAuthentication]
         try fm.createDirectory(at: dir, withIntermediateDirectories: true, attributes: protection)
         try fm.setAttributes(protection, ofItemAtPath: dir.path)
+        for name in try fm.contentsOfDirectory(atPath: dir.path) { try? fm.setAttributes(protection, ofItemAtPath: dir.appending(path: name).path) }
         var values = URLResourceValues()
         values.isExcludedFromBackup = true
         try dir.setResourceValues(values)

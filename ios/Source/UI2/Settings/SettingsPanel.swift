@@ -11,6 +11,7 @@ struct SettingsPanel: View {
     @State private var opened: AppStore?
     @State private var editing: Editing?
     @State private var editsPhrases = false
+    @State private var isDenied = false
 
     private struct Editing: Equatable {
         var kind: AgentKind
@@ -71,6 +72,24 @@ struct SettingsPanel: View {
                 phone.sky = .init(rawValue: $0) ?? .sessions
             }
             WayRow(name: "常用语", value: Phrases.summary(app.phone.phrases), id: "settingsPhrases") { editsPhrases = true }
+            ChoiceRow(name: "通知", value: phone.notices.rawValue, choices: Herald.Choice.allCases.map { .init(id: $0.rawValue, label: $0.name) }, id: "notices") {
+                phone.notices = .init(rawValue: $0) ?? .waiting
+                Task { await app.herald.ask(); isDenied = await app.herald.isDenied() }
+            }
+            .task(id: app.isBehind) { isDenied = await app.herald.isDenied() }
+            if isDenied {
+                WayRow(name: "系统关掉了通知", value: "去打开", id: "noticesDenied") {
+                    if let url = URL(string: UIApplication.openNotificationSettingsURLString) { UIApplication.shared.open(url) }
+                }
+            }
+            Toggle(isOn: $phone.staysAwake) {
+                VStack(alignment: .leading, spacing: 0) {
+                    Text("后台保持最新").role(.nameRead).foregroundStyle(Tone.ink)
+                    Text("有活在跑时，切走也一直连着，多用一点电").role(.note).foregroundStyle(Tone.dim).fixedSize(horizontal: false, vertical: true)
+                }
+                .padding(.vertical, Space.xs)
+            }
+                .tint(Tone.tint).padding(.trailing, 2).frame(minHeight: Size.bar).hairline().accessibilityIdentifier("staysAwake")
             Toggle(isOn: $phone.touches) { Text("触感").role(.nameRead).foregroundStyle(Tone.ink) }
                 .tint(Tone.tint).padding(.trailing, 2).frame(minHeight: Size.bar).hairline().accessibilityIdentifier("touches")
         }

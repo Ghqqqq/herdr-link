@@ -35,7 +35,9 @@ def row(model, label, levels, default):
 
 
 def claude_models():
-    return [row(name, label, LEVELS[2:7 if name in ("opus", "fable") else 5], default)
+    # Haiku 5.5 also shows and saves xHigh in the solid-rail picker.
+    stop = {"opus": 7, "fable": 7, "haiku": 6, "sonnet": 5}
+    return [row(name, label, LEVELS[2:stop[name]], default)
             for name, (label, default) in CLAUDE.items()]
 
 
@@ -136,6 +138,102 @@ def claude_notice(text):
     return {"effort": match[1].lower()} if match else {}
 
 
+def claude_notification(row, width, *, inline=False):
+    """A status toast ends two cells before the rail, even on its own row."""
+    row = row.rstrip()
+    if len(row) != width - 2 or not row.startswith("  "):
+        return ""
+    text = row.strip()
+    if inline:
+        parts = re.split(" {4,}", text, maxsplit=1)
+        if len(parts) != 2:
+            return ""
+        text = parts[1]
+    if (text == "Settings dialog dismissed" or re.fullmatch(r"Kept model as " + CLAUDE_NAME, text)
+            or re.fullmatch(r"Set model to " + CLAUDE_NAME +
+                            r"(?: for this session only)?(?: with (?:" + EFFORT + r") effort)?", text)):
+        return text
+    if text.endswith("…"):
+        # Accept a clipped notice only along a known spelling. A partial
+        # name or effort is never completed by guessing from the catalog.
+        prefix = text[:-1]
+        if prefix and ("Settings dialog dismissed".startswith(prefix) or any(
+                ("Kept model as " + name).startswith(prefix) or
+                any(f"Set model to {name} for this session only with {level} effort".startswith(prefix)
+                    for level in LEVELS) for name, _ in CLAUDE.values())):
+            return text
+    return ""
+
+
+def claude_editor_hint(row):
+    status = re.split(" {4,}", row.strip(), maxsplit=1)[0]
+    return bool(re.search(r"(?:^| · )(?:esc to interrupt|\? for shortcuts|← \d+ agents?|/[\w:-]+ to [A-Za-z])",
+                          status))
+
+
+def claude_toast(view, *, raw=False):
+    """Also visible *under* a picker. There it can only be old evidence."""
+    if not view or view.scrolled:
+        return "" if raw else {}
+    rows = view.text.rstrip().splitlines()
+    for count in (1, 2):
+        if len(rows) > count and re.fullmatch("─{10,}", rail := rows[-1-count].rstrip()):
+            text = claude_notification(rows[-1], len(rail), inline=count == 1)
+            return text if raw else claude_notice(text)
+    return "" if raw else {}
+
+
+def claude_kept(view):
+    # A completed local command reporting cancellation is a negative
+    # result. The transient status-column "Kept" toast can be older.
+    rows = [s.strip() for s in view.text.splitlines() if s.strip()]
+    for i in range(len(rows)-2, 0, -1):
+        if re.fullmatch("─{10,}", rows[i]) and rows[i+1] == "❯":
+            return bool(re.fullmatch(r"⎿\s+Kept model as " + CLAUDE_NAME, rows[i-1]))
+    return False
+
+
+def claude_panel_above(lines, top):
+    """The last uninterrupted panel immediately above the editor rails."""
+    end = top
+    while end and not lines[end-1].strip():
+        end -= 1
+    edge = next((i for i in range(end-1, -1, -1) if re.fullmatch("─{10,}|▔{10,}", lines[i])), None)
+    # During a resize the two rails may still have different widths.
+    # That forbids answering the panel, but doesn't make the field active.
+    if (edge is None or edge+1 >= end
+            or not all(not s.strip() or s.startswith("  ") for s in lines[edge+1:end])):
+        return False
+    # An inset heading and a separate block of inset body/controls.
+    # The last block can consist of just one short control, or be cut.
+    return (bool(lines[edge+1].strip()) and
+            (any(not row.strip() for row in lines[edge+2:end])
+             or lines[edge+1].rstrip() in ("  Select model", "  Switch model?")))
+
+
+def claude_backdrop(lines, ansi=""):
+    """Position of the empty editor Claude leaves underneath a modal panel."""
+    for top in (len(lines)-4, len(lines)-5):
+        if (top < 0 or lines[top+1].rstrip() != "❯" or not re.fullmatch("─{10,}", lines[top])
+                or lines[top+2] != lines[top]):
+            continue
+        raw = ansi.splitlines()
+        if len(raw) > top+1 and "\x1b[7m" in raw[top+1]:
+            return None
+        # A mixed paint can already show the working hint under the
+        # still-live panel. It cannot prove that the editor has focus.
+        if claude_panel_above(lines, top):
+            return top
+        if claude_editor_hint(lines[top+3]):
+            return None
+        end = top
+        while end and not lines[end-1].strip():
+            end -= 1
+        controls = " ".join(row.strip() for row in lines[max(0, end-3):end])
+        if re.search(r"(?:^| · )esc to (?:go back|cancel|close|exit)$", controls.strip()):
+            return top
+
+
 def record(agent, item):
     if agent == "codex":
         payload = item.get("payload")
@@ -158,7 +256,7 @@ def record(agent, item):
     return {}
 
 
-def claude_status(lines):
+def claude_status(lines, *, saving=False):
     """The effort badge can stand between a local command result and the editor."""
     before = [s.strip() for s in lines if s.strip()]
     status = {}
@@ -171,6 +269,8 @@ def claude_status(lines):
             r"(?:only )?(?:with )?(?:(?:" + EFFORT + r") )?effort", before[-1], re.I):
         before[-2:] = [" ".join(before[-2:])]
     if before[-1].startswith("⎿"):
+        if saving and before[-1].endswith("…"):
+            return {}
         return {**status, **claude_notice(before[-1][1:].strip())}
     # Only a welcome box directly above the editor is current. Read
     # its model column, never the tips or recent activity on the right.
@@ -192,7 +292,7 @@ def claude_status(lines):
     return status
 
 
-def screen(agent, view):
+def screen(agent, view, *, saving=False):
     """Status around the editor, never the text in it or a highlighted menu row."""
     if not view or view.scrolled:
         return {}
@@ -214,10 +314,28 @@ def screen(agent, view):
         if m:
             return codex_value(slug(m[1]), (m[2] or "").lower().replace("extra high", "xhigh"))
     if agent == "claude":
+        if claude_backdrop(lines, view.ansi) is not None:
+            return {}
         for i in range(bottom-1, -1, -1):
             if re.fullmatch(r"─{6,}(?: \S.* ─)?", lines[i].rstrip()):
                 if re.match(r"❯(?:\s|$)", lines[i+1]):
-                    return claude_status(lines[max(0, i-24):i])
+                    if len(lines) - bottom in (2, 3) and claude_editor_hint(lines[bottom+1]):
+                        notice = claude_notification(lines[-1], len(lines[bottom].rstrip()),
+                                                     inline=bottom+2 == len(lines))
+                        if saving and notice.endswith("…"):
+                            return {}
+                        if notice.startswith("Set model to "):
+                            return claude_notice(notice)
+                        if not saving and notice.startswith("Kept model as ") and not notice.endswith("…"):
+                            return claude_value(notice.removeprefix("Kept model as "))
+                    # During a turn the session-only notice is right-aligned
+                    # two cells in from the editor rail, without a ⎿ prefix.
+                    notice = lines[i-1].rstrip() if i else ""
+                    if len(notice) == len(lines[bottom].rstrip()) - 2 and re.fullmatch(
+                            r"  +Set model to " + CLAUDE_NAME + r" for this session only"
+                            r"(?: with (?:" + EFFORT + r") effort)?", notice):
+                        return claude_notice(notice.strip())
+                    return claude_status(lines[max(0, i-24):i], saving=saving)
                 break
     return {}
 
@@ -230,6 +348,14 @@ def slider(agent, view):
     """Read the *highlighted* effort, which isn't yet the saved one."""
     lines = [s.strip() for s in view.text.splitlines() if s.strip()]
     if agent == "claude":
+        rows = view.text.rstrip().splitlines()
+        top = claude_backdrop(rows, view.ansi)
+        if top is not None:
+            lines = [s.strip() for s in rows[:top] if s.strip()]
+        if lines and lines[-1] == "cancel" and len(lines) > 1 and lines[-2].endswith(" · esc to"):
+            lines[-2:] = [lines[-2] + " cancel"]
+        if not lines or not lines[-1].endswith("esc to cancel"):
+            return None
         # Max puts a warning between the slider and the navigation keys.
         for line in reversed(lines[-5:-1]):
             if match := CLAUDE_SLIDER.fullmatch(line):

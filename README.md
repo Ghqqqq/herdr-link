@@ -44,9 +44,11 @@ out which worker. There is no server in between.
 
 Also: new tasks and old conversations of all three, `/` commands and plugin
 skills, model and effort, files and photos, pages that run on the Mac, and a full
-terminal. Several Macs can be connected at once: their sessions stand in one list,
-and each says where it runs. The app can carry its own Tailscale node, so it needs
-no VPN app beside it. Everything works in an offline demo without a Mac.
+terminal. While something runs the app stays connected behind other apps and says
+when somebody waits for you, again without a server in the middle. Several Macs can
+be connected at once: their sessions stand in one list, and each says where it runs.
+The app can carry its own Tailscale node, so it needs no VPN app beside it.
+Everything works in an offline demo without a Mac.
 
 ## On the Mac
 

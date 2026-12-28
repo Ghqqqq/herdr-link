@@ -1,7 +1,9 @@
 """Pure evidence checks and real v2 worker against a scripted Herdr only."""
 import asyncio
+from contextlib import contextmanager
 from pathlib import Path
 import json
+import re
 import sqlite3
 import sys
 import tempfile
@@ -12,6 +14,7 @@ from unittest.mock import patch
 
 HERE = Path(__file__).resolve().parent
 sys.path[:0] = [str(HERE.parent), str(HERE)]
+import arbiter
 import engine
 import engines
 import feed
@@ -21,7 +24,8 @@ from daily_cases import captured, editor, scripted
 from feed.agy import generation_model
 from feeds import Feeds
 from inbox import Inbox
-from run_worker import TID, eventually, fixture, pair, pane
+from readers import Reader
+from run_worker import Phone, TID, eventually, fixture, pair, pane
 from trust_screens import trust_screen
 from wire import Reject, action
 
@@ -69,6 +73,35 @@ def wide(name):
     return lab("claude", "wide-" + name)
 
 
+MID = {name: (data["status"], "\n".join(data["rows"])) for name, data in json.loads(
+    (HERE / "prompt_screens/engine/claude-midturn.json").read_bytes()).items()}
+EFFORT = [MID[name] for name in ("midturn-typed", "midturn-model", "mid-adjusted", "mid-set")]
+MODEL = "\x1b[200~/model\x1b[201~"
+HIGH = dict(model="haiku", label="Haiku 5.5", effort="high")
+PERMISSION = json.loads((HERE / "prompt_screens/real/claude-bash.json").read_bytes())["ansi"]
+SOLID = {name: "\n".join(rows) for name, rows in json.loads(
+    (HERE / "prompt_screens/engine/claude-solid.json").read_bytes()).items()}
+NOTES = {name: "\n".join(rows) for name, rows in json.loads(
+    (HERE / "prompt_screens/engine/claude-notes.json").read_bytes()).items()}
+PING = "Reply with only the word PING."
+
+
+def solid_view(raw):
+    text = herdr.parser_text(raw)
+    return prompts.Screen(text, raw, max(map(len, text.splitlines())), len(text.splitlines()), False)
+
+
+def overline(raw):
+    rows = raw.splitlines()
+    top = next(i for i, row in enumerate(rows[1:], 1) if herdr.parser_text(row).startswith("────"))
+    return "\n".join([rows[0].replace("─", "▔"), *rows[1:top]]).rstrip()
+
+
+def mid_screen(name):
+    raw = MID[name][1]
+    return prompts.Screen(herdr.parser_text(raw), raw, 120, 40, False)
+
+
 def claude_frames(*steps):
     return [("idle", captured("claude", "model-typed"))] + [("blocked", wide(step)) for step in steps]
 
@@ -94,6 +127,161 @@ def done(agent, note):
 
 
 class Evidence(unittest.TestCase):
+    def test_solid_panels(self):
+        for name, raw in SOLID.items():
+            if name.startswith(("editor", "mid-typed", "mid-set", "late-closed")):
+                continue
+            with self.subTest(name=name):
+                view = solid_view(raw)
+                # The same panel with the former upper rail and no lower editor.
+                old = solid_view(overline(raw) if name.startswith(("mid-", "late-")) else
+                                 raw.replace("─", "▔", len(view.text.splitlines()[0])))
+                parsed = prompts.parse("claude", view)
+                self.assertEqual(parsed, prompts.parse("claude", old))
+                self.assertEqual(prompts.page("claude", view), not name.startswith("mid-switch"))
+                self.assertEqual(prompts.model_panel("claude", view), prompts.model_panel("claude", old))
+                self.assertEqual(engine.slider("claude", view), engine.slider("claude", old))
+                self.assertEqual(prompts.navigation("claude", parsed, view, command=True),
+                                 prompts.navigation("claude", parsed, old, command=True))
+                if "model" in name or name.startswith(("theme", "mcp")) or name == "permissions":
+                    self.assertEqual(parsed.prompt["kind"], "menu")
+                if "model" in name:
+                    self.assertTrue(prompts.model_panel("claude", view))
+                    self.assertEqual(parsed.state.focus, "4" if "-up" in name else "5")
+                    self.assertIn("s", parsed.prompt["keys"])
+                if name.startswith("mid-switch"):
+                    self.assertEqual(parsed.switch_model, "Sonnet 5.6")
+                    self.assertIsNone(prompts.navigation("claude", parsed, view, command=True))
+                self.assertTrue(prompts.looks_open("claude", view))
+                self.assertFalse(prompts.elsewhere("claude", view))
+                self.assertFalse(prompts.away("claude", view))
+                self.assertFalse(prompts.framed("claude", view))
+                self.assertFalse(prompts.clear("claude", view))
+                self.assertFalse(prompts.safe_to_paste("claude", view))
+                self.assertIsNone(prompts.draft("claude", view))
+                self.assertIsNone(prompts.composer("claude", view))
+                self.assertFalse(engine.screen("claude", view))
+
+    def test_solid_notices(self):
+        for suffix in ("", "-147"):
+            typed = solid_view(SOLID["mid-typed" + suffix])
+            self.assertTrue(prompts.holds("claude", typed, "/model"))
+            self.assertTrue(prompts.claude_model_command(typed))
+            self.assertFalse(prompts.looks_open("claude", typed))
+            for name in ("mid-set", "late-closed"):
+                view = solid_view(SOLID[name + suffix])
+                self.assertEqual(prompts.composer("claude", view), "")
+                self.assertTrue(prompts.clear("claude", view))
+                self.assertFalse(prompts.looks_open("claude", view))
+                expected = dict(model="haiku", label="Haiku 5.5")
+                if name == "mid-set" and suffix:
+                    expected["effort"] = "xhigh"
+                self.assertEqual(engine.screen("claude", view), expected)
+                if name == "late-closed":
+                    self.assertFalse(engine.screen("claude", view, saving=True))
+        # A partly printed version is not a known model. A misplaced
+        # notification or unrelated controls must not count as a toast.
+        rows = SOLID["mid-set"].splitlines()
+        for notice in ("Set model to Haiku 5…", "Settings dialog dismissed", "Kept model as Hai…"):
+            view = solid_view("\n".join(rows[:-1] + [notice.rjust(58)]))
+            self.assertEqual(prompts.draft("claude", view), "")
+            self.assertFalse(engine.screen("claude", view))
+        for notice in (" " + rows[-1], "  enter to confirm · esc to cancel"):
+            view = solid_view("\n".join(rows[:-1] + [notice]))
+            self.assertIsNone(prompts.draft("claude", view))
+            self.assertFalse(engine.screen("claude", view))
+
+    def test_solid_transcript(self):
+        for name in ("model", "model-60", "mid-switch", "mid-model-147", "help-60"):
+            raw = SOLID[name]
+            picture = herdr.parser_text(raw)
+            for prefix in (raw, picture, " ```\n" + picture + "\n ```",
+                           "\n".join("> " + row for row in picture.splitlines())):
+                for ready in ("editor-60", "mid-set-147", "mid-end", "unread-2"):
+                    with self.subTest(name=name, ready=ready):
+                        editor_rows = SOLID[ready] if ready in SOLID else MID[ready][1]
+                        view = solid_view(prefix + "\n\n" + editor_rows)
+                        self.assertIsNone(prompts.parse("claude", view))
+                        self.assertIsNone(prompts.model_panel("claude", view))
+                        self.assertFalse(prompts.page("claude", view))
+                        self.assertFalse(prompts.looks_open("claude", view))
+                        self.assertTrue(prompts.clear("claude", view))
+                        self.assertEqual(prompts.draft("claude", view), "")
+                        self.assertIsNone(engine.slider("claude", view))
+        for name in ("model", "mid-model", "mid-switch"):
+            raw = SOLID[name]
+            rail = herdr.parser_text(raw).splitlines()[0]
+            weak_frames = [herdr.parser_text(raw), raw.replace("\x1b[1m", ""),
+                           raw.replace("\x1b[38;2;168;168;168m", ""), raw.replace(rail, "─"*12, 1)]
+            if name.startswith("mid-"):
+                weak_frames.append(raw.replace("❯\xa0", "❯\xa0local"))
+            for weak in weak_frames:
+                view = solid_view(weak)
+                self.assertIsNone(prompts.parse("claude", view))
+                self.assertIsNone(prompts.model_panel("claude", view))
+                self.assertIsNone(prompts.draft("claude", view))
+                self.assertTrue(prompts.looks_open("claude", view))
+                self.assertFalse(prompts.safe_to_paste("claude", view))
+
+    def test_narrow_model_command(self):
+        for width in (48, 64, 90):
+            view = mid_screen(f"narrow-{width}")
+            self.assertTrue(prompts.holds("claude", view, "/model"))
+            self.assertTrue(prompts.claude_model_command(view))
+        narrow = MID["narrow-48"][1]
+        for raw in (narrow.replace("Switch ", "Plugin "),
+                    narrow.replace("Haiku 5.5)", "Fugato…)"),
+                    narrow.replace(" " * 23 + "\x1b", " " * 22 + "\x1b"),
+                    "  ❯ /model             Switch model (currently Haiku 5.5)\n" + editor("claude", "/model"),
+                    MID["narrow-90"][1].replace("─" * 90, "\n" + "─" * 90, 1)):
+            view = prompts.Screen(herdr.parser_text(raw), raw, 120, 42, False)
+            self.assertTrue(prompts.holds("claude", view, "/model"))
+            self.assertFalse(prompts.claude_model_command(view))
+
+    def test_midturn(self):
+        for name, expected in (("unread-1", {}), ("unread-2", {}), ("mid-set", HIGH),
+                               ("mid-end", {}), ("mid-switched", dict(model="sonnet", label="Sonnet 5.6"))):
+            view = mid_screen(name)
+            self.assertEqual(prompts.composer("claude", view), "", name)
+            self.assertEqual(prompts.draft("claude", view), "", name)
+            self.assertFalse(prompts.looks_open("claude", view), name)
+            self.assertEqual(engine.screen("claude", view), expected, name)
+        typed = mid_screen("midturn-typed")
+        self.assertTrue(prompts.holds("claude", typed, "/model"))
+        self.assertTrue(prompts.claude_model_command(typed))
+        self.assertIsNone(prompts.composer("claude", typed))
+        for name, focus, effort in (("midturn-model", "5", "medium"), ("mid-adjusted", "5", "high"),
+                                    ("mid-sonnet", "4", "high")):
+            view = mid_screen(name)
+            menu = prompts.parse("claude", view)
+            self.assertEqual(menu.prompt["title"], "Select model")
+            self.assertEqual(menu.state.focus, focus)
+            self.assertEqual(engine.slider("claude", view), effort)
+            self.assertFalse(engine.screen("claude", view))
+        switch = prompts.parse("claude", mid_screen("mid-switch"))
+        self.assertEqual(switch.switch_model, "Sonnet 5.6")
+        self.assertEqual(switch.state.focus, "1")
+        self.assertEqual(switch.actions["1"], [prompts.Step(keys=["enter"])])
+
+    def test_old_conversations(self):
+        """/resume is a list that the phone can answer, in the new rails as well, wide and narrow."""
+        for name, count in (("resume", 12), ("resume-60", 8)):
+            number = iter(range(100, 200))
+            view = solid_view(re.sub("PONG-ONE", lambda _: f"PONG-{next(number)}", SOLID[name]))
+            parsed = prompts.parse("claude", view)
+            self.assertEqual((parsed.prompt["kind"], parsed.prompt["title"]), ("menu", "Resume session"), name)
+            self.assertEqual(len(parsed.menu_rows), count, name)
+            self.assertTrue(parsed.prompt["more"])
+            self.assertEqual([step.keys for step in parsed.actions["2"][:2]], [["down"], ["enter"]])
+            # Two that read the same cannot be told apart, so none is offered.
+            self.assertIsNone(prompts.parse("claude", solid_view(SOLID[name])), name)
+
+    def test_midturn_notice_position(self):
+        text = mid_screen("mid-set").text
+        for other in (text.replace("    Set model", "   Set model"), text.replace("only with", "only   if"),
+                      text.replace("high effort", "high effort\n")):
+            self.assertFalse(engine.screen("claude", prompts.Screen(other, "", 120, 41, False)))
+
     def test_claude_levels(self):
         def read(name):
             raw = wide(name)
@@ -215,9 +403,58 @@ class ColdList(unittest.IsolatedAsyncioTestCase):
         home = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.enterContext(patch.object(engines, "roots", return_value=feed.Roots([home], [], [], home)))
         log = home / "projects/example" / (TID + ".jsonl")
+        self.log = log
         log.parent.mkdir(parents=True)
         log.write_text(json.dumps(dict(type="assistant", sessionId=TID, effort="high",
                                        message=dict(model="claude-opus-5-6"))) + "\n")
+
+    def test_midturn_evidence(self):
+        w, p = self.worker, self.p
+        p["agent_status"] = "working"
+        reader = w.feeds.cache[TID] = Reader(p, None)
+        reader.handle = feed.open_feed("claude", p["agent_session"], "", engines.roots())
+        self.addCleanup(reader.close)
+
+        def append(row):
+            with self.log.open("a") as out:
+                print(json.dumps(dict(row, sessionId=TID)), file=out)
+            w.feeds.project(TID, reader, *reader.read(p, None))
+            card = w.inbox.card(TID, p)
+            self.assertNotIn("_engine_source", card)
+            return card["engine"]
+
+        row = dict(type="assistant", turnId="first", effort="medium",
+                   message=dict(model="claude-haiku-5-5", content="working"))
+        old = dict(HIGH, effort="medium")
+        self.assertEqual(append(row), old)
+        w.inbox.note_engine(p, HIGH)
+        self.assertEqual(append(dict(row, effort="high")), HIGH)
+        short = dict(type="user", message=dict(content=(
+            "<local-command-stdout>Set model to Haiku 5.5 for this session only</local-command-stdout>")))
+        self.assertEqual(append(short), HIGH)
+        self.assertEqual(append(row), HIGH)
+        # The local command counts, even though the next assistant rows
+        # continue to report the settings from the start of the turn.
+        local = dict(type="user", turnId="first", message=dict(content=(
+            "<local-command-stdout>Set effort level to low</local-command-stdout>")))
+        self.assertEqual(append(local), dict(HIGH, effort="low"))
+        self.assertEqual(append(row), dict(HIGH, effort="low"))
+        w.inbox.note_engine(p, dict(model="sonnet", label="Sonnet 5.6", effort="high"))
+        p["agent_status"] = "done"
+        self.assertEqual(append(row), dict(model="sonnet", label="Sonnet 5.6", effort="high"))
+        self.assertEqual(append(dict(row, turnId="second")), old)
+        # Without turnId, a new run followed by a fresh record also counts.
+        row.pop("turnId")
+        p["agent_status"] = "working"
+        self.assertEqual(append(row), old)
+        w.inbox.note_engine(p, HIGH)
+        p["agent_status"] = "done"
+        self.assertEqual(append(row), HIGH)
+        w.crews.refresh = asyncio.Event()
+        w.inbox.apply(herdr._panes(dict(panes=[pane(TID, "claude", "working")])), set())
+        p = w.inbox.panes[TID]
+        self.assertEqual(w.inbox.engine(p), HIGH)
+        self.assertEqual(append(row), old)
 
     async def test_current_before_feed(self):
         w = self.worker
@@ -231,6 +468,27 @@ class ColdList(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(w.feeds.cache)
             await w.engines.list(dict(id=TID), "again", 1)
             lookup.assert_called_once()
+
+    async def test_lagging_command_after_verification(self):
+        w, p = self.worker, self.p
+        p["agent_status"] = "working"
+        card = {}
+        medium = dict(HIGH, effort="medium")
+        op = engines.Change(w, dict(type="engine.set", id=TID, key=herdr.recipient(p),
+                                    nonce="verified", agent="claude", effort="high"))
+        op.committed_at = 2000
+        def publish(offset, at, value, command):
+            card.update(engine=value, _engine_source=SimpleNamespace(
+                offset=offset, turn="one", command=value if command else None, at=at))
+            return w.inbox.engine(p)
+        with patch.object(w.feeds, "summary", return_value=card):
+            await op.confirm_change(p, mid_screen("mid-set"), "haiku")
+            self.assertEqual(op.observed, HIGH)
+            self.assertEqual(publish(1, 1000, medium, True), HIGH)
+            self.assertEqual(publish(2, 3000, medium, False), HIGH)
+            self.assertEqual(publish(3, 2000, medium, True), HIGH)
+            self.assertEqual(publish(4, 4000, medium, True), medium)
+            self.assertEqual(publish(5, 3500, HIGH, True), medium)
 
     async def test_current_keeps_screen_and_queue(self):
         w = self.worker
@@ -253,6 +511,329 @@ class ColdList(unittest.IsolatedAsyncioTestCase):
 
 
 class Worker(unittest.TestCase):
+    def test_solid_midturn(self):
+        for suffix, effort in (("", "high"), ("-147", "xhigh")):
+            with self.subTest(effort=effort), scripted("claude") as (phone, server, effects, frames):
+                server.change(status="working", text=SOLID["editor"])
+                frames.extend(("working", SOLID[name + suffix]) for name in
+                              ("mid-typed", "mid-model", "mid-model-right", "mid-set"))
+                keys = [MODEL, ["enter"], ["right"], "s"]
+                if not suffix:
+                    # The 60-column notice ends before "effort". Re-open,
+                    # verify the saved slider and retire this picker too.
+                    frames.extend(("working", SOLID[name]) for name in
+                                  ("mid-typed", "mid-model-right", "late-closed"))
+                    keys.extend([MODEL, ["enter"], ["esc"]])
+                key = phone.issue("engine.set", **request(phone, effort=effort))
+                self.assertEqual(phone.outcome(key, timeout=6)["engine"], dict(HIGH, effort=effort))
+                self.assertEqual(effects, keys)
+                phone.wait_card(state="working", engine=dict(HIGH, effort=effort))
+
+    def test_solid_idle_and_turn_end(self):
+        for status, opened, adjusted in (("idle", "model", "model"), ("idle", "model-60", "model-60"),
+                                         ("working", "mid-model", "late-model")):
+            with self.subTest(opened=opened), scripted("claude") as (phone, server, effects, frames):
+                server.change(status=status, text=SOLID["editor"])
+                high = SOLID[adjusted].replace("◐", "●").replace("Medium effort (default)", "High effort")
+                frames.extend([(status, SOLID["mid-typed"]), (status, SOLID[opened]), ("done", high),
+                               ("done", done("claude", "Set model to Haiku 5.5 with high effort"))])
+                result = phone.act("engine.set", **request(phone, effort="high"))
+                self.assertEqual(result["engine"], HIGH)
+                self.assertEqual(effects, [MODEL, ["enter"], ["right"], "s"])
+
+    def test_solid_switch(self):
+        for suffix in ("", "-147"):
+            with self.subTest(suffix=suffix), scripted("claude") as (phone, server, effects, frames):
+                server.change(status="working", text=SOLID["editor"])
+                frames.extend(("working", SOLID[name + suffix]) for name in
+                              ("mid-typed", "mid-model-right", "mid-model-up", "mid-switch"))
+                frames.append(MID["mid-switched"])
+                result = phone.act("engine.set", **request(phone, model="sonnet"))
+                self.assertEqual(result["engine"], dict(model="sonnet", label="Sonnet 5.6"))
+                self.assertEqual(effects, [MODEL, ["enter"], ["up"], "s", ["enter"]])
+
+    def test_solid_owns_input(self):
+        with scripted("claude") as (phone, server, effects, frames):
+            server.change(status="working", text=SOLID["mid-model"])
+            menu = phone.wait_card(state="needs_you")["prompt"]
+            for text in ("after", "/model"):
+                phone.act("send", "rejected", "prompt_pending", text=text)
+            phone.act("engine.set", "queued", **request(phone, effort="high"))
+            server.change(status="working", text=SOLID["mid-switch"])
+            phone.act("answer", "rejected", "prompt_changed", prompt=menu["id"], fp=menu["fp"], option="esc")
+            phone.act("send", "rejected", "prompt_pending", text="no")
+            self.assertFalse(effects)
+
+    def test_solid_close_page(self):
+        for status, name in (("idle", "help"), ("idle", "effort-60"), ("working", "help-60")):
+            with self.subTest(status=status, name=name), scripted("claude") as (phone, server, effects, frames):
+                command = "/" + name.split("-")[0]
+                panel = SOLID[name]
+                if status == "working":
+                    panel += "\n\n" + "\n".join(SOLID["mid-model"].splitlines()[-4:])
+                server.change(status=status, text=SOLID["editor-60"])
+                frames.extend([(status, editor("claude", command)), (status, panel)])
+                phone.act("send", text=command)
+                token = phone.wait_card(state=status, menu=True)["page"]
+                frames.append((status, SOLID["editor-60"]))
+                phone.act("answer", prompt=token, fp=token, option="esc")
+                phone.wait_card(menu=None, page=None, state=status)
+                self.assertEqual(effects, ["\x1b[200~" + command + "\x1b[201~", ["enter"], ["esc"]])
+
+    def test_solid_foreign_picker(self):
+        for status, name in (("idle", "model"), ("working", "mid-model")):
+            with scripted("claude") as (phone, server, effects, frames):
+                server.change(status=status, text=SOLID["editor"])
+                frames.append((status, SOLID[name]))
+                phone.act("engine.set", "unknown", "prompt_pending", **request(phone, effort="high"))
+                self.assertEqual(effects, [MODEL])
+
+    def test_solid_stalled_save(self):
+        with scripted("claude") as (phone, server, effects, frames):
+            server.change(status="working", text=SOLID["editor"])
+            frames.extend([("working", SOLID["mid-typed"]), ("working", SOLID["mid-model-right"]),
+                           ("done", SOLID["late-model"]), ("done", SOLID["late-closed"])])
+            nonce = phone.issue("engine.set", **request(phone, effort="high"))
+            phone.outcome(nonce, "unknown", "unavailable", timeout=5)
+            self.assertEqual(effects, [MODEL, ["enter"], "s", ["esc"]])
+
+    def test_picker_cleanup_both_layouts(self):
+        for status in ("idle", "working"):
+            for solid in (False, True):
+                with self.subTest(status=status, solid=solid), scripted("claude") as (phone, server, effects, frames):
+                    picker = SOLID["mid-model" if status == "working" else "model"] if solid else EFFORT[1][1]
+                    odd = picker.replace("5. ", "x. ")
+                    self.assertIsNone(prompts.parse("claude", solid_view(odd)))
+                    self.assertTrue(prompts.model_panel("claude", solid_view(odd)))
+                    server.change(status=status, text=SOLID["editor"])
+                    frames.extend([(status, SOLID["mid-typed"]), (status, odd), (status, SOLID["editor"])])
+                    phone.act("engine.set", "unknown", "prompt_changed", **request(phone, effort="high"))
+                    self.assertEqual(effects, [MODEL, ["enter"], ["esc"]])
+                    frames.extend([(status, editor("claude", "after")), (status, SOLID["editor"])])
+                    phone.act("send", text="after")
+                    self.assertEqual(effects[3:], ["\x1b[200~after\x1b[201~", ["enter"]])
+
+    def test_late_picker_both_layouts(self):
+        for status in ("idle", "working"):
+            for solid in (False, True):
+                with self.subTest(status=status, solid=solid), scripted("claude") as (phone, server, effects, frames):
+                    picker = SOLID["late-model" if status == "working" else "model"] if solid else EFFORT[1][1]
+                    server.change(status=status, text=SOLID["editor"])
+                    frames.extend([(status, SOLID["mid-typed"]), (status, SOLID["editor"])])
+                    nonce = phone.issue("engine.set", **request(phone, effort="high"))
+                    eventually(lambda: len(effects) == 2)
+                    time.sleep(3)
+                    self.assertEqual(effects, [MODEL, ["enter"]])
+                    frames.append(("done", SOLID["late-closed"]))
+                    server.change(status="done" if solid else status, text=picker)
+                    phone.outcome(nonce, "unknown", "unavailable")
+                    self.assertEqual(effects, [MODEL, ["enter"], ["esc"]])
+                    self.assertEqual(server.screens[TID], SOLID["late-closed"])
+
+    def test_narrow_command_idle_and_working(self):
+        for status in ("idle", "working"):
+            for width in (48, 64, 90):
+                with self.subTest(status=status, width=width), scripted("claude") as (phone, server, effects, frames):
+                    server.change(status=status, text=editor("claude"))
+                    frames.extend((status, text) for _, text in [MID[f"narrow-{width}"], *EFFORT[1:]])
+                    result = phone.act("engine.set", **request(phone, effort="high"))
+                    self.assertEqual(result["engine"], HIGH)
+                    self.assertEqual(effects, [MODEL, ["enter"], ["right"], "s"])
+
+    def test_clipped_command(self):
+        raw = MID["narrow-48"][1].replace("Haiku 5.5)", "Haiku 5…")
+        with scripted("claude") as (phone, server, effects, frames):
+            server.change(status="working", text=editor("claude"))
+            frames.extend([("working", raw), *EFFORT[1:]])
+            self.assertEqual(phone.act("engine.set", **request(phone, effort="high"))["engine"], HIGH)
+            self.assertEqual(effects, [MODEL, ["enter"], ["right"], "s"])
+
+    def test_idle_command_needs_only_exact_draft(self):
+        for raw in (editor("claude", "/model"), MID["narrow-48"][1].replace("Switch ", "Other ")):
+            with scripted("claude") as (phone, server, effects, frames):
+                frames.extend([("idle", raw), *EFFORT[1:]])
+                self.assertEqual(phone.act("engine.set", **request(phone, effort="high"))["engine"], HIGH)
+                self.assertEqual(effects, [MODEL, ["enter"], ["right"], "s"])
+
+    def test_midturn_effort(self):
+        with scripted("claude") as (phone, server, effects, frames):
+            server.change(status="working", text=MID["unread-1"][1])
+            phone.wait_card(state="working")
+            frames.extend(EFFORT)
+            result = phone.act("engine.set", **request(phone, effort="high"))
+            self.assertEqual(result["engine"], HIGH)
+            self.assertEqual(effects, [MODEL, ["enter"], ["right"], "s"])
+            phone.wait_card(state="working", engine=HIGH)
+            server.change(status="done", text=MID["mid-end"][1])
+            phone.wait_card(state="done", engine=HIGH)
+
+    def test_midturn_switch(self):
+        for status in ("working", "blocked"):
+            with self.subTest(status=status), scripted("claude") as (phone, server, effects, frames):
+                server.change(status="working", text=MID["unread-1"][1])
+                frames.extend([MID["midturn-typed"], MID["mid-adjusted"], MID["mid-sonnet"],
+                               (status, MID["mid-switch"][1]), MID["mid-switched"]])
+                result = phone.act("engine.set", **request(phone, model="sonnet"))
+                self.assertEqual(effects, [MODEL, ["enter"], ["up"], "s", ["enter"]])
+                self.assertEqual(result["engine"], dict(model="sonnet", label="Sonnet 5.6"))
+
+    def test_queued_midturn(self):
+        with scripted("claude") as (phone, server, effects, frames):
+            server.change(status="working", text=editor("claude", "mine"))
+            old = phone.act("engine.set", "queued", **request(phone, effort="low"))
+            new = phone.act("engine.set", "queued", **request(phone, effort="high"))
+            phone.outcome(old["nonce"], "rejected", "replaced")
+            server.change(status="working", text=editor("claude").replace("? for shortcuts", "esc to stop"))
+            time.sleep(.5)
+            self.assertFalse(effects)
+            frames.extend(EFFORT)
+            server.change(status="working", text=MID["unread-1"][1])
+            self.assertEqual(phone.outcome(new["nonce"])["engine"], HIGH)
+            self.assertEqual(effects, [MODEL, ["enter"], ["right"], "s"])
+
+    def test_other_agents_wait_for_turn(self):
+        for agent in ("codex", "agy"):
+            with self.subTest(agent=agent), scripted(agent) as (phone, server, effects, frames):
+                sources(phone)
+                server.change(status="working", text=editor(agent))
+                result = phone.act("engine.set", "queued", **request(phone, effort="low"))
+                send = phone.issue("send", text="later")
+                time.sleep(.5)
+                self.assertFalse(effects)
+                phone.send("outcome", nonces=[send])
+                phone.outcome(send, "pending")
+                server.panes.pop(TID)
+                server.event("pane.closed", TID)
+                phone.outcome(result["nonce"], "rejected", "gone")
+                phone.outcome(send, "rejected", "gone")
+
+    def test_queued_unreadable(self):
+        with scripted("claude") as (phone, server, effects, frames):
+            server.change(status="working", text="")
+            result = phone.act("engine.set", "queued", **request(phone, effort="high"))
+            server.change(status="done", text=editor("claude").replace("? for shortcuts", "something new"))
+            time.sleep(30)
+            self.assertFalse(effects)
+            phone.send("outcome", nonces=[result["nonce"]])
+            self.assertEqual(phone.outcome(result["nonce"], "queued"), result)
+            frames.extend(EFFORT)
+            server.change(status="working", text=MID["unread-1"][1])
+            self.assertEqual(phone.outcome(result["nonce"])["engine"], HIGH)
+            self.assertEqual(effects, [MODEL, ["enter"], ["right"], "s"])
+
+    def test_permission_during_adjust(self):
+        with scripted("claude") as (phone, server, effects, frames):
+            server.change(status="working", text=MID["unread-1"][1])
+            frames.extend(EFFORT[:2] + [("blocked", PERMISSION)])
+            phone.act("engine.set", "unknown", "prompt_pending", **request(phone, effort="high"))
+            self.assertEqual(effects, [MODEL, ["enter"], ["right"]])
+
+    def test_question_covers_paste(self):
+        with scripted("claude") as (phone, server, effects, frames):
+            server.change(status="working", text=MID["unread-1"][1])
+            frames.append(("blocked", PERMISSION))
+            change = phone.act("engine.set", "queued", **request(phone, effort="high"))
+            send = phone.issue("send", text="after")
+            time.sleep(.5)
+            self.assertEqual(effects, [MODEL])
+            prompt = phone.wait_card(state="needs_you")["prompt"]
+            frames.extend([MID["midturn-typed"], MID["unread-1"],
+                           ("working", editor("claude", "after")), MID["unread-1"], *EFFORT])
+            phone.act("answer", prompt=prompt["id"], fp=prompt["fp"], option="1")
+            phone.outcome(send)
+            self.assertEqual(phone.outcome(change["nonce"])["engine"], HIGH)
+            self.assertEqual(effects, [MODEL, "1", ["ctrl+u"], "\x1b[200~after\x1b[201~", ["enter"],
+                                       MODEL, ["enter"], ["right"], "s"])
+
+    def test_send_during_change(self):
+        with scripted("claude") as (phone, server, effects, frames):
+            server.change(status="working", text=MID["unread-1"][1])
+            # Keep the old slider on screen after Right while a send arrives.
+            frames.extend([*EFFORT[:2], MID["midturn-model"]])
+            change = phone.issue("engine.set", **request(phone, effort="high"))
+            eventually(lambda: len(effects) == 3)
+            send = phone.issue("send", text="after")
+            time.sleep(.3)
+            self.assertEqual(effects, [MODEL, ["enter"], ["right"]])
+            frames.extend([MID["mid-set"], ("working", editor("claude", "after")), MID["unread-1"]])
+            server.change(status="working", text=MID["mid-adjusted"][1])
+            self.assertEqual(phone.outcome(change)["engine"], HIGH)
+            phone.outcome(send)
+            self.assertEqual(effects, [MODEL, ["enter"], ["right"], "s", "\x1b[200~after\x1b[201~", ["enter"]])
+
+    def test_cross_client_slow_change(self):
+        with scripted("claude") as (phone, server, effects, frames):
+            desk = Phone(phone.base, server, "desk")
+            try:
+                server.change(status="working", text=MID["unread-1"][1])
+                desk.wait_card(agent="claude", state="working")
+                # Each repaint arrives in time, but the whole operation
+                # outlasts a peer's three-second terminal lock acquisition.
+                frames.extend([EFFORT[0], EFFORT[0], EFFORT[1], EFFORT[2],
+                               ("working", editor("claude", "after")), MID["unread-1"]])
+                change = phone.issue("engine.set", **request(phone, effort="high"))
+                eventually(lambda: len(effects) == 2)
+                send = desk.issue("send", text="after")
+                for count, (_, repaint) in enumerate(EFFORT[1:], 2):
+                    eventually(lambda: len(effects) == count)
+                    time.sleep(1.15)
+                    self.assertEqual(len(effects), count)
+                    server.change(status="working", text=repaint)
+                self.assertEqual(phone.outcome(change)["engine"], HIGH)
+                desk.outcome(send)
+                self.assertEqual(effects, [MODEL, ["enter"], ["right"], "s", "\x1b[200~after\x1b[201~", ["enter"]])
+            finally:
+                desk.finish()
+
+    def test_cross_client_staged(self):
+        with scripted("claude") as (phone, server, effects, frames):
+            desk = Phone(phone.base, server, "desk")
+            try:
+                server.change(status="working", text=MID["unread-1"][1])
+                frames.append(("blocked", PERMISSION))
+                change = phone.act("engine.set", "queued", **request(phone, effort="high"))
+                send = desk.issue("send", text="after")
+                time.sleep(.4)
+                desk.send("outcome", nonces=[send])
+                desk.outcome(send, "pending")
+                self.assertEqual(effects, [MODEL])
+                frames.extend([MID["unread-1"], ("working", editor("claude", "after")), MID["unread-1"], *EFFORT])
+                server.change(status="working", text=MID["midturn-typed"][1])
+                desk.outcome(send)
+                self.assertEqual(phone.outcome(change["nonce"])["engine"], HIGH)
+                self.assertEqual(effects, [MODEL, ["ctrl+u"], "\x1b[200~after\x1b[201~", ["enter"],
+                                           MODEL, ["enter"], ["right"], "s"])
+            finally:
+                desk.finish()
+
+    def test_covered_paste_edited(self):
+        with scripted("claude") as (phone, server, effects, frames):
+            server.change(status="working", text=MID["unread-1"][1])
+            frames.append(("blocked", PERMISSION))
+            change = phone.act("engine.set", "queued", **request(phone, effort="high"))
+            server.change(status="working", text=editor("claude", "/model edited"))
+            phone.outcome(change["nonce"], "unknown", "draft")
+            self.assertEqual(effects, [MODEL])
+
+    def test_no_command_completion(self):
+        for raw in (editor("claude", "/model"), MID["midturn-typed"][1].replace("Switch ", "Plugin "),
+                    MID["narrow-48"][1].replace("Switch ", "Plugin ")):
+            with scripted("claude") as (phone, server, effects, frames):
+                server.change(status="working", text=MID["unread-1"][1])
+                frames.extend([("working", raw), MID["unread-1"]])
+                phone.act("engine.set", "unknown", "unavailable", **request(phone, effort="high"))
+                self.assertEqual(effects, [MODEL, ["ctrl+u"]])
+                self.assertEqual(server.screens[TID], MID["unread-1"][1])
+
+    def test_no_picker(self):
+        with scripted("claude") as (phone, server, effects, frames):
+            server.change(status="working", text=MID["unread-1"][1])
+            frames.extend([MID["midturn-typed"], MID["midturn-typed"], MID["unread-1"]])
+            nonce = phone.issue("engine.set", **request(phone, effort="high"))
+            phone.outcome(nonce, "unknown", "unavailable", timeout=5)
+            self.assertEqual(effects, [MODEL, ["enter"], ["ctrl+u"]])
+            self.assertEqual(server.screens[TID], MID["unread-1"][1])
+
     def test_send_after_blank(self):
         for agent in ("claude", "agy", "codex"):
             with self.subTest(agent=agent), scripted(agent) as (phone, server, effects, frames):
@@ -353,9 +934,9 @@ class Worker(unittest.TestCase):
 
     def test_claude_working_before_commit(self):
         with scripted("claude") as (phone, server, effects, frames):
-            frames.extend(claude_frames("1-open") + [("working", wide("2-left"))])
-            phone.act("engine.set", "unknown", "busy", **request(phone, effort="high"))
-            self.assertEqual(effects[1:], [["enter"], ["left"]])
+            frames.extend(claude_frames("1-open") + [("working", wide("2-left")), ("working", wide("15-effort-only"))])
+            phone.act("engine.set", **request(phone, effort="high"))
+            self.assertEqual(effects[1:], [["enter"], ["left"], "s"])
 
     def test_claude_effort_badge_only(self):
         with scripted("claude") as (phone, server, effects, frames):
@@ -424,9 +1005,9 @@ class Worker(unittest.TestCase):
         with scripted("claude") as (phone, server, effects, frames):
             server.change(text=question)
             prompt = phone.wait_card(state="needs_you")["prompt"]
-            phone.act("engine.set", "rejected", "prompt_pending", **request(phone, model="fable"))
+            phone.act("engine.set", "queued", **request(phone, model="fable"))
             self.assertFalse(effects)
-            frames.extend([("blocked", no), ("idle", editor("claude"))])
+            frames.extend([("blocked", no), ("idle", editor("claude", "local"))])
             phone.act("answer", prompt=prompt["id"], fp=prompt["fp"], option="2")
             self.assertEqual(effects, [["down"], ["enter"]])
 
@@ -548,17 +1129,17 @@ class Worker(unittest.TestCase):
             phone.act("engine.set", "rejected", "changed", **dict(req, key="different"))
             phone.act("engine.set", "rejected", "engine", **dict(req, model="other"))
             server.change(status="idle", text=editor("claude", "local"))
-            self.assertEqual(phone.act("engine.set", "rejected", "draft", **req)["draft"], "local")
+            self.assertEqual(phone.act("engine.set", "queued", **req)["engine"]["next"], dict(model="fable"))
             server.change(status="blocked", text=trust_screen("claude"))
-            self.assertTrue(phone.act("engine.set", "rejected", "prompt_pending", **req)["screen"])
+            self.assertEqual(phone.act("engine.set", "queued", **req)["engine"]["next"], dict(model="fable"))
             self.assertFalse(effects)
 
     def test_unexpected_row(self):
         with scripted("claude") as (phone, server, effects, frames):
             other = captured("claude", "model-down").replace("Fable", "Example")
-            frames.extend(opened("claude") + [("blocked", other), ("idle", editor("claude"))])
+            frames.extend(opened("claude") + [("blocked", other)])
             phone.act("engine.set", "unknown", "prompt_changed", **request(phone, model="fable"))
-            self.assertEqual(effects[1:], [["enter"], ["down"], ["esc"]])
+            self.assertEqual(effects[1:], [["enter"], ["down"]])
 
     def test_unreadable_picker_then_send(self):
         for agent, mark, model in (("claude", "❯", "fable"), ("agy", ">", "gemini-4-carbon"),
@@ -603,7 +1184,7 @@ class Worker(unittest.TestCase):
 
     def test_queue(self):
         with scripted("claude") as (phone, server, effects, frames):
-            server.change(status="working", text=editor("claude"))
+            server.change(status="working", text=editor("claude", "local"))
             first = request(phone, model="sonnet", nonce="old_choice")
             second = request(phone, model="fable", nonce="new_choice")
             phone.act("engine.set", "queued", **first)
@@ -612,23 +1193,24 @@ class Worker(unittest.TestCase):
             self.assertEqual(result, phone.act("engine.set", "queued", **second))
             phone.send("outcome", nonces=[second["nonce"]])
             self.assertEqual(result, phone.outcome(second["nonce"], "queued"))
-            msg = phone.issue("send", text="after")
+            refusal = phone.act("send", "rejected", "draft", text="after")
+            self.assertEqual(refusal["draft"], "local")
+            self.assertEqual(phone.act("engine.set", "queued", **second), result)
             server.change(status="blocked", text=trust_screen("claude"))
             time.sleep(.55)
             self.assertFalse(effects)
             frames.extend(opened("claude") + [("blocked", captured("claude", "model-down")),
-                          ("idle", done("claude", "Set model to Fable 5.2")),
-                          ("idle", editor("claude", "after")), ("idle", editor("claude"))])
+                          ("idle", done("claude", "Set model to Fable 5.2"))])
             server.change(status="done", text=editor("claude"))
-            phone.outcome(msg, timeout=5)
-            self.assertEqual(effects[3:], ["s", "\x1b[200~after\x1b[201~", ["enter"]])
+            phone.outcome(second["nonce"], timeout=5)
+            self.assertEqual(effects, [MODEL, ["enter"], ["down"], "s"])
             phone.send("outcome", nonces=[first["nonce"], second["nonce"]])
             phone.outcome(first["nonce"], "rejected", "replaced")
             self.assertEqual(phone.outcome(second["nonce"])["engine"]["model"], "fable")
 
     def test_queue_recipient(self):
         with scripted("claude") as (phone, server, effects, frames):
-            server.change(status="working", text=editor("claude"))
+            server.change(status="working", text=editor("claude", "local"))
             req = request(phone, model="fable")
             key = phone.act("engine.set", "queued", **req)["nonce"]
             server.panes[TID]["agent_session"] = dict(kind="id", value="another")
@@ -639,11 +1221,12 @@ class Worker(unittest.TestCase):
     def test_cross_client_queue(self):
         with pair(real_worker=True) as (phone, desk, server):
             server.panes[TID] = pane(TID, "claude")
-            server.change(status="working", text=editor("claude"))
+            server.change(status="working", text=editor("claude", "local"))
             for client in (phone, desk):
                 client.wait_card(agent="claude", state="working")
             first = phone.act("engine.set", "queued", **request(phone, model="fable"))
-            desk.act("send", "rejected", "busy", text="later")
+            refusal = desk.act("send", "rejected", "draft", text="later")
+            self.assertEqual(refusal["draft"], "local")
             second = desk.act("engine.set", "queued", **request(desk, effort="high"))
             phone.outcome(first["nonce"], "rejected", "replaced")
             server.panes.pop(TID)
@@ -657,6 +1240,772 @@ class Worker(unittest.TestCase):
             rejected = phone.act("engine.set", "unknown", "prompt_pending", **request(phone, model="fable"))
             self.assertTrue(rejected["screen"])
             self.assertEqual(effects[1:], [["enter"]])
+
+
+class ClaudeNotes(unittest.TestCase):
+    def test_passive_status_column(self):
+        picker = NOTES["effort-5"].rsplit("\n", 1)[0]
+        expected = prompts.parse("claude", solid_view(NOTES["effort-5"]))
+        for name in ("note-effort-badge", "effort-10", "effort-7"):
+            view = solid_view(picker + "\n" + NOTES[name])
+            self.assertEqual(prompts.parse("claude", view), expected)
+            self.assertTrue(prompts.model_panel("claude", view))
+            self.assertIsNone(prompts.draft("claude", view))
+            self.assertFalse(engine.screen("claude", view))
+        for name in ("mid-model", "mid-set", "mid-model-147", "mid-set-147"):
+            raw = SOLID[name]
+            modal = "model" in name
+            if name == "mid-set":
+                raw = raw.rsplit("\n", 1)[0]
+            if name == "mid-set-147":
+                raw = raw[:raw.index("agent") + 5] + "\x1b[0m"
+            for note in ("● high · /effort", "ctrl+y to paste deleted text", "Update available · IDE…",
+                         "上下文 27%", "usage    45%", "another hint…", "enter to confirm", "❯ 1. Yes",
+                         "esc to stop", "Delete everything?", "Message @agent", "◯ main"):
+                with self.subTest(name=name, note=note):
+                    passive = note.endswith(("/effort", "text", "…", "%"))
+                    width = 147 if name.endswith("147") else 60
+                    end = "    " + note if width == 147 else "\n" + " " * (width-2-prompts._cells(note)) + note
+                    view = solid_view(raw + end)
+                    self.assertEqual(bool(prompts.parse("claude", view)), modal and passive)
+                    self.assertEqual(bool(prompts.model_panel("claude", view)), modal and passive)
+                    self.assertEqual(prompts.draft("claude", view), "" if passive and not modal else None)
+                    self.assertEqual(prompts.clear("claude", view), passive and not modal)
+                    self.assertFalse(engine.screen("claude", view))
+
+    def test_cursor_padding_after_queued_message(self):
+        for name in ("send-6", "send-12"):
+            empty = solid_view(NOTES[name])
+            self.assertFalse(prompts.holds("claude", empty, PING))
+            self.assertEqual(prompts.draft("claude", empty), "")
+            raw = NOTES[name + "-typed"]
+            self.assertTrue(prompts.holds("claude", solid_view(raw), PING))
+            self.assertEqual(prompts.draft("claude", solid_view(raw)), PING)
+            cursor = "\x1b[7m \x1b[0m"
+            for before, after in (("  ", ""), ("", " edited"), ("", "  \x1b[2m \x1b[0m")):
+                view = solid_view(raw.replace(cursor, before + cursor + after))
+                self.assertFalse(prompts.holds("claude", view, PING))
+                if before:
+                    self.assertTrue(prompts.holds("claude", view, PING + before))
+
+    def test_old_toast_behind_switch(self):
+        with scripted("claude") as (phone, server, effects, frames):
+            server.change(status="idle", text=NOTES["before"])
+            frames.extend(("idle", NOTES[name]) for name in ("typed", "model", "up", "switch", "after"))
+            # Film ends here. Verify against a re-opened picker with the
+            # check mark moved to Sonnet. Keep the stale toast after Esc.
+            saved = NOTES["up"].replace("✔", " ").replace("Sonnet\x1b[0m  ", "Sonnet\x1b[0m ✔")
+            frames.extend([("idle", NOTES["typed"]), ("idle", saved), ("idle", NOTES["after"])])
+            key = phone.issue("engine.set", **request(phone, model="sonnet"))
+            value = dict(model="sonnet", label="Sonnet 5.6", effort="medium")
+            self.assertEqual(phone.outcome(key, timeout=5)["engine"], value)
+            self.assertEqual(effects, [MODEL, ["enter"], ["up"], "s", ["enter"], MODEL, ["enter"], ["esc"]])
+            phone.wait_card(engine=value)
+            server.change(status="done", text=NOTES["after"])
+            phone.wait_card(state="done", engine=value)
+
+    def test_stale_matching_toast_is_not_proof(self):
+        with scripted("claude") as (phone, server, effects, frames):
+            # An earlier high toast is on screen before and after save.
+            # The saved slider is still medium. No shortcut or second s.
+            old = NOTES["send-12"]
+            server.change(status="working", text=old)
+            frames.extend(("working", raw) for raw in (
+                NOTES["typed"], NOTES["model"], NOTES["effort-5"], old,
+                NOTES["typed"], NOTES["model"], SOLID["editor"]))
+            key = phone.issue("engine.set", **request(phone, effort="high"))
+            phone.outcome(key, "unknown", "unavailable", timeout=5)
+            self.assertEqual(effects, [MODEL, ["enter"], ["right"], "s", MODEL, ["enter"], ["esc"]])
+            phone.wait_card(engine=dict(HIGH, effort="medium"))
+
+    def test_missing_model_notice(self):
+        with scripted("claude") as (phone, server, effects, frames):
+            frames.extend(("idle", raw) for raw in (
+                NOTES["typed"], NOTES["model"], SOLID["editor"],
+                NOTES["typed"], NOTES["model"], SOLID["editor"]))
+            key = phone.issue("engine.set", **request(phone, model="haiku"))
+            self.assertEqual(phone.outcome(key, timeout=5)["engine"], dict(HIGH, effort="medium"))
+            self.assertEqual(effects, [MODEL, ["enter"], "s", MODEL, ["enter"], ["esc"]])
+
+    def test_repeat_queued_message(self):
+        with scripted("claude") as (phone, server, effects, frames):
+            for name, message in (("send-6", PING), ("send-12", PING), ("send-12", "继续")):
+                effects.clear()
+                empty = NOTES[name].replace(PING, message)
+                pasted = NOTES[name + "-typed"].replace(PING, message)
+                server.change(status="working", text=empty)
+                frames.extend([("working", pasted), ("working", empty)])
+                phone.act("send", text=message)
+                self.assertEqual(effects, ["\x1b[200~" + message + "\x1b[201~", ["enter"]])
+                self.assertEqual(server.screens[TID], empty)
+
+    def test_repeat_waits_for_editor_only(self):
+        with scripted("claude") as (phone, server, effects, frames):
+            empty = NOTES["send-6"]
+            server.change(status="working", text=empty)
+            frames.extend([("working", empty), ("working", empty)])
+            key = phone.issue("send", text=PING)
+            eventually(lambda: len(effects) == 1)
+            time.sleep(.48)
+            self.assertEqual(effects, ["\x1b[200~" + PING + "\x1b[201~"])
+            server.change(status="working", text=NOTES["send-6-typed"])
+            phone.outcome(key)
+            self.assertEqual(effects[1:], [["enter"]])
+            edited = NOTES["send-12-typed"].replace(PING, PING + " edit")
+            frames.append(("working", edited))
+            error = phone.act("send", "unknown", "draft", text=PING)
+            self.assertEqual(error["draft"], PING + " edit")
+            self.assertIn("没有按回车", error["message"])
+            phone.send("outcome", nonces=[error["nonce"]])
+            self.assertEqual(phone.outcome(error["nonce"], "unknown", "draft"), error)
+            self.assertEqual(server.screens[TID], edited)
+            self.assertEqual(effects[2:], effects[:1])
+
+
+class PickerObserver(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.shared = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        w = self.worker = SimpleNamespace(serial=1, io=asyncio.to_thread, stop=asyncio.Event())
+        w.feeds, w.inbox, w.engines = Feeds(w), Inbox(w), engines.Engines(w)
+        w.inbox.live.set()
+        w.inbox.panes = herdr._panes(dict(panes=[pane(TID, "claude", "done")]))
+        self.p = w.inbox.panes[TID]
+
+    @contextmanager
+    def terminal(self, frames, **wanted):
+        """One captured screen per write, or a series of passive repaints.
+        Keep the actual reservation, shared record and last socket guard."""
+        w, p = self.worker, self.p
+        p["agent_status"] = "working"
+        w.acting = set()
+        locks = {}
+        w.lock = lambda *key: locks.setdefault(key, asyncio.Lock())
+        w.persist = lambda *args: asyncio.sleep(0)
+        w.send = lambda _: None
+        op = engines.Change(w, dict(type="engine.set", id=TID, key=herdr.recipient(p),
+                                    nonce="test", agent="claude", **wanted))
+        effects = []
+        def screen(*args, **kwargs):
+            raw = frames[len(effects)]
+            if isinstance(raw, list):
+                raw = raw.pop(0) if len(raw) > 1 else raw[0]
+            return solid_view(raw)
+
+        def api(method, before_send, guard, **params):
+            with guard():
+                before_send()
+                effects.append(params.get("keys", params.get("text")))
+            return {}
+
+        sleep = asyncio.sleep
+        with (tempfile.TemporaryDirectory() as root,
+              patch.object(arbiter, "directory", return_value=Path(root)),
+              patch.object(herdr, "resolve", return_value=p),
+              patch.object(herdr, "foreground", return_value=333),
+              patch.object(herdr, "screen", side_effect=screen),
+              patch.object(herdr, "api", side_effect=api),
+              patch.object(engines, "NOTICE_WAIT", .025, create=True),
+              patch.object(asyncio, "sleep", lambda delay: sleep(min(delay, .005)))):
+            yield op, effects
+
+    async def test_takeover_surfaces(self):
+        captures = json.loads((HERE / "prompt_screens/composers/claude.json").read_bytes())
+        for solid in (False, True):
+            typed, picker, high, sonnet, switch, _ = claude_sequence(solid)
+            for name in ("history", "transcript", "help", "picker", "mention", "shell"):
+                foreign = "\n".join(captures[name]["ansi"])
+                frames = [SOLID["editor"], typed, high, sonnet, [foreign, switch], MID["mid-switched"][1]]
+                with self.subTest(solid=solid, name=name), self.terminal(frames, model="sonnet") as (op, effects):
+                    result = await op.execute()
+                    self.assertEqual(result["code"], "prompt_changed")
+                    self.assertEqual(effects, [MODEL, ["enter"], ["up"], "s"])
+            # At the last guard the picker returns before cleanup can look.
+            history = "\n".join(captures["history"]["ansi"])
+            frames = [SOLID["editor"], typed, [picker, history, picker], SOLID["editor"]]
+            with self.terminal(frames, effort="high") as (op, effects):
+                self.assertEqual((await op.execute())["code"], "prompt_changed")
+                self.assertEqual(effects, [MODEL, ["enter"]])
+
+    async def test_subagent_during_opening(self):
+        other = MID["unread-1"][1].replace("⏺ main", "◯ main")
+        self.assertTrue(prompts.elsewhere("claude", solid_view(other)))
+        for solid in (False, True):
+            typed, picker, high, *_ = claude_sequence(solid)
+            frames = [SOLID["editor"], typed, [other, other, picker], high, MID["mid-set"][1]]
+            with self.terminal(frames, effort="high") as (op, effects):
+                self.assertEqual((await op.execute())["code"], "prompt_changed")
+                self.assertEqual(effects, [MODEL, ["enter"]])
+
+    async def test_second_approval_in_erase_guard(self):
+        for solid in (False, True):
+            typed, picker, high, *_ = claude_sequence(solid)
+            ready = SOLID["editor"]
+            frames = [ready, [PERMISSION, typed, PERMISSION, typed], ready, typed, picker, high, MID["mid-set"][1]]
+            with self.terminal(frames, effort="high") as (op, effects):
+                original = herdr.inspect_dialog
+                claims = []
+                def inspect(*args, **kwargs):
+                    result = original(*args, **kwargs)
+                    if result[0] and result[0].prompt["kind"] != "menu":
+                        # Another phone answers before the next staged poll.
+                        claims.append(len(effects))
+                        kwargs["record"].claim("answer")
+                    return result
+                with patch.object(herdr, "inspect_dialog", side_effect=inspect):
+                    result = await asyncio.wait_for(op.execute(), 2)
+                self.assertEqual(claims, [1, 1])
+                self.assertEqual(result["status"], "delivered")
+                self.assertEqual(effects, [MODEL, ["ctrl+u"], MODEL, ["enter"], ["right"], "s"])
+                self.assertFalse(arbiter.engine_waiting(TID))
+
+    async def test_cleanup_on_expiry_and_cancel(self):
+        for solid in (False, True):
+            typed, picker, high, *_ = claude_sequence(solid)
+            for cancel in (False, True):
+                frames = [SOLID["editor"], typed, picker, high, high, SOLID["editor"]]
+                with self.subTest(solid=solid, cancel=cancel), self.terminal(frames, effort="high") as (op, effects):
+                    original = op.changed
+                    saving = asyncio.Event()
+                    async def change(*args, **kwargs):
+                        if kwargs.get("editor"):
+                            saving.set()
+                            if not cancel:
+                                op.budget.reschedule(asyncio.get_running_loop().time() + .01)
+                            await asyncio.Event().wait()
+                        return await original(*args, **kwargs)
+                    with patch.object(op, "changed", side_effect=change):
+                        task = asyncio.create_task(op.execute())
+                        await asyncio.wait_for(saving.wait(), 2)
+                        if cancel:
+                            task.cancel()
+                            with self.assertRaises(asyncio.CancelledError):
+                                await task
+                        else:
+                            result = await asyncio.wait_for(task, 2)
+                            self.assertEqual((result["status"], result["code"]), ("unknown", "unavailable"))
+                    self.assertEqual(effects, [MODEL, ["enter"], ["right"], "s", ["esc"]])
+                    self.assertFalse(arbiter.engine_waiting(TID))
+                    self.assertTrue(op.finished.is_set())
+
+    async def test_cancel_before_paint(self):
+        for solid in (False, True):
+            typed, picker, *_ = claude_sequence(solid)
+            for enter in (False, True):
+                ready = SOLID["editor"]
+                frames = [ready] + ([typed] if enter else []) + [[ready, picker if enter else typed], ready]
+                with self.subTest(solid=solid, enter=enter), self.terminal(frames, effort="high") as (op, effects):
+                    written = asyncio.Event()
+                    write = op.guarded_write
+                    async def interrupt(*args, **kwargs):
+                        result = await write(*args, **kwargs)
+                        if len(effects) == 1 + enter:
+                            written.set()
+                            await asyncio.Event().wait()
+                        return result
+                    with patch.object(op, "guarded_write", side_effect=interrupt):
+                        task = asyncio.create_task(op.execute())
+                        await asyncio.wait_for(written.wait(), 2)
+                        task.cancel()
+                        with self.assertRaises(asyncio.CancelledError):
+                            await task
+                    expected = [["enter"], ["esc"]] if enter else [["ctrl+u"]]
+                    self.assertEqual(effects, [MODEL, *expected])
+                    self.assertFalse(arbiter.engine_waiting(TID))
+
+    async def test_dispatch_before_slow_lease(self):
+        frames = [editor("claude", "draft"), EFFORT[0][1], EFFORT[1][1],
+                  done("claude", "Set model to Haiku 5.5 with medium effort")]
+        with self.terminal(frames, effort="high") as (older, effects):
+            w = self.worker
+            newer = engines.Change(w, dict(older.data, nonce="later", effort="medium"))
+            opened, release, queued = asyncio.Event(), asyncio.Event(), asyncio.Event()
+            original = w.io
+            async def delayed(fn, *args, **kwargs):
+                if fn is arbiter.open_file and args[-1] == ".engine" and not opened.is_set():
+                    opened.set()
+                    await release.wait()
+                return await original(fn, *args, **kwargs)
+            w.io = delayed
+            w.send = lambda _: queued.set()
+            first = asyncio.create_task(older.execute())
+            await asyncio.wait_for(opened.wait(), 2)
+            second = asyncio.create_task(newer.execute())
+            await asyncio.wait_for(queued.wait(), 2)
+            release.set()
+            a = await asyncio.wait_for(first, 2)
+            frames[0] = SOLID["editor"]
+            b = await asyncio.wait_for(second, 2)
+            self.assertEqual((a["code"], b["status"]), ("replaced", "delivered"))
+            self.assertEqual(effects, [MODEL, ["enter"], "s"])
+
+    async def test_no_new_paste_at_deadline(self):
+        w, p = self.worker, self.p
+        op = engines.Change(w, dict(type="engine.set", id=TID, key=herdr.recipient(p),
+                                    nonce="late", agent="claude", effort="high"))
+        async with asyncio.timeout(.2) as op.budget:
+            with patch.object(op, "guarded_write") as write:
+                with self.assertRaisesRegex(Reject, "unavailable"):
+                    await op.command(p, "/model")
+                write.assert_not_called()
+
+    async def test_no_retry_with_partial_budget(self):
+        with self.terminal([SOLID["editor"]], effort="high") as (op, effects):
+            async with asyncio.timeout(4) as op.budget:
+                with self.assertRaisesRegex(Reject, "unavailable"):
+                    await op.command(self.p, "/model")
+            self.assertFalse(effects)
+
+    async def test_clipped_model_notice_needs_mark(self):
+        clipped = solid_view(done("claude", "Set model to Haiku 5.5 for this session only with high …"))
+        self.assertFalse(engine.screen("claude", clipped, saving=True))
+        for solid in (False, True):
+            typed, _, high, sonnet, *_ = claude_sequence(solid)
+            # Move the saved mark to Sonnet on both sides of Down.
+            if solid:
+                sonnet = sonnet.rsplit("\n", 1)[0]  # no old status toast
+            start = sonnet.replace("✔", " ").replace("Sonnet\x1b[0m  ", "Sonnet\x1b[0m ✔")
+            selected = high.replace("✔", " ").replace("Sonnet  ", "Sonnet ✔")
+            frames = [SOLID["editor"], typed, start, selected, SOLID["mid-set"], typed, start, SOLID["editor"]]
+            with self.terminal(frames, model="haiku") as (op, effects):
+                result = await op.execute()
+                self.assertEqual((result["status"], result["code"]), ("unknown", "unavailable"))
+                self.assertEqual(effects, [MODEL, ["enter"], ["down"], "s", MODEL, ["enter"], ["esc"]])
+
+    async def test_notice_under_lingering_picker(self):
+        for solid in (False, True):
+            typed, picker, high, *_ = claude_sequence(solid)
+            # The first occurrence is below the lingering picker. After
+            # the editor returns the identical high notice is still there.
+            frames = [SOLID["editor"], typed, picker, high, [NOTES["effort-5"], NOTES["send-12"]],
+                      typed, picker, SOLID["editor"]]
+            with self.terminal(frames, effort="high") as (op, effects):
+                result = await op.execute()
+                self.assertEqual((result["status"], result["code"]), ("unknown", "unavailable"))
+                self.assertEqual(effects, [MODEL, ["enter"], ["right"], "s", MODEL, ["enter"], ["esc"]])
+
+    async def test_staged_budget_releases_lease_and_send(self):
+        w, p = self.worker, self.p
+        w.acting = set()
+        locks = {}
+        w.lock = lambda *key: locks.setdefault(key, asyncio.Lock())
+        w.persist = lambda *args: asyncio.sleep(0)
+        queued = asyncio.Event()
+        w.send = lambda _: queued.set()
+        op = engines.Change(w, dict(type="engine.set", id=TID, key=herdr.recipient(p),
+                                    nonce="covered", agent="claude", effort="high"))
+        sender = engines.Action(w, dict(type="send", id=TID, agent="claude", madeAt=engines.now(), nonce="later"))
+
+        async def covered(*args):
+            op.issued = op.staged = True
+            p["agent_status"] = "blocked"
+            raise Reject("prompt_pending")
+
+        # Scale down the real deadline. An unreadable answer claim persists
+        # after unblocking, even with the editor fully painted.
+        view = solid_view(SOLID["editor"])
+        def inspect(_):
+            return None, op.staged, ("appearance", 0, op.staged), view
+
+        with (patch.object(arbiter, "directory", return_value=self.shared),
+              patch.object(engines, "ACTIVE_LIMIT", 1),
+              patch.object(herdr, "resolve", return_value=p),
+              patch.object(herdr, "foreground", return_value=333),
+              patch.object(op, "inspect", side_effect=inspect),
+              patch.object(op, "apply", side_effect=covered)):
+            task = asyncio.create_task(op.execute())
+            await asyncio.wait_for(queued.wait(), 2)
+            send = asyncio.create_task(w.engines.before_send(sender))
+            await asyncio.sleep(1.15)
+            self.assertTrue(arbiter.engine_waiting(TID))
+            self.assertFalse(send.done())
+            p["agent_status"] = "working"
+            result = await asyncio.wait_for(task, 2)
+            self.assertEqual((result["status"], result["code"]), ("unknown", "unavailable"))
+            await asyncio.wait_for(send, .5)
+            self.assertFalse(arbiter.engine_waiting(TID))
+            self.assertNotIn(op, w.engines.changes)
+
+    async def picker_with_observer(self, solid, status, interfere=None):
+        # Exercise the actual record, guard and write boundary deterministically.
+        # A second observer has a snapshot from before session binding.
+        w, p = self.worker, self.p
+        p["agent_status"] = status
+        op = engines.Change(w, dict(type="engine.set", id=TID, key=herdr.recipient(p),
+                                    nonce="observed", agent="claude", effort="medium"))
+        op.group = 333
+        ready = SOLID["editor"]
+        op.last_view = solid_view(ready)
+        high = NOTES["effort-5"]
+        medium = NOTES["model"]
+        if status == "working":
+            medium += "\n" + "\n".join(high.splitlines()[-5:])
+        else:
+            high = "\n".join(high.splitlines()[:-5])
+        if not solid:
+            high, medium = (overline(s) if status == "working" else s.replace("─", "▔")
+                            for s in (high, medium))
+        screens = [ready, NOTES["typed"], high, medium, ready, NOTES["typed"], medium, ready]
+        effects = []
+        observed = []
+
+        def api(method, before_send, guard, **params):
+            i = len(effects)
+            raw = screens[i]
+            note = "usage changed " + str(i)
+            if solid and status == "working" and i in (2, 3, 6):
+                raw = raw.rsplit("\n", 1)[0] + "\n" + NOTES["effort-7"] + "    " + note
+            else:
+                raw = "  " + note + "\n\n" + raw
+            screens[i] = raw
+            parsed, _, stamp, _ = herdr.inspect_dialog(dict(p, agent_session=None), background=True)
+            if parsed:
+                # Reading the same frame again is idempotent. Binding the
+                # current key rotates the appearance even for identical rows.
+                self.assertEqual(herdr.inspect_dialog(dict(p, agent_session=None), background=True)[2], stamp)
+                self.assertNotEqual(herdr.inspect_dialog(p, background=True)[2], stamp)
+                observed.append(i)
+            if interfere and i == 2:
+                if interfere == "claim":
+                    with arbiter.record(TID) as record:
+                        record.claim("another device")
+                elif interfere == "rows":
+                    screens[i] = raw.replace("Fable", "Example")
+                elif interfere == "focus":
+                    screens[i] = SOLID["mid-model-up-147"]
+                elif interfere == "brief page" and not params.get("keys") == ["esc"]:
+                    screens[i] = SOLID["help"]
+                elif interfere == "foreground" and params.get("keys") != ["esc"]:
+                    herdr.foreground.return_value = op.group + 1
+            try:
+                with guard():
+                    before_send()
+                    effects.append(params.get("keys", params.get("text")))
+            finally:
+                if interfere == "brief page":
+                    screens[i] = raw
+                elif interfere == "foreground":
+                    herdr.foreground.return_value = op.group
+            return {}
+
+        with (patch.object(arbiter, "directory", return_value=self.shared),
+              patch.object(herdr, "resolve", return_value=p),
+              patch.object(herdr, "foreground", return_value=op.group),
+              patch.object(herdr, "screen", side_effect=lambda *a, **kw: solid_view(screens[len(effects)])),
+              patch.object(herdr, "api", side_effect=api)):
+            if interfere:
+                if interfere == "focus":
+                    screens[3] = ready
+                with self.assertRaisesRegex(Reject, "prompt_changed"):
+                    await op.apply(p, engine.claude_models())
+                self.assertEqual(effects, [MODEL, ["enter"]] + ([["esc"]] if interfere == "focus" else []))
+            else:
+                await op.apply(p, engine.claude_models())
+                self.assertEqual(op.observed, dict(HIGH, effort="medium"))
+                self.assertEqual(observed, [2, 3, 6])
+                self.assertEqual(effects, [MODEL, ["enter"], ["left"], "s", MODEL, ["enter"], ["esc"]])
+
+    async def test_passive_look_during_picker(self):
+        for solid in (True, False):
+            for status in ("idle", "working"):
+                with self.subTest(solid=solid, status=status):
+                    await self.picker_with_observer(solid, status)
+
+    async def test_picker_guard_after_rotation(self):
+        for change in ("rows", "focus", "claim", "brief page", "foreground"):
+            with self.subTest(change=change):
+                await self.picker_with_observer(True, "working", change)
+
+    async def test_fresh_command_over_stale_notice(self):
+        w, p = self.worker, self.p
+        op = engines.Change(w, dict(type="engine.set", id=TID, key=herdr.recipient(p),
+                                    nonce="proof", agent="claude", effort="high"))
+        old = solid_view(NOTES["before"])
+        op.committed_at = 1000
+        op.before_source = SimpleNamespace(offset=1, command=HIGH)
+        op.remember_notice(engine.screen("claude", old))
+        # A changed row of this same assistant turn and a repeated read
+        # of the old command cannot prove the save. A later offset can
+        # also predate our key or lack a timestamp altogether.
+        sources = [SimpleNamespace(offset=2, command=None), op.before_source,
+                   SimpleNamespace(offset=3, command=HIGH), SimpleNamespace(offset=4, command=HIGH, at=999),
+                   SimpleNamespace(offset=5, command=HIGH, at=1001)]
+        card = dict(engine=HIGH)
+        def read(*args, **kwargs):
+            card["_engine_source"] = sources.pop(0)
+            return p, None, None, old, False
+        with patch.object(op, "read", side_effect=read), patch.object(w.feeds, "summary", return_value=card):
+            await op.confirm_change(p, old, "haiku")
+            self.assertFalse(sources)
+            self.assertEqual(op.observed, HIGH)
+            w.inbox.screen_engine(p, old)
+            self.assertEqual(w.inbox.engine(p), HIGH)
+
+
+def claude_sequence(solid):
+    if solid:
+        return tuple(SOLID[k] for k in ("mid-typed", "mid-model", "mid-model-right", "mid-model-up",
+                                        "mid-switch", "help-60"))
+    return (*(MID[k][1] for k in ("midturn-typed", "midturn-model", "mid-adjusted", "mid-sonnet", "mid-switch")),
+            SOLID["help"].replace("─", "▔", 180))
+
+
+class ClaudeTransitions(unittest.TestCase):
+    def test_command_erasure_does_not_chase_edits(self):
+        with scripted("claude") as (phone, server, effects, frames):
+            server.change(status="working", text=SOLID["editor"])
+            # Missing completion forces cleanup. The user edits while the
+            # bridge is waiting for the effect of its single Ctrl-U.
+            frames.extend(("working", editor("claude", s)) for s in ("/model", "/mod"))
+            phone.act("engine.set", "unknown", "draft", **request(phone, effort="high"))
+            self.assertEqual(effects, [MODEL, ["ctrl+u"]])
+            self.assertEqual(server.screens[TID], editor("claude", "/mod"))
+
+    def test_replaced_while_partial_question_is_open(self):
+        with scripted("claude") as (phone, server, effects, frames):
+            server.change(status="working", text=SOLID["editor"])
+            frames.append(("blocked", "\n".join(PERMISSION.splitlines()[:-4])))
+            old = phone.act("engine.set", "queued", **request(phone, effort="medium"))
+            new = phone.act("engine.set", "queued", **request(phone, effort="high"))
+            server.change(status="blocked", text=PERMISSION)
+            phone.get("inbox", lambda _: "prompt" in phone.cards[TID])
+            prompt = phone.cards[TID]["prompt"]
+            frames.extend([EFFORT[0], ("working", SOLID["editor"]), *EFFORT])
+            phone.act("answer", prompt=prompt["id"], fp=prompt["fp"], option="1")
+            # Both changes can finish before the answer confirmation.
+            phone.wait_card(engine=HIGH)
+            phone.send("outcome", nonces=[new["nonce"]])
+            self.assertEqual(phone.outcome(new["nonce"])["engine"], HIGH)
+            phone.send("outcome", nonces=[old["nonce"]])
+            phone.outcome(old["nonce"], "rejected", "replaced")
+            self.assertEqual(effects, [MODEL, "1", ["ctrl+u"], MODEL, ["enter"], ["right"], "s"])
+
+    def test_local_edit_while_waiting_for_notice(self):
+        with scripted("claude") as (phone, server, effects, frames):
+            frames.extend([("idle", NOTES["typed"]), ("idle", NOTES["model"]), ("idle", SOLID["editor"])])
+            key = phone.issue("engine.set", **request(phone, model="haiku"))
+            eventually(lambda: effects == [MODEL, ["enter"], "s"])
+            time.sleep(.2)
+            server.change(status="idle", text=editor("claude", "local"))
+            time.sleep(.3)
+            server.change(status="idle", text=SOLID["editor"])
+            phone.outcome(key, "unknown", "prompt_changed")
+            self.assertEqual(effects, [MODEL, ["enter"], "s"])
+
+    def test_takeover_ends_navigation(self):
+        for solid in (False, True):
+            typed, picker, high, sonnet, switch, help_page = claude_sequence(solid)
+            other = PERMISSION.replace("Do you want to proceed?", "Different choice?")
+            self.assertIsNone(prompts.parse("claude", solid_view(other)))
+            changed_question = switch.replace("enter to confirm", "enter to delete")
+            self.assertIsNone(prompts.parse("claude", solid_view(changed_question)))
+            for after_save, foreign in ((False, help_page), (True, help_page), (False, editor("claude")),
+                                        (False, other), (True, other), (True, changed_question)):
+                with self.subTest(solid=solid, save=after_save), scripted("claude") as (phone, server, effects, frames):
+                    server.change(status="working", text=SOLID["editor"])
+                    if after_save:
+                        steps = [typed, high, sonnet, foreign]
+                        expected = [MODEL, ["enter"], ["up"], "s"]
+                        wanted = dict(model="sonnet")
+                    else:
+                        steps = [typed, picker, foreign]
+                        expected = [MODEL, ["enter"], ["right"]]
+                        wanted = dict(effort="high")
+                    frames.extend(("working", raw) for raw in steps)
+                    key = phone.issue("engine.set", **request(phone, **wanted))
+                    eventually(lambda: effects == expected and foreign in server.reads)
+                    time.sleep(.2)
+                    server.change(status="working", text=switch if after_save else high)
+                    phone.outcome(key, "unknown", "prompt_changed")
+                    self.assertEqual(effects, expected)
+
+    def test_replacement_after_arrow(self):
+        for solid in (False, True):
+            typed, picker, high, *_ = claude_sequence(solid)
+            with self.subTest(solid=solid), scripted("claude") as (phone, server, effects, frames):
+                server.change(status="working", text=SOLID["editor"])
+                other = high.replace("Fable", "Example")
+                frames.extend(("working", raw) for raw in (typed, picker, other))
+                phone.act("engine.set", "unknown", "prompt_changed", **request(phone, effort="high"))
+                self.assertEqual(effects, [MODEL, ["enter"], ["right"]])
+                self.assertEqual(server.screens[TID], other)
+
+    def test_cut_frame_preserves_picker(self):
+        for solid in (False, True):
+            typed, picker, high, *_ = claude_sequence(solid)
+            with self.subTest(solid=solid), scripted("claude") as (phone, server, effects, frames):
+                server.change(status="working", text=SOLID["editor"])
+                frames.extend(("working", raw) for raw in (typed, picker, "repainting", MID["mid-set"][1]))
+                key = phone.issue("engine.set", **request(phone, effort="high"))
+                eventually(lambda: "repainting" in server.reads)
+                time.sleep(.15)
+                server.change(status="working", text=high)
+                self.assertEqual(phone.outcome(key)["engine"], HIGH)
+                self.assertEqual(effects, [MODEL, ["enter"], ["right"], "s"])
+
+    def test_partial_question_covers_command(self):
+        cut = "\n".join(PERMISSION.splitlines()[:-4])
+        self.assertIsNone(prompts.parse("claude", solid_view(cut)))
+        for solid in (False, True):
+            typed, picker, high, *_ = claude_sequence(solid)
+            with self.subTest(solid=solid), scripted("claude") as (phone, server, effects, frames):
+                server.change(status="working", text=SOLID["editor"])
+                frames.append(("blocked", cut))
+                change = phone.act("engine.set", "queued", **request(phone, effort="high"))
+                send = phone.issue("send", text="after")
+                server.change(status="blocked", text=PERMISSION)
+                phone.get("inbox", lambda _: "prompt" in phone.cards[TID])
+                prompt = phone.cards[TID]["prompt"]
+                frames.extend(("working", raw) for raw in (typed, SOLID["editor"], editor("claude", "after"),
+                              SOLID["editor"], typed, picker, high, MID["mid-set"][1]))
+                phone.act("answer", prompt=prompt["id"], fp=prompt["fp"], option="1")
+                phone.outcome(send)
+                self.assertEqual(phone.outcome(change["nonce"])["engine"], HIGH)
+                self.assertEqual(effects, [MODEL, "1", ["ctrl+u"], "\x1b[200~after\x1b[201~", ["enter"],
+                                           MODEL, ["enter"], ["right"], "s"])
+
+    def test_mixed_panel_then_clean_editor(self):
+        for solid in (False, True):
+            _, picker, _, _, switch, _ = claude_sequence(solid)
+            for panel in (picker, switch):
+                if not solid:
+                    panel = "\n".join(panel.splitlines()[-13:]) + "\n\n" + "\n".join(
+                        SOLID["mid-model"].splitlines()[-4:]).replace("─"*60, "─"*119)
+                mixed = panel.replace("manual mode on", "manual mode on · esc to interrupt")
+                for repaint in (mixed, re.sub("[─▔]{10,}", lambda m: m[0] + m[0][:5], mixed, count=1)):
+                    view = solid_view(repaint)
+                    self.assertFalse(prompts.clear("claude", view))
+                    self.assertIsNone(prompts.draft("claude", view))
+                    self.assertTrue(prompts.looks_open("claude", view))
+                    self.assertFalse(prompts.safe_to_paste("claude", view))
+            with self.subTest(solid=solid), scripted("claude") as (phone, server, effects, frames):
+                server.change(status="working", text=mixed)
+                phone.wait_card(state="needs_you")
+                phone.act("send", "rejected", "prompt_pending", text="no")
+                phone.act("stop", "rejected", "prompt_pending")
+                self.assertFalse(effects)
+                server.change(status="working", text=SOLID["editor"])
+                frames.extend([("working", editor("claude", "yes")), ("working", SOLID["editor"])])
+                phone.act("send", text="yes")
+                self.assertEqual(effects, ["\x1b[200~yes\x1b[201~", ["enter"]])
+
+    def test_background_touching_live_rails(self):
+        for solid in (False, True):
+            for name in ("tasks", "tasks-60"):
+                panel = SOLID[name] if solid else SOLID[name].replace("─", "▔")
+                width = len(herdr.parser_text(panel).splitlines()[0])
+                rails = "\n".join(SOLID["mid-model"].splitlines()[-4:]).replace("─"*60, "─"*width)
+                mixed = panel + "\n\n" + rails.replace("manual mode on", "manual mode on · esc to interrupt")
+                view = solid_view(mixed)
+                self.assertFalse(prompts.clear("claude", view))
+                self.assertTrue(prompts.looks_open("claude", view))
+                self.assertIsNone(prompts.draft("claude", view))
+                self.assertIsNone(prompts.composer("claude", view))
+                # The inset panel shape also protects an unfamiliar footer.
+                unknown = solid_view(mixed.replace("esc to close", "other controls"))
+                self.assertIsNone(prompts.draft("claude", unknown))
+            with scripted("claude") as (phone, server, effects, frames):
+                server.change(status="working", text=mixed)
+                phone.wait_card(state="needs_you")
+                phone.act("stop", "rejected", "prompt_pending")
+                phone.act("send", "rejected", "prompt_pending", text="fill", mode="fill")
+                self.assertFalse(effects)
+
+    def test_late_command_paint(self):
+        for solid in (False, True):
+            typed, picker, high, *_ = claude_sequence(solid)
+            with self.subTest(solid=solid), scripted("claude") as (phone, server, effects, frames):
+                server.change(status="working", text=SOLID["editor"])
+                frames.extend(("working", raw) for raw in (SOLID["editor"], picker, high, MID["mid-set"][1]))
+                key = phone.issue("engine.set", **request(phone, effort="high"))
+                eventually(lambda: effects == [MODEL])
+                time.sleep(.52)
+                self.assertEqual(effects, [MODEL])
+                server.change(status="working", text=typed)
+                self.assertEqual(phone.outcome(key)["engine"], HIGH)
+                self.assertEqual(effects, [MODEL, ["enter"], ["right"], "s"])
+
+    def test_command_paints_after_staging(self):
+        with scripted("claude") as (phone, server, effects, frames):
+            server.change(status="working", text=SOLID["editor"])
+            frames.append(("working", SOLID["editor"]))
+            change = phone.issue("engine.set", **request(phone, effort="high"))
+            phone.outcome(change, "queued", timeout=6)
+            self.assertEqual(effects, [MODEL])
+            frames.extend([("working", SOLID["editor"]), *EFFORT])
+            server.change(status="working", text=SOLID["mid-typed"])
+            self.assertEqual(phone.outcome(change, timeout=6)["engine"], HIGH)
+            self.assertEqual(effects, [MODEL, ["ctrl+u"], MODEL, ["enter"], ["right"], "s"])
+
+    def test_prose_above_active_editor(self):
+        with scripted("claude") as (phone, server, effects, frames):
+            prefix = "Press esc to exit\n\n"
+            ready = prefix + "\n".join(NOTES["send-6"].splitlines()[-4:])
+            pasted = prefix + "\n".join(NOTES["send-6-typed"].splitlines()[-4:])
+            self.assertEqual(prompts.draft("claude", solid_view(pasted.replace(PING, ""))), "")
+            for raw in (pasted, pasted.replace("\x1b[7m \x1b[0m", "")):
+                self.assertTrue(prompts.holds("claude", solid_view(raw), PING))
+            server.change(status="working", text=ready)
+            frames.extend([("working", pasted), ("working", ready)])
+            phone.act("send", text=PING)
+            self.assertEqual(effects, ["\x1b[200~" + PING + "\x1b[201~", ["enter"]])
+
+    def test_clipped_old_notice_expands(self):
+        for kept in ("", "  ⎿  Kept model as Haiku 5.5\n\n"):
+            with self.subTest(kept=bool(kept)), scripted("claude") as (phone, server, effects, frames):
+                server.change(status="working", text=SOLID["mid-set"])
+                full = kept + "\n".join([*SOLID["mid-set-147"].splitlines()[:3], NOTES["send-12"].splitlines()[-1]])
+                self.assertEqual(engine.screen("claude", solid_view(full)), HIGH)
+                self.assertEqual(engine.claude_kept(solid_view(full)), bool(kept))
+                frames.extend(("working", raw) for raw in (SOLID["mid-typed"], SOLID["mid-model"],
+                              SOLID["mid-model-right"], full, NOTES["typed"], NOTES["model"], SOLID["editor"]))
+                key = phone.issue("engine.set", **request(phone, effort="high"))
+                phone.outcome(key, "unknown", "unavailable", timeout=5)
+                self.assertEqual(effects, [MODEL, ["enter"], ["right"], "s", MODEL, ["enter"], ["esc"]])
+
+    def test_resume_footer_actions(self):
+        for name in ("resume", "resume-60"):
+            numbers = iter(range(100, 200))
+            raw = re.sub("PONG-ONE", lambda _: f"PONG-{next(numbers)}", SOLID[name])
+            for action in ("enter to delete", "enter to confirm", "enter to resume · y to approve"):
+                old = "enter to resume" if name == "resume" else "ctrl+a to show all projects"
+                bad = raw.replace(old, action)
+                self.assertIsNone(prompts.parse("claude", solid_view(bad)))
+
+    def test_change_behind_slow_picker(self):
+        for cross_client in (False, True):
+            with self.subTest(peer=cross_client), scripted("claude") as (phone, server, effects, frames):
+                other = Phone(phone.base, server, "desk") if cross_client else phone
+                try:
+                    server.change(status="working", text=SOLID["editor"])
+                    other.wait_card(agent="claude", state="working")
+                    frames.extend([EFFORT[0], ("working", SOLID["editor"])])
+                    first = phone.issue("engine.set", **request(phone, effort="medium"))
+                    eventually(lambda: len(effects) == 2)
+                    second = other.issue("engine.set", **request(other, effort="high"))
+                    time.sleep(3.4)
+                    frames.extend([("working", SOLID["editor"]), *EFFORT])
+                    server.change(status="working", text=EFFORT[1][1])
+                    phone.outcome(first, "unknown", "unavailable")
+                    self.assertEqual(other.outcome(second)["engine"], HIGH)
+                    self.assertEqual(effects, [MODEL, ["enter"], ["esc"], MODEL, ["enter"], ["right"], "s"])
+                finally:
+                    if cross_client:
+                        other.finish()
+
+    def test_queued_message_and_replay(self):
+        for agent in ("claude", "codex", "agy"):
+            with scripted(agent) as (phone, server, effects, frames):
+                sources(phone)
+                server.change(status="working", text=editor(agent, "local" if agent == "claude" else ""))
+                result = phone.act("engine.set", "queued", **request(phone, effort="medium" if agent == "agy" else "high"))
+                if agent == "claude":
+                    self.assertIn("Mac", result["message"])
+                    self.assertNotIn("这一轮结束后", result["message"])
+                else:
+                    self.assertEqual(result["message"], "这一轮结束后生效。")
+                phone.send("outcome", nonces=[result["nonce"]])
+                self.assertEqual(phone.outcome(result["nonce"], "queued"), result)
+                self.assertFalse(effects)
 
 
 if __name__ == "__main__":

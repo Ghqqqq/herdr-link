@@ -107,10 +107,11 @@ struct LinkGuide<Content: View>: View {
         let story = LinkStory(link: store.link, waitingReason: store.waitingReason, phone: phone, isDemo: store.isDemo, isFirst: isFirst, embedded: store.attemptingWay == .builtIn)
         content(LinkStory.next(shown, story))
             .onChange(of: story, initial: true) { _, new in shown = LinkStory.next(shown, new) }
-            .task {
+            .task(id: app.isBehind) {
                 var round = 0
-                while !Task.isCancelled {
+                while !Task.isCancelled, !app.isBehind {
                     try? await Task.sleep(for: .seconds(1))
+                    guard !Task.isCancelled, !app.isBehind else { return }
                     let now = PhoneNetwork.now
                     // Tailscale was just switched on: no need to wait for the next attempt.
                     if now != phone {

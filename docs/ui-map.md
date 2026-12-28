@@ -183,6 +183,14 @@ xcrun simctl launch <id> local.herdr.handheld --demo --latency 600 --screen inbo
 - With one Mac nothing says where it is: `card.mac` is nil and `store.several` false.
 - A new task goes to `app.launches.mac`, old conversations are those of `app.history.store`, the wallpaper comes from the first one.
 
+**Behind other apps.** `Core2/Awake` keeps the app running while a session works or waits, and ten minutes longer. It plays silence, which is the only thing that iOS lets go on for hours without a push service. It lets go when nothing runs, when no Mac can be reached, in low power mode and below 15 percent, and when the user has switched it off (`phone.staysAwake`).
+- The connection stays (`Connection.lingers` is nil then), knocks every 30 seconds instead of every 10, and comes back by itself with longer and longer pauses. After two hours without any news it lets go.
+- Only two things happen there (`Connection.delivers`): what the Mac says is followed, and what the user has sent goes out, with its files. No answer, no key, no start, whoever has begun it. A terminal is closed on the Mac after 25 seconds, because it has the size of the phone there, and is opened again in front. Nothing counts as read (`Router.isBehind`), pages and panels that ask again and again rest (`app.isBehind`).
+- Coming back always asks the Mac first, and until exactly that answer nothing is taken. The question leaves with `.inactive`, while the app still flies in, so the answer is mostly there before a finger is.
+- No view is drawn there. What has to happen follows the store itself, see `AppModel.watch`, never `onChange`.
+- `Shell/Herald` posts a notice when somebody waits: from the app itself, so only as long as it runs. The same request is said once, what is settled within two seconds not at all, and what is no longer true is taken back. A tap opens the session once the app stands in front, also from behind a page or a terminal, and only within half a minute.
+- To test it switch to another app (`AwakeUITests.leave`). The home key of the Duo simulator can end in the list of apps, where the app is still running.
+
 **Questions to the Mac.** `store.ask(_:)` sends one with a nonce and waits for its answer, 12 seconds, nil when none came. `store.abilities` is what `welcome` said, kept while the Mac is away.
 
 **What a start goes by.** The screen always says what is sent. `access` is one choice for all three on this phone. Without one, or after tapping back to it, the default of the Mac counts (`MacLook.start`), and it is sent as it was shown. Model and effort are kept for each assistant and only sent when chosen here. One that the Mac does not offer any more counts as not chosen. An old conversation goes on with its own model: the list has no room to say another one.

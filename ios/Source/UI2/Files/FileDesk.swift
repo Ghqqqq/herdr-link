@@ -143,8 +143,8 @@ struct FileChoice: Sendable {
     /// Goes on with whatever is missing there. Safe to call at any time.
     func advance() {
         let wanted = store.filesToBring
-        for id in runs.keys where !wanted.contains(where: { $0.id == id }) { finish(id) }
-        guard store.isOnline, !wanted.isEmpty else { return }
+        for id in runs.keys where !store.isWanted(id) { finish(id) }
+        guard store.delivers, !wanted.isEmpty else { return }
         guard store.isDemo || store.webLease != nil else { return store.openWeb() }
         // Three at once: each waits for the Mac three times, and that is slow on a long line.
         for file in wanted where runs[file.id] == nil && problems[file.id] == nil && pauses[file.id] == nil && runs.count < 3 {

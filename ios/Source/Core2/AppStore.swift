@@ -90,7 +90,7 @@ import SwiftUI
 
     let phone: PhoneSettings
     let node: NodeOwner
-    private(set) var usingWay: ConnectionWay?
+    private(set) var usingWay: ConnectionWay? { didSet { if usingWay != oldValue { tendNode() } } }
     private(set) var attemptingWay: ConnectionWay = .external
     var fallingBack: Bool { usingWay == .external && phone.connectionWay == .builtIn }
     @ObservationIgnored private var preferOld = false
@@ -103,6 +103,25 @@ import SwiftUI
     let scope: String
     /// The record on the phone was read, or there is none.
     @ObservationIgnored var restored: (() -> Void)?
+    @ObservationIgnored private var shrink: LinkTimer?
+    /// The system stops the app in a moment.
+    func part() {
+        connection.part()
+        tendNode()
+    }
+
+    /// Something runs here, or somebody waits for the user.
+    var isBusy: Bool { hasOutgoing || sessions.contains { $0.state == .working || $0.state == .needsYou || ($0.crew?.running ?? 0) > 0 } }
+    /// A message is on its way. The record itself is not observed.
+    private(set) var hasOutgoing = false
+    /// The Mac cannot see its own terminals now. What it says about them is old.
+    var isUnsure: Bool { connection.isUnsure }
+    @ObservationIgnored private var isTended = true
+    @ObservationIgnored private var wantsLook = false
+    @ObservationIgnored private var asksLook = false
+
+    /// See `Connection.lingers`.
+    @ObservationIgnored var lingers: () -> TimeInterval? = { 3 }
     /// Something that was there has ended: a pairing or the demo.
     @ObservationIgnored var ended: (() -> Void)?
     private let disk: CoreDisk
@@ -126,6 +145,9 @@ import SwiftUI
     @ObservationIgnored private var incarnation = UUID()
     @ObservationIgnored private var inFlight: [SessionID: String] = [:]
     @ObservationIgnored private var preparing = Set<String>()
+    /// Being written to the disk before it goes out, for the first time or once more. The Mac cannot
+    /// know these yet, so nobody may ask it what has become of them.
+    @ObservationIgnored private var storing = Set<String>()
     @ObservationIgnored private var awaitingResult: [String: LinkTimer] = [:]
     @ObservationIgnored private var actions: [String: Pending] = [:]
     @ObservationIgnored private var launchHandles: [String: Pending] = [:]
@@ -181,6 +203,7 @@ import SwiftUI
         connection.disconnected = { [weak self] in self?.disconnected() }
         connection.received = { [weak self] event in self?.receive(event) }
         connection.carries = { [weak self] in self?.carriesFiles == true }
+        connection.lingers = { [weak self] in self.map { $0.lingers() } ?? 3 }
         connection.pathChanged = { [weak self] in
             self?.preferOld = false
             self?.nodeDeadline = nil
@@ -256,6 +279,7 @@ import SwiftUI
                 isolated = true
             }
             self.record = saved
+            self.noteOutgoing()
             self.taskDraft = saved.taskDraft ?? ""
             for nonce in (saved.answers ?? [:]).keys { self.actions[nonce] = Pending() }
             self.drafts = Set(saved.drafts.compactMap { $0.value.isEmpty ? nil : $0.key })
@@ -318,6 +342,7 @@ import SwiftUI
             catch { storageIssue = "无法清除之前的本地数据，请检查手机存储后重试"; return }
             pairedAddress = mac.address
             record = PhoneRecord(address: mac.address)
+            noteOutgoing()
             record.web = UUID()
             cache = InboxCache(address: mac.address)
             persist()
@@ -348,6 +373,7 @@ import SwiftUI
     }
 
     private func makeSocket(_ mac: PrivateMac) -> LiveSocket? {
+        defer { tendNode() }
         let waiting = record.embeddedID != nil && node.state == .starting
         if prefersNode, !preferOld, node.usable || tryGranted || waiting {
             attemptingWay = .builtIn
@@ -474,6 +500,7 @@ import SwiftUI
         pendingPair = nil
         pairedAddress = nil
         record = PhoneRecord(address: "")
+        noteOutgoing()
         taskDraft = ""
         cache = InboxCache(address: "")
         focus = nil
@@ -555,10 +582,16 @@ import SwiftUI
     }
 
     func scene(_ phase: ScenePhase) {
+        guard phase != .inactive else { return connection.scene(phase) }
         if phase == .active, isUnread, rereads < 2, pairedAddress == nil, !isRestoring, !isDemo { rereads += 1; restore() }
-        if phase != .inactive { node.foreground(phase == .active) }
+        if phase == .active { isTended = true; node.foreground(true) }
         connection.scene(phase)
+        // Its node has to hear of another network for as long as the line stays.
+        if phase == .background { tendNode() }
         stayForFiles(phase)
+        // A terminal has the size of the phone on the Mac. Not for as long as nobody looks at it.
+        if phase == .background, shrink == nil { shrink = clock.after(25) { [weak self] in self?.surface?.detach(release: true) } }
+        if phase == .active { shrink = nil }
         if phase == .background { flush() }
         if phase == .active { expireMessages() }
     }
@@ -586,7 +619,8 @@ import SwiftUI
         let previous = record.read.count
         for card in sessions where record.read[card.id] == nil {
             // An empty feed has still been seen. Its first subsequent item is new.
-            record.read[card.id] = card.lastItem ?? ""
+            // One that came while nobody was looking has not.
+            record.read[card.id] = connection.isInFront || inboxAt == nil ? card.lastItem ?? "" : ""
         }
         if record.read.count != previous {
             read = record.read
@@ -609,6 +643,29 @@ import SwiftUI
 
     var accepts: Bool { connection.writable }
     var isOnline: Bool { accepts }
+    /// Also behind other apps, see `Connection.delivers`.
+    var delivers: Bool { connection.delivers }
+    var isConnected: Bool { connection.isConnected }
+    func lingersChanged() {
+        guard !connection.isInFront else { return }
+        connection.lingersChanged()
+        tendNode()
+    }
+
+    /// Behind other apps the node only works for a line that goes over it, or is about to.
+    private func tendNode() {
+        let isNeeded = connection.isInFront || connection.isKept && (usingWay ?? attemptingWay) == .builtIn
+        guard isNeeded != isTended else { return }
+        isTended = isNeeded
+        node.foreground(isNeeded)
+    }
+    /// It answers, or it may answer soon.
+    var isWithinReach: Bool {
+        switch link {
+        case .online, .connecting, .waiting: return pairedAddress != nil
+        case .none, .refused: return false
+        }
+    }
     func canRequest(_ id: SessionID) -> Bool { isOnline && feed?.id == id }
     @discardableResult func write(_ message: PhoneMessage) -> Bool { connection.send(message) }
 
@@ -635,7 +692,7 @@ import SwiftUI
     // Navigation can change while hello is on the wire or while the old
     // connection is being probed after returning to the foreground.
     private func syncFeed() {
-        guard isOnline, subscribedID != feed?.id else { return }
+        guard delivers, subscribedID != feed?.id else { return }
         let previous = subscribedID
         subscribedID = feed?.id
         if let request = feed?.request {
@@ -666,17 +723,20 @@ import SwiftUI
     }
 
     private func connected() {
-        guard isOnline else { return }
+        guard delivers else { return }
         syncFeed()
+        askCommands()
+        askForLook()
+        openWeb()
         surface?.attach()
         expireMessages()
         let pending = Set(actions.keys).union((record.launches ?? [:]).keys)
-        queryOutcomes(pending.filter { awaitingResult[$0] == nil && !preparingLaunch.contains($0) }.sorted())
+        queryOutcomes(pending.filter { awaitingResult[$0] == nil && !preparingLaunch.contains($0) && !storing.contains($0) }.sorted())
         let uncertain = record.outbox.filter {
             $0.delivery == .unknown && $0.checkingOutcome == true && awaitingResult[$0.nonce] == nil
         }
         queryOutcomes(uncertain.map(\.nonce))
-        for nonce in Array(inFlight.values) where awaitingResult[nonce] == nil && !preparing.contains(nonce) {
+        for nonce in Array(inFlight.values) where awaitingResult[nonce] == nil && !storing.contains(nonce) {
             queryOutcomes([nonce])
         }
         for id in Set(record.outbox.filter(\.active).map(\.id)) { pump(id) }
@@ -716,6 +776,7 @@ import SwiftUI
             record.outbox[index].attemptedAt = nil
         }
         preparing.removeAll()
+        storing.removeAll()
         inFlight.removeAll()
         awaitingResult.removeAll()
         preparingLaunch.removeAll()
@@ -874,9 +935,15 @@ import SwiftUI
         draftTimer = clock.after(0.4) { [weak self] in self?.persist() }
     }
 
+    private func noteOutgoing() {
+        let now = record.outbox.contains(where: \.active)
+        if hasOutgoing != now { hasOutgoing = now }
+    }
+
     private func persist(_ completion: @escaping @MainActor (Bool) -> Void = { _ in }) {
         draftTimer = nil
         refreshLeftovers()
+        noteOutgoing()
         guard !isDemo else { completion(true); return }
         guard pairedAddress != nil else { completion(false); return }
         let token = incarnation
@@ -899,11 +966,11 @@ import SwiftUI
     // Coalesce inbox changes during the cooldown. A peek has no timeout or
     // retry of its own because the Mac can omit any or all of the answers.
     func peekIfIdle() {
-        guard peekPending, peekTimer == nil, isOnline, feed?.loading != true,
+        guard peekPending, peekTimer == nil, delivers, feed?.loading != true,
               surface == nil, actions.isEmpty, inFlight.isEmpty,
               !record.outbox.contains(where: \.active) else { return }
         if let lastPeek {
-            let remaining = 10 - clock.now.timeIntervalSince(lastPeek)
+            let remaining = (connection.isInFront ? 10 : 60) - clock.now.timeIntervalSince(lastPeek)
             if remaining > 0 {
                 peekTimer = clock.after(remaining) { [weak self] in
                     self?.peekTimer = nil
@@ -974,6 +1041,8 @@ extension AppStore {
         conversation(item.id).update(item)
         if item.active, item.afterStop != true, canStartSend(in: item.id) {
             pump(item.id)
+            // It waits for files, its own or those of the one before. That has to be on the disk.
+            if inFlight[item.id] == nil { persist() }
         } else {
             persist()
         }
@@ -1088,7 +1157,7 @@ extension AppStore {
     }
 
     private func canStartSend(in id: SessionID) -> Bool {
-        isOnline && inFlight[id] == nil && !closes.values.contains { $0.id == id } &&
+        delivers && inFlight[id] == nil && !closes.values.contains { $0.id == id } &&
             record.launches?.values.contains(where: { $0.session == id && $0.awaitingSubmission == true }) != true
     }
 
@@ -1123,7 +1192,9 @@ extension AppStore {
         }
         item.delivery = .sending
         record.outbox[index] = item
+        storing.insert(nonce)
         persist { [weak self] success in
+            self?.storing.remove(nonce)
             guard let self, self.inFlight[id] == nonce,
                   let current = self.record.outbox.firstIndex(where: { $0.nonce == nonce }) else { return }
             self.preparing.remove(nonce)
@@ -1138,7 +1209,7 @@ extension AppStore {
                 self.peekIfIdle()
                 return
             }
-            guard self.isOnline else {
+            guard self.delivers else {
                 self.inFlight[id] = nil
                 if !previouslySent {
                     self.record.outbox[current].delivery = .queued
@@ -1221,7 +1292,7 @@ extension AppStore {
         }
         if !expired.isEmpty || !overdue.isEmpty { persist() }
         scheduleExpiry()
-        if isOnline { queryOutcomes(verify) }
+        if delivers { queryOutcomes(verify) }
         for id in expired { pump(id) }
         if !expired.isEmpty { peekIfIdle() }
     }
@@ -1322,7 +1393,7 @@ extension AppStore {
         awaitingResult[nonce] = clock.after(delay ?? Double(1 << step)) { [weak self] in
             guard let self else { return }
             self.awaitingResult[nonce] = nil
-            guard self.isOnline, self.isOutstanding(nonce) else { return }
+            guard self.delivers, self.isOutstanding(nonce) else { return }
             self.backoff[nonce] = min(3, step + 1)
             if busy, let item = self.record.outbox.first(where: { $0.nonce == nonce }),
                item.active, item.checkingOutcome != true, self.inFlight[item.id] == nonce {
@@ -1701,7 +1772,9 @@ extension AppStore {
         if let text = message.text, record.drafts[id] == text {
             updateDraft("", for: id)
         }
+        storing.insert(nonce)
         persist { [weak self] success in
+            self?.storing.remove(nonce)
             guard let self, let intent = self.record.answers?[nonce] else { return }
             guard success, self.isOnline, self.current(prompt, in: id),
                   intent.recipient?.agent == self.card(id)?.agent, intent.recipient?.key == self.card(id)?.key else {
@@ -1882,7 +1955,8 @@ extension AppStore {
         cache.abilities = features
         cache.look = look
         scheduleCache()
-        if features.contains("look") { Task { await askLook() } }
+        wantsLook = features.contains("look")
+        if isOnline { askForLook() }
     }
 
     /// Asks once. Nil when no answer came, an `error` or a refusal when the Mac did not want to.
@@ -1949,9 +2023,21 @@ extension AppStore {
         perform(PhoneMessage(type: "launch", kind: chat.agent, resume: chat.ref, access: access), title: chat.title)
     }
 
+    /// What a new session starts with may have changed on the Mac while nobody could ask.
+    private func askForLook() {
+        guard wantsLook, isOnline, !asksLook else { return }
+        asksLook = true
+        Task {
+            await askLook()
+            asksLook = false
+        }
+    }
+
     func askLook() async {
         guard abilities.contains("look") else { return }
-        keepLook(await ask(PhoneMessage(type: "look.get")))
+        let answer = await ask(PhoneMessage(type: "look.get"))
+        if answer != nil { wantsLook = false }
+        keepLook(answer)
     }
 
     func setLook(_ key: String, _ value: String) async -> HostMessage? {
@@ -2143,7 +2229,7 @@ enum WebFileProblem: String, Error { case missing, kind, outside, access, failed
 extension AppStore {
     /// One lease for each connection. Asked for once more when there was no answer.
     func openWeb() {
-        guard hasWeb == true, !isDemo, pairedAddress != nil, webLease == nil, webRequest == nil else { return }
+        guard hasWeb == true, !isDemo, pairedAddress != nil, webLease == nil, webRequest == nil, connection.isInFront || carriesFiles else { return }
         let nonce = UUID().uuidString
         guard write(PhoneMessage(type: "web.open", nonce: nonce)) else { return }
         webRequest = nonce
@@ -2333,6 +2419,7 @@ extension AppStore {
         storageIssue = nil
         record = next
         refreshLeftovers()
+        noteOutgoing()
         return true
     }
 
@@ -2451,7 +2538,14 @@ extension AppStore {
     var filesToBring: [Attachment] {
         let now = clock.now.linkMilliseconds
         let sending = record.outbox.filter { $0.active && $0.attemptedAt == nil }.flatMap { $0.files ?? [] }
-        return (sending + (record.attached ?? [:]).values.flatMap { $0 }).filter { !$0.isThere(now) }
+        // Behind other apps only what was sent.
+        let drafts = connection.isInFront ? (record.attached ?? [:]).values.flatMap { $0 } : []
+        return (sending + drafts).filter { !$0.isThere(now) }
+    }
+
+    /// Nobody has taken it away. What has begun may end, also behind other apps.
+    func isWanted(_ file: Attachment.ID) -> Bool {
+        filesToBring.contains { $0.id == file } || (record.attached ?? [:]).values.contains { $0.contains { $0.id == file && !$0.isThere(clock.now.linkMilliseconds) } }
     }
 
     func brought(_ file: Attachment.ID, as token: String) {
@@ -2564,7 +2658,7 @@ extension AppStore {
 
     private func filesMoved() {
         guard stay != nil, !carriesFiles else { return }
-        connection.scene(.background)
+        if !connection.isKept { connection.scene(.background) }
         leave()
     }
 }
