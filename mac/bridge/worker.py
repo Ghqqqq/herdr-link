@@ -26,7 +26,7 @@ from terminal import Terminal, size
 from wire import (ACTIONS, DOWN, MESSAGES, NONCE, UP, Reject, action, encode, error,
                   integer, nonce, now, require, result, terminal_id, token)
 
-BULK = {"term.frame", "term.history", "feed.page", "feed.peek", "feed.detail", "crew.detail"}
+BULK = {"term.frame", "term.history", "feed.page", "feed.peek", "feed.detail", "crew.detail", "look.picture"}
 TERM = {"term.open", "term.close", "term.size", "term.text", "term.key", "term.scroll", "term.history"}
 FEED = {"feed.open", "feed.close", "feed.detail", "feed.before", "feed.peek"}
 
@@ -66,6 +66,7 @@ class Worker:
         self.engines = Engines(self)
         self.pending = set()
         self.acting = set()
+        self.look_files = []
         self.partial = b""
         self.skipping = False
         self.high = deque()
@@ -244,6 +245,7 @@ class Worker:
         self.flow()
         self.conn = None
         self.phone = False
+        self.look_files = []
         if self.history:
             self.history.disconnect()
         self.feeds.close()
@@ -265,7 +267,7 @@ class Worker:
             features = ["feed", "prompt", "live", "term", "preview"]
             features.extend(("history", "commands", "send2", "menu", "engine"))
             if self.look:
-                features.append("look")
+                features.extend(("look", "look.picture"))
             if self.files.device:
                 features.append("files")
             if self.crews.available:
@@ -323,6 +325,9 @@ class Worker:
             for record in missing:
                 record["look"] = view
 
+    async def get_picture(self, key, ident, known):
+        self.send(dict(type="look.picture", nonce=key, id=ident, **await looks.picture(self, ident, known)))
+
     async def get_look(self, key):
         return dict(type="look", nonce=key, **await looks.request(self))
 
@@ -372,6 +377,12 @@ class Worker:
             return self.spawn(serial, self.files.handle(message), key)
         if kind == "ping":
             return self.send(dict(type="pong", t=integer(message.get("t"))))
+        if kind == "look.picture":
+            key = nonce(message.get("nonce"))
+            require(len(self.pending) < 256, "busy")
+            ident, known = token(message.get("id")), message.get("stamp")
+            require(known is None or isinstance(known, str) and known.isalnum() and len(known) <= 64)
+            return self.spawn(serial, self.get_picture(key, ident, known), key)
         if kind in ("history.list", "commands.list", "engine.list", "look.get"):
             key = nonce(message.get("nonce"))
             require(len(self.pending) < 256, "busy")
@@ -505,7 +516,7 @@ class Worker:
         tasks = [asyncio.create_task(op()) for op in (
             self.writer, self.maintain, self.inbox.watch, self.inbox.publisher, self.inbox.screens,
             self.inbox.scans, self.inbox.accounts, self.feeds.poll, self.feeds.background,
-            self.crews.watch)]
+            self.crews.watch, partial(looks.watch, self))]
         for task in tasks:
             task.add_done_callback(lambda _: self.stop.set())
         try:

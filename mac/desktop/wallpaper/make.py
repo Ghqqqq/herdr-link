@@ -1,4 +1,5 @@
 """Draws the wallpaper behind Ghostty: the pasture. make.py <file.png> [night | dusk | dawn]
+make.py --phone <folder> draws the same three for the iPhone app, each for its dark and its light look.
 
 Same world as the strip of sky on the home: flat pixels, its blues, the lavender
 of the accent at the horizon. No animals, they mean sessions. Ghostty shows it at
@@ -31,6 +32,23 @@ HOURS = dict(
               ranges=(("2a4862", "42586e"), ("213c54", "3a5066")), crest="8fb0c0", hill=("16303f", "10222f", "365a68"),
               pine="0f1f2c", hut=("0c1822", "1b3242", "4c7484"), window=None, smoke="a8b8c8",
               meadow=("0f2029", "0a161d", "264550"), grass="1d3842", fence=("28434f", "1a313c", "3c5c68"), near=("0b1820", "1c3640")))
+# The phone also has a light look. The same place then lies in haze, and dark words stand on it.
+PALE = dict(
+    night=dict(sky=((0, "d3d8e8"), (.26, "d9ddeb"), (.46, "dfe2ee"), (.6, "e4e7f0"), (.7, "e6e6f1"), (.77, "e9e7f3"), (.83, "eeebf4")),
+               stars=0, river=("ffffff", .5), clouds="ffffff", glow=None, mist=.085,
+               ranges=(("b9bfdb", "d6d8e8"), ("a4abce", "c3c8de")), crest="dfe2f0", hill=("8f97c0", "a5acce", "b9bfda"),
+               pine="7f88b4", hut=("747ca8", "848cb6", "a9b0d0"), window="fff0c4", smoke="ffffff",
+               meadow=("9aa2c6", "8b93bb", "b9bfda"), grass="aab1d0", fence=("7d86b2", "727ba9", "a9b0d0"), near=("6f78a6", "8f97c0")),
+    dusk=dict(sky=((0, "e6dcec"), (.26, "ecd6e2"), (.46, "f2cdd2"), (.6, "f7c2b8"), (.7, "fab6a0"), (.77, "fcae8c"), (.83, "fdb584")),
+              stars=0, river=("fff4ee", .4), clouds="fff1e6", glow=(232, .83, 120, "ffd9a0", .6), mist=.085,
+              ranges=(("d9a9b8", "eec4bc"), ("c793ac", "deb0b6")), crest="ffe0d0", hill=("b27f9d", "c391a8", "d9a9b8"),
+              pine="9f6f91", hut=("8f6184", "a07293", "c391a8"), window="fff0c4", smoke="fff4ee",
+              meadow=("b9879f", "aa7894", "d3a0b2"), grass="c695aa", fence=("9a6c8e", "8e6184", "c391a8"), near=("8a5d80", "ab7b98")),
+    dawn=dict(sky=((0, "ccdbea"), (.26, "d3e1ea"), (.46, "dde5e6"), (.6, "e9e2d8"), (.7, "f0dbc6"), (.77, "f5d2b2"), (.83, "f9cba0")),
+              stars=0, river=("ffffff", .4), clouds="fffaf2", glow=(96, .85, 105, "fff0cc", .6), mist=.16,
+              ranges=(("adc2d0", "d8dcd8"), ("98b2c0", "bccbcc")), crest="e6eef2", hill=("83a29c", "97b2aa", "b3c8c0"),
+              pine="6f918c", hut=("64857f", "76968f", "9db8b0"), window="fff0c4", smoke="ffffff",
+              meadow=("8fae9f", "80a092", "b0c8b8"), grass="a2bdad", fence=("6d8f86", "62847c", "9db8b0"), near=("5f827a", "83a29c")))
 BAYER = ((0, 8, 2, 10), (12, 4, 14, 6), (3, 11, 1, 9), (15, 7, 13, 5))
 
 
@@ -79,8 +97,8 @@ def ridge(x, base, height, seed, wide):
     return round(base-height*(cloudy(x/wide, seed*7.7, seed)-.5)*2)
 
 
-def draw(hour="night"):
-    of = HOURS[hour]
+def draw(hour="night", hours=HOURS):
+    of = hours[hour]
     g = [[None]*W for _ in range(H)]
     end = SKY[-1][0]
 
@@ -185,7 +203,20 @@ def draw(hour="night"):
     return g
 
 
-def png(g, path):
+def haze(g):
+    """For the light look: everything keeps its colour and becomes pale, the dark things most."""
+    done = {}
+    def pale(c):
+        if c not in done:
+            light = (.2126*c[0]+.7152*c[1]+.0722*c[2])/255
+            want = .82+.17*max(0, min(1, (light-.42)/.54))
+            t = max(0, (want-light)/(1-light)) if light < 1 else 0
+            done[c] = mix(c, (255, 255, 255), t*.97)
+        return done[c]
+    return [[pale(c) for c in row] for row in g]
+
+
+def png(g, path, scale=PIXEL):
     colours = sorted({c for row in g for c in row})
     shades = 256
     while len(colours) > shades:        # merge what the eye cannot tell apart
@@ -199,11 +230,11 @@ def png(g, path):
     index = {c: i for i, c in enumerate(colours)}
     raw = bytearray()
     for row in g:
-        line = b"\0"+(b"".join(bytes(c)*PIXEL for c in row) if deep else bytes(index[c] for c in row for _ in range(PIXEL)))
-        raw += line*PIXEL
+        line = b"\0"+(b"".join(bytes(c)*scale for c in row) if deep else bytes(index[c] for c in row for _ in range(scale)))
+        raw += line*scale
     chunk = lambda kind, data: struct.pack(">I", len(data))+kind+data+struct.pack(">I", zlib.crc32(kind+data))
     with open(path, "wb") as f:
-        f.write(b"\x89PNG\r\n\x1a\n"+chunk(b"IHDR", struct.pack(">IIBBBBB", W*PIXEL, H*PIXEL, 8, 2 if deep else 3, 0, 0, 0)))
+        f.write(b"\x89PNG\r\n\x1a\n"+chunk(b"IHDR", struct.pack(">IIBBBBB", W*scale, H*scale, 8, 2 if deep else 3, 0, 0, 0)))
         if not deep:
             f.write(chunk(b"PLTE", b"".join(map(bytes, colours))))
         f.write(chunk(b"IDAT", zlib.compress(bytes(raw), 9))+chunk(b"IEND", b""))
@@ -211,4 +242,10 @@ def png(g, path):
 
 
 if __name__ == "__main__":
-    print(png(draw(*sys.argv[2:]), sys.argv[1]), "colours")
+    if sys.argv[1] == "--phone":        # one drawn pixel is one pixel of the file, the app enlarges it
+        for look, hours in (("dark", HOURS), ("light", PALE)):
+            for hour in hours:
+                g = draw(hour, hours)
+                png(g if look == "dark" else haze(g), f"{sys.argv[2]}/pasture-{hour}-{look}.png", 1)
+    else:
+        print(png(draw(*sys.argv[2:]), sys.argv[1]), "colours")

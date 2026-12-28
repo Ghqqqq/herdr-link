@@ -35,7 +35,11 @@ if op == "list":
             row("strength", "medium", "light", "medium"),
             row("claude.model", "opus", "", "opus"), row("claude.access", "ask", "ask", "full"),
             row("other", path, path)]
-    print(json.dumps(dict(settings=rows)))
+    print(json.dumps(dict(settings=rows, files=[str(wall), str(sky), str(home / "none")])))
+elif op == "picture":
+    value, *known = args
+    stamp = "a1b2" + str(len(value))
+    print(json.dumps(dict(stamp=stamp, path=path) if known == [stamp] else dict(stamp=stamp, jpeg="AAAA", path=path)))
 elif op == "set":
     key, value = args
     if (home / "slow").exists():
@@ -137,6 +141,35 @@ def look_pictures():
         assert not server.effects
 
 
+def look_picture():
+    with fixture(real_worker=True) as (phone, server):
+        assert "look.picture" not in phone.features
+        install(phone)
+        assert "look.picture" in phone.features
+        home = phone.base
+        ident = page(phone)["items"][0]["choices"][2]["id"]
+
+        def ask(key, **fields):
+            phone.send("look.picture", nonce=key, **fields)
+            return phone.get("look.picture")
+        first = ask("see_picture", id=ident)
+        assert (first["nonce"], first["id"], first["jpeg"]) == ("see_picture", ident, "AAAA")
+        assert str(home) not in json.dumps(first) and first.keys() == {"type", "nonce", "id", "stamp", "jpeg", "conn"}
+        again = ask("see_picture_again", id=ident, stamp=first["stamp"])
+        assert again["stamp"] == first["stamp"] and "jpeg" not in again
+        assert ask("see_other_file", id="red rose.jpg", stamp=first["stamp"])["jpeg"] == "AAAA"
+        for key, fields, code in (("not_offered", dict(id="new.jpg"), "gone"), ("no_path_here", dict(id=str(home / "outside/lake.jpg")), "gone"),
+                                  ("odd_stamp_1", dict(id=ident, stamp="../x"), "invalid"), ("without_id", {}, "invalid")):
+            phone.send("look.picture", nonce=key, **fields)
+            assert phone.get("error")["code"] == code, key
+        # What is changed on the Mac is told, once, and by nobody asked.
+        time.sleep(2.3)
+        (home / "wall").write_text("red rose.jpg")
+        told = phone.get("look")
+        assert "nonce" not in told and told["items"][0]["value"] == "red rose.jpg" and str(home) not in json.dumps(told)
+        assert not server.effects
+
+
 def look_serial():
     with pair(real_worker=True) as (phone, desk, server):
         install(phone)
@@ -217,4 +250,4 @@ sys.exit("error" in answer)
         assert not server.effects
 
 
-cases = [look_absent, look_pictures, look_serial, look_timeout, look_real]
+cases = [look_absent, look_pictures, look_picture, look_serial, look_timeout, look_real]

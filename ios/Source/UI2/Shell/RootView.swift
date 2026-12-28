@@ -46,6 +46,7 @@ struct RootView: View {
         }
         .onChange(of: app.store.steadyLink) { old, new in linkChanged(old, new) }
         .task(id: notice) { await app.link.follow(notice) }
+        .task(id: app.wallpaper.wish) { await app.wallpaper.follow(app.wallpaper.wish) }
         .onChange(of: app.store.sessions) { old, new in sessionsChanged(old, new) }
     }
 

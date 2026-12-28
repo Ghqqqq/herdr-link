@@ -4,8 +4,11 @@ Writes two files of its own, each whole or not at all: herdr-look.conf beside Gh
 the lines of CONF, and settings.json (docs/design/settings.md, "The file"). The user's config gets one line, once.
 
 look.py list | get [key] | set <key> <value> | undo         answers in JSON, for other programs
+look.py picture <wallpaper> [<stamp>]                        the picture itself, small enough for a phone
 """
+import base64
 import filecmp
+import hashlib
 import json
 import mmap
 import os
@@ -23,7 +26,8 @@ HOME = Path.home()
 _here = Path(__file__).resolve()
 # Installed next to the home. In the source tree they lie where they are drawn.
 DRAWN = next((p for p in (_here.parent/"wallpaper", _here.parents[1]/"wallpaper") if p.is_dir()), _here.parent/"wallpaper")
-OSASCRIPT = "/usr/bin/osascript"
+OSASCRIPT, SIPS = "/usr/bin/osascript", "/usr/bin/sips"
+PICTURE = 1200, 700_000                 # for the phone: rows, and bytes at most
 RELOAD = ('if application id "com.mitchellh.ghostty" is running then '
           'tell application id "com.mitchellh.ghostty" to perform action "reload_config" on terminal 1')
 
@@ -327,6 +331,44 @@ def undo():
     return store(steps[-1], steps[:-1]) if steps else None
 
 
+def picture(value, known=None):
+    """The wallpaper as a JPEG for the phone, and a stamp that changes with the file. With that stamp it is not sent again.
+    ValueError: not offered, or there is nothing to see."""
+    if value == "plain" or value not in dict(options("wallpaper", read())):
+        raise ValueError(value)
+    # The user's own config needs no lines of ours for what it says itself.
+    path = ghostty()/Path(meant("wallpaper", value)["background-image"] or lines(theirs())["background-image"]).expanduser()
+    try:
+        info = path.stat()
+    except OSError:
+        raise ValueError(value) from None
+    stamp = hashlib.blake2s(f"{path} {info.st_mtime_ns} {info.st_size}".encode(), digest_size=12).hexdigest()
+    if stamp == known:
+        return dict(stamp=stamp)
+    said = subprocess.run([SIPS, "-g", "pixelHeight", path], capture_output=True, text=True, timeout=3, stdin=subprocess.DEVNULL).stdout
+    high = re.search(r"pixelHeight: (\d+)", said)
+    if not high:
+        raise ValueError(value)
+    with tempfile.TemporaryDirectory(prefix="look-") as folder:
+        # A phone is taller than wide, so the height decides. Behind words nobody misses more than this.
+        for tall, quality in ((PICTURE[0], 72), (PICTURE[0], 45), (720, 45)):
+            smaller = ["--resampleHeight", str(tall)] if int(high[1]) > tall else []
+            subprocess.run([SIPS, *smaller, "-s", "format", "jpeg", "-s", "formatOptions", str(quality), path, "--out", Path(folder)/"p.jpg"],
+                           capture_output=True, timeout=4, stdin=subprocess.DEVNULL)
+            try:
+                data = (Path(folder)/"p.jpg").read_bytes()
+            except OSError:
+                break
+            if len(data) <= PICTURE[1]:
+                return dict(stamp=stamp, jpeg=base64.b64encode(data).decode())
+    raise ValueError(value)
+
+
+def files():
+    """What decides about the look. When one of them changes, it may have changed."""
+    return [str(p) for p in (theirs(), ghostty()/"herdr-look.conf", state()/"settings.json")]
+
+
 def listeners():
     """The Ghosttys of this user that read their files again on SIGUSR2, since 1.2. Any other one would end by it, so the
     program that runs has to say so itself: its file names the signal, and was not replaced since the start."""
@@ -373,7 +415,11 @@ def main(args):
             case ["list"]:
                 name = lambda key: " ".join(filter(None, (NAMES.get(key.partition(".")[0]), LABELS[key.rpartition(".")[2]])))
                 return dict(settings=[dict(key=key, label=name(key), value=now[key],
-                                           options=[dict(value=v, label=text) for v, text in options(key, now)]) for key in now])
+                                           options=[dict(value=v, label=text) for v, text in options(key, now)]) for key in now], files=files())
+            case ["picture", value]:
+                return picture(value)
+            case ["picture", value, known]:
+                return picture(value, known)
             case ["get"]:
                 return now
             case ["get", key] if key in now:
@@ -391,6 +437,8 @@ def main(args):
         return dict(changed=changed) | (dict(reloaded=tell()) if reload else {})
     except ValueError:
         return dict(error="unknown")
+    except subprocess.SubprocessError:
+        return dict(error="late")
     except OSError:
         return dict(error="unsaved")
 

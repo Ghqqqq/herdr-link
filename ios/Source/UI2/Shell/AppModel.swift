@@ -12,6 +12,7 @@ import SwiftUI
     let history: History
     let phone = PhoneSettings()
     let mac: MacSettings
+    let wallpaper: Wallpaper
     let tuning: SessionEngines
     let toaster = Toaster()
     let link = LinkWatch()
@@ -34,6 +35,7 @@ import SwiftUI
         launches = Launches(store: store)
         history = History(store: store)
         mac = MacSettings(store: store)
+        wallpaper = Wallpaper(store: store, phone: phone)
         tuning = SessionEngines(store: store, toaster: toaster)
         terminals = TerminalRack(store: store)
         router.terminalLeft = { [terminals] in terminals.rest($0) }
@@ -61,6 +63,7 @@ import SwiftUI
         actions.forget()
         history.forget()
         mac.forget()
+        wallpaper.forget()
         tuning.forget()
         launches.engines.forget()
         toaster.clear()

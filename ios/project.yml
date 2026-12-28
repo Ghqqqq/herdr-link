@@ -33,6 +33,8 @@ targets:
         buildPhase: resources
       - path: Resources/scene.json
         buildPhase: resources
+      - path: Resources/Paper
+        buildPhase: resources
       - path: Resources/Icons.ttf
         buildPhase: resources
       - path: Resources/Icons-LICENSE.txt

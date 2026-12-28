@@ -163,6 +163,127 @@ import XCTest
         XCTAssertEqual(SceneModel(sessions: busy, link: .none, choice: .mac, paper: "plain").light, .sunset, "Without a pasture it goes by the sessions")
     }
 
+    // MARK: The wallpaper
+
+    /// A Mac with this wallpaper, which can also send it.
+    private func mac(_ value: String, sends: Bool = true) throws -> (Rig, AppModel, URL) {
+        let rig = Rig(), store = rig.make(), app = AppModel(store: store)
+        let folder = URL.temporaryDirectory.appending(path: "paper-" + UUID().uuidString, directoryHint: .isDirectory)
+        try store.pair(rig.address)
+        rig.current.emit(HostMessage(type: "welcome", features: ["look"] + (sends ? ["look.picture"] : [])))
+        rig.current.inbox([rig.card()])
+        rig.current.emit(HostMessage(type: "look", look: look(value), nonce: rig.current.sent("look.get").last?.nonce))
+        return (rig, app, folder)
+    }
+
+    private func look(_ value: String, strength: String = "medium") -> MacLook {
+        MacLook(items: [.init(key: "wallpaper", label: "壁纸", value: value, choices: []), .init(key: "strength", label: "浓淡", value: strength, choices: [])], defaults: [:])
+    }
+
+    private func jpeg(_ color: UIColor) -> String {
+        UIGraphicsImageRenderer(size: CGSize(width: 64, height: 40)).jpegData(withCompressionQuality: 0.8) { color.setFill(); $0.fill(CGRect(x: 0, y: 0, width: 64, height: 40)) }.base64EncodedString()
+    }
+
+    func testThePagesHaveTheWallpaperOfTheMac() throws {
+        let (rig, app, folder) = try mac("dusk")
+        let phone = PhoneSettings(defaults: defaults), paper = Wallpaper(store: app.store, phone: phone, folder: folder)
+        XCTAssertEqual(phone.paper, .mac)
+        let dusk = try XCTUnwrap(paper.paper(dark: true)?.image)
+        XCTAssertEqual(paper.wish, .init(id: nil, canAsk: false), "The pastures are in the app")
+        // Changed on the Mac. Nobody asked.
+        rig.current.emit(HostMessage(type: "look", look: look("dawn", strength: "light")))
+        XCTAssertFalse(try XCTUnwrap(paper.paper(dark: true)?.image) === dusk)
+        XCTAssertLessThan(try XCTUnwrap(paper.paper(dark: true)?.opacity), 0.3)
+        rig.current.emit(HostMessage(type: "look", look: look("plain")))
+        XCTAssertNil(paper.paper(dark: true))
+        phone.paper = .dusk
+        XCTAssertTrue(paper.paper(dark: true)?.image === dusk, "This phone alone")
+        phone.paper = .plain
+        XCTAssertNil(paper.paper(dark: false))
+        XCTAssertEqual(PhoneSettings(defaults: defaults).paper, .plain)
+    }
+
+    func testAPictureOfTheUserComesOnceAndGoesWithTheMac() async throws {
+        let (rig, app, folder) = try mac("lake.png")
+        let phone = PhoneSettings(defaults: defaults), paper = Wallpaper(store: app.store, phone: phone, folder: folder)
+        XCTAssertEqual(paper.wish, .init(id: "lake.png", canAsk: true))
+        XCTAssertNil(paper.paper(dark: true), "Nothing to show yet")
+        func follow(_ paper: Wallpaper, answer: @escaping (PhoneMessage) -> HostMessage?) async -> PhoneMessage? {
+            var asked: PhoneMessage?
+            rig.current.onWrite = { [weak rig] in if $0.type == "look.picture" { asked = $0; if let reply = answer($0) { rig?.current.emit(reply) } } }
+            await paper.follow(paper.wish)
+            return asked
+        }
+        var asked = await follow(paper) { HostMessage(type: "look.picture", id: $0.id, nonce: $0.nonce, stamp: "s1", jpeg: self.jpeg(.darkGray)) }
+        XCTAssertEqual([asked?.id, asked?.stamp], ["lake.png", nil])
+        XCTAssertNotNil(paper.paper(dark: true))
+        // The next start shows it at once and only asks whether it is still the same.
+        let next = Wallpaper(store: app.store, phone: phone, folder: folder)
+        asked = await follow(next) { HostMessage(type: "look.picture", id: $0.id, nonce: $0.nonce, stamp: "s1") }
+        XCTAssertEqual(asked?.stamp, "s1")
+        XCTAssertNotNil(next.paper(dark: true))
+        // Another one, and the Mac cannot send it: not the old one under the new name.
+        rig.current.emit(HostMessage(type: "look", look: look("sea.png")))
+        asked = await follow(next) { HostMessage(type: "error", nonce: $0.nonce, code: "gone") }
+        XCTAssertEqual([asked?.id, asked?.stamp], ["sea.png", nil])
+        XCTAssertNil(next.paper(dark: true))
+        next.forget()
+        XCTAssertFalse(FileManager.default.fileExists(atPath: folder.path))
+    }
+
+    func testAnOlderMacIsNotAskedForPictures() throws {
+        let (_, app, folder) = try mac("lake.png", sends: false)
+        let paper = Wallpaper(store: app.store, phone: PhoneSettings(defaults: defaults), folder: folder)
+        XCTAssertFalse(paper.wish.canAsk)
+        XCTAssertNil(paper.paper(dark: true))
+    }
+
+    func testQuietWordsStayReadableOnEveryPicture() throws {
+        func contrast(_ tile: SIMD3<Double>, _ much: Double, dark: Bool) -> Double {
+            func light(_ c: SIMD3<Double>) -> Double {
+                func one(_ v: Double) -> Double { v / 255 <= 0.04045 ? v / 255 / 12.92 : pow((v / 255 + 0.055) / 1.055, 2.4) }
+                return 0.2126 * one(c.x) + 0.7152 * one(c.y) + 0.0722 * one(c.z)
+            }
+            func rgb(_ v: UInt32) -> SIMD3<Double> { .init(Double(v >> 16 & 255), Double(v >> 8 & 255), Double(v & 255)) }
+            let ground = rgb(Tone.Role.ground.value(dark: dark, more: false)), word = light(rgb(Tone.Role.quiet.value(dark: dark, more: false)))
+            let there = light(ground + (tile - ground) * much)
+            return (max(there, word) + 0.05) / (min(there, word) + 0.05)
+        }
+        for value in stride(from: 0.0, through: 255, by: 15) {
+            for dark in [true, false] {
+                let tile = SIMD3(value, value, value), much = Wallpaper.opacity(1, on: Array(repeating: tile, count: 100), dark: dark)
+                XCTAssertGreaterThanOrEqual(contrast(tile, much, dark: dark), 4.5, "\(value) \(dark)")
+            }
+        }
+        // A picture that is out of the way of the words may be as strong as was wanted.
+        XCTAssertEqual(Wallpaper.opacity(0.42, on: Array(repeating: .init(20, 20, 30), count: 100), dark: true), 0.42)
+        let (_, app, folder) = try mac("night")
+        let phone = PhoneSettings(defaults: defaults), paper = Wallpaper(store: app.store, phone: phone, folder: folder)
+        for choice in [Wallpaper.Choice.night, .dusk, .dawn] {
+            phone.paper = choice
+            for dark in [true, false] {
+                let seen = try XCTUnwrap(paper.paper(dark: dark))
+                XCTAssertGreaterThan(seen.opacity, dark ? 0.25 : 0.4, "Still to be seen")
+                let bad = Wallpaper.tiles(seen.image).filter { contrast($0, seen.opacity, dark: dark) < 4.4 }.count
+                XCTAssertLessThan(Double(bad) / 1440, 0.03, "\(choice) \(dark)")
+            }
+        }
+    }
+
+    func testAPictureFillsTheRoomAndStandsOnItsLowerEdge() throws {
+        let image = UIGraphicsImageRenderer(size: CGSize(width: 384, height: 240), format: { let f = UIGraphicsImageRendererFormat(); f.scale = 1; return f }()).image { _ in }
+        for room in [CGSize(width: 402, height: 820), CGSize(width: 1100, height: 700), CGSize(width: 300, height: 300)] {
+            for drawn in [true, false] {
+                let place = PageGround.place(.init(image: image, isDrawn: drawn, opacity: 1, focus: 0.76), in: room, density: 3)
+                XCTAssertLessThanOrEqual(place.minX, 0.01)
+                XCTAssertGreaterThanOrEqual(place.maxX, room.width - 0.01)
+                XCTAssertLessThanOrEqual(place.minY, 0.01)
+                XCTAssertEqual(place.maxY, room.height, accuracy: 0.01)
+                if drawn { XCTAssertEqual((place.width / 384 * 3).truncatingRemainder(dividingBy: 1), 0, accuracy: 0.001, "Whole pixels of the screen") }
+            }
+        }
+    }
+
     func testThePhoneRemembers() {
         let phone = PhoneSettings(defaults: defaults)
         XCTAssertEqual([phone.look.rawValue, phone.sky.rawValue], ["system", "sessions"])

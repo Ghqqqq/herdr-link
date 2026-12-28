@@ -64,6 +64,8 @@ struct PhoneMessage: Encodable, Equatable {
     // Files of a message, and the announcement of one.
     var files: [String]?
     var file: FilePut?
+    /// The picture that the phone has already.
+    var stamp: String?
 
     func encoded() -> String? {
         guard let data = try? file.map({ try JSONEncoder().encode($0) }) ?? JSONEncoder().encode(self), data.count <= 100 * 1024 else { return nil }
@@ -148,6 +150,9 @@ struct HostMessage: Decodable {
     var screen: [String]?
     var draft: String?
     var canClose: Bool?
+    // The wallpaper of the Mac. Without `jpeg` it is still the one with this stamp.
+    var stamp: String?
+    var jpeg: String?
 
     static func decode(_ text: String) -> Self? {
         guard text.utf8.count <= 2 * 1024 * 1024 else { return nil }

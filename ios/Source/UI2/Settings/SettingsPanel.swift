@@ -56,6 +56,9 @@ struct SettingsPanel: View {
             ChoiceRow(name: "外观", value: phone.look.rawValue, choices: PhoneSettings.Look.allCases.map { .init(id: $0.rawValue, label: $0.name) }, id: "look") {
                 phone.look = .init(rawValue: $0) ?? .system
             }
+            ChoiceRow(name: "壁纸", value: phone.paper.rawValue, choices: Wallpaper.Choice.allCases.map { .init(id: $0.rawValue, label: $0.name) }, id: "paper") {
+                phone.paper = .init(rawValue: $0) ?? .mac
+            }
             ChoiceRow(name: "天空", value: phone.sky.rawValue, choices: SceneModel.Choice.allCases.map { .init(id: $0.rawValue, label: $0.name) }, id: "sky") {
                 phone.sky = .init(rawValue: $0) ?? .sessions
             }

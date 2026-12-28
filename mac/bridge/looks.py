@@ -106,7 +106,19 @@ def snapshot(data):
     return view, choices
 
 
-def run(path, deadline, change):
+def state_of(files):
+    """Changes when one of the files does."""
+    seen = []
+    for name in files:
+        try:
+            info = os.stat(name)
+            seen.append((info.st_ino, info.st_mtime_ns, info.st_size))
+        except OSError:
+            seen.append(None)
+    return seen
+
+
+def run(path, deadline, change, wanted=None):
     def call(*args):
         require(program() == path and time.monotonic() < deadline, "unavailable")
         proc = subprocess.run([sys.executable, "-I", "-B", path, *args], stdin=subprocess.DEVNULL,
@@ -130,9 +142,18 @@ def run(path, deadline, change):
             except BlockingIOError:
                 require(time.monotonic() < deadline, "busy")
                 time.sleep(.03)
-        view, choices = snapshot(call("list"))
+        data = call("list")
+        view, choices = snapshot(data)
+        if wanted:
+            ident, known = wanted
+            raw = choices["wallpaper"].get(ident)
+            require(raw is not None, "gone")
+            answer = call("picture", raw, *([known] if known else []))
+            require(isinstance(answer.get("stamp"), str) and isinstance(answer.get("jpeg", ""), str), "unavailable")
+            return {k: answer[k] for k in ("stamp", "jpeg") if k in answer}
         if not change:
-            return view
+            files = data.get("files")
+            return view, [f for f in files if isinstance(f, str)][:8] if isinstance(files, list) else []
         key, value = change.data["key"], change.data["value"]
         require(value in choices.get(key, {}))
         change.connected()
@@ -142,9 +163,41 @@ def run(path, deadline, change):
         return snapshot(call("list"))[0], answer.get("reloaded") is False
 
 
+async def picture(worker, ident, known):
+    """The wallpaper itself. It says nothing about where the file lies."""
+    require(worker.look, "unavailable")
+    async with asyncio.timeout(2 * TIMEOUT):
+        async with worker.lock("settings", "@look"):
+            return await worker.slow(run, worker.look, time.monotonic() + 2 * TIMEOUT, None, (ident, known))
+
+
+async def watch(worker):
+    """Tell a phone that has asked for the look when it was changed on the Mac, by the home or in Ghostty's own files."""
+    before = None
+    while True:
+        await asyncio.sleep(2)
+        if worker.conn is None or not worker.look_files:
+            before = None
+            continue
+        now = await worker.slow(state_of, worker.look_files)
+        if before is not None and now != before:
+            serial = worker.serial
+            try:
+                view = await request(worker)
+            except Exception:
+                continue            # Half written, or the lock is busy. The next round asks again.
+            if serial == worker.serial:
+                worker.send(dict(type="look", **view))
+        before = now
+
+
 async def request(worker, change=None):
     require(worker.look, "unavailable")
     deadline = time.monotonic() + TIMEOUT
     async with asyncio.timeout(TIMEOUT):
         async with worker.lock("settings", "@look"):
-            return await worker.slow(run, worker.look, deadline, change)
+            answer = await worker.slow(run, worker.look, deadline, change)
+    if change:
+        return answer
+    view, worker.look_files = answer
+    return view

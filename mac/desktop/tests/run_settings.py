@@ -1,4 +1,5 @@
 """The page 设置, what it does to files, and the wallpapers. Everything in folders of its own, with a stand-in for osascript."""
+import base64
 import json
 import os
 from pathlib import Path
@@ -144,6 +145,23 @@ class Files(Page):
         look.put(dict(wallpaper="/pictures/lake.png", icon="custom"))
         self.assertEqual((look.read()["wallpaper"], look.read()["icon"]), ("/pictures/lake.png", "custom"))
         self.assertNotRegex(self.own.read_text(), "image =|icon")
+
+    def test_the_picture_for_the_phone(self):
+        for key, (_, name) in look.PAPERS.items():
+            seen = look.picture(key)
+            data = base64.b64decode(seen["jpeg"])
+            self.assertTrue(data.startswith(b"\xff\xd8") and 10_000 < len(data) <= look.PICTURE[1], (key, len(data)))
+            self.assertEqual(look.picture(key, seen["stamp"]), dict(stamp=seen["stamp"]), "the phone has it already")
+        folder = self.ghostty/"backgrounds"
+        (folder/"mine.png").write_bytes((WALLPAPER/"herdr-pasture.png").read_bytes()+b"\0")       # not one of ours
+        first = look.picture("mine.png")
+        (folder/"mine.png").write_bytes((WALLPAPER/"herdr-pasture-dawn.png").read_bytes()+b"\0")
+        os.utime(folder/"mine.png", ns=(1, 1))
+        self.assertNotEqual(look.picture("mine.png", first["stamp"])["stamp"], first["stamp"], "another picture under the same name")
+        (folder/"text.png").write_bytes(b"no picture")
+        for wrong in ("text.png", "plain", "../herdr-pasture.png", "gone.png", "--help"):
+            self.assertEqual(look.main(["picture", wrong]), dict(error="unknown"), wrong)
+        self.assertEqual({Path(f).name for f in look.main(["list"])["files"]}, {"config", "herdr-look.conf", "settings.json"})
 
     @unittest.skipUnless(os.path.exists(GHOSTTY), "without Ghostty nobody can say how it reads its files")
     def test_ghostty_reads_it_as_we_do(self):

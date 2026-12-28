@@ -64,7 +64,7 @@ struct ColumnRoot<Content: View>: View {
                                             bottom: Self.lift(pane.insets.bottom, keyboard, line: pane.barLine, drawer: isTerminal ? 0 : pane.drawer), trailing: pane.insets.trailing))
         }
         .ignoresSafeArea(.keyboard, edges: pane.isBelowKeyboard && pane.drawer > 0 ? .bottom : [])
-        .background { (isTerminal ? Tone.screen : Tone.ground).ignoresSafeArea() }
+        .background { if isTerminal { Tone.screen.ignoresSafeArea() } else { PageGround().ignoresSafeArea() } }
         .tint(Tone.tint)
         .foregroundStyle(Tone.ink)
         .environment(app)

@@ -603,7 +603,10 @@ import SwiftUI
         case "result":
             result(event)
             peekIfIdle()
-        case "history", "engine", "look": finishCall(event.nonce, event)
+        case "history", "engine", "look.picture": finishCall(event.nonce, event)
+        case "look":
+            // Without a nonce nobody asked: it was changed on the Mac.
+            if event.nonce == nil { keepLook(event) } else { finishCall(event.nonce, event) }
         case "error":
             guard let nonce = event.nonce, !finishCall(nonce, event) else { return }
             if event.code == "busy", isOutstanding(nonce) {
@@ -1741,6 +1744,12 @@ extension AppStore {
         let answer = await ask(PhoneMessage(type: "look.set", value: value, key: key))
         keepLook(answer)
         return answer
+    }
+
+    /// The wallpaper itself. An answer without `jpeg`: the phone has it already.
+    func picture(_ id: String, stamp: String?) async -> HostMessage? {
+        guard abilities.contains("look.picture") else { return nil }
+        return await ask(PhoneMessage(type: "look.picture", id: id, stamp: stamp))
     }
 
     private func keepLook(_ answer: HostMessage?) {
