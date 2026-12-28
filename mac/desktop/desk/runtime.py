@@ -44,6 +44,21 @@ def norm(name):
     key=(name or "").lower()
     return ALIASES.get(key,key)
 
+def live(p):
+    tokens=p.get("tokens") or {}
+    return tokens.get("hd_live")=="1" and bool(p.get("terminal_id")) and tokens.get("hd_live_own")==p["terminal_id"]
+
+def _companions(s):
+    panes=s["panes"]
+    s["panes"]=[p for p in panes if not live(p)]
+    owners={p["pane_id"]:p.get("terminal_id") for p in s["panes"]}
+    s["companions"]={}
+    for p in panes:
+        if live(p):
+            owner=p["tokens"].get("hd_live_for")
+            if owners.get(owner) and owners[owner]==p["tokens"].get("hd_live_tid"):
+                s["companions"][p["pane_id"]]=owner
+
 def resolve(s):
     """The agent of every pane, from the pane or from Herdr's list of agents, as mac/bridge/herdr.py finds it.
     said keeps the words of the pane itself, to compare them with later events."""
@@ -70,6 +85,11 @@ def recipient(p):
     who=(p.get("terminal_id"),p.get("pane_id"),name if name in NAMES else "shell",bool(name and name not in (*NAMES,"shell")),
          ref.get("kind"),ref.get("value"))
     return hashlib.sha256(json.dumps(who,ensure_ascii=False,separators=(",",":")).encode("utf-8","replace")).hexdigest()
+
+def named(p):
+    """Whether Herdr knows which conversation is in this pane."""
+    ref=p.get("agent_session")
+    return isinstance(ref,dict) and bool(ref.get("value"))
 
 def home(p):
     # A label alone can be given to any pane, so it does not turn an assistant into the home.
@@ -137,6 +157,7 @@ def snapshot():
     s=api("session.snapshot")["snapshot"]
     if not all(isinstance(s.get(k),list) and all(isinstance(x,dict) for x in s[k]) for k in ("panes","tabs","workspaces")):
         raise ValueError("shape")
+    _companions(s)
     return resolve(s)
 
 def look():
@@ -238,6 +259,10 @@ def current(s,pid=None):
     pid=pid or s.get("focused_pane_id")
     return next((p for p in s["panes"] if p["pane_id"]==pid),None)
 
+def reference(s):
+    """Workspace for a launch. Input always uses the real focus in current()."""
+    return current(s,s.get("companions",{}).get(s.get("focused_pane_id")))
+
 def home_pane(s):
     return next((p for p in s["panes"] if home(p)),None)
 
@@ -250,7 +275,7 @@ def open_home(replace_id=None,refocus=True):
         if old and old["pane_id"]!=replace_id:
             if refocus:focus(old["pane_id"])
             return old["pane_id"]
-        ref=old or current(s)
+        ref=old or reference(s)
         if not ref:raise DeskError("no_workspace")
         created=api("tab.create", workspace_id=ref["workspace_id"], label="首页",focus=False,
                     cwd=project(ref),env={"ZDOTDIR":str(ROOT),"HDESK_BOOT":"1"})
@@ -370,7 +395,7 @@ def collect(s,look=task_state):
     for place,p in enumerate(s["panes"]):
         pid=p["pane_id"]
         p["order"]=place
-        if home(p) or pid==PANE:continue
+        if home(p) or live(p) or pid==PANE:continue
         key=norm(p.get("agent"))
         p["raw"]=look(p)
         p["state"]=STATES[p["raw"]]

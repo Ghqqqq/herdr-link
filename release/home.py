@@ -5,7 +5,7 @@ import secrets
 import time
 
 from package import DESK_VERSION
-from probe import require, rpc
+from probe import live, require, rpc
 
 LABEL = "Herdr · 首页"
 NEW_WORDS = ("需要你", "进行中", "最近", "个新结果", "没有")
@@ -44,7 +44,16 @@ class Home:
         return rpc(self.sock, method, **params)
 
     def snapshot(self):
-        return self.call("session.snapshot")["snapshot"]
+        s = self.call("session.snapshot")["snapshot"]
+        focus = s.get("focused_pane_id")
+        tokens = next((p["tokens"] for p in s["panes"] if p["pane_id"] == focus and live(p)), None)
+        s["panes"] = [p for p in s["panes"] if not live(p)]
+        owner = tokens.get("hd_live_for") if tokens else focus
+        ref = next((p for p in s["panes"] if p["pane_id"] == owner), None)
+        if ref and tokens and (not ref.get("terminal_id") or ref["terminal_id"] != tokens.get("hd_live_tid")):
+            ref = None
+        s["reference"] = ref
+        return s
 
     def guard(self, session, pane, *, starting=False):
         members = [p for p in session["panes"] if p["tab_id"] == pane["tab_id"]]
@@ -75,7 +84,7 @@ class Home:
         old = found[0] if found else None
         if old:
             self.guard(s, old)
-        ref = old or next((p for p in s["panes"] if p["pane_id"] == s["focused_pane_id"]), None)
+        ref = old or s["reference"]
         require(ref, "没有可供首页使用的工作区。")
         return dict(old=identity(old) if old else None, workspace=ref["workspace_id"],
                     focused=bool(old and old["pane_id"] == s["focused_pane_id"]),

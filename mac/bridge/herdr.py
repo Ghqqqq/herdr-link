@@ -143,7 +143,9 @@ def _panes(obj):
     panes = {}
     for p in obj["panes"]:
         tid = p.get("terminal_id")
-        if not TERMINAL.fullmatch(tid or "") or (p.get("tokens") or {}).get("hd_home") == "1":
+        tokens = p.get("tokens") or {}
+        if (not TERMINAL.fullmatch(tid or "") or tokens.get("hd_home") == "1"
+                or (tokens.get("hd_live") == "1" and tokens.get("hd_live_own") == tid)):
             continue
         if p.get("label") == "Herdr · 首页" or (HOME_PANE and p["pane_id"] == HOME_PANE):
             continue

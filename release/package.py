@@ -17,6 +17,7 @@ VERSION = "3.0"
 BUNDLE = "local.ghostty.herdr-link"
 DESK_VERSION = "Herdr 首页 3.0"
 DESK_FILES = ("VERSION", ".zshenv", "desk.py", "bridge_client.py", "asks.py", "frame.py", "sky.py",
+              "live-boot/.zshenv", "live_window.py", "live.py", "live_app.py", "live_page.py",
               "phone_page.py", "phone_link.py", "qr.py",
               "gate.py", "keys.py", "hands.py", "glyphs.py",
               "layout.py", "runtime.py", "paint.py", "accounts.py", "mobile.py", "remote.py",

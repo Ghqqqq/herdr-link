@@ -66,8 +66,25 @@ def api(method,**params):
         raise DeskError(obj["error"].get("code","failed"))
     return obj["result"]
 
+def live(p):
+    tokens=p.get("tokens") or {}
+    return tokens.get("hd_live")=="1" and bool(p.get("terminal_id")) and tokens.get("hd_live_own")==p["terminal_id"]
+
+def _companions(s):
+    panes=s["panes"]
+    s["panes"]=[p for p in panes if not live(p)]
+    owners={p["pane_id"]:p.get("terminal_id") for p in s["panes"]}
+    s["companions"]={}
+    for p in panes:
+        if live(p):
+            owner=p["tokens"].get("hd_live_for")
+            if owners.get(owner) and owners[owner]==p["tokens"].get("hd_live_tid"):
+                s["companions"][p["pane_id"]]=owner
+
 def snapshot():
-    return api("session.snapshot")["snapshot"]
+    s=api("session.snapshot")["snapshot"]
+    _companions(s)
+    return s
 
 def focus(pid):
     api("pane.focus",pane_id=pid)
@@ -75,6 +92,10 @@ def focus(pid):
 def current(s,pid=None):
     pid=pid or s.get("focused_pane_id")
     return next((p for p in s["panes"] if p["pane_id"]==pid),None)
+
+def reference(s):
+    """Workspace for a launch. Input always uses the real focus in current()."""
+    return current(s,s.get("companions",{}).get(s.get("focused_pane_id")))
 
 def home_pane(s):
     return next((p for p in s["panes"] if home(p)),None)
@@ -88,7 +109,7 @@ def open_home(replace_id=None,refocus=True):
         if old and old["pane_id"]!=replace_id:
             if refocus:focus(old["pane_id"])
             return old["pane_id"]
-        ref=old or current(s)
+        ref=old or reference(s)
         if not ref:raise DeskError("no_workspace")
         created=api("tab.create", workspace_id=ref["workspace_id"], label="首页",focus=False,
                     cwd=project(ref),env={"ZDOTDIR":str(ROOT),"HDESK_BOOT":"1"})
@@ -176,7 +197,7 @@ def collect(s):
     out=[]
     for p in s["panes"]:
         pid=p["pane_id"]
-        if home(p) or pid==PANE:continue
+        if home(p) or live(p) or pid==PANE:continue
         key=norm(p.get("agent"))
         if pid in agents:p["launch_pending"]=agents[pid].get("launch_pending")
         p["state"]=task_state(p)

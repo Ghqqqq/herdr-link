@@ -59,5 +59,6 @@ A sheep is Codex, an owl Antigravity, a dog Claude, a tent a shell, everywhere. 
 
 - **Herdr** (`mac/desktop/config.toml`; earlier values in `release/config-v2.toml`, `config-v3.toml`): transparent sidebar and tabs, title before assistant and state, one divider between split panes. Its line at the sidebar has the tone of the ground. Its surface stays a rectangle.
 - **Home**: the round row, no ground for requests, the sky as before.
+- **Fugato Live** (`live.md`): transparent, the round row for the chosen worker, one hairline between the list and the conversation.
 - **Pane**: transparent, in the form of Claude Code's agent list and transcript. It names only theme keys: `suggestion` for alive and chosen, `inactive` for quiet words, `subtle` only for hairlines, `warning` and `error` for what waits for someone or failed.
 - **Claude Code theme** (`release/claude-theme`): the same palette for the conversation around the pane.

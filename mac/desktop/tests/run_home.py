@@ -1468,8 +1468,10 @@ class Herdr(Case):
         self.assertTrue(runtime.home(dict(label="Herdr · 首页", agent=None)))
 
     def test_no_way_to_close_tabs(self):
-        source = "".join(p.read_text() for p in (Path(runtime.__file__).parent).glob("*.py"))
-        self.assertNotRegex(source, r"(tab|pane|workspace)\.close\b|renew")
+        files = {p.name: p.read_text() for p in (Path(runtime.__file__).parent).glob("*.py")}
+        # Fugato Live closes its own pane, and only by its mark: run_live_window.py.
+        self.assertEqual(len(re.findall(r"(?:tab|pane|workspace)\.close\b", files.pop("live_window.py"))), 1)
+        self.assertNotRegex("".join(files.values()), r"(tab|pane|workspace)\.close\b|renew")
 
 
 API = runtime.api
@@ -3477,6 +3479,198 @@ class Anything(Case):
             if step % 25 == 0 and not world.pipe.left and d.last and (d.last.w, d.last.h) == world.size:
                 self.whole(world, (seed, step))
         return len(sent)
+
+
+class Unnamed(Case):
+    """Codex behind its shared server: Herdr knows no conversation, the bridge does."""
+
+    def world_of(self, **more):
+        rows = [session("srch", "codex", "优化搜索响应", "atlas", "working", 1, activity="正在跑 tests/search", **more)]+quiet()[:1]
+        with patch.object(fakes, "talk", lambda r, real=fakes.talk: None if r["agent"] == "codex" else real(r)):
+            native = fakes.herdr(rows)
+        world = self.world(rows)
+        world.title = "优化搜索响应 | atlas"
+
+        def snapshot(real=world.snapshot):
+            found = real() | json.loads(json.dumps(native)) | dict(focused_pane_id=world.focused)
+            for pane in found["panes"]:
+                if pane.get("agent") == "codex":
+                    pane["terminal_title_stripped"] = world.title
+            return found
+        world.snapshot = snapshot
+        for _ in range(5):
+            world.desk.next = 0
+            later(1)
+            world.settle(1)
+        return world
+
+    def test_what_the_bridge_knows_is_shown(self):
+        world = self.world_of()
+        row = next(p for p in world.desk.rows if p["kind"] == "codex")
+        self.assertEqual((row["title"], row["line"], row["unsure"]), ("优化搜索响应", "正在跑 tests/search", False))
+        self.assertIn("正在跑 tests/search", world.text())
+        self.assertEqual(row["who"], (row["pane_id"], world.client.sessions[0]["key"]))
+
+    def test_its_question_can_be_answered_once(self):
+        world = self.world_of()
+        world.client.rows[0].update(state="needs_you", prompt=approve("make test", tag="u"))
+        world.client.changed = True
+        world.settle(2)
+        self.assertIn("make test", world.text())
+        later(2)
+        world.settle(2)
+        world.key("y")
+        self.assertEqual([what[:3] for what in world.client.sent if what[0] == "answer"], [("answer", "term_srch", "pu")])
+
+    def test_a_new_title_may_be_a_new_conversation(self):
+        """The bridge still tells the old one. Nothing of it can be answered until it had the time to look again."""
+        world = self.world_of()
+        world.client.rows[0].update(state="needs_you", prompt=approve("make old", tag="old"))
+        world.client.changed = True
+        world.settle(3)
+        self.assertIn("make old", world.text())
+        world.title = "别的事 | atlas"
+        world.desk.next = 0
+        world.settle(.3)
+        self.assertNotIn("make old", world.text())
+        world.key("y")
+        self.assertFalse(world.answers())
+        world.client.rows[0].update(key="key-new", title="别的事", prompt=approve("make new", tag="new"))
+        world.client.changed = True
+        world.settle(.3)
+        later(3)
+        world.turn().turn().turn()
+        self.assertIn("make new", world.text(), "without anybody asking for it")
+
+    def test_another_conversation_is_another_one(self):
+        world = self.world_of()
+        before = next(p for p in world.desk.rows if p["kind"] == "codex")["who"]
+        world.client.rows[0].update(key="key-new", title="别的事")
+        world.client.changed = True
+        world.settle(6)
+        row = next(p for p in world.desk.rows if p["kind"] == "codex")
+        self.assertEqual(row["title"], "别的事")
+        self.assertNotEqual(row["who"], before)
+
+    def test_another_assistant_is_not_believed(self):
+        world = self.world_of()
+        world.client.rows[0]["agent"] = "claude"
+        world.client.changed = True
+        world.settle(3)
+        self.assertNotIn("正在跑 tests/search", world.text())
+
+
+class Beside(Case):
+    """Fugato Live opens by itself, once, beside the session in view."""
+
+    def one(self, crew=None, kind="codex", focused="w1:srch", tid="srch", **more):
+        world = self.world([session(tid, kind, "优化搜索响应", "atlas", "working", 1, **more)]+quiet()[:2], focused=focused)
+        self.crew(world, crew)
+        return world
+
+    def crew(self, world, crew):
+        world.client.rows[0]["crew"] = crew
+        world.client.changed = True
+        world.desk.next = 0
+        world.settle(2)
+
+    def opened(self, world):
+        return [c[1] for c in world.calls if c[0] == "beside"]
+
+    def test_once_when_the_first_worker_starts(self):
+        for kind in ("codex", "agy"):
+            world = self.one(kind=kind)
+            self.assertEqual(self.opened(world), [])
+            self.crew(world, dict(running=1))
+            self.assertEqual(self.opened(world), ["w1:srch"], kind)
+            for crew in (dict(running=2), dict(done=2), None, dict(running=1)):
+                self.crew(world, crew)
+            self.assertEqual(self.opened(world), ["w1:srch"], "closed stays closed")
+        self.assertEqual(self.opened(self.one(dict(running=3), kind="claude")), [], "Claude Code shows its own")
+
+    def test_not_for_what_ran_before(self):
+        world = self.world([session("srch", "codex", "优化搜索响应", "atlas", "working", 1, crew=dict(running=1))], focused="w1:srch")
+        self.crew(world, dict(running=2))
+        self.assertEqual(self.opened(world), [])
+
+    def test_only_in_view(self):
+        world = self.one(focused="w1:home")
+        self.crew(world, dict(waiting=1))
+        self.assertEqual(self.opened(world), [])
+        world.focused = "w1:srch"
+        self.crew(world, dict(waiting=1))
+        self.assertEqual(self.opened(world), ["w1:srch"], "when the user comes to it")
+        world = self.one(focused="w1:home")
+        self.crew(world, dict(running=1))
+        world.focused = "w1:srch"
+        self.crew(world, dict(done=1))
+        self.assertEqual(self.opened(world), [], "it is over")
+
+    def test_when_there_is_room(self):
+        world = self.one()
+        world.wide = 100
+        world.settle(1)
+        self.crew(world, dict(running=1))
+        self.assertEqual(self.opened(world), [])
+        world.wide = 172
+        self.crew(world, dict(running=1))
+        self.assertEqual(self.opened(world), ["w1:srch"])
+
+    def test_what_did_not_work_is_tried_again_later(self):
+        world = self.one()
+        world.beside = "gone"
+        self.crew(world, dict(running=1))
+        self.crew(world, dict(running=2))
+        self.assertEqual(self.opened(world), ["w1:srch"], "not at once")
+        world.beside = "opened"
+        later(4)
+        self.crew(world, dict(running=1))
+        self.crew(world, dict(running=2))
+        self.assertEqual(self.opened(world), ["w1:srch"]*2)
+
+    def test_whose_it_is(self):
+        world = self.one()
+        self.crew(world, dict(running=1))
+        self.assertEqual(next(c for c in world.calls if c[0] == "beside"), ("beside", "w1:srch", "term_srch", "codex", "key-srch"))
+
+    def test_an_unnamed_one_that_was_at_work_before(self):
+        rows = [session("srch", "codex", "优化搜索响应", "atlas", "working", 1, crew=dict(running=1))]+quiet()[:1]
+        with patch.object(fakes, "talk", lambda r, real=fakes.talk: None if r["agent"] == "codex" else real(r)):
+            native = fakes.herdr(rows)["panes"]
+        with patch.object(fakes.World, "snapshot", lambda w, real=fakes.World.snapshot: real(w) | dict(panes=json.loads(json.dumps(native)))):
+            world = self.world(rows, focused="w1:srch")
+            world.settle(6)
+            self.crew(world, dict(running=2))
+            world.settle(6)
+            self.assertFalse(next(p for p in world.desk.rows if p["kind"] == "codex")["unsure"])
+            self.assertEqual(self.opened(world), [])
+
+    def test_opened_and_closed_by_hand(self):
+        world = self.one()
+        world.companions = {"w1:live": "w1:srch"}
+        self.crew(world, None)
+        world.companions = {}
+        self.crew(world, dict(running=1))
+        self.assertEqual(self.opened(world), [])
+
+    def test_another_conversation_in_the_same_pane(self):
+        world = self.one()
+        self.crew(world, dict(running=1))
+        world.client.rows[0]["key"] = "key-other"
+        self.crew(world, None)
+        self.crew(world, dict(running=1))
+        self.assertEqual(self.opened(world), ["w1:srch"]*2)
+
+    def test_switched_off(self):
+        look.put(dict(fugato="off"))
+        self.addCleanup(look.put, dict(fugato="on"))
+        world = self.one()
+        self.crew(world, dict(running=1))
+        self.assertEqual(self.opened(world), [])
+        look.put(dict(fugato="on"))
+        world.desk.reread()
+        self.crew(world, dict(running=1))
+        self.assertEqual(self.opened(world), ["w1:srch"])
 
 
 if __name__ == "__main__":

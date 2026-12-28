@@ -1201,7 +1201,7 @@ KEYLIST = (
     ("在任何标签页", (("Ctrl+B  ↵", "回到首页"), ("Ctrl+B  Shift+C / A", "打开 Codex、Claude Code"),
                 ("Ctrl+B  Ctrl+G", "打开 Antigravity"), ("Ctrl+B  Shift+M / U", "远程控制、账号与用量"),
                 ("Ctrl+B  v / -", "左右分屏、上下分屏"), ("Ctrl+B  q", "离开，会话继续运行"),
-                ("⌘⇧H", "控制面板"), ("Ctrl+B  ?", "Herdr 的全部按键"))),
+                ("⌘⇧H", "控制面板"), ("Ctrl+B  F", "Fugato Live，看 worker 在做什么"), ("Ctrl+B  ?", "Herdr 的全部按键"))),
 )
 
 

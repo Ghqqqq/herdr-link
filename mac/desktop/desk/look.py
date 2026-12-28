@@ -48,7 +48,7 @@ MODELS = dict(claude=[dict(model=m, label=m.title(), efforts=LEVELS[:n]) for m, 
                      for m in ("6.3 Astra", "6.2 Astra", "6.2 Sol", "6.1 Terra", "6.1 Sol")], agy=[])
 ACCESS = dict(full=("完全放行", "不再询问权限，也信任这个文件夹"), ask=("每次询问", "需要权限时先问你"))
 FOLLOW = "跟随助手"
-LABELS = dict(wallpaper="壁纸", strength="浓淡", sky="首页天空", icon="Ghostty 图标", model="模型", effort="思考深度", access="权限")
+LABELS = dict(wallpaper="壁纸", strength="浓淡", sky="首页天空", icon="Ghostty 图标", fugato="Fugato Live", model="模型", effort="思考深度", access="权限")
 PARTS = ("model", "effort", "access")
 STEPS = 30              # how many changes can be taken back
 ANSWER = "agy-models.json"
@@ -137,7 +137,7 @@ def store(raw, history):
 # ---------- what is in force ----------
 
 def keys():
-    return ["sky", *(f"{kind}.{part}" for kind in NAMES for part in PARTS)]
+    return ["sky", "fugato", *(f"{kind}.{part}" for kind in NAMES for part in PARTS)]
 
 
 def same(path, name):
@@ -174,8 +174,9 @@ def read():
         now = seen(lines(theirs()) | lines(ghostty()/"herdr-look.conf")) if ghostty().is_dir() else {}
     except OSError:
         now = {}
-    now["sky"] = "off" if kept.get("sky") == "off" else "on"
-    for key in keys()[1:]:
+    for key in ("sky", "fugato"):
+        now[key] = "off" if kept.get(key) == "off" else "on"
+    for key in keys()[2:]:
         value = kept.get(key)
         if key.endswith("access"):
             now[key] = next((v for v in (value, before) if isinstance(v, str) and v in ACCESS), "full")
@@ -274,6 +275,8 @@ def options(key, now):
             del known["pasture"]
     elif key == "sky":
         known = dict(on="显示", off="不显示")
+    elif key == "fugato":
+        known = dict(on="自动打开", off="手动打开")
     elif part == "access":
         known = {k: word for k, (word, _) in ACCESS.items()}
     else:

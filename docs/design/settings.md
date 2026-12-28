@@ -38,6 +38,7 @@ Asked by the user on 2026-12-27: model and effort need a direct way, not only a 
 | Key | Value | Missing means |
 |---|---|---|
 | `sky` | `on`, `off` | `on` |
+| `fugato` | `on`, `off`: whether Fugato Live opens by itself beside a Codex or Antigravity session | `on` |
 | `claude.model`, `codex.model`, `agy.model` | as `model` in section 13 of `protocol-v2.md`; for agy the name without its level | 跟随助手: no switch |
 | `claude.effort`, `codex.effort`, `agy.effort` | as `effort` there | 跟随助手: no switch |
 | `claude.access`, `codex.access`, `agy.access` | `full`, `ask` | `full`, as before; or what the older `access.json` says |

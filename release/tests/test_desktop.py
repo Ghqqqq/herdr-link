@@ -9,7 +9,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from config_merge import BASELINE, SETTINGS, SHIPPED, merge
 from home import Home, healthy_screen
 from package import ROOT, RUNTIME, copy, package_desk, validate_desk
-from probe import Failure, scratch
+from probe import Failure, expected_terminals, scratch
 
 NEW = (ROOT / "mac/desktop/config.toml").read_bytes()
 OLD = BASELINE.encode()
@@ -20,7 +20,7 @@ class Appearance(unittest.TestCase):
         for source, changed in zip(SHIPPED, (20, 19), strict=True):
             source = source.encode()
             updated, *counts = merge(source, NEW)
-            self.assertEqual(counts, [0, 0, changed, len(SETTINGS)-changed])
+            self.assertEqual(counts, [1, 0, changed, len(SETTINGS)-changed])
             self.assertEqual(tomllib.loads(updated.decode()), tomllib.loads(NEW.decode()))
             self.assertEqual([s for s in updated.splitlines() if s.startswith(b"#")],
                              [s for s in source.splitlines() if s.startswith(b"#")])
@@ -31,7 +31,7 @@ class Appearance(unittest.TestCase):
             with self.subTest(modified=modified):
                 source = OLD.replace(b'["machine", {token=', modified)
                 updated, *counts = merge(source, NEW)
-                self.assertEqual(counts, [0, 0, 19, 1])
+                self.assertEqual(counts, [1, 0, 19, 1])
                 def group(data):
                     return data.split(b"[ui.sidebar.agents]")[1].split(b"[ui.sidebar.spaces]")[0]
                 self.assertEqual(group(updated), group(source))
@@ -40,8 +40,9 @@ class Appearance(unittest.TestCase):
     def test_a_comment_on_a_row_that_goes_away_keeps_the_rows(self):
         source = OLD.replace(b'"$hd_home_hint",fg="#a8c7ff"}]', b'"$hd_home_hint",fg="#a8c7ff"}] # mine')
         updated, *counts = merge(source, NEW)
-        self.assertEqual(counts, [0, 0, 19, 1])
-        self.assertEqual(updated.split(b"[ui.sidebar.spaces]")[1], source.split(b"[ui.sidebar.spaces]")[1])
+        self.assertEqual(counts, [1, 0, 19, 1])
+        self.assertEqual(updated.rsplit(b"\n[[keys.command]]", 1)[0].split(b"[ui.sidebar.spaces]")[1],
+                         source.split(b"[ui.sidebar.spaces]")[1])
 
     def test_comments_whitespace_and_crlf_survive(self):
         source = OLD.replace(b'green = "#8de0ca"', b"  green  =  '#8de0ca'   # note")
@@ -49,19 +50,19 @@ class Appearance(unittest.TestCase):
         source = source.replace(b'#a8b4ce"}],', b'#a8b4ce"}], # keep')
         source = source.replace(b"\n", b"\r\n").rstrip()
         updated, *counts = merge(source, NEW)
-        self.assertEqual(counts, [0, 0, 20, 0])
+        self.assertEqual(counts, [1, 0, 20, 0])
         self.assertIn(b"  green  =  '#989cb6'   # note\r\n", updated)
         self.assertIn(b'  # own comment\r\n\t["machine", {token="$hd_kind",fg="#989cb6"}, ', updated)
         self.assertIn(b'"#ffc673"}]}], # keep\r\n', updated)
         self.assertNotIn(b"\n", updated.replace(b"\r\n", b""))
-        self.assertFalse(updated.endswith(b"\r\n"))
+        self.assertFalse(updated.rsplit(b"\r\n[[keys.command]]", 1)[0].endswith(b"\r\n"))
 
     def test_old_line_in_a_multiline_string_is_never_changed(self):
         source = OLD.replace(b'green = "#8de0ca"', b'green = """#8de0ca"""')
         source += b'\n[extra]\nexample = """\ngreen = "#8de0ca"\n"""\n'
         updated, *counts = merge(source, NEW)
-        self.assertEqual(counts, [0, 0, 19, 1])
-        self.assertEqual(updated.split(b"[extra]")[1], source.split(b"[extra]")[1])
+        self.assertEqual(counts, [1, 0, 19, 1])
+        self.assertEqual(updated.rsplit(b"\n[[keys.command]]", 1)[0].split(b"[extra]")[1], source.split(b"[extra]")[1])
         self.assertIn(b'green = """#8de0ca"""', updated)
 
     def test_nothing_is_added_to_a_palette_of_the_users_own(self):
@@ -106,7 +107,7 @@ class Payload(unittest.TestCase):
         self.assertFalse(any(p.name in {"tests", "__pycache__"} or p.name.endswith(".lock")
                              for p in folder.rglob("*")))
         for name in ("asks.py", "frame.py", "sky.py", "assets/scene.json", "bridge/worker.py",
-                     "phone_page.py", "phone_link.py", "qr.py"):
+                     "phone_page.py", "phone_link.py", "qr.py", "live-boot/.zshenv", "live_window.py", "live.py"):
             file = folder / name
             self.assertTrue(file.is_file())
             moved = work / file.name
@@ -118,6 +119,38 @@ class Payload(unittest.TestCase):
         (folder / "forbidden.lock").write_text("")
         with self.assertRaises(Failure):
             validate_desk(folder)
+
+    def test_live_is_neither_a_home_nor_an_expected_terminal(self):
+        page = Home(Path("/isolated"), False, lambda _: None)
+        normal = dict(terminal_id="term_one", pane_id="one")
+        companion = dict(terminal_id="term_two", pane_id="two", tokens={"hd_live": "1", "hd_live_own": "term_two"})
+        panes = [normal, companion]
+        page.call = Mock(return_value=dict(snapshot=dict(panes=panes)))
+        self.assertEqual(page.snapshot()["panes"], [normal])
+        self.assertEqual(expected_terminals(panes), {"term_one"})
+
+    def test_live_owner_is_workspace_reference_only_while_valid(self):
+        page = Home(Path("/isolated"), False, lambda _: None)
+        owner = dict(terminal_id="term_one", pane_id="one", workspace_id="right")
+        companion = dict(terminal_id="term_two", pane_id="two", workspace_id="other",
+                         tokens=dict(hd_live="1", hd_live_own="term_two", hd_live_for="one", hd_live_tid="term_one"))
+        panes = [owner, companion]
+        page.call = lambda method: dict(snapshot=dict(panes=panes, focused_pane_id="two"))
+        self.assertEqual(page.plan()["workspace"], "right")
+        self.assertEqual(page.snapshot()["focused_pane_id"], "two")
+        owner["terminal_id"] = "term_new"
+        with self.assertRaises(Failure):
+            page.plan()
+        companion["terminal_id"] = "term_changed"
+        self.assertEqual(page.plan()["workspace"], "other")
+        self.assertEqual(expected_terminals(panes), {"term_new", "term_changed"})
+
+    def test_live_preserves_a_custom_binding(self):
+        existing = b'[[keys.command]]\nkey="prefix+f"\ncommand="other"\n'
+        merged, added, conflicts, *_ = merge(OLD + existing, NEW)
+        self.assertEqual((added, conflicts), (0, 1))
+        self.assertIn(existing, merged)
+        self.assertNotIn(b"live_window.py", merged)
 
     def test_screen_checks(self):
         for word in ("需要你", "进行中", "最近", "2 个新结果", "还没有会话"):

@@ -28,13 +28,14 @@ from gate import LIFT, Gate
 from hands import Hands, Late
 from keys import Decoder
 from layout import BOARD, intact, layout, simple
+import live_window
 import look as looks
 from paint import ESC, width
 from phone_page import PhonePage
 from remote import Remote, link_status, run_link
 from runtime import (
     BASE, KEYS, LABELS, NAMES, PANE, SAID, STATES, DeskError, Publisher, Watch, api, clean, collect, compact, current,
-    focus, home, launch, list_folder, look, open_home, project, quick_state, report, same_folder, snapshot, task_state,
+    focus, home, launch, list_folder, look, named, open_home, project, quick_state, report, same_folder, snapshot, task_state,
     tell_apart,
     usual_folders,
 )
@@ -50,6 +51,7 @@ ERRORS = {"agent_pane_busy": "终端还没准备好，请再试一次",
           "folder_gone": "这个目录已经不在了", "no_workspace": "还没有可用的工作区",
           "address": "这个地址不能用于 SSH，请检查 SSH 配置",
           "not_started": "首页没有启动成功，请检查 Python 环境"}
+SETTLE = 2.5        # seconds that the bridge gets to find the conversation behind a new title
 GRACE = 12          # seconds during which the last known cards stay, marked as old
 HOLD = 1.0          # how long a delivered answer stays on screen
 SMALL = (30, 7)     # below this nothing can be read, so only leaving works
@@ -159,6 +161,9 @@ class Desk:
         self.queue = {}         # pane id -> (state, order of arrival)
         self.arrivals = 0
         self.crews = {}         # terminal id -> (conversation, when, workers)
+        self.accompanied = None # the sessions that have had Fugato Live, or need none. None: not looked yet
+        self.early = set()      # terminals whose conversation was not clear at that first look
+        self.beside_at = 0      # not again before this time, when it did not work out
         self.rows = []
         self.picked = ""
         self.spot = 0
@@ -486,7 +491,48 @@ class Desk:
             self.sky.arrive()
         self.plan = report(s, rows, self.lastref or None)
         self.publish()
+        self.accompany()
         self.dirty = True
+
+    def accompany(self):
+        """Fugato Live opens once beside a Codex or Antigravity session in view, when workers start there. Claude Code shows
+        its own. What was already running when the home came opens nothing, and what was closed stays closed."""
+        if not self.live or self.stale:
+            return
+        if self.accompanied is None:
+            self.accompanied, self.early = {p["who"] for p in self.rows if p["crew"]}, {p["terminal_id"] for p in self.rows if p["unsure"]}
+        owners = self.s.get("companions", {}).values()
+        for p in self.rows:
+            if p["pane_id"] in owners:
+                self.accompanied.add(p["who"])
+            if p["terminal_id"] in self.early and not p["unsure"]:
+                self.early.discard(p["terminal_id"])
+                if p["crew"]:
+                    self.accompanied.add(p["who"])
+        self.accompanied &= {p["who"] for p in self.rows}
+        focused = next((p for p in self.s["panes"] if p["pane_id"] == self.s.get("focused_pane_id")), {})
+        for p in self.rows:
+            crew = p["crew"] or {}
+            if (p["who"] in self.accompanied or p["kind"] not in ("codex", "agy") or p["unsure"] or self.settings["fugato"] != "on"
+                    or not crew.get("running", 0)+crew.get("waiting", 0) or p["tab_id"] != focused.get("tab_id")
+                    or time.monotonic() < self.beside_at or not self.has_room(p)):
+                continue
+
+            def then(done, who=p["who"]):
+                if done in ("opened", "there"):
+                    self.accompanied.add(who)
+                else:
+                    self.beside_at = time.monotonic()+3
+            self.hands.ask("beside", live_window.beside, p["pane_id"], p["terminal_id"], p["kind"], (p.get("agent_session") or {}).get("value"),
+                           then=then, failed=lambda _: then("failed"))
+
+    def has_room(self, p):
+        for page in self.s.get("layouts") or []:
+            for pane in page.get("panes") or []:
+                if pane.get("pane_id") == p["pane_id"]:
+                    where = live_window.placement(pane["rect"]["width"], pane["rect"]["height"])
+                    return bool(where) and where[0] == "right" and not page.get("zoomed")
+        return False
 
     def publish(self):
         """Tell the sidebar, in turns, and again when there was something new meanwhile."""
@@ -531,11 +577,24 @@ class Desk:
             self.disputes.pop(tid, None)
             return card
         # One of the two is behind. One new snapshot is asked for. After that only news can settle it.
-        if self.disputes.get(tid, ())[:2] != (key, p["key"]):
-            self.disputes[tid] = key, p["key"], time.monotonic()
+        digest = isinstance(key, str) and re.fullmatch("[0-9a-f]{64}", key)
+        found = digest and card.get("agent") == p["kind"] == "codex" and not named(p)
+        mine = (p["key"], p.get("terminal_title_stripped")) if found else p["key"]
+        if self.disputes.get(tid, ())[:2] != (key, mine):
+            self.disputes[tid] = key, mine, time.monotonic()
             self.soon()
-        p["unsure"] = self.s_at < self.disputes[tid][2]
-        if card.get("agent") == (p["kind"] or "shell") and isinstance(key, str) and not re.fullmatch("[0-9a-f]{64}", key):
+        since = self.disputes[tid][2]
+        p["unsure"] = self.s_at < since
+        if found:
+            # Codex behind its shared server does not tell Herdr what it talks about. The bridge finds it out by the
+            # title. After another title it gets the time to look again, before anything of the card can be answered.
+            p["unsure"] = self.s_at < since+SETTLE
+            if p["unsure"]:
+                self.soon(max(.05, since+SETTLE+.05-time.monotonic()))
+                return {k: v for k, v in card.items() if k != "prompt"}
+            p["key"] = key
+            return card
+        if card.get("agent") == (p["kind"] or "shell") and isinstance(key, str) and not digest:
             # Before an agent has named its conversation, the bridge makes up a key of its own.
             return {k: v for k, v in card.items() if k != "prompt"}
         return {}
@@ -1757,7 +1816,8 @@ def main(arg):
         Desk(connect(), link=phone_link()).run()
     elif arg in NAMES:
         s=snapshot()
-        ref=current(s,os.environ.get("HERDR_ACTIVE_PANE_ID"))
+        active=os.environ.get("HERDR_ACTIVE_PANE_ID")
+        ref=current(s,s.get("companions",{}).get(active,active))
         if ref and home(ref):
             ref=current(s,(ref.get("tokens") or {}).get("hd_ref")) or ref
         if ref:open_session(ref,arg,how=looks.start(arg,looks.read()))

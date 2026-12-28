@@ -132,3 +132,9 @@ key = "prefix+shift+u"
 type = "shell"
 description = "账号与用量"
 command = 'exec /opt/homebrew/bin/python3 -I "$HOME/.config/herdr/desk/desk.py" accounts'
+
+[[keys.command]]
+key = "prefix+f"
+type = "shell"
+description = "Fugato Live"
+command = 'exec /opt/homebrew/bin/python3 -I -B "$HOME/.config/herdr/desk/live_window.py" toggle'

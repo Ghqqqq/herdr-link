@@ -68,6 +68,14 @@ Herdr Link 给 [Herdr](https://herdr.dev)（给 agent 用的终端复用器）�
 </tr>
 </table>
 
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/mac-live-dark.png">
+  <img src="docs/assets/mac-live-light.png" alt="Codex 对话旁边的 Fugato Live：三个 worker 和它们的小动物，其中一个在提问，下面是选中的那个的对话" width="100%">
+</picture>
+
+**Fugato Live** 就开在终端里的对话旁边，三家助手都有：谁在做什么、谁在等、选中的那个说了什么跑了什么。
+按 `Ctrl+B F` 打开和关闭。在 Codex 和 Antigravity 旁边，第一个 worker 开工时它会自己打开。
+
 所有的小动物都画在一个文件里：[`assets/scene.json`](assets/scene.json)。
 
 ## 怎么连起来的

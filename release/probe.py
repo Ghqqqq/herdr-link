@@ -40,12 +40,22 @@ def scratch():
     return Path(subprocess.check_output(["/usr/bin/mktemp", "-d", parent / "XXXXXX"], text=True).strip())
 
 
+def live(p):
+    tokens = p.get("tokens") or {}
+    return tokens.get("hd_live") == "1" and bool(p.get("terminal_id")) and tokens.get("hd_live_own") == p["terminal_id"]
+
+
+def expected_terminals(panes):
+    return {p["terminal_id"] for p in panes if p.get("terminal_id")
+                and not live(p)
+                and (p.get("tokens") or {}).get("hd_home") != "1" and p.get("label") != "Herdr · 首页"}
+
+
 def probe(worker, path, work, panes):
     # No device, real user records, access.json or production ledger in the worker's HOME.
     env = dict(HOME=str(work), HERDR_SOCKET_PATH=str(path), HERDR_LINK_STATE=str(work / "ledger"),
                LANG="en_US.UTF-8", PATH="/opt/homebrew/bin:/usr/bin:/bin")
-    expected = {p["terminal_id"] for p in panes if p.get("terminal_id")
-                and (p.get("tokens") or {}).get("hd_home") != "1" and p.get("label") != "Herdr · 首页"}
+    expected = expected_terminals(panes)
     stamp = secrets.randbelow(1_000_000) + 1
     req = [dict(type="conn.open", conn=1, resumed=False, route="direct", rtt=0),
            dict(type="ping", conn=1, t=stamp)]

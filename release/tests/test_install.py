@@ -1,6 +1,7 @@
 """Run the real CLI and Darwin swaps. Only the external apps and server are doubles."""
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
+import hashlib
 import json
 from pathlib import Path
 import plistlib
@@ -199,6 +200,27 @@ class Install(unittest.TestCase):
         self.assertEqual(f.panes["keep"], pane("keep", False))
         self.assertFalse(any(k == "keep" for m, k in f.events))
         self.assertEqual(len(f.panes), 2)
+
+    def test_live_boot_on_preserved_330_and_custom_zshenv(self):
+        source = HERE.parent / "mac/desktop/desk"
+        original = (source / ".zshenv").read_bytes()
+        # The 0887840 bootstrap must stay usable without access to git.
+        self.assertEqual(hashlib.sha256(original).hexdigest(),
+                         "bf6382bd531e9d880cc1c6541d2fd105960c4f18998b598996202c3dee353878")
+        for extra in (b"", b"\nexit 77\n"):
+            with self.subTest(custom=bool(extra)), fake() as f:
+                desk = f.root / "desk"
+                put(desk / ".zshenv", original + extra)
+                put(f.out / "desk/live-boot/.zshenv", (source / "live-boot/.zshenv").read_bytes())
+                put(f.out / "desk/live.py", "import sys; print(sys.flags.isolated, sys.dont_write_bytecode, *sys.argv[1:])")
+                put(f.out / "ready.json", json.dumps(manifest(f.out)))
+                self.ok(f.run("--apply"))
+                self.assertEqual((desk / ".zshenv").read_bytes(), original + extra)
+                env = dict(HOME=str(f.home), ZDOTDIR=str(desk / "live-boot"), HERDR_PANE_ID="two",
+                           HERDR_SOCKET_PATH=str(f.root / "herdr.sock"), HDESK_BOOT="live", HD_LIVE_FOR="one",
+                           HD_LIVE_TID="term_one")
+                output = subprocess.check_output(["/bin/zsh", "-lc", "exit 71"], env=env, text=True, timeout=5)
+                self.assertEqual(output.strip(), "1 True --pane one")
 
     def test_check_merge_and_manual_rollback(self):
         with fake() as f:

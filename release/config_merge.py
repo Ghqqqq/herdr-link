@@ -156,7 +156,7 @@ def merge(original, template):
     newline = "\r\n" if "\r\n" in text else "\n"
     for item in commands(target):
         cmd = item.get("command", "")
-        if not re.search(r'/desk/desk\.py" (home|claude|codex|agy|remote|accounts)$', cmd):
+        if not re.search(r'/desk/(?:desk\.py" (home|claude|codex|agy|remote|accounts)|live_window\.py" toggle)$', cmd):
             continue
         if any(r.get("command") == cmd for r in rows):
             continue  # Includes the user's own binding for this action.

@@ -143,7 +143,7 @@ class Client:
             dims=size(m)
             kind=m.get("kind");ref=m.get("ref","")
             check(type(ref) is str and kind in ('codex','claude','agy','shell'))
-            seed=self.target(ref) if ref else current(snapshot())
+            seed=self.target(ref) if ref else rt.reference(snapshot())
             check(seed is not None,"target")
             pid=rt.launch(seed,kind if kind!='shell' else '',True)
             target=current(snapshot(),pid)

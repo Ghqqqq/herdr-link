@@ -100,6 +100,14 @@ struct Herdr {
             let space=spaces.first{($0["workspace_id"] as? String)==wid}?["label"] as? String ?? wid
             let tab=tabs.first{($0["tab_id"] as? String)==tid}?["label"] as? String ?? tid
             let tokens=pane["tokens"] as? Dict ?? [:]
+            if tokens["hd_live"] as? String=="1", let own=pane["terminal_id"] as? String,
+               !own.isEmpty, tokens["hd_live_own"] as? String==own {
+                if id==f, let owner=tokens["hd_live_for"] as? String, let terminal=tokens["hd_live_tid"] as? String,
+                   !terminal.isEmpty, panes.contains(where: {
+                       $0["pane_id"] as? String==owner && $0["terminal_id"] as? String==terminal
+                   }) { reference=owner }
+                continue
+            }
             let isHome=tokens["hd_home"] as? String=="1" || (pane["label"] as? String=="Herdr · 首页" && pane["agent"] as? String == nil)
             if isHome && f==id {reference=tokens["hd_ref"] as? String}
             let rawAgent=(pane["agent"] as? String ?? "").lowercased()

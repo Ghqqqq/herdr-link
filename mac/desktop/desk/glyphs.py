@@ -163,6 +163,7 @@ def fit(s, n, middle=False):
 
 
 CLOSING = frozenset("，。、；：？！）」』》”…,.;:?!)")
+OPENING = frozenset("（「『《“")
 
 
 def _wrap(s, n, outside):
@@ -180,10 +181,12 @@ def _wrap(s, n, outside):
             yield "".join(t for t, _ in line[:gap]), True
             line = line[gap:]
             size, gap, solid = sum(w for _, w in line), 0, bool(line)
+        # A name of a file between Chinese words begins where it can stay whole.
+        word = k == 1 and line and line[-1][1] == 2 and line[-1][0] not in OPENING and text not in CLOSING and text != " "
         line.append((text, k))
         size += k
         solid = solid or text != " "
-        gap = len(line) if text == " " and solid else 0 if k == 2 else gap
+        gap = len(line) if text == " " and solid else 0 if k == 2 else len(line)-1 if word else gap
     yield "".join(t for t, _ in line), False
 
 

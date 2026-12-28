@@ -539,7 +539,7 @@ def _job(path, offset, previous, files=None):
                 expires - offset if expires else None, same and previous.stopped)
 
 
-def _journal(path, files=None):
+def _journal(path, files=None, details=None):
     criteria, verdicts = set(), {}
     with (files.open(path) if files else path.open("rb")) as stream:
         first = _decode(stream.readline(_MB))
@@ -552,12 +552,21 @@ def _journal(path, files=None):
             return None
         run = dict(goal=goal, startedAt=started)
         criteria.update(v for v in array(first.get("criteria")) if isinstance(v, str))
+        if details is not None:
+            details.update(dict.fromkeys((v for v in array(first.get("criteria")) if isinstance(v, str)), "open"))
         for line in stream:
             row = _decode(line)
             kind = row.get("type")
             if kind in ("criteria", "criteria_withdrawn"):
                 change = criteria.update if kind == "criteria" else criteria.difference_update
                 change(v for v in array(row.get("criteria")) if isinstance(v, str))
+                if details is not None:
+                    for text in array(row.get("criteria")):
+                        if isinstance(text, str):
+                            if kind == "criteria":
+                                details.setdefault(text, "open")
+                            else:
+                                details.pop(text, None)
             elif kind == "verdict":
                 verdict = _VERDICTS.get(string(row.get("verdict")))
                 if verdict and valid_id(row.get("jobId")):
@@ -566,6 +575,8 @@ def _journal(path, files=None):
                     verdicts[row["jobId"]] = verdict
             elif kind == "run_closed" and row.get("judgment") in ("passed", "blocked", "abandoned"):
                 run["closed"] = row["judgment"]
+            if details is not None and string(row.get("criterion")) in details and row.get("state") in ("passed", "failed", "open"):
+                details[row["criterion"]] = row["state"]
     run["criteria"] = len(criteria)
     return first["sessionId"], run, verdicts
 
@@ -914,7 +925,8 @@ class _Fugato:
         for path, row in journals.items():
             if row and row[0] == self.sid:
                 _, run, decisions = row
-                self.runs.append((path.name == active, run | ({"mode": mode} if mode else {})))
+                self.runs.append((path.name == active, run | ({"mode": mode} if mode else {}),
+                                  self.root, path / "journal.jsonl"))
                 self.verdicts.update(((path.name, job), v) for job, v in decisions.items())
         return True
 
@@ -959,13 +971,16 @@ class _Transcript:
     message_id: str = ""
     log: deque | None = None  # allocated only by detail()
     notices: dict = field(default_factory=lambda: defaultdict(list))
+    capture: object = None
 
     def refresh(self, path, notices=()):
         stamp = _stamp(path)
         if stamp == self.stamp:
             return
         if self.stamp and (not stamp or stamp[0] != self.stamp[0] or stamp[1] <= self.stamp[1]):
-            self.__init__(self.sid, self.agent)
+            self.__init__(self.sid, self.agent, capture=self.capture)
+            if self.capture:
+                self.capture.reset()
         if not stamp:
             return
         with path.open("rb") as stream:
@@ -975,17 +990,25 @@ class _Transcript:
                 first = _decode(stream.readline(_MB))
                 self.start = _ms(first.get("timestamp"))
                 stream.seek(stamp[1] - 8 * _MB)
-                stream.readline()
+                while (chunk := stream.readline(_MB)) and not chunk.endswith(b"\n"):
+                    pass
             else:
                 stream.seek(self.offset)
-            for line in stream:
+            while line := stream.readline(2 * _MB + 1):
                 if not line.endswith(b"\n"):
-                    break
+                    if len(line) <= 2 * _MB:
+                        break
+                    while (chunk := stream.readline(_MB)) and not chunk.endswith(b"\n"):
+                        pass
+                    if not chunk:
+                        break
+                    self.offset = stream.tell()
+                    continue
                 self.offset = stream.tell()
                 if len(line) > 2 * _MB:
                     continue
                 if self.agent:
-                    if self.start and b'"assistant"' not in line[:1024]:
+                    if not self.capture and self.start and b'"assistant"' not in line[:1024]:
                         continue
                 elif b"<task-notification>" not in line and b'"toolUseResult"' not in line:
                     continue
@@ -998,6 +1021,8 @@ class _Transcript:
                         self.start = self.start or at
                         if row.get("type") == "assistant":
                             self._assistant(obj(row.get("message")), at, notices)
+                        if self.capture:
+                            self.capture.claude(row, self, self.offset - len(line))
                 elif row.get("type") in ("user", "queue-operation") and not row.get("isSidechain"):
                     self._notification(row, at)
         self.stamp = stamp
@@ -1095,6 +1120,8 @@ def _meta_files(path):
 
 
 class _Claude:
+    capture = None
+
     def __init__(self, roots, sid):
         self.sid = sid
         self.projects = [Path(root) / "projects" for root in roots.claude]
@@ -1104,7 +1131,8 @@ class _Claude:
 
     def _read(self, path, agent="", notices=()):
         if path not in self.logs:
-            self.logs[path] = _Transcript(self.sid, agent)
+            capture = self.capture(agent) if agent and self.capture else None
+            self.logs[path] = _Transcript(self.sid, agent, capture=capture)
         log = self.logs[path]
         try:
             old = log.stamp
@@ -1195,6 +1223,12 @@ def _chains(jobs):
     return [groups[job.id] for job in ordered if groups[job.id][0] is job]
 
 
+def _verdict(job, verdicts):
+    if job.run:
+        return verdicts.get((job.run, job.id))
+    return next((v for (_, job_id), v in verdicts.items() if job_id == job.id), None)
+
+
 def _worker(chain, names, verdicts, clock):
     first, latest = chain[0], chain[-1]
     info = latest.view(clock)
@@ -1214,9 +1248,7 @@ def _worker(chain, names, verdicts, clock):
     finished = latest if info["state"] not in _ACTIVE or "endedAt" in info else (
         chain[-2] if len(chain) > 1 else None)
     if finished:
-        verdict = verdicts.get((finished.run, finished.id))
-        if not finished.run:
-            verdict = next((v for (_, job_id), v in verdicts.items() if job_id == finished.id), None)
+        verdict = _verdict(finished, verdicts)
         if verdict:
             info["verdict"] = verdict
     return info, chain
@@ -1290,12 +1322,15 @@ class Crew:
                     self._next = min(self._next, max(job.lease, clock.grace))
                 if job.expires is not None and job.expires > clock.now:
                     self._next = min(self._next, job.expires)
-        run = max(runs, key=lambda r: (r[0], r[1]["startedAt"]))[1] if runs else None
+        # A criterion may change state without changing the phone's count.
+        _, run, self.run_root, self.run_path = max(
+            runs, key=lambda r: (r[0], r[1]["startedAt"]), default=(False, None, None, None))
         workers = [info for info, _ in entries]
         workers.sort(key=lambda w: (w["state"] not in _ACTIVE, -w.get("endedAt", w["roundAt"]), w["id"]))
         self._sources = {w["id"]: source for w, source in entries}
         self._detail = None
         self._counts = {key: sum(w["state"] == key for w in workers) for key in self._counts}
+        self.workers, self.verdicts = workers, verdicts
         message = dict(run=run, workers=workers[:60])
         if message != self._last:
             self._last = message

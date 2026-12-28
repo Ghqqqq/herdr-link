@@ -92,11 +92,13 @@ def _rows(stream, end, host):
                     left = block.rfind(b"\n", lo, pos) + 1 or lo
                     lo = block.find(b"\n", pos) + 1
                     if lo - left <= _ROW:
-                        yield _decode(block[left:lo])
+                        yield start + left, _decode(block[left:lo])
         else:
+            pos = start + lo
             for line in block[lo:hi].split(b"\n"):
                 if line and len(line) <= _ROW:
-                    yield _decode(line)
+                    yield pos, _decode(line)
+                pos += len(line) + 1
     # An oversized unfinished line can never become a readable row.
     stream.seek(end if end - offset > _ROW else offset)
 
@@ -156,6 +158,7 @@ class _Dispatch:
 class _Rollout:
     def __init__(self, sid, parent, data, spawn, display):
         self.sid, self.parent, self.display = sid, parent, display
+        self.capture = None
         self.name = _field(data.get("agent_nickname") or spawn.get("agent_nickname"), 120)
         self.path = _field(data.get("agent_path") or spawn.get("agent_path"), 300)
         self.start = _ms(data.get("timestamp"))
@@ -201,7 +204,7 @@ class _Rollout:
                 elif tool in ("closeagent", "close", "interruptagent"):
                     notice.update("interrupted", at, {})
 
-    def row(self, row, host):
+    def row(self, row, host, position=0):
         kind, p = row.get("type"), obj(row.get("payload"))
         sub = p.get("type")
         item = obj(p.get("item"))
@@ -229,14 +232,21 @@ class _Rollout:
         if kind == "response_item" and sub == "function_call" and p.get("name") in ("spawn_agent", "followup_task"):
             if valid_id(key := p.get("call_id")):
                 args = codex._object(p.get("arguments"))
+                if self.capture and (self.capture.hidden(row) or self.capture.hidden(args)):
+                    args = {}
                 self.calls[key] = p["name"], _brief(args.get("message"))
+                if self.capture:
+                    self.capture.assignment(key, args.get("message"))
                 if len(self.calls) > 200:
                     self.calls.pop(next(iter(self.calls)))
             return
         at = _ms(row.get("timestamp")) or _ms(p.get("completed_at_ms")) or _ms(p.get("started_at_ms"))
         if kind == "event_msg" and sub == "item_completed" and item.get("type") in (
                 "SubAgentActivity", "CollabAgentToolCall"):
-            self._dispatch(item, at)
+            hidden = self.capture and self.capture.hidden(row)
+            self._dispatch(dict(item, prompt="", message="") if hidden else item, at)
+            if self.capture and not hidden:
+                self.capture.dispatch(item, self.children, at)
             return
         if host:
             return
@@ -275,6 +285,8 @@ class _Rollout:
             elif sub in ("item_started", "item_completed"):
                 self._display(row, at)
         elif kind == "response_item":
+            if self.capture and self.capture.hidden(row):
+                return
             if sub == "agent_message" and not self.task and p.get("recipient") == self.path:
                 parts = array(p.get("content"))
                 text = "".join(string(obj(x).get("text")) for x in parts if obj(x).get("type") == "input_text")
@@ -282,6 +294,8 @@ class _Rollout:
                     self.task = _brief(text)
             elif sub in ("message", "function_call", "local_shell_call", "function_call_output"):
                 self._display(row, at)
+        if self.capture:
+            self.capture.codex(row, self, at, position)
 
     def _message(self, at, text, phase, key=""):
         final = phase == "final_answer"
@@ -456,6 +470,8 @@ _index = lru_cache(maxsize=4)(_Index)
 
 class Native:
     """One host, one store. Recheck the full ancestry on every poll and detail."""
+    capture = None
+
     def __init__(self, root, sid, display):
         self.root, self.sid, self.display = root, sid, display
         self.index = _index(root)
@@ -481,8 +497,10 @@ class Native:
                         self.index._update(files, path)
                         return
                     log = _Rollout(*meta, self.display)
-                for row in _rows(stream, stamp[1], sid == self.sid):
-                    log.row(row, sid == self.sid)
+                    if self.capture:
+                        log.capture = self.capture(sid, meta[2])
+                for position, row in _rows(stream, stamp[1], sid == self.sid):
+                    log.row(row, sid == self.sid, position)
                 log.offset = stream.tell()
                 log.fingerprint = _fingerprint(stream, log.offset)
                 log.file, log.stamp, log.modified = path, stamp, stamp[2] // 1_000_000

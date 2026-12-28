@@ -5,6 +5,7 @@ from paint import ACCENT, BG, DIM, HERE, INK, QUIET, SEL, fit, width
 from phone_page import standing
 
 SAYS = dict(wallpaper="铺在整个窗口的后面", strength="壁纸透出来多少", sky="首页最下面的天空和小动物", icon="程序坞里 Ghostty 的图标",
+            fugato="worker 开工时在旁边打开",
             model="新会话用哪个模型", effort="想得越深越慢，也越费额度", phone="连接、授权、怎么在手机上打开")
 BY_HAND = "按 ⌘⇧, 生效"
 SHORT = dict(claude="Claude", codex="Codex", agy="Agy")
@@ -26,7 +27,7 @@ class SettingsPage:
         now = self.d.settings
         new = [(f"{kind}.{part}", name if part == look.PARTS[0] else "", look.LABELS[part])
                for kind, name in look.NAMES.items() for part in look.PARTS]
-        return [("", "外观", ""), *((key, look.LABELS[key], "") for key in ("wallpaper", "strength", "sky", "icon") if key in now),
+        return [("", "外观", ""), *((key, look.LABELS[key], "") for key in ("wallpaper", "strength", "sky", "icon", "fugato") if key in now),
                 ("", "", ""), ("", "新会话", ""), *new, ("", "", ""), ("phone", "手机", "")]
 
     def here(self):
@@ -86,6 +87,8 @@ class SettingsPage:
             return look.ACCESS[now[key]][1]
         if key == "wallpaper" and now[key] not in look.PAPERS:
             return "没有图片，只留底色" if now[key] == "plain" else "你的图片。字不清楚就调淡"
+        if key == "fugato" and now[key] == "off":
+            return "按 Ctrl+B 再按 F 打开和关闭"
         if key == "strength" and now["wallpaper"] == "plain":
             return "有壁纸时才看得出来"
         if kind and not look.MODELS[kind]:

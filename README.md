@@ -85,6 +85,16 @@ the other two, and Herdr Link shows all of it.
 </tr>
 </table>
 
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/mac-live-dark.png">
+  <img src="docs/assets/mac-live-light.png" alt="Fugato Live beside a Codex conversation: three workers with their animals, one of them asks, and below them the conversation of the chosen one" width="100%">
+</picture>
+
+**Fugato Live** stands beside the conversation in the terminal, for all three
+assistants: who works on what, who waits, and what the chosen one says and runs.
+`Ctrl+B F` opens and closes it. Beside Codex and Antigravity it opens by itself when
+the first worker starts.
+
 All drawings come from one file, [`assets/scene.json`](assets/scene.json).
 
 ## How it fits together

@@ -111,21 +111,8 @@ def _detail(log, report, ended):
     return dict(log=log[-120:], report=report)
 
 
-def _job(job, ident, sid, display, detail, host="antigravity"):
-    # Only old Anti-Fugato records predate host and backend. Never turn an
-    # unknown provider into a Codex worker, or a child session into an owner.
-    backend = {"codex": "codex", "claude": "claude", "antigravity": "gemini"}.get(
-        string(job.get("backend", "codex")))
-    if not backend or job.get("host", "antigravity") != host:
-        return
-    start = _ms(job.get("startedAt"))
-    state = _STATES.get(string(job.get("status")))
-    name = _line(job.get("workerName"), 120)
-    version = job.get("version", 1)
-    if (type(version) is not int or version != 1 or job.get("id") != ident
-            or not _owned(job, sid) or not start or not state or not name):
-        return
-    number = _number(job.get("turnCount")) or 1
+def _turn_data(job, start, number):
+    """Only this driver's history, even for a job continued under a new root."""
     events = [obj(e) for e in array(job.get("activity"))[-500:]]
     first, prompt = start, job.get("prompt")
     commands, files = array(job.get("commandsRan")), array(job.get("touchedFiles"))
@@ -142,6 +129,25 @@ def _job(job, ident, sid, display, detail, host="antigravity"):
         # startedAt is reset on continue. The first 'started' survives until
         # the writer evicts it from the 500-event history.
         first = next((_ms(e.get("ts")) for e in events if e.get("type") == "started"), 0) or start
+    return events, first, prompt, commands, files
+
+
+def _job(job, ident, sid, display, detail, host="antigravity"):
+    # Only old Anti-Fugato records predate host and backend. Never turn an
+    # unknown provider into a Codex worker, or a child session into an owner.
+    backend = {"codex": "codex", "claude": "claude", "antigravity": "gemini"}.get(
+        string(job.get("backend", "codex")))
+    if not backend or job.get("host", "antigravity") != host:
+        return
+    start = _ms(job.get("startedAt"))
+    state = _STATES.get(string(job.get("status")))
+    name = _line(job.get("workerName"), 120)
+    version = job.get("version", 1)
+    if (type(version) is not int or version != 1 or job.get("id") != ident
+            or not _owned(job, sid) or not start or not state or not name):
+        return
+    number = _number(job.get("turnCount")) or 1
+    events, first, prompt, commands, files = _turn_data(job, start, number)
     log = _events(events, start, detail)
     if detail:
         report = None
@@ -481,6 +487,7 @@ class AgyCrew:
             w["state"] not in _ACTIVE, -w.get("endedAt", w["roundAt"]), w["id"]))
         self._counts = {key: sum(w["state"] == key for w in ordered) for key in self._counts}
         run = max((s.run for s in self._stores if s.run), key=lambda r: r["startedAt"], default=None)
+        self.workers = ordered
         message = dict(run=run, workers=ordered[:60])
         if message != self._last:
             self._last = message

@@ -21,6 +21,7 @@ sys.path.insert(0, str(HERE.parent / "desk"))
 
 import accounts
 import desk as desk_module
+import live_window
 import look
 import paint
 import phone_page
@@ -369,6 +370,11 @@ class World:
         m.Manager = lambda: accounts.Manager(BASE)
         m.link_status = lambda: dict(phone)
         m.focus = lambda pid: self.calls.append(("focus", pid))
+        self.wide = 172         # columns of every pane
+        self.beside = "opened"
+        m.live_window = SimpleNamespace(beside=lambda pid, *who: self.calls.append(("beside", pid, *who)) or self.beside,
+                                        placement=live_window.placement)
+        self.companions = {}    # Fugato Live, as pane id -> whose
         self.how = []           # how each new session was started
         m.launch = lambda ref, kind, force=False, place=None, **how: (
             self.how.append(how) or self.calls.append(("launch", kind, force, place)) or "w1:new")
@@ -418,7 +424,9 @@ class World:
     def snapshot(self):
         if self.dead:
             raise OSError("gone")
-        return herdr(self.sessions if self.native is None else self.native, self.focused)
+        return herdr(self.sessions if self.native is None else self.native, self.focused) | dict(
+            companions=self.companions, layouts=[dict(zoomed=False, panes=[dict(
+                pane_id="w1:"+r["id"][5:], rect=dict(width=self.wide, height=43))]) for r in self.sessions])
 
     def turn(self, raw=b"", more=False):
         """One round of the input loop, in its order: results, news, input, then what is due.

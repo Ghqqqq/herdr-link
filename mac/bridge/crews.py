@@ -33,6 +33,17 @@ def activity(counts):
         return f"{waiting} 个 worker 在等主会话"
 
 
+def open_reader(kind, ident, dirs):
+    """One resolver for the phone and local Live, with injectable data roots."""
+    if kind in ("agy", "codex"):
+        from crew_agy import AgyCrew, CodexCrew
+        return (AgyCrew if kind == "agy" else CodexCrew)(ident, dirs)
+    paths = os.getenv("HERDR_LINK_FUGATO")
+    fugato = ([Path(p).expanduser() for p in paths.split(os.pathsep) if p] if paths
+              else [dirs.home / ".claude/codex-isolated/duet"])
+    return Crew(ident, dirs, fugato)
+
+
 class Reader:
     def __init__(self, sid):
         self.sid = sid
@@ -46,16 +57,7 @@ class Reader:
     # results before giving them to the event loop in case Crew reuses them.
     def read(self):
         if self.handle is None:
-            kind, ident = self.sid
-            dirs = roots()
-            if kind in ("agy", "codex"):
-                from crew_agy import AgyCrew, CodexCrew
-                self.handle = (AgyCrew if kind == "agy" else CodexCrew)(ident, dirs)
-            else:
-                paths = os.getenv("HERDR_LINK_FUGATO")
-                fugato = ([Path(p).expanduser() for p in paths.split(os.pathsep) if p] if paths
-                          else [dirs.home / ".claude/codex-isolated/duet"])
-                self.handle = Crew(ident, dirs, fugato)
+            self.handle = open_reader(*self.sid, roots())
         data = self.handle.poll()
         counts = self.handle.counts()
         card = {k: counts.get(k, 0) for k in ("running", "waiting", "done", "failed")}

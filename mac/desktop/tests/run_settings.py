@@ -294,7 +294,7 @@ class Settings(Page):
             world = self.world(quiet(), *size).key(",")
             page = world.desk.subpage
             keys = [key for key, *_ in page.rows() if key]
-            self.assertEqual(len(keys), 14)
+            self.assertEqual(len(keys), 15)
             for key in keys:
                 self.assertEqual(page.here(), key, size)
                 self.whole(world, (size, key))

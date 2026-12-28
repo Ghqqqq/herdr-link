@@ -362,6 +362,8 @@ A session of any of the three assistants can direct many workers. The main conve
 
 `crews.Reader` picks one by the assistant and the id of its conversation, never by a folder. A job counts only when its own `host`, conversation root and backend fit. The conversations of Codex and Antigravity show the same `worker` items as Claude's (`feed/_fugato.py`, `feed/_rollout.py`), also from the records alone. The rest of this section describes Claude Code.
 
+**Fugato Live on the Mac.** `crew_live.Live` uses the same session, worker, lease and verdict decisions locally. It can show a parent’s assignment, recorded rounds, command results on demand and posts in rooms chaired by the session. It filters terminal controls, secrets and private instructions. The phone receives only the existing `crew` and `crew.detail` messages. Panes marked `hd_live=1` have no card, feed or input target. In the local log, merge updates by entry id and room posts by number. Replace the displayed window when `reset` is true, including when an earlier question arrives after later activity.
+
 The bridge reads Claude's `<session>/subagents/agent-*.{meta.json,jsonl}` and Fugato's files for the same Claude session. All sources are read-only.
 
 - With a v1 `<fugato data>/crew/<sessionId>/session.json` marked `complete: true`, only `jobs/<jobId>.json` entries in that index identify workers. The bridge reads the journals named by those entries and the active run pointer in `state/run-sessions/<sessionId>.json`. Removing an entry removes that job from the session.
