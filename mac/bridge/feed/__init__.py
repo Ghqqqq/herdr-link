@@ -3,7 +3,9 @@ from compression import zstd
 from contextlib import closing
 from dataclasses import dataclass
 from functools import partial
+from hashlib import sha256
 import json
+import os
 import time
 from secrets import token_hex
 
@@ -152,7 +154,14 @@ class Feed:
                 self._titles.observe(row, pos[1])
                 return None
             decode = codex.decode if not self._claude and len(line) > _rollout.LIMIT else self._decode
-            return decode(row, pos, self._display, self._logs[pos[0]].sid, detail)
+            event = decode(row, pos, self._display, self._logs[pos[0]].sid, detail)
+            if event:
+                source = None
+                for part in event.parts:
+                    if part.pictures:
+                        source = source or (*pos, len(line), sha256(line).digest())
+                        part.source = source
+            return event
         except (ValueError, KeyError, TypeError, AttributeError, OverflowError, RecursionError):
             self.bad_records += 1
             return None
@@ -293,6 +302,7 @@ class Feed:
             replay.floor = (index, byte, part)
             if self._timeline and not self._fresh:
                 replay.floor = min(replay.floor, self._timeline.floor)
+                replay.pictures = self._timeline.pictures | replay.pictures
             changes = replay.append(self, self._new_events(end))
             if changes is None:
                 replay.close()
@@ -312,6 +322,39 @@ class Feed:
         items, more = self._timeline.page(self, max(0, limit), item_id)
         # Pages carry no turn on the wire. Leave a pending idle delta for poll.
         return Batch(self.gen, self._cursor(), items, more, self._turn())
+
+    def picture_version(self):
+        return tuple((identity(s), s.st_size, s.st_mtime_ns, s.st_ctime_ns)
+                     for s in (log.path.stat() for log in self._logs))
+
+    def picture(self, item_id, n):
+        """Resolve only projected items. A rewrite must never retarget an old request."""
+        from ._pictures import decode
+        source = self._timeline and self._timeline.pictures.get(item_id)
+        if not source or not 0 <= n < len(source[1]):
+            raise LookupError
+        (index, offset, length, stamp), pictures = source
+        log = self._logs[index]
+        try:
+            for record in self._logs:
+                stat, old = record.path.stat(), record.stat
+                if (identity(stat) != identity(old) or stat.st_size < old.st_size or
+                        (stat.st_size == old.st_size and
+                         (stat.st_mtime_ns, stat.st_ctime_ns) != (old.st_mtime_ns, old.st_ctime_ns)) or
+                        (stat.st_size > old.st_size and (record is not self._log or record.compressed
+                         or record.fingerprint(record.end) != self._boundary))):
+                    raise LookupError
+            # Bypass any read-ahead left in the file buffer on a regular log.
+            raw = log.line(offset) if log.compressed else os.pread(log.file.fileno(), length, offset)
+            if sha256(raw).digest() != stamp:
+                raise LookupError
+        except FileNotFoundError:
+            raise LookupError from None
+        picture = pictures[n]
+        value = json.loads(raw)
+        for field in picture.path:
+            value = value[field]
+        return decode(value, picture.start)
 
     def detail(self, item_id: str) -> Detail:
         if self._timeline is None:

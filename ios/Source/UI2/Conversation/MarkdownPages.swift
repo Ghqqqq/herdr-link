@@ -114,7 +114,13 @@ enum MarkdownPages {
         var isCut: Bool
         /// It has a link to a page or a file on the Mac.
         var linksMac = false
+        /// Pictures on the Mac that it names, each once.
+        var pictures: [String] = []
     }
+
+    /// More of them are links, as before.
+    static let mostPictures = 6
+    private static let pictureKinds: Set<String> = ["png", "jpg", "jpeg", "gif", "webp"]
 
     /// Paragraphs and list items of one message that are laid out. A message of
     /// 64 KB can be twenty thousand lines of one letter.
@@ -142,9 +148,30 @@ enum MarkdownPages {
         if let hit = cache[key] { return hit }
         var budget = Budget()
         let blocks = parse(exact ? text : MarkdownSource.plainLinks(text), depth: 0, &budget, exact)
-        let page = Page(blocks: blocks, isCut: budget.isCut, linksMac: linksMac(blocks))
+        let page = Page(blocks: blocks, isCut: budget.isCut, linksMac: linksMac(blocks), pictures: exact ? [] : pictures(blocks))
         cache.keep(page, for: key, since: epoch)
         return page
+    }
+
+    private static func pictures(_ blocks: [Block]) -> [String] {
+        var found: [String] = []
+        func look(_ text: AttributedString) {
+            for run in text.runs {
+                guard found.count < mostPictures, let link = run.link, case .file(let file)? = PageAddress(link),
+                      pictureKinds.contains((file.name as NSString).pathExtension.lowercased()), !found.contains(file.path) else { continue }
+                found.append(file.path)
+            }
+        }
+        for block in blocks {
+            switch block.kind {
+            case .paragraph(let text), .heading(_, let text): look(text)
+            case .list(let items): items.forEach { look($0.text) }
+            case .quote(let inside): for path in pictures(inside) where found.count < mostPictures && !found.contains(path) { found.append(path) }
+            case .table(let table): table.rows.forEach { $0.forEach(look) }
+            case .code, .rule: break
+            }
+        }
+        return found
     }
 
     private static func linksMac(_ blocks: [Block]) -> Bool {

@@ -72,22 +72,78 @@ class Origin:
     provisional: bool = False
 
 
+def _picture_matches(log, end, needle):
+    # A single screenshot between two concurrent calls can exceed SEARCH.
+    # Count records instead of bytes, and skip spanning output bodies.
+    for n, (off, line) in enumerate(log.backwards(end)):
+        if n >= CALLS:
+            return
+        head = line if line is not None else log.read(off, min(off + 2048, end))
+        if b'"task_started"' in head:
+            return
+        if needle in head and any(tag in head for tag in (
+                b'"function_call"', b'"local_shell_call"', b'"item_started"', b'"item_completed"')):
+            yield off, line if line is not None else log.line(off)
+
+
+def _companion(feed, pos, part):
+    # Codex can put the input before the authoritative item. Restrict this
+    # look-behind to the neighbouring message, never crossing a turn.
+    log = feed._logs[pos[0]]
+    for n, (off, line) in enumerate(log.backwards(pos[1])):
+        if n == 12 or pos[1] - off > 48 * SEARCH:
+            break
+        if line is None:
+            line = log.line(off)
+        if b'"response_item"' in line:
+            if part.data["kind"] == "tool" and json.dumps(part.key).encode() not in line:
+                return
+            event = feed._record((pos[0], off), line)
+            if not event or not event.parts:
+                continue
+            candidate = event.parts[0]
+            if not candidate.fallback:
+                return
+            if part.data["kind"] == "user":
+                if candidate.data.get("kind") != "user":
+                    return
+            elif not candidate.result or candidate.key != part.key:
+                return
+            if candidate.pictures:
+                return candidate
+            return
+        if any(tag in line for tag in (b'"item_completed"', b'"task_started"', b'"task_complete"')):
+            break
+
+
 class Row:
-    __slots__ = ("origin", "key", "data", "detail")
+    __slots__ = ("origin", "key", "data", "detail", "pictures")
 
     def __init__(self, feed, pos, part, turn):
         self.origin = Origin(pos, turn)
         self.key = ("" if feed._claude else turn, part.key) if part.key else None
         self.data = part.data.copy()
+        if part.result and part.pictures and not feed._claude:
+            # Some custom tools have no corresponding visible call item.
+            self.data.update(kind="tool", tool="other", label="调用工具", id=part.key)
         if not feed._claude and self.data["kind"] != "worker":
             prefix = turn or feed._logs[pos[0]].sid
-            self.data["id"] = f"{prefix}:{part.data['id']}"
+            self.data["id"] = f"{prefix}:{self.data['id']}"
         if turn:
             self.data["turn"] = turn
         if feed._claude and self.data["kind"] == "worker":
             feed._workers.resolve(self.data, part.key)
         self.detail = pos if self.data.get("more") else None
         self._answers(part.answers)
+        self.pictures = None
+        self._pictures(part)
+        if part.companion and not part.pictures and (other := _companion(feed, pos, part)):
+            self._pictures(other)
+
+    def _pictures(self, part):
+        if part.pictures and self.data["kind"] in ("user", "tool"):
+            self.pictures = part.source, part.pictures
+            self.data["pictures"] = [picture.size for picture in part.pictures]
 
     def _answers(self, answers):
         if answers and self.data.get("questions"):
@@ -95,11 +151,18 @@ class Row:
                                       if q["title"] in answers else q for q in self.data["questions"]]
 
     def patch(self, feed, pos, part):
+        self._pictures(part)
+        if part.pictures and part.fallback and self.data["kind"] == "user":
+            # The authoritative message supplies the text, time and id.
+            self.origin.patches = (*self.origin.patches[-3:], pos)
+            return
         if part.maybe_shell is not None and feed._workers.is_shell(part):
             if self.data.get("tool") == "run" and "state" in part.data:
                 self.data["state"] = part.data["state"]
         else:
             data = part.data.copy()
+            if part.pictures and part.fallback and self.data.get("state") != "running":
+                data.pop("state", None)
             if (part.result and not part.target and self.data.get("tool") != "run"
                     and data.get("kind") != "edit"):
                 data.pop("more", None)
@@ -232,6 +295,8 @@ class Timeline:
         self.running = OrderedDict()
         self.provisional = OrderedDict()
         self.details = OrderedDict()
+        self.pictures = {}
+        self.user = None
         self.jobs = OrderedDict()
         self.starts = Starts()
         self.anchor = None
@@ -240,6 +305,10 @@ class Timeline:
         self.oldest = self.end
 
     def keep(self, row, historical=False):
+        if row.pictures:
+            self.pictures[row.data["id"]] = row.pictures
+        if row.data["kind"] == "user" and (not self.user or row.origin.pos > self.user.pos):
+            self.user = row.origin
         if row.key and (not historical or row.key not in self.calls):
             remember(self.calls, row.key, row.origin)
             if row.origin.provisional:
@@ -260,6 +329,8 @@ class Timeline:
         want = interrupt = None
         live = True
         pending, jobs, called = OrderedDict(), OrderedDict(), OrderedDict()
+        media, paired, generated = OrderedDict(), OrderedDict(), OrderedDict()
+        paste = None
         starts = Starts()
         turn = ""
         authority = checked = False
@@ -309,7 +380,12 @@ class Timeline:
                     self.authoritative |= authority
                     self.fallback |= fallback and not authority
                 if fallback and authority:
-                    continue
+                    wrapper = event.parts[0]
+                    if not wrapper.pictures or pos in paired:
+                        continue
+                    if not wrapper.result:
+                        paste = (turn, wrapper)
+                        continue
             if seed and not self.state and event.state:
                 self.state = "final" if event.final else event.state
             if event.interrupt:
@@ -326,9 +402,21 @@ class Timeline:
                 shell = _shell(feed, pos, part)
                 name = part.maybe_shell if shell else part.key
                 key = ("" if feed._claude else turn, name)
-                if part.result or shell or (name and not event.provisional and starts.get(feed, pos, key)):
+                result = part.result
+                if part.pictures and not feed._claude:
+                    if result:
+                        # Attach even when ordinary wrapper text is suppressed.
+                        result = bool(self._find(feed, pos, key, picture=True, canonical=authority))
+                    elif part.data.get("kind") == "tool" and name:
+                        if key in generated:
+                            continue
+                        remember(generated, key, True)
+                if result or shell or (name and not event.provisional and starts.get(feed, pos, key)):
                     if name:
                         remember(pending, key, (*pending.get(key, ())[-3:], loc))
+                        if part.pictures:
+                            # No body or image bytes. Avoid parsing a multi-MB result twice.
+                            remember(media, loc, part)
                         if not part.result and not shell:
                             remember(called, key, True)
                     continue
@@ -344,9 +432,15 @@ class Timeline:
                 row = Row(feed, loc, part, turn)
                 row.origin.provisional = feed._claude and event.provisional
                 for patch_pos in reversed(pending.pop(key, ())):
-                    patch = _part(feed, patch_pos)
+                    patch = media.pop(patch_pos, None) or _part(feed, patch_pos)
                     if patch:
                         row.patch(feed, patch_pos, patch)
+                if row.pictures and row.pictures[0][:2] < pos:
+                    remember(paired, row.pictures[0][:2], True)
+                if row.data["kind"] == "user" and paste:
+                    if turn == paste[0] and not row.pictures:
+                        row._pictures(paste[1])
+                    paste = None
                 if (interrupt and row.data.get("state") == "running"
                         and (not row.origin.patches or row.origin.patches[-1][:2] <= interrupt)):
                     row.cancel()
@@ -395,7 +489,7 @@ class Timeline:
                 return part.body, info[1]
         return "", False
 
-    def _find(self, feed, pos, key):
+    def _find(self, feed, pos, key, *, picture=False, canonical=False):
         """A late result can predate the snapshot or the bounded call cache."""
         needle = json.dumps(key[1], ensure_ascii=False).encode("utf-8", "replace")
         left = SEARCH
@@ -403,15 +497,17 @@ class Timeline:
         for i in range(pos[0], -1, -1):
             log = feed._logs[i]
             end = pos[1] if i == pos[0] else log.end
-            for off, raw in log.matching(end, needle, max(0, end - left)):
-                if not any(k in raw for k in (b'"tool_use"', b'"call-started"', b'"function_call"',
-                                               b'"local_shell_call"', b'"item_started"')):
+            matches = (_picture_matches(log, end, needle) if picture else
+                       log.matching(end, needle, max(0, end - left)))
+            for off, raw in matches:
+                if not picture and not any(k in raw for k in (b'"tool_use"', b'"call-started"', b'"function_call"',
+                                                               b'"local_shell_call"', b'"item_started"')):
                     continue
                 candidates += 1
                 if candidates > 64:
                     return None
                 event = feed._record((i, off), raw)
-                if event is None:
+                if event is None or (canonical and not event.authoritative):
                     continue
                 turn = event.turn
                 if not feed._claude:
@@ -458,8 +554,11 @@ class Timeline:
                     self.authoritative = True
                 if event.parts and event.parts[0].fallback:
                     if self.authoritative:
-                        continue
-                    self.fallback = True
+                        if not event.parts[0].pictures:
+                            continue
+                        event.state = ""
+                    else:
+                        self.fallback = True
             if event.state:
                 self.state = "final" if event.final else event.state
             for i, part in enumerate(event.parts):
@@ -467,15 +566,20 @@ class Timeline:
                 shell = _shell(feed, event.pos, part)
                 name = part.maybe_shell if shell else part.key
                 key = ("" if feed._claude else turn, name)
-                if part.target:
+                if part.fallback and self.authoritative and part.data.get("kind") == "user":
+                    if not self.user or self.user.turn != turn:
+                        continue
+                    origin = self.user
+                elif part.target:
                     origin = Origin(*part.target)
                 else:
                     origin = (self.running.get(key) or self.calls.get(key)) if name else None
                 if not origin and (part.result or shell):
                     if not name:
                         continue
-                    origin = self._find(feed, event.pos, key)
-                    if not origin:
+                    origin = self._find(feed, event.pos, key, picture=bool(part.pictures and not feed._claude),
+                                        canonical=part.fallback and self.authoritative)
+                    if not origin and not (part.pictures and part.fallback):
                         feed.dropped_results += 1
                         continue
                 elif not origin and name and not event.provisional:

@@ -330,8 +330,7 @@ final class SettingsUITests: WalkCase {
                     reachable("newTask")
                     settings()
                     capture("set-\(name)")
-                    // On a row of the page: with two columns the first scroll view is that of the conversation.
-                    for _ in 0..<6 where !item("start-claude").isHittable { item("setting-sky").swipeUp(velocity: .slow); settle(0.4) }
+                    reach("start-claude")
                     capture("set2-\(name)")
                     tap("start-claude")
                     settle()

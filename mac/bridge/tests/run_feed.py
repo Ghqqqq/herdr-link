@@ -1,4 +1,5 @@
 """Run with python3 -I -B. Use the lab scratch area when present."""
+from base64 import b64encode
 from compression import zstd
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
@@ -41,6 +42,12 @@ def scratch(test):
     tmp = tempfile.TemporaryDirectory(dir=FIXTURES)
     test.addCleanup(tmp.cleanup)
     return Path(tmp.name)
+
+
+def gif(width):
+    # A one-pixel frame on a logical screen of the given width.
+    return b"GIF89a" + width.to_bytes(2, "little") + bytes.fromhex(
+        "0100800000000000ffffff2c00000000010001000002024401003b")
 
 
 def line(row):
@@ -228,6 +235,127 @@ class FeedTests(unittest.TestCase):
         f = open_feed(agent, match or ref(agent), "different-folder", self.roots)
         self.addCleanup(f.close)
         return f
+
+    def test_claude_pictures(self):
+        path = self.paths[CLAUDE]
+        def image(w):
+            return dict(type="image", source=dict(type="base64", media_type="image/gif",
+                                                   data=b64encode(gif(w)).decode()))
+        text = dict(type="text", text="[Image #1] check this")
+        read = dict(type="tool_use", name="Read", id="read", input=dict(file_path="sprout.gif"))
+        snap = dict(type="tool_use", name="screenshot", id="snap", input={})
+        append(path, human(0, [image(1), text, image(2)]),
+               dict(type="assistant", uuid="calls", message=dict(content=[read, snap])))
+        f = self.reader(CLAUDE)
+        prior = f.snapshot(10)
+        self.assertEqual(prior.items[0], dict(id="u0:1", kind="user", text=text["text"],
+                                             pictures=[dict(w=1, h=1), dict(w=2, h=1)]))
+        self.assertEqual(f.picture("u0:1", 1), gif(2))
+        malformed = dict(type="image", source=dict(type="base64", data="dGVzdA=="))
+        result = human(1, [dict(type="tool_result", tool_use_id="read", content=[image(3)]),
+                           dict(type="tool_result", tool_use_id="snap", content=[malformed, image(4), image(5)])],
+                       toolUseResult=dict(content=[image(7)]))
+        append(path, result, dict(type="api-request-blob", message=result["message"]),
+               dict(type="attachment", uuid="queued", attachment=dict(type="queued_command", commandMode="prompt",
+                    origin={"kind": "human"}, prompt=[text, image(6)])))
+        delta = f.poll()
+        self.assertEqual(delta.gen, prior.gen)
+        self.assertEqual([i["id"] for i in delta.items], ["calls:0", "calls:1", "queued:0"])
+        for row, widths in zip(delta.items, [[3], [4, 5], [6]]):
+            self.assertEqual(row["pictures"], [dict(w=w, h=1) for w in widths])
+            self.assertNotIn("more", row)
+            for n, w in enumerate(widths):
+                self.assertEqual(f.picture(row["id"], n), gif(w))
+        self.assertEqual(self.reader(CLAUDE).since(prior.gen, prior.cursor), delta)
+        snapshot = f.snapshot(1)
+        page = f.before(snapshot.items[0]["id"], 3)
+        self.assertEqual(page.items, prior.items[:1] + delta.items[:-1])
+        self.assertEqual(f.picture("calls:1", 1), gif(5))
+        self.assertNotIn("base64", str(page.items))
+        with self.assertRaises(LookupError):
+            f.picture("calls:1", 2)
+
+    def test_codex_picture_wrappers(self):
+        path = self.paths[CODEX]
+        def block(w):
+            return dict(type="input_image", image_url="data:image/gif;base64," + b64encode(gif(w)).decode(),
+                        detail="original")
+        def result(key, kind):
+            return dict(type="response_item", payload=dict(type=kind, call_id=key, output=[
+                block(3), dict(type="input_image", image_url="data:image/gif;base64,Zm9v"), block(4),
+                dict(type="input_text", text="keep hidden")]))
+        paste = response("user", "a sprout")
+        paste["payload"]["content"].append(block(1))
+        user = item("UserMessage", "u", content=[dict(type="text", text="a sprout"),
+                    dict(type="local_image", path="never-open.gif")])
+        append(path, meta(), event("task_started"), paste, user,
+               item("McpToolCall", "snap", tool="screenshot"))
+        f = self.reader(CODEX)
+        before = f.snapshot(10)
+        self.assertEqual([i["id"] for i in before.items], ["spring:u", "spring:snap"])
+        self.assertEqual(before.items[0]["pictures"], [dict(w=1, h=1)])
+        self.assertEqual(f.picture("spring:u", 0), gif(1))
+        append(path, result("snap", "custom_tool_call_output"),
+               dict(type="compacted", payload=dict(replacement_history=[paste, result("other", "function_call_output")])))
+        delta = f.poll()
+        self.assertEqual(delta.gen, before.gen)
+        self.assertEqual(delta.items, [dict(before.items[1], pictures=[dict(w=3, h=1), dict(w=4, h=1)])])
+        self.assertEqual(f.picture("spring:snap", 1), gif(4))
+        self.assertEqual(self.reader(CODEX).since(before.gen, before.cursor), delta)
+        append(path, event("task_started", turn_id="summer"),
+               dict(type="response_item", payload=dict(type="function_call", name="view_image",
+                    arguments="{}", call_id="read")), result("read", "function_call_output"))
+        tool, = f.poll().items
+        self.assertEqual((tool["id"], tool["state"]), ("summer:read", "ok"))
+        self.assertNotIn("more", tool)
+        self.assertEqual(f.picture(tool["id"], 1), gif(4))
+        expected = [before.items[0], delta.items[0], tool]
+        self.assertEqual(self.pages(self.reader(CODEX), 1), expected)
+        self.assertNotIn("base64", str(expected))
+
+    def test_concurrent_picture_results(self):
+        path = self.paths[CODEX]
+        append(path, meta(), event("task_started"),
+               item("McpToolCall", "first", tool="snapshot"),
+               item("McpToolCall", "second", tool="snapshot"))
+        f = self.reader(CODEX)
+        before = f.snapshot(10)
+        for k, w in [("first", 1), ("second", 2)]:
+            # A long GIF comment between one call and the other's result.
+            image = gif(w)
+            if w == 1:
+                image = image[:19] + b"\x21\xfe" + (b"\xff" + b"x"*255)*8200 + b"\0" + image[19:]
+            append(path, dict(type="response_item", payload=dict(type="custom_tool_call_output", call_id=k,
+                   output=[dict(type="input_image", image_url="data:image/gif;base64," + b64encode(image).decode())])))
+        delta = f.poll()
+        self.assertEqual([i["id"] for i in before.items], [i["id"] for i in delta.items])
+        self.assertEqual(self.reader(CODEX).snapshot(10).items, delta.items)
+        self.assertEqual(f.picture("spring:second", 0), gif(2))
+
+    def test_pictures_codex_reverse_order_and_generation(self):
+        path = self.paths[CODEX]
+        encoded = b64encode(gif(8)).decode()
+        paste = response("user", "a tree")
+        paste["payload"]["content"].extend([dict(type="input_image", image_url="data:image/gif;base64," + encoded)] * 15)
+        append(path, meta(), event("task_started"),
+               item("UserMessage", "u", content=[dict(type="text", text="a tree"),
+                    dict(type="local_image", path="never-open.gif")]))
+        f = self.reader(CODEX)
+        first = f.snapshot(10)
+        self.assertNotIn("pictures", first.items[0])
+        append(path, paste, dict(type="response_item", payload=dict(type="image_generation_call", id="g", result=encoded)),
+               event("image_generation_end", call_id="g", result=encoded, saved_path="ignored.gif"),
+               event("image_generation_end", call_id="path", saved_path="ignored.gif"))
+        delta = f.poll()
+        self.assertEqual([i["id"] for i in delta.items], ["spring:u", "spring:g"])
+        self.assertEqual([len(i["pictures"]) for i in delta.items], [12, 1])
+        self.assertEqual(f.picture("spring:u", 11), gif(8))
+        self.assertEqual(f.picture("spring:g", 0), gif(8))
+        self.assertEqual(self.reader(CODEX).snapshot(10).items, delta.items)
+        path.write_bytes(path.read_bytes().replace(encoded.encode(), b64encode(gif(9))))
+        with self.assertRaises(LookupError):
+            f.picture("spring:g", 0)
+        self.assertTrue(f.poll().reset)
 
     def test_engine_observations(self):
         path = self.paths[CLAUDE]
@@ -1618,6 +1746,31 @@ class AntigravityTests(unittest.TestCase):
         f = open_feed(AGY, match or ref(AGY), "", self.roots)
         self.addCleanup(f.close)
         return f
+
+    def test_inline_pictures(self):
+        def media(w):
+            return pb((1, "image/gif"), (2, gif(w)))
+        uri = pb((1, "image/gif"), (5, "never-open.gif"), (6, gif(8)))
+        self.step(0, 14, pb((2, "look"), (9, uri), (9, media(1)), (9, media(2))))
+        call = agy_call("m", "call_mcp_tool")
+        self.step(1, 15, pb((7, call)))
+        f = self.reader()
+        first = f.snapshot(10)
+        self.assertEqual(first.items[0]["pictures"], [dict(w=1, h=1), dict(w=2, h=1)])
+        self.assertEqual(f.picture("0:user", 1), gif(2))
+        self.step(2, 132, pb((2, pb((4, media(3)), (4, uri)))), call=call)
+        tool, = f.poll().items
+        self.assertEqual(tool["id"], first.items[1]["id"])
+        self.assertEqual(tool["pictures"], [dict(w=3, h=1)])
+        self.assertNotIn("more", tool)
+        self.assertEqual(f.picture(tool["id"], 0), gif(3))
+        self.step(2, 132, pb((2, pb((4, media(4)), (4, uri)))), call=call)
+        with self.assertRaises(LookupError):
+            f.picture(tool["id"], 0)
+        self.assertTrue(f.poll().reset)
+        self.step(3, 14, pb((5, pb((1, b64encode(gif(5))), (2, "image/gif")))))
+        old, = f.poll().items
+        self.assertEqual(f.picture(old["id"], 0), gif(5))
 
     def test_anti_fugato(self):
         ids = iter(range(0, 100, 2))

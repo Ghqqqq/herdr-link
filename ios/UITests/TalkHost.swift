@@ -1,5 +1,6 @@
 import Foundation
 import Network
+import UIKit
 
 /// A Mac inside of the test: speaks the phone protocol on a loopback port, with
 /// invented content that the test decides. Everything runs on one queue.
@@ -98,6 +99,24 @@ final class TalkHost {
 
     static func item(_ id: String, _ kind: String, _ more: Message = [:]) -> Message {
         ["id": id, "kind": kind, "at": Int(Date().timeIntervalSince1970 * 1000) - 60_000].merging(more) { $1 }
+    }
+
+    /// What the phone asked for, how long one takes, and how many are refused first.
+    private(set) var pictureAsks: [Message] = []
+    var pictureTime: TimeInterval = 0.05
+    var brokenPictures = 0
+    /// The person at the Mac has allowed the folder.
+    var isAllowed = false
+
+    /// A coloured field with its number, so that a test and a person see which one it is.
+    private static func picture(_ number: Int, _ scale: CGFloat) -> String {
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = scale
+        return UIGraphicsImageRenderer(size: CGSize(width: 640, height: 400), format: format).image { context in
+            UIColor(hue: CGFloat(number) * 0.13, saturation: 0.35, brightness: 0.85, alpha: 1).setFill()
+            context.fill(CGRect(x: 0, y: 0, width: 640, height: 400))
+            ("\(number + 1)" as NSString).draw(at: CGPoint(x: 270, y: 90), withAttributes: [.font: UIFont.boldSystemFont(ofSize: 180), .foregroundColor: UIColor.white])
+        }.jpegData(compressionQuality: 0.7)?.base64EncodedString() ?? ""
     }
 
     func add(_ id: String, agent: String = "claude", title: String, state: String = "done", items: [Message], crew: Message? = nil) {
@@ -353,7 +372,7 @@ final class TalkHost {
         let id = message["id"] as? String ?? "", nonce = message["nonce"] as? String ?? ""
         switch message["type"] as? String {
         case "hello":
-            let features = (lab == nil && name == nil ? [] : ["web"]) + (commands == nil ? [] : ["commands", "send2", "menu"]) + (takesFiles ? ["files"] : [])
+            let features = (lab == nil && name == nil ? [] : ["web"]) + (commands == nil ? [] : ["commands", "send2", "menu"]) + (takesFiles ? ["files"] : []) + ["feed.picture"]
             write(features.isEmpty ? ["type": "welcome"] : ["type": "welcome", "features": features])
             watchesPorts = false
             write(inbox)
@@ -402,6 +421,17 @@ final class TalkHost {
         case "feed.detail":
             let item = message["item"] as? String ?? "", body = bodies[item] ?? ("", false)
             write(["type": "feed.detail", "id": id, "gen": gen, "item": item, "nonce": nonce, "body": body.0, "diff": body.1, "truncated": false])
+        case "feed.picture":
+            pictureAsks.append(message)
+            if brokenPictures > 0 { brokenPictures -= 1; return write(["type": "error", "nonce": nonce, "code": "unavailable"]) }
+            // A picture that a reply names. The name says what the Mac does with it.
+            for reason in ["missing", "access"] where (message["path"] as? String)?.contains(reason) == true && !isAllowed {
+                return write(["type": "feed.picture", "id": id, "nonce": nonce, "reason": reason])
+            }
+            let number = message["n"] as? Int ?? 0, isFull = message["size"] as? String == "full"
+            queue.asyncAfter(deadline: .now() + pictureTime) { [self] in
+                write(["type": "feed.picture", "id": id, "nonce": nonce, "jpeg": Self.picture(number, isFull ? 2 : 1), "w": 640, "h": 400])
+            }
         case "crew.detail":
             write(["type": "crew.detail", "id": id, "worker": message["worker"] ?? "", "nonce": nonce,
                    "log": [["at": 1_790_000_000_000, "kind": "command", "text": "swift test"]],

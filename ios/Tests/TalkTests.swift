@@ -428,6 +428,12 @@ final class TalkTests: XCTestCase {
         var card = SessionCard(id: "a", agent: .claude, title: "t", folder: "f", state: .idle, stateAt: 0, feed: .none)
         XCTAssertTrue(FeedWords.isFresh(card, .noRecord))
         XCTAssertTrue(FeedWords.isFresh(card, .unsupported))
+        var busy = card
+        busy.state = .working
+        busy.stateAt = Date().linkMilliseconds - 5000
+        XCTAssertTrue(FeedWords.isFresh(busy, .noRecord))
+        busy.stateAt -= 60_000
+        XCTAssertFalse(FeedWords.isFresh(busy, .noRecord), "It works, so there is something that cannot be read")
         XCTAssertFalse(FeedWords.isFresh(card, .ambiguous))
         card.lastItem = "x"
         XCTAssertFalse(FeedWords.isFresh(card, .noRecord))

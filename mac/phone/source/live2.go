@@ -757,7 +757,7 @@ func (c *live2Conn) send(kind string, data []byte) {
 	}
 	fifo := &q.control
 	switch kind {
-	case "term.frame", "term.history", "feed.page", "feed.peek", "feed.detail", "crew.detail", "look.picture":
+	case "term.frame", "term.history", "feed.page", "feed.peek", "feed.detail", "feed.picture", "crew.detail", "look.picture":
 		fifo = &q.bulk
 	}
 	if len(data) > v2MacLimit || fifo.bytes+len(data) > v2QueueLimit {

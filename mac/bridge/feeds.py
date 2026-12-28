@@ -19,14 +19,22 @@ def validate(message):
         return dict(type=kind, ids=list(dict.fromkeys(terminal_id(tid) for tid in ids)),
                     limit=integer(message.get("limit", 30), 1, 40), nonce=nonce(message.get("nonce")))
     request = dict(type=kind, id=terminal_id(message.get("id")))
+    if kind == "feed.picture" and "path" in message:
+        path = message["path"]
+        require(isinstance(path, str) and 0 < len(path.encode("utf-8", "replace")) <= 4096 and path.isprintable()
+                and message.get("size") in ("small", "full") and not {"gen", "item", "n"} & message.keys())
+        return request | dict(path=path, size=message["size"], nonce=nonce(message.get("nonce")))
     if kind in ("feed.open", "feed.before"):
         request["limit"] = integer(message.get("limit", 60), 1, 200)
     if kind == "feed.open" and ("gen" in message or "cursor" in message):
         request.update(gen=token(message.get("gen")), cursor=token(message.get("cursor")))
-    if kind in ("feed.before", "feed.detail"):
+    if kind in ("feed.before", "feed.detail", "feed.picture"):
         request.update(nonce=nonce(message.get("nonce")), gen=token(message.get("gen")))
         field = "before" if kind == "feed.before" else "item"
         request[field] = token(message.get(field))
+    if kind == "feed.picture":
+        require(message.get("size") in ("small", "full") and type(message.get("n")) is int)
+        request.update(size=message["size"], n=message["n"])
     return request
 
 

@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import plistlib
+import pwd
 import re
 import shutil
 import subprocess
@@ -12,7 +13,7 @@ import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from package import APP, HERE, ROOT, RUNTIME, VERSION, copy, manifest, package_desk, stamp, validate
-from probe import Failure, PYTHON, require, scratch
+from probe import Failure, LAB_SOCKET, PYTHON, require, scratch
 
 
 def run(*args, cwd=HERE, limit=180):
@@ -25,6 +26,20 @@ def parts(file, count):
              for test in group.body if isinstance(test, (ast.FunctionDef, ast.AsyncFunctionDef)) and test.name.startswith("test")]
     require(len(names) >= count and len(set(names)) == len(names), "测试无法分组。")
     return [[PYTHON, "-I", "-B", file, *names[i::count]] for i in range(count)]
+
+
+def own_home():
+    """The build works in an empty home. Keychains are in the real one."""
+    return dict(os.environ, HOME=pwd.getpwuid(os.getuid()).pw_dir)
+
+
+def signer():
+    """With a certificate macOS knows the app again after an update, and what the person has allowed stays
+    allowed: folders, the local network. A temporary signature is another app each time."""
+    found = subprocess.run(["/usr/bin/security", "find-identity", "-v", "-p", "codesigning"],
+                           capture_output=True, text=True, timeout=20, env=own_home())
+    names = re.findall(r'^ *\d+\) ([0-9A-F]{40}) "Apple Development: ', found.stdout, re.M)
+    return names[0] if len(names) == 1 else "-"
 
 
 def desktop_suites(mac):
@@ -43,7 +58,9 @@ def desktop_suites(mac):
 
 def build():
     desk_only = sys.argv[1:] == ["--desk-only"]
-    require((not sys.argv[1:] or desk_only) and sys.version_info >= (3, 14), "请使用项目的构建脚本及 Python 3.14。")
+    # For another Mac: what was tested and pushed here only has to be built there.
+    quick = sys.argv[1:] == ["--quick"]
+    require((not sys.argv[1:] or desk_only or quick) and sys.version_info >= (3, 14), "请使用项目的构建脚本及 Python 3.14。")
     work = scratch()
     (work / ".lab/tmp").mkdir(parents=True)  # Worker tests use their own disposable socket directories here.
     for name in list(os.environ):
@@ -85,20 +102,21 @@ def build():
             jobs.append(([PYTHON, "-I", "-B", "-m", "unittest", "discover", "-s", folder], mac))
     require(all((mac / "bridge/tests" / name).is_file() for name in
                 ("run_crew.py", "run_feed.py", "run_prompts.py", "run_worker.py")), "缺少桥接测试。")
-    print("运行 Mac 自动化测试与隔离安装测试…", flush=True)
-    # These measure milliseconds and start many processes of their own. Next to
-    # each other or to a compiler they would only measure the load.
-    timed = [job for job in jobs if str(job[0][-1]).endswith(("run_worker.py", "run_feed.py"))]
-    require(len(timed) == 2, "缺少桥接的计时测试。")
-    for cmd, base in timed:
-        run(*cmd, cwd=base)
-    with ThreadPoolExecutor(max_workers=4) as pool:
-        results = [pool.submit(run, *cmd, cwd=base) for cmd, base in jobs if (cmd, base) not in timed]
-        for result in results:
-            result.result()
+    if not quick:
+        print("运行 Mac 自动化测试与隔离安装测试…", flush=True)
+        # These measure milliseconds and start many processes of their own. Next to
+        # each other or to a compiler they would only measure the load.
+        timed = [job for job in jobs if str(job[0][-1]).endswith(("run_worker.py", "run_feed.py"))]
+        require(len(timed) == 2, "缺少桥接的计时测试。")
+        for cmd, base in timed:
+            run(*cmd, cwd=base)
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            results = [pool.submit(run, *cmd, cwd=base) for cmd, base in jobs if (cmd, base) not in timed]
+            for result in results:
+                result.result()
 
     output = HERE / "out" / stamp()
-    print("测试通过，正在构建…", flush=True)
+    print("跳过测试，正在构建…" if quick else "测试通过，正在构建…", flush=True)
     app = output / APP
     binaries = app / "Contents/MacOS"
     resources = app / "Contents/Resources"
@@ -115,10 +133,16 @@ def build():
     copy(mac / "desk", resources / "Phone", RUNTIME)
     copy(mac / "bridge", resources / "Bridge", RUNTIME)
     package_desk(work, output, resources / "Bridge")
+    name = signer()
     for entry in (binaries / "HerdrPeer", app):
-        run("/usr/bin/codesign", "-s", "-", "--force", entry)
+        subprocess.run(["/usr/bin/codesign", "-s", name, "--force", "--timestamp=none", entry], check=True, timeout=60, env=own_home())
+    if name == "-":
+        print("没有开发证书，用临时签名。每次更新后，macOS 会再问一次能不能读取桌面、文稿和下载文件夹。", flush=True)
     run("/usr/bin/codesign", "--verify", "--strict", "--deep", "--verbose=1", app)
-    run(PYTHON, "-I", "-B", HERE / "probe.py", resources / "Bridge/worker.py")
+    if LAB_SOCKET.is_socket():
+        run(PYTHON, "-I", "-B", HERE / "probe.py", resources / "Bridge/worker.py")
+    else:
+        print("这台 Mac 没有项目隔离的 Herdr，跳过这项检查。安装时还会检查桥接，不通过就自动恢复原来的版本。", flush=True)
     (output / "ready.json").write_text(json.dumps(manifest(output)))
     validate(output)
     print("Mac 3.0 构建完成，未安装。", "release/out/" + output.name + "/")

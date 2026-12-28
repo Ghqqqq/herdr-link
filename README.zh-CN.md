@@ -117,6 +117,8 @@ release/install-mac.zsh --check
 release/install-mac.zsh --apply
 ```
 
+更新另一台 Mac 时，构建可以加 `--quick`，跳过测试，只要一两分钟。
+
 装到 iPhone 时，想要内置连接就先运行一次 `ios/NodeBridge/build.sh`，再在 Xcode 里选自己的开发团队。免费的 Apple 账号每次只能用 7 天，到期要重装。
 
 ### 接下来

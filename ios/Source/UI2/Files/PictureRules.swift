@@ -48,8 +48,10 @@ enum PictureRules {
     }
 
     /// A small one for the screen. From any thread.
-    static func small(_ url: URL, side: CGFloat) -> CGImage? {
-        guard let source = CGImageSourceCreateWithURL(url as CFURL, nil) else { return nil }
+    static func small(_ url: URL, side: CGFloat) -> CGImage? { CGImageSourceCreateWithURL(url as CFURL, nil).flatMap { small($0, side) } }
+    static func small(_ data: Data, side: CGFloat) -> CGImage? { CGImageSourceCreateWithData(data as CFData, nil).flatMap { small($0, side) } }
+
+    private static func small(_ source: CGImageSource, _ side: CGFloat) -> CGImage? {
         let options: [CFString: Any] = [kCGImageSourceCreateThumbnailFromImageAlways: true, kCGImageSourceCreateThumbnailWithTransform: true,
                                         kCGImageSourceShouldCacheImmediately: true, kCGImageSourceThumbnailMaxPixelSize: side]
         return CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary)

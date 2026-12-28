@@ -2,6 +2,7 @@
 other than a message which was queued while Claude worked."""
 import json
 
+from ._pictures import collect
 from ._shared import (Event, Part, answers, array, change, file_label, human, notice, obj, state,
                       string, timestamp, tool)
 
@@ -86,6 +87,16 @@ def _declined(row):
         "reject", "rejected", "decline", "declined", "deny", "denied", "cancel", "cancelled", "canceled")
 
 
+def _images(blocks, path):
+    def sources():
+        for i, block in enumerate(blocks):
+            if obj(block).get("type") == "image":
+                source = obj(block.get("source"))
+                if source.get("type") == "base64":
+                    yield (*path, i, "source", "data"), source.get("data"), False
+    return collect(sources())
+
+
 def _result(display, part, result, detail, declined):
     key = string(part.get("tool_use_id"))
     failed = part.get("is_error") or result.get("isError")
@@ -140,6 +151,18 @@ def decode(row, pos, display, sid, detail=False, *, workers):
             data["at"] = at
         event.parts.append(Part(data, key))
 
+    def pasted(blocks, path):
+        pictures = _images(blocks, path)
+        if not pictures:
+            return
+        # A paste belongs to the prompt, even when the image block precedes
+        # its text. Preserve the existing block index and text verbatim.
+        if not event.parts:
+            if any(string(obj(block).get("text")).strip() for block in blocks):
+                return  # filtered instructions cannot turn into a picture-only prompt
+            add({"kind": "user", "text": ""}, pictures[0].path[-3])
+        event.parts[0].pictures = pictures
+
     def add_call(name, args, key, index=0):
         if name in ("Agent", "Task", "SendMessage"):
             data = workers.call(name, args, key)
@@ -184,6 +207,7 @@ def decode(row, pos, display, sid, detail=False, *, workers):
                 text = string(obj(block).get("text"))
                 if obj(block).get("type") == "text" and human(text):
                     add({"kind": "user", "text": display.text(text, user=True)}, index)
+            pasted(blocks, ("attachment", "prompt"))
             if event.parts:
                 event.steer = True
                 event.state = "working"
@@ -217,12 +241,14 @@ def decode(row, pos, display, sid, detail=False, *, workers):
         return event
 
     if kind == "user":
-        results = [obj(b) for b in blocks if obj(b).get("type") == "tool_result"]
+        results = [(i, b) for i, b in enumerate(blocks) if obj(b).get("type") == "tool_result"]
         if results or "toolUseResult" in row:
-            for part in results:
+            for i, part in results:
                 if part.get("tool_use_id"):
                     workers.result(string(part["tool_use_id"]), result)
-                    event.parts.append(_result(display, part, result, detail, _declined(row)))
+                    update = _result(display, part, result, detail, _declined(row))
+                    update.pictures = _images(array(part.get("content")), ("message", "content", i, "content"))
+                    event.parts.append(update)
             return event
         if (event.interrupt or ("origin" in row and obj(row["origin"]).get("kind") != "human")
                 or row.get("rowSource") in ("hook", "task-notification", "system-reminder")
@@ -238,6 +264,8 @@ def decode(row, pos, display, sid, detail=False, *, workers):
                 add({"kind": kind, "text": display.text(text, user=kind == "user")}, index)
         elif kind == "assistant" and b.get("type") == "tool_use" and string(b.get("id")):
             add_call(b.get("name"), obj(b.get("input")), b["id"], index)
+    if kind == "user":
+        pasted(blocks, ("message", "content"))
     if event.parts and not event.interrupt:
         event.state = "working"
     if message.get("stop_reason") == "end_turn":

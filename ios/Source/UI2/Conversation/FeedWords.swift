@@ -7,6 +7,8 @@ enum FeedWords {
 
     /// “看了 Search.swift，运行了 3 条命令”. Few things are named, many are counted.
     static func summary(_ tools: [FeedItem]) -> String {
+        // Some tools have no name in the record, but what they gave back can be seen.
+        if let pictures = onlyPictures(tools) { return pictures == 1 ? "看了一张图" : "看了 \(pictures) 张图" }
         if tools.count == 1, let tool = tools.first { return done(tool) }
         // A tool without a name says nothing next to others that have one.
         let known = tools.filter { ($0.tool ?? .other) != .other }
@@ -24,6 +26,12 @@ enum FeedWords {
             parts.append(parts.remove(at: index))
         }
         return parts.joined(separator: "，")
+    }
+
+    /// How many pictures, when these steps are nothing else.
+    static func onlyPictures(_ tools: [FeedItem]) -> Int? {
+        guard !tools.isEmpty, tools.allSatisfy({ $0.pictures != nil && ($0.tool ?? .other) == .other && ["", "调用工具"].contains($0.label ?? "") }) else { return nil }
+        return tools.reduce(0) { $0 + ($1.pictures?.count ?? 0) }
     }
 
     private static func phrase(_ kind: FeedItem.Tool, _ tools: [FeedItem], alone: Bool) -> String {
@@ -219,8 +227,10 @@ enum FeedWords {
     // MARK: Sessions without a record
 
     /// Nothing has been said yet. An assistant writes its record with the first message.
-    static func isFresh(_ card: SessionCard?, _ reason: Unavailable) -> Bool {
+    /// One that is at work for a while has something to say, only it cannot be read from here.
+    static func isFresh(_ card: SessionCard?, _ reason: Unavailable, now: Date = Date()) -> Bool {
         guard let card, reason != .ambiguous else { return false }
+        if card.state == .working, now.linkMilliseconds - card.stateAt > 15_000 { return false }
         return card.lastItem == nil && card.preview == nil && card.state != .done && card.state != .stopped
     }
 

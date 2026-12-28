@@ -16,7 +16,10 @@ struct UserRow: View {
         let ask = FeedWords.ask(found.text), files = item.nonce.flatMap { app.store.of(chat.id).sentFiles[$0]?.files } ?? []
         VStack(alignment: .trailing, spacing: 6) {
             if !files.isEmpty { SentShelf(files: files) } else if !found.names.isEmpty { SentNames(names: found.names) }
-            if ask.pictures > 0, files.isEmpty {
+            let shots = Shot.all([item])
+            if files.isEmpty, !shots.isEmpty {
+                PictureStrip(shots: shots, chat: chat, side: .trailing)
+            } else if ask.pictures > 0, files.isEmpty {
                 Label(ask.pictures == 1 ? "图片" : "\(ask.pictures) 张图片", systemImage: "photo").role(.note).foregroundStyle(Tone.dim)
                     .padding(.horizontal, Space.m).frame(minHeight: 30).background(Tone.raised.opacity(0.6), in: Capsule())
             }
@@ -215,7 +218,12 @@ struct AssistantRow: View {
     let memory: FeedMemory
     @Environment(AppModel.self) private var app
     var body: some View {
-        MarkdownView(text: item.text ?? "") { memory.reading = $0 }
+        VStack(alignment: .leading, spacing: 0) {
+            MarkdownView(text: item.text ?? "") { memory.reading = $0 }
+            // An older Mac cannot give them. There they stay links.
+            let paths = app.store.of(chat.id).abilities.contains("feed.picture") ? MarkdownPages.page(item.text ?? "").pictures : []
+            if !paths.isEmpty { PictureStrip(shots: paths.map { Shot(item: item.id, path: $0) }, chat: chat) }
+        }
             .frame(maxWidth: .infinity, alignment: .leading)
             .watchesLinks(MarkdownPages.page(item.text ?? ""), row: item.id, in: chat.id, app.router.pages)
             .contentShape(Rectangle())

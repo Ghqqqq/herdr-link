@@ -23,6 +23,9 @@ class Part:
     answers: dict | None = None
     body: str = ""                # populated only by detail()
     maybe_shell: str | None = None  # tool-use id for a possible background command
+    companion: bool = False      # Codex stores the bytes in a neighbouring response_item
+    pictures: tuple = ()
+    source: tuple | None = None   # (file, offset, line length, digest), only for pictures
     target: tuple | None = None   # known (position, turn) of a native worker completion
 
 

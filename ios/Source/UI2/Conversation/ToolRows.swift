@@ -26,12 +26,14 @@ struct ActivityRow: View {
                 .padding(.top, 2).padding(.bottom, Space.s)
                 .transition(.opacity)
             }
+            let shots = Shot.all(items)
+            if !shots.isEmpty { PictureStrip(shots: shots, chat: chat).padding(.top, Space.xs).padding(.bottom, Space.s) }
         }
     }
 
     private var line: some View {
         HStack(spacing: Space.s) {
-            ToolIcon(tool: icon, isPicture: items.count == 1 && isPicture(items[0]))
+            ToolIcon(tool: icon, isPicture: FeedWords.onlyPictures(items) != nil || items.count == 1 && isPicture(items[0]))
             let words = Text(PathWords.home(FeedWords.summary(items))).role(.live).foregroundStyle(Tone.dim)
             // Assistants try things. A step that failed is a detail, not an alarm.
             if let failures = FeedWords.failures(items) {
@@ -71,7 +73,7 @@ struct ToolIcon: View {
         case .edit: return "pencil"
         case .web: return "globe"
         case .agent: return "arrow.turn.down.right"
-        case .other: return "wrench.and.screwdriver"
+        case .other: return isPicture ? "photo" : "wrench.and.screwdriver"
         }
     }
 }
@@ -120,7 +122,7 @@ private struct ToolStep: View {
                 if !alone { Text(place.name).role(.live).foregroundStyle(Tone.ink).lines(1).truncationMode(.middle) }
                 if !place.folder.isEmpty { FolderText(folder: place.folder) }
             } else {
-                if !alone { Text(FeedWords.purpose(item) ?? FeedWords.done(item)).role(.live).foregroundStyle(Tone.ink).lineLimit(3) }
+                if !alone { Text(FeedWords.purpose(item) ?? FeedWords.summary([item])).role(.live).foregroundStyle(Tone.ink).lineLimit(3) }
                 if let sub = item.sub, !sub.isEmpty { command(sub) }
             }
         }

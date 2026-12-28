@@ -3,6 +3,7 @@ from datetime import datetime
 import json
 import re
 
+from ._pictures import collect
 from ._shared import (Event, Part, answers, array, change, file_label, human, notice, obj, state,
                       string, timestamp, tool)
 
@@ -85,6 +86,26 @@ def _files(item, display, detail):
                      "files": files, "more": more}, body="".join(bodies))
 
 
+def _images(blocks, path):
+    return collect(((*path, i, "image_url"), block.get("image_url"), True)
+                   for i, block in enumerate(array(blocks)) if obj(block).get("type") == "input_image")
+
+
+def _pasted(message, path, text):
+    content = message.get("content")
+    if not text.strip() and any(string(obj(block).get("text")).strip() for block in array(content)):
+        return ()  # the message only contained filtered instructions
+    return _images(content, (*path, "content"))
+
+
+def _generated(item, path):
+    pictures = collect([((*path, "result"), item.get("result"), False)])
+    if pictures:
+        key = string(item.get("call_id")) or string(item.get("id"))
+        return Part(dict(kind="tool", tool="other", label="生成图片", state=state(item.get("status"))),
+                    key, pictures=pictures)
+
+
 def _item(item, display, detail, started):
     kind = item.get("type")
     if kind in ("UserMessage", "AgentMessage"):
@@ -94,9 +115,12 @@ def _item(item, display, detail, started):
         if role == "assistant" and item.get("phase") not in (None, "commentary", "final_answer"):
             return None
         text = _text(item.get("content", item.get("text")), role)
-        if text.strip():
-            return Part({"kind": role, "text": display.text(text, user=role == "user")})
+        pictures = _pasted(item, ("payload", "item"), text) if role == "user" else ()
+        if text.strip() or pictures:
+            return Part({"kind": role, "text": display.text(text, user=role == "user")}, pictures=pictures)
         return None
+    if kind == "ImageGeneration":
+        return _generated(item, ("payload", "item"))
     if kind == "ContextCompaction":
         return Part(notice("compacted"))
     if kind in ("Error", "ErrorMessage"):
@@ -113,6 +137,8 @@ def _item(item, display, detail, started):
         result = _object(item.get("result"))
         data = tool(display, name, args)
         part = Part(data)
+        if data["kind"] == "tool":
+            part.pictures = _images(item.get("content_items"), ("payload", "item", "content_items"))
         if data["kind"] == "question":
             part.answers = answers(display, args, result or item)
         elif data.get("tool") == "run":
@@ -141,14 +167,23 @@ def _fallback(payload, display, detail):
         if role == "assistant" and payload.get("phase") not in (None, "commentary", "final_answer"):
             return None
         text = _text(payload.get("content"), role)
-        if text.strip():
-            return Part({"kind": role, "text": display.text(text, user=role == "user")}, fallback=True)
+        pictures = _pasted(payload, ("payload",), text) if role == "user" else ()
+        if text.strip() or pictures:
+            # A path-only UserMessage has no visible text item. Keep a pure
+            # image paste even in turns with authoritative assistant messages.
+            return Part({"kind": role, "text": display.text(text, user=role == "user")},
+                        fallback=bool(text.strip()), pictures=pictures)
+    if kind == "image_generation_call":
+        return _generated(payload, ("payload",))
     key = string(payload.get("call_id"))
     if kind in ("function_call", "local_shell_call") and key:
         args = _object(payload.get("arguments") or payload.get("action"))
         data = tool(display, payload.get("name", "local_shell"), args)
         return Part(dict(data, state="running"), key, fallback=True)
-    if kind == "function_call_output" and key:
+    if kind in ("function_call_output", "custom_tool_call_output") and key:
+        pictures = _images(payload.get("output"), ("payload", "output"))
+        if kind == "custom_tool_call_output" and not pictures:
+            return None
         output = string(payload.get("output"))
         parsed = _object(output) if detail or len(output) <= 8192 else {}
         code = obj(parsed.get("metadata")).get("exit_code")
@@ -156,7 +191,8 @@ def _fallback(payload, display, detail):
         data = {"state": state(payload.get("status"), code)}
         if output:
             data["more"] = True
-        return Part(data, key, result=True, fallback=True, body=display.clean(output) if detail else "")
+        return Part(data, key, result=True, fallback=True, pictures=pictures,
+                    body=display.clean(output) if detail else "")
     return None
 
 
@@ -178,6 +214,8 @@ def decode(row, pos, display, sid, detail=False, *, workers=None):
         if part and not part.result:
             event.state = "working"
             event.final = payload.get("phase") == "final_answer"
+    elif subtype == "image_generation_end":
+        part = _generated(payload, ("payload",))
     elif subtype in ("task_started", "task_complete"):
         event.state = "working" if subtype == "task_started" else "idle"
         return event
@@ -212,11 +250,14 @@ def decode(row, pos, display, sid, detail=False, *, workers=None):
             return event
         part = _item(item, display, detail, started)
         if part:
+            part.companion = (item.get("type") in ("McpToolCall", "DynamicToolCall") or
+                              (item.get("type") == "UserMessage" and any(
+                                  obj(b).get("type") == "local_image" for b in array(item.get("content")))))
             event.provisional = started
             event.final = not started and item.get("phase") == "final_answer"
             # Message previews and their completions can share an id too.
             part.key = string(item.get("id"))
-            event.authoritative = True
+            event.authoritative = item.get("type") != "ImageGeneration"
             if part.data["kind"] != "notice":
                 event.state = "working"
             elif part.data["notice"] == "error":

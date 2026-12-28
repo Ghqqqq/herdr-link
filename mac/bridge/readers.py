@@ -12,7 +12,7 @@ import feed
 import engine
 import herdr
 from terminal import links
-from wire import encode, require
+from wire import Reject, encode, require
 
 # Leave space for the envelope and any nonce labels added after projection.
 BUDGET = 512 * 1024
@@ -131,6 +131,22 @@ class Reader:
             batch = limited
         title = getattr(self.handle, "title", None)
         return batch, snapshot, title() if title else None, self.summary(batch, snapshot), sizes
+
+    def picture(self, request, previous=None):
+        require(self.handle and self.handle.gen == request["gen"], "gone")
+        try:
+            version = self.handle.picture_version()
+            if previous and previous[0] == version:
+                return
+            data = self.handle.picture(request["item"], request["n"])
+        except (LookupError, FileNotFoundError):
+            raise Reject("gone") from None
+        stamp = hashlib.sha256(data).digest()
+        if previous:
+            # An append is fine. A rewritten source during conversion is not.
+            require(previous[1] == stamp, "gone")
+        else:
+            return data, (version, stamp)
 
     def page(self, before, limit):
         return bounded(self.handle.before(before, limit))

@@ -341,6 +341,13 @@ struct FeedItem: Codable, Equatable, Identifiable {
         var answer: String?
     }
 
+    /// A picture in the assistant's own record: something the person has shown it, or that a tool gave
+    /// back. Only its size in pixels, so that there is room before it comes. The bytes are asked for.
+    struct Picture: Codable, Equatable {
+        var w: Int
+        var h: Int
+    }
+
     struct WorkerEvent: Codable, Equatable {
         enum Event: String, WireValue {
             case started, message, finished, unknown
@@ -366,6 +373,7 @@ struct FeedItem: Codable, Equatable, Identifiable {
     var more: Bool?
     var nonce: String?
     var worker: WorkerEvent?
+    var pictures: [Picture]?
     var delivery: Delivery?
     // Local only. A manual retry of an uncertain send can produce a duplicate.
     var mayDuplicate = false
@@ -399,7 +407,7 @@ struct FeedItem: Codable, Equatable, Identifiable {
 
     // Delivery is exclusively managed by the phone, never decoded from the Mac.
     enum CodingKeys: String, CodingKey {
-        case id, kind, at, turn, state, text, label, sub, tool, files, questions, notice, more, nonce, worker
+        case id, kind, at, turn, state, text, label, sub, tool, files, questions, notice, more, nonce, worker, pictures
     }
 }
 
@@ -431,6 +439,9 @@ extension FeedItem {
         more = try? c.decode(Bool.self, forKey: .more)
         nonce = try? c.decode(String.self, forKey: .nonce)
         worker = try? c.decode(WorkerEvent.self, forKey: .worker)
+        // They are asked for by their number, so either all of them count or none.
+        if let all = try? c.decode([Picture].self, forKey: .pictures), (1...12).contains(all.count),
+           all.allSatisfy({ (1...100_000).contains($0.w) && (1...100_000).contains($0.h) }) { pictures = all }
     }
 }
 

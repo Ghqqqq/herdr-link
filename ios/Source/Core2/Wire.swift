@@ -7,6 +7,9 @@ struct FeedRequest: Codable, Equatable {
     var limit = 60
 }
 
+/// Small stands in the conversation, full is what the viewer shows.
+enum PictureSize: String, Codable { case small, full }
+
 struct PhoneMessage: Encodable, Equatable {
     var type: String
     var client: String?
@@ -19,6 +22,8 @@ struct PhoneMessage: Encodable, Equatable {
     var limit: Int?
     var before: String?
     var item: String?
+    /// Of a picture.
+    var size: PictureSize?
     var worker: String?
     var nonce: String?
     var nonces: [String]?
@@ -161,7 +166,7 @@ struct HostMessage: Decodable {
         let data = Data(text.utf8)
         var message = try? JSONDecoder().decode(Self.self, from: data)
         if message == nil || message?.type == "history" || message?.type == "look" { message = PastChat.page(data) ?? MacLook.answer(data) ?? message }
-        if message?.type == "web.file.error" { message?.fileReason = (try? JSONDecoder().decode(FileReason.self, from: data))?.reason }
+        if message?.type == "web.file.error" || message?.type == "feed.picture" { message?.fileReason = (try? JSONDecoder().decode(FileReason.self, from: data))?.reason }
         if message == nil || message?.type == "commands" { message = CommandsReply.message(data) ?? message }
         return message
     }

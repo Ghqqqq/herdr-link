@@ -863,7 +863,7 @@ import SwiftUI
             // its bounded cache entry, not a permanently retained conversation.
             let chat = conversations[id] ?? makeConversation(id)
             chat.receive(event)
-        case "feed.snapshot", "feed.delta", "feed.page", "feed.detail", "feed.none", "live", "crew", "crew.detail":
+        case "feed.snapshot", "feed.delta", "feed.page", "feed.detail", "feed.picture", "feed.none", "live", "crew", "crew.detail":
             if event.type == "feed.none", connection.waitingForHerdr {
                 // Reopen with the same cursor on recovery in case the worker
                 // dropped the subscription while the pane was unavailable.

@@ -105,6 +105,7 @@ Item {
   more?: bool           // feed.detail has a body (output or diff)
   nonce?: string        // user item that came from this phone
   worker?: {id: string, name: string, event: "started"|"message"|"finished"}   // kind worker, section 11
+  pictures?: [{w: int, h: int}]   // user and tool: what the person has shown, what a tool gave back. In order, ≤ 12
 }
 ```
 
@@ -116,6 +117,10 @@ Item {
 ← {"type":"feed.page","id":"term_a","gen":"g2","nonce":"…","items":[…],"hasMore":false}
 → {"type":"feed.detail","id":"term_a","gen":"g2","item":"<item id>","nonce":"…"}
 ← {"type":"feed.detail","id":"term_a","gen":"g2","item":"…","nonce":"…","body":"…","diff":true,"truncated":false}
+→ {"type":"feed.picture","id":"term_a","gen":"g2","item":"<item id>","n":0,"size":"small"|"full","nonce":"…"}
+← {"type":"feed.picture","id":"term_a","nonce":"…","jpeg":"<base64>","w":640,"h":400}
+→ {"type":"feed.picture","id":"term_a","path":"~/Desktop/report/fig.png","size":"small","nonce":"…"}
+← {"type":"feed.picture","id":"term_a","nonce":"…","reason":"missing"|"kind"|"outside"|"access"|"failed"}
 → {"type":"feed.close","id":"term_a"}
 ← {"type":"feed.none","id":"term_a","reason":"no_record"|"ambiguous"|"unsupported"}
 ```
@@ -139,6 +144,7 @@ Item {
 - **What Claude reads in the middle of a turn** has no user row in its record, only an attachment `queued_command`: a message of the person (`commandMode` `prompt`, origin `human`) becomes a `user` item with the time at which it was sent, a `task-notification` becomes the same `worker` item or command state as after a turn. Everything else in attachments stays out.
 - **Calls of one message.** Claude records all of them first and then starts one after the other. A start record behind its full call is no item of its own.
 - **Messages the record never names.** The phone keeps a delivered message below everything while it may still be waiting to be read. Once the turn is over, or a later message has been read, and the conversation has gone on for a minute, it stands at the time when it was sent. An older page can still settle it.
+- **Pictures.** `welcome.features` has `feed.picture`. `pictures` of an item says how many there are and their size in pixels as they are shown, so that the phone can keep the room before they come. They are only those that stand in the assistant's own record: what the person has pasted or attached on the Mac, and what a tool gave back (a screenshot, a picture that was read, one that was made). The path of a file alone is no picture of the record. For one that a reply names the phone may ask with `path` in place of `gen`, `item` and `n`: PNG, JPEG, GIF, WebP and HEIC, with the rules and reasons of `web.file` (a relative path belongs to the folder of the session and does not leave it). `access` also means that macOS is asking the person at the Mac right now. The bytes never come with the item. `feed.picture` asks for one: `n` counts from 0, `small` is at most 720 pixels on the longer side and 90 kB, `full` at most 2400 pixels and 1100 kB, before base64. The answer is always a JPEG without any metadata, upright, on white where the original is transparent, and it is bulk traffic. An unknown item, number or generation is `error`, `gone`; one that cannot be read is `error`, `unavailable`. Three are worked on at once, the rest wait in order; those of a feed that was closed are dropped.
 - Bodies in `feed.detail` are at most 256 KiB. A diff body is unified diff text.
 
 Live strip, sent only while a feed is open and `turn` is `working`, at most every 700 ms and only when it changed:

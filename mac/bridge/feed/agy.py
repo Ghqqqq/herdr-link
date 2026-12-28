@@ -11,6 +11,7 @@ from zlib import crc32
 
 from . import Batch, Feed, _fugato
 from ._files import FeedUnavailable, digest, identity, valid_id
+from ._pictures import MAX_BYTES, decode, header
 from ._proto import Message, require
 from ._shared import Detail, Display, change, clip, human, notice, obj, questions, string, tool
 
@@ -218,6 +219,40 @@ class _Step:
     updated: int = 0
     calls: dict | None = None
     receipt: _fugato.Receipt | None = None
+    pictures: tuple = ()
+
+
+def _media(step, item, buf, message, field):
+    # CortexStepUserInput.media (9) and GenericStepResult.media (4)
+    # both contain codeium_common_pb.Media. Only inline_data (2) is
+    # the original. A uri, blobref or thumbnail is never followed.
+    # Older user inputs used images (5) with ImageData.base64_data (1).
+    encoded = field == 9 and 9 not in message
+    locations, sizes = [], []
+    try:
+        for media in message.many(5 if encoded else field):
+            key = 1 if encoded else 2
+            if key not in media:
+                continue
+            start, end = media._one(key, None)
+            for limit in (512, 256 * 1024):
+                data = buf[start:min(end, start + limit)]
+                try:
+                    info = header(decode(data) if encoded else data)
+                except ValueError:
+                    info = None
+                if info or end - start <= limit:
+                    break
+            if info:
+                locations.append((start, end, encoded))
+                sizes.append(info.size())
+            if len(sizes) == 12:
+                break
+    except (FeedUnavailable, TypeError):
+        pass  # Malformed optional media cannot hide an otherwise valid step.
+    if sizes:
+        step.pictures = tuple(locations)
+        item["pictures"] = sizes
 
 
 def _add_call(step, display, call, turn, state, result, detail, size):
@@ -258,7 +293,7 @@ def _decode(display, idx, kind, status, buf, checksum, detail=False):
         require(source in (3, 4, 5, 6))
         if source != 4:
             return step, ""
-        require(status != 3 or any(i in data for i in (2, 3, 9)))
+        require(status != 3 or any(i in data for i in (2, 3, 5, 9)))
     if kind in (PLANNER, GENERIC):
         require(source == 2)
     turn = meta.text(12)
@@ -271,8 +306,11 @@ def _decode(display, idx, kind, status, buf, checksum, detail=False):
         # Ignore implicit prompts, scope items, attached state, and user_config.
         text = data.text(2) or "".join(part.text(1) for part in data.many(3))
         text = display.text(text, user=True)
-        if human(text):
-            step.items.append(dict(kind="user", text=text))
+        if human(text) or not text.strip():
+            item = dict(kind="user", text=text)
+            _media(step, item, buf, data, 9)
+            if text.strip() or step.pictures:
+                step.items.append(item)
     elif kind == PLANNER:
         # Only responses are visible. Neither thinking nor raw_thinking is text.
         require(status != 3 or any(i in data for i in (1, 3, 7, 8, 16, 20)))
@@ -295,6 +333,8 @@ def _decode(display, idx, kind, status, buf, checksum, detail=False):
                 raise
             result = Message()
         body = _add_call(step, display, call, turn, state, result, detail, len(buf))
+        if step.items and step.items[-1]["kind"] == "tool":
+            _media(step, step.items[-1], buf, result, 4)
     elif kind == CHECKPOINT:
         step.title = display.title(data.text(10))
         step.items.append(notice("compacted"))
@@ -399,8 +439,8 @@ class Antigravity(Feed):
         with self._db.blobopen("steps", "step_payload", idx, readonly=True) as blob:
             if len(blob) != length:
                 raise _Busy()  # in flight, retry on next poll
-            if (length > 1024 * 1024 and kind == GENERIC
-                    and Message(blob).child(5).child(4).text(2) in ("read_file", "call_mcp_tool")):
+            if length > 1024 * 1024 and (kind == USER or (kind == GENERIC and
+                    Message(blob).child(5).child(4).text(2) in ("read_file", "call_mcp_tool"))):
                 checksum = 0
                 while chunk := blob.read(_CHUNK):
                     checksum = crc32(chunk, checksum)
@@ -463,7 +503,7 @@ class Antigravity(Feed):
             raise _Busy()
 
     def _project_steps(self, steps):
-        items, details = {}, {}
+        items, details, pictures = {}, {}, {}
         self._receipts = {}
         rounds, names = {}, {}
         latest = first = None
@@ -496,15 +536,22 @@ class Antigravity(Feed):
                 if key in items and "at" in items[key]:
                     item = dict(item, at=items[key]["at"])
                 items[key] = item
+                if item.get("pictures"):
+                    pictures[key] = idx
+                else:
+                    pictures.pop(key, None)
                 if item.get("more"):
                     details[key] = idx
         self._title = latest or first
+        rewritten = any(pictures.get(key) != idx or self._steps[idx].checksum != steps[idx].checksum
+                        for key, idx in getattr(self, "_pictures", {}).items())
+        self._pictures = pictures
         self._steps, self._items, self._details = steps, items, details
         self._indices = list(steps)
         self._ids = list(items)
         self._boundary = self._fingerprint(len(steps), len(items))
         self._tail = "".join(f"{steps[k].checksum:08x}" for k in self._indices[-_TAIL:])
-        if self._last and self._changed(self._last.cursor) is None:
+        if self._last and (rewritten or self._changed(self._last.cursor) is None):
             self.gen = token_hex(12)
 
     def _fingerprint(self, n, count):
@@ -596,6 +643,30 @@ class Antigravity(Feed):
                 base = self._last.cursor.rsplit(".", 1)[0]
                 self._last = replace(self._last, cursor=f"{base}.{start}")
         return self._batch([self._items[k] for k in self._ids[start:end]], start > 0)
+
+    def picture_version(self):
+        return identity(self._path.stat()), self._version_now()
+
+    def picture(self, item_id, n):
+        idx = self._pictures[item_id]
+        step = self._steps[idx]
+        if not 0 <= n < len(step.pictures):
+            raise LookupError
+        start, end, encoded = step.pictures[n]
+        if end - start > (4 * ((MAX_BYTES + 2) // 3) if encoded else MAX_BYTES):
+            raise ValueError
+        with _reading():
+            row = self._db.execute("select step_type,status from steps where idx=?", (idx,)).fetchone()
+            if not row or identity(self._path.stat()) != self._identity:
+                raise LookupError
+            with self._db.blobopen("steps", "step_payload", idx, readonly=True) as blob:
+                checksum = 0
+                while chunk := blob.read(_CHUNK):
+                    checksum = crc32(chunk, checksum)
+                if crc32(f"{row[0]}:{row[1]}:{len(blob)}".encode(), checksum) != step.checksum:
+                    raise LookupError
+                raw = blob[start:end]
+                return decode(raw) if encoded else raw
 
     def detail(self, item_id: str) -> Detail:
         if not self._last:

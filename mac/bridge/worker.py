@@ -22,13 +22,14 @@ from feeds import Feeds, validate as feed_request
 from inbox import Inbox
 from ledger import Ledger
 import looks
+from pictures import Pictures
 from terminal import Terminal, size
 from wire import (ACTIONS, DOWN, MESSAGES, NONCE, UP, Reject, action, encode, error,
                   integer, nonce, now, require, result, terminal_id, token)
 
-BULK = {"term.frame", "term.history", "feed.page", "feed.peek", "feed.detail", "crew.detail", "look.picture"}
+BULK = {"term.frame", "term.history", "feed.page", "feed.peek", "feed.detail", "feed.picture", "crew.detail", "look.picture"}
 TERM = {"term.open", "term.close", "term.size", "term.text", "term.key", "term.scroll", "term.history"}
-FEED = {"feed.open", "feed.close", "feed.detail", "feed.before", "feed.peek"}
+FEED = {"feed.open", "feed.close", "feed.detail", "feed.picture", "feed.before", "feed.peek"}
 
 
 def unique(pairs):
@@ -60,6 +61,7 @@ class Worker:
         self.ledger = self.loop.run_in_executor(self.storage, Ledger)
         self.files = Files(self)
         self.feeds = Feeds(self)
+        self.pictures = Pictures()
         self.crews = Crews(self)
         self.history = self.commands = None
         self.inbox = Inbox(self)
@@ -265,7 +267,7 @@ class Worker:
             self.phone = bool(self.files.device)  # the phone host binds a paired device
             self.route = metrics
             features = ["feed", "prompt", "live", "term", "preview"]
-            features.extend(("history", "commands", "send2", "menu", "engine"))
+            features.extend(("history", "commands", "send2", "menu", "engine", "feed.picture"))
             if self.look:
                 features.extend(("look", "look.picture"))
             if self.files.device:
@@ -438,6 +440,8 @@ class Worker:
                 self.feeds.close()
             else:
                 require(len(self.pending) < 256, "busy")
+                if kind == "feed.picture":
+                    return self.spawn(serial, self.pictures.request(self, request, active), key)
                 if kind == "feed.before":
                     request["version"] = self.feeds.versions.get(request["id"], 0)
                 self.spawn(serial, self.produce(self.feeds.more, request, active), key)

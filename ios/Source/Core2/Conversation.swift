@@ -31,6 +31,7 @@ import Observation
     @ObservationIgnored private var cursor: String?
     @ObservationIgnored private var page: (nonce: String, resume: CheckedContinuation<Void, Never>, timer: LinkTimer)?
     @ObservationIgnored private var details: [String: (item: String, resume: CheckedContinuation<ItemDetail, Error>, timer: LinkTimer)] = [:]
+    @ObservationIgnored private var pictures: [String: (resume: CheckedContinuation<Data, Error>, timer: LinkTimer)] = [:]
     @ObservationIgnored private var workerDetails: [String: (worker: String, resume: CheckedContinuation<WorkerDetail, Error>, timer: LinkTimer)] = [:]
     @ObservationIgnored private var receivedCrew = false
     @ObservationIgnored private var retired = false
@@ -252,6 +253,32 @@ import Observation
         }
     }
 
+    /// One picture of an item, as a JPEG.
+    func picture(_ item: FeedItem.ID, _ number: Int, _ size: PictureSize) async throws -> Data {
+        guard let store, store.canRequest(id) else { throw LinkIssue.disconnected }
+        guard let gen, items.first(where: { $0.id == item })?.pictures?.indices.contains(number) == true else { throw LinkIssue.unavailable }
+        var message = PhoneMessage(type: "feed.picture", id: id, gen: gen, item: item, size: size)
+        message.n = number
+        return try await picture(message, store)
+    }
+
+    /// One that a reply names by its path. Throws a `WebFileProblem` when the Mac says why it cannot.
+    func picture(at path: String, _ size: PictureSize) async throws -> Data {
+        guard let store, store.canRequest(id) else { throw LinkIssue.disconnected }
+        return try await picture(PhoneMessage(type: "feed.picture", id: id, size: size, path: path), store)
+    }
+
+    private func picture(_ message: PhoneMessage, _ store: AppStore) async throws -> Data {
+        let nonce = UUID().uuidString
+        var message = message
+        message.nonce = nonce
+        return try await withCheckedThrowingContinuation { resume in
+            let timer = store.clock.after(25) { [weak self] in self?.reject(nonce, issue: .timeout) }
+            pictures[nonce] = (resume, timer)
+            if !store.write(message) { reject(nonce, issue: .disconnected) }
+        }
+    }
+
     func workerDetail(_ id: String) async throws -> WorkerDetail {
         guard let store, store.canRequest(self.id) else { throw LinkIssue.disconnected }
         guard !id.isEmpty, unavailable == nil,
@@ -276,6 +303,7 @@ import Observation
         if page?.nonce == nonce { finishPage() }
         details.removeValue(forKey: nonce)?.resume.resume(throwing: issue)
         workerDetails.removeValue(forKey: nonce)?.resume.resume(throwing: issue)
+        pictures.removeValue(forKey: nonce)?.resume.resume(throwing: issue)
         store?.peekIfIdle()
     }
 
@@ -285,6 +313,8 @@ import Observation
         details.removeAll()
         for request in workerDetails.values { request.resume.resume(throwing: issue) }
         workerDetails.removeAll()
+        for request in pictures.values { request.resume.resume(throwing: issue) }
+        pictures.removeAll()
     }
 
     func suspend() {
@@ -386,6 +416,17 @@ import Observation
                   let diff = event.diff, let truncated = event.truncated else { return }
             details[nonce] = nil
             request.resume.resume(returning: ItemDetail(body: body, diff: diff, truncated: truncated))
+        case "feed.picture":
+            guard let nonce = event.nonce, let request = pictures[nonce] else { return }
+            if let reason = event.fileReason {
+                pictures[nonce] = nil
+                return request.resume.resume(throwing: WebFileProblem(rawValue: reason) ?? .failed)
+            }
+            guard let text = event.jpeg, text.utf8.count <= 1600 * 1024, let data = Data(base64Encoded: text), !data.isEmpty else {
+                return reject(nonce, issue: .unavailable)
+            }
+            pictures[nonce] = nil
+            request.resume.resume(returning: data)
         case "feed.none":
             guard let reason = event.reason else { return }
             finishRequests(.unavailable)

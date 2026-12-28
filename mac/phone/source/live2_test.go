@@ -1070,7 +1070,7 @@ func TestV2ContractClasses(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	c := &live2Conn{ctx: ctx, cancel: cancel, out: live2Queue{ready: make(chan struct{}, 1)}}
-	bulk := []string{"term.frame", "term.history", "feed.page", "feed.peek", "feed.detail", "crew.detail", "look.picture"}
+	bulk := []string{"term.frame", "term.history", "feed.page", "feed.peek", "feed.detail", "feed.picture", "crew.detail", "look.picture"}
 	control := []string{"welcome", "inbox", "live", "result", "error", "term.echo", "term.closed", "feed.snapshot", "feed.delta", "crew", "pong"}
 	for _, kind := range slices.Concat(bulk, control) {
 		c.send(kind, []byte(kind))

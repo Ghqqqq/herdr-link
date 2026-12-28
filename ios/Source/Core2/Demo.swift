@@ -1,4 +1,4 @@
-import Foundation
+import UIKit
 
 enum DemoState: String, CaseIterable { case normal, calm, empty, full }
 
@@ -109,6 +109,7 @@ enum DemoState: String, CaseIterable { case normal, calm, empty, full }
             ]),
             FeedItem(id: "notice", kind: .notice, text: "已整理较早的上下文", notice: .compacted),
             FeedItem(id: "test", kind: .tool, state: .ok, label: "运行测试", sub: "swift test", tool: .run, more: true),
+            FeedItem(id: "look", kind: .tool, state: .ok, label: "截取搜索页", tool: .other, pictures: DemoPicture.sizes),
             FeedItem(id: "summary", kind: .assistant, at: now - 320_000,
                      text: "已更新 **搜索缓存**。\n\n- 减少重复读取\n- 12 项检查全部通过")
         ]
@@ -255,6 +256,14 @@ enum DemoState: String, CaseIterable { case normal, calm, empty, full }
             let diff = message.item == "edit"
             return [HostMessage(type: "feed.detail", id: id, gen: "demo", nonce: message.nonce, item: message.item,
                                 body: diff ? Self.diff : "12 tests passed", diff: diff, truncated: false)]
+        case "feed.picture":
+            if message.path != nil {
+                var answer = HostMessage(type: "feed.picture", id: id, nonce: message.nonce)
+                answer.fileReason = "missing"
+                return [answer]
+            }
+            guard let number = message.n, DemoPicture.sizes.indices.contains(number) else { return [HostMessage(type: "error", nonce: message.nonce, code: "gone")] }
+            return [HostMessage(type: "feed.picture", id: id, nonce: message.nonce, jpeg: DemoPicture.jpeg(number, message.size ?? .small))]
         case "crew.detail":
             guard let worker = message.worker, socket.feed == id else { return [] }
             if id == "term_work", worker == "reviewer" {
@@ -987,5 +996,39 @@ private extension DemoHost {
         }
         // The icon only changes when Ghostty reads its settings again.
         return HostMessage(type: "result", look: look, reload: key == "icon", nonce: message.nonce, status: "delivered")
+    }
+}
+
+/// Two invented screenshots of the search page, one wide and one of a phone.
+private enum DemoPicture {
+    static let sizes = [FeedItem.Picture(w: 1280, h: 800), FeedItem.Picture(w: 590, h: 1180)]
+
+    static func jpeg(_ number: Int, _ size: PictureSize) -> String {
+        let real = CGSize(width: sizes[number].w, height: sizes[number].h), part = size == .full ? 1 : 0.5
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1
+        let image = UIGraphicsImageRenderer(size: CGSize(width: real.width * part, height: real.height * part), format: format).image { context in
+            context.cgContext.scaleBy(x: part, y: part)
+            func box(_ x: CGFloat, _ y: CGFloat, _ w: CGFloat, _ h: CGFloat, _ color: UIColor, _ corner: CGFloat = 12) {
+                color.setFill()
+                UIBezierPath(roundedRect: CGRect(x: x, y: y, width: w, height: h), cornerRadius: corner).fill()
+            }
+            func say(_ text: String, _ x: CGFloat, _ y: CGFloat, _ size: CGFloat, _ weight: UIFont.Weight, _ color: UIColor = .init(white: 0.15, alpha: 1)) {
+                (text as NSString).draw(at: CGPoint(x: x, y: y), withAttributes: [.font: UIFont.systemFont(ofSize: size, weight: weight), .foregroundColor: color])
+            }
+            box(0, 0, real.width, real.height, .init(red: 0.96, green: 0.96, blue: 0.98, alpha: 1), 0)
+            let edge: CGFloat = number == 0 ? 180 : 36, wide = real.width - edge * 2
+            say("Atlas", edge, 48, 40, .bold)
+            box(edge, 120, wide, 72, .white, 36)
+            say("缓存", edge + 32, 138, 28, .regular)
+            for (row, line) in ["搜索缓存的有效时间", "离线时使用上一次结果", "清空缓存后重新索引", "缓存命中率"].enumerated() {
+                let y = 228 + CGFloat(row) * 132
+                box(edge, y, wide, 112, .white)
+                box(edge + 24, y + 24, 64, 64, .init(hue: 0.55 + CGFloat(row) * 0.09, saturation: 0.3, brightness: 0.88, alpha: 1))
+                say(line, edge + 112, y + 24, 27, .semibold)
+                say("60 秒内的结果直接返回", edge + 112, y + 62, 21, .regular, .init(white: 0.5, alpha: 1))
+            }
+        }
+        return image.jpegData(compressionQuality: 0.8)?.base64EncodedString() ?? ""
     }
 }
