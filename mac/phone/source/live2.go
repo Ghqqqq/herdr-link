@@ -30,7 +30,6 @@ const (
 
 type live2Config struct {
 	command          func(context.Context) *exec.Cmd
-	lookup           func(context.Context, string) nodeAccess
 	idle, checkEvery time.Duration
 }
 
@@ -40,7 +39,7 @@ func bridgeCommand(ctx context.Context, home string) *exec.Cmd {
 	return cmd
 }
 
-// The hub authorizes exactly one (owner, device) at a time. Its lock protects
+// Both paths use one worker for the original grant. The hub lock protects
 // worker and controller transitions, including the order of all stdin messages.
 // Neither pipe I/O, network I/O nor waiting for a child happens under that lock.
 type live2State struct {
@@ -61,6 +60,7 @@ type bridgeWorker struct {
 	statusUnknown, lookupUnknown bool
 	current                      *live2Conn
 	remote                       string
+	peer                         string
 	route                        string
 	rtt                          int
 	idle                         time.Duration
@@ -75,40 +75,83 @@ type bridgeInput struct {
 }
 
 type live2Conn struct {
-	worker  *bridgeWorker
-	id      uint64
-	ctx     context.Context
-	cancel  context.CancelFunc
-	out     live2Queue
-	folders map[string]webFolderRequest // guarded by worker.h
-	puts    map[string]*webPut          // guarded by worker.h
+	worker       *bridgeWorker
+	id           uint64
+	peer, remote string
+	nodes        nodeAPI
+	nodeNonces   map[string]bool
+	ctx          context.Context
+	cancel       context.CancelFunc
+	out          live2Queue
+	folders      map[string]webFolderRequest // guarded by worker.h
+	puts         map[string]*webPut          // guarded by worker.h
 }
 
-func (h *hub) canLiveV2Locked() bool {
-	return !h.v2.stopped && h.online && h.Enabled && h.user != 0 && h.user == h.Owner &&
-		h.Device != "" && h.peers[h.Device].ID == h.Device
+type liveUpgrade struct {
+	accessGeneration
+	peer string
 }
 
-func (g *browserGateway) allowV2(r *http.Request) (accessGeneration, bool) {
+func (g *browserGateway) allowV2(r *http.Request) (liveUpgrade, bool) {
 	if r.URL.ForceQuery || len(r.Header.Values("Origin")) != 0 ||
 		len(r.Header.Values("X-Herdr-Client")) != 1 || r.Header.Get("X-Herdr-Client") != "ios-v2" {
-		return accessGeneration{}, false
+		return liveUpgrade{}, false
 	}
 	for _, site := range r.Header.Values("Sec-Fetch-Site") {
 		if site != "" && site != "same-origin" && site != "none" {
-			return accessGeneration{}, false
+			return liveUpgrade{}, false
 		}
 	}
+	return g.allowLive(r, true)
+}
+
+func (g *browserGateway) allowLive(r *http.Request, v2 bool) (liveUpgrade, bool) {
 	h := g.owner
 	h.Lock()
 	generation := h.access
 	h.Unlock()
-	if !g.check(r.Context(), r.RemoteAddr) {
-		return accessGeneration{}, false
-	}
+	peer, result := g.check(r.Context(), r.RemoteAddr)
 	h.Lock()
 	defer h.Unlock()
-	return generation, generation == h.access && h.canLiveV2Locked()
+	return liveUpgrade{generation, peer}, result == accessAllowed && h.canAttachLocked(generation, peer, v2)
+}
+
+func (h *hub) canAttachLocked(generation accessGeneration, peer string, v2 bool) bool {
+	return generation.policy == h.access.policy && generation.controller == h.access.controller &&
+		(!v2 || !h.v2.stopped && generation.lookup == h.access.lookup) && h.authorizedLocked(peer)
+}
+
+// Close and drain the old controller outside the hub lock. Competing
+// upgrades must still match the generation after the old handler exits.
+func (h *hub) drainLocked(ctx context.Context, generation accessGeneration, peer string, v2 bool) bool {
+	if !h.canAttachLocked(generation, peer, v2) || ctx.Err() != nil {
+		return false
+	}
+	if done := h.controllerDone; done != nil {
+		if h.webCancel != nil {
+			h.webCancel()
+		}
+		if h.shutdown != nil {
+			h.shutdown()
+		}
+		h.Unlock()
+		select {
+		case <-done:
+		case <-ctx.Done():
+		}
+		h.Lock()
+	}
+	return ctx.Err() == nil && h.canAttachLocked(generation, peer, v2)
+}
+
+func (h *hub) claimLocked() {
+	h.access.controller++
+	h.controllerDone = make(chan struct{})
+}
+
+func (h *hub) releaseLocked() {
+	close(h.controllerDone)
+	h.controllerDone = nil
 }
 
 // Fence upgrades still in progress, even when access is immediately restored.
@@ -153,7 +196,7 @@ func (g *browserGateway) startWorkerLocked() *bridgeWorker {
 	h.v2.starts = append(h.v2.starts, now)
 	ctx, cancel := context.WithCancel(context.Background())
 	cmd := g.v2.command(ctx)
-	cmd.Env = append(cmd.Environ(), "HERDR_LINK_PHONE="+fileDevice(h.permission))
+	cmd.Env = append(cmd.Environ(), "HERDR_LINK_PHONE="+fileDevice(h.primary()))
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	cmd.Cancel = func() error { return cmd.Process.Signal(syscall.SIGHUP) }
 	cmd.WaitDelay = 650 * time.Millisecond
@@ -179,7 +222,7 @@ func (g *browserGateway) startWorkerLocked() *bridgeWorker {
 		cancel()
 		return nil
 	}
-	w := &bridgeWorker{h: h, identity: h.permission, ctx: ctx, cancel: cancel,
+	w := &bridgeWorker{h: h, identity: h.primary(), ctx: ctx, cancel: cancel,
 		input: make(chan *bridgeInput, 512), done: make(chan struct{}), idle: g.v2.idle}
 	if w.idle <= 0 {
 		w.idle = 15 * time.Minute
@@ -234,21 +277,16 @@ func (w *bridgeWorker) checkAccess(g *browserGateway) {
 			h.Lock()
 			// A missing status has already closed the socket. Wait for a
 			// fresh snapshot instead of treating an empty peer map as denial.
-			if w.statusUnknown {
+			if w.statusUnknown || w.peer != h.Device && w.peer != h.Second {
 				h.Unlock()
 				continue
 			}
-			remote, serial, generation := w.remote, h.webSerial, h.access
+			remote, peer, generation := w.remote, w.peer, h.access
 			h.Unlock()
-			result := accessDenied
-			if g.v2.lookup != nil {
-				result = g.v2.lookup(w.ctx, remote)
-			} else if g.check(w.ctx, remote) {
-				result = accessAllowed
-			}
+			id, result := g.check(w.ctx, remote)
 			h.Lock()
-			if w.ctx.Err() == nil && serial == h.webSerial && generation == h.access {
-				if !h.canLiveV2Locked() || h.permission != w.identity {
+			if w.ctx.Err() == nil && generation == h.access {
+				if !h.authorizedLocked(peer) || h.primary() != w.identity || result == accessAllowed && id != peer {
 					result = accessDenied
 				}
 				if result == accessAllowed {
@@ -339,7 +377,7 @@ func (h *hub) routeV2Locked() {
 	if w == nil {
 		return
 	}
-	if w.identity != h.permission {
+	if w.identity != h.primary() {
 		h.invalidateAccessLocked()
 		return
 	}
@@ -373,7 +411,8 @@ func (c *live2Conn) currentLocked() bool {
 	w := c.worker
 	h := w.h
 	return c.ctx.Err() == nil && w.ctx.Err() == nil && h.v2.worker == w && w.current == c &&
-		h.webSerial == c.id && h.webCancel != nil && h.canLiveV2Locked() && h.permission == w.identity
+		h.webSerial == c.id && h.webCancel != nil && h.webPeer == c.peer &&
+		!h.v2.stopped && h.authorizedLocked(c.peer) && h.primary() == w.identity
 }
 
 func (c *live2Conn) current() bool {
@@ -383,19 +422,19 @@ func (c *live2Conn) current() bool {
 	return c.currentLocked()
 }
 
-func (g *browserGateway) attachV2(c *live2Conn, remote string, generation accessGeneration) bool {
+func (g *browserGateway) attachV2(c *live2Conn, remote string, upgrade liveUpgrade) bool {
 	h := g.owner
 	for {
-		if !g.check(c.ctx, remote) {
+		if !g.checkPeer(c.ctx, remote, upgrade.peer) {
 			return false
 		}
 		h.Lock()
-		if c.ctx.Err() != nil || h.access != generation || !h.canLiveV2Locked() {
+		if !h.drainLocked(c.ctx, upgrade.accessGeneration, upgrade.peer, true) {
 			h.Unlock()
 			return false
 		}
 		w := h.v2.worker
-		if w != nil && (w.ctx.Err() != nil || w.identity != h.permission) {
+		if w != nil && (w.ctx.Err() != nil || w.identity != h.primary()) {
 			w.stopLocked()
 			h.Unlock()
 			select {
@@ -412,25 +451,22 @@ func (g *browserGateway) attachV2(c *live2Conn, remote string, generation access
 				return false
 			}
 		}
-		if h.webCancel != nil {
-			h.webCancel()
-		}
-		if w.current != nil {
-			w.detachLocked(w.current)
-		}
+		h.claimLocked()
 		if w.timer != nil {
 			w.timer.Stop()
 			w.timer = nil
 		}
 		h.webSerial++
 		c.id, c.worker = h.webSerial, w
+		c.peer, c.remote, c.nodes = upgrade.peer, remote, g.nodes
+		h.webPeer = c.peer
 		h.webCancel, h.webKind = c.cancel, "ios"
 		h.lastProbe = time.Time{}
 		h.path, h.rtt = "", 0
 		w.current = c
 		w.lookupUnknown = false
 		w.eventLocked("conn.open", c.id)
-		w.remote = remote
+		w.remote, w.peer = remote, c.peer
 		return true
 	}
 }
@@ -439,9 +475,13 @@ func (c *live2Conn) detach() {
 	c.cancel()
 	h := c.worker.h
 	h.Lock()
+	for _, p := range c.puts {
+		p.takeLocked()
+	}
 	c.worker.detachLocked(c)
 	if c.id == h.webSerial {
-		h.webCancel, h.webKind = nil, ""
+		h.webCancel, h.webKind, h.webPeer = nil, "", ""
+		h.releaseLocked()
 		if h.shutdown == nil {
 			h.path, h.rtt = "", 0
 		}
@@ -450,7 +490,7 @@ func (c *live2Conn) detach() {
 	h.notify()
 }
 
-func (g *browserGateway) upgradeV2(rw http.ResponseWriter, r *http.Request, generation accessGeneration) {
+func (g *browserGateway) upgradeV2(rw http.ResponseWriter, r *http.Request, generation liveUpgrade) {
 	ws, err := websocket.Accept(rw, r, &websocket.AcceptOptions{CompressionMode: websocket.CompressionDisabled})
 	if err != nil {
 		return
@@ -463,10 +503,16 @@ func (g *browserGateway) upgradeV2(rw http.ResponseWriter, r *http.Request, gene
 	if !g.attachV2(c, r.RemoteAddr, generation) {
 		return
 	}
-	defer c.detach()
+	var readers sync.WaitGroup
+	defer func() {
+		cancel()
+		ws.CloseNow()
+		readers.Wait()
+		c.detach()
+	}()
 	g.owner.notify()
-	go c.readPhone(g, ws)
-	go c.ping(ws)
+	readers.Go(func() { c.readPhone(g, ws) })
+	readers.Go(func() { c.ping(ws) })
 	for c.current() {
 		data := c.out.next(ctx)
 		if data == nil || !c.current() {
@@ -576,6 +622,12 @@ func (c *live2Conn) readPhone(g *browserGateway, ws *websocket.Conn) {
 		if strings.HasPrefix(kind, "conn.") || kind == "session.folder" {
 			continue
 		}
+		if strings.HasPrefix(kind, "node.") {
+			if kind == "node.allow" && !c.allowNode(m) {
+				invalid()
+			}
+			continue
+		}
 		if strings.HasPrefix(kind, "file.") {
 			// Only file.put comes from the phone. In particular it can
 			// never report success to the worker or choose a token.
@@ -610,7 +662,7 @@ func (c *live2Conn) readPhone(g *browserGateway, ws *websocket.Conn) {
 			case "preview.open":
 				lease.close()
 				var answer previewReply
-				lease, answer = g.startPreview(c.ctx, c.current, req)
+				lease, answer = g.startPreview(c.ctx, c.current, c.peer, req)
 				requestID = req.Nonce
 				raw, _ := json.Marshal(answer)
 				c.send(answer.Type, raw)
@@ -650,13 +702,14 @@ func (w *bridgeWorker) readOutput(out io.Reader) {
 	for scanner.Scan() && w.ctx.Err() == nil {
 		m, kind := decodeLive2(scanner.Bytes())
 		var id uint64
-		if kind == "" || strings.HasPrefix(kind, "conn.") || strings.HasPrefix(kind, "preview.") || strings.HasPrefix(kind, "web.") ||
+		if kind == "" || strings.HasPrefix(kind, "conn.") || strings.HasPrefix(kind, "preview.") || strings.HasPrefix(kind, "web.") || strings.HasPrefix(kind, "node.") ||
 			json.Unmarshal(m["conn"], &id) != nil || id == 0 {
 			continue
 		}
 		w.h.Lock()
 		c := w.current
 		ok := c != nil && c.id == id && c.currentLocked()
+		primary := ok && c.nodes != nil && c.peer == w.h.Device
 		w.h.Unlock()
 		if !ok {
 			continue
@@ -670,7 +723,7 @@ func (w *bridgeWorker) readOutput(out io.Reader) {
 			continue
 		}
 		if kind == "welcome" {
-			addWebFeature(m)
+			welcomeFeatures(m, true, primary)
 		}
 		delete(m, "conn")
 		line := m.encode()
@@ -704,7 +757,7 @@ func (c *live2Conn) send(kind string, data []byte) {
 	}
 	fifo := &q.control
 	switch kind {
-	case "term.frame", "term.history", "feed.page", "feed.peek", "feed.detail", "crew.detail":
+	case "term.frame", "term.history", "feed.page", "feed.peek", "feed.detail", "crew.detail", "look.picture":
 		fifo = &q.bulk
 	}
 	if len(data) > v2MacLimit || fifo.bytes+len(data) > v2QueueLimit {

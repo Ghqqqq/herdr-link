@@ -3,8 +3,8 @@ package main
 // Simulator-only adapters. TestSimHost is run from the separately built
 // test binary. No init, flag, listener or identity override in the app.
 import (
-	"cmp"
 	"bufio"
+	"cmp"
 	"context"
 	"flag"
 	"fmt"
@@ -217,10 +217,13 @@ type simLink struct {
 	cut     context.CancelFunc
 }
 
-func (s *simLink) permitted(context.Context, string) bool {
+func (s *simLink) permitted(context.Context, string) (string, nodeAccess) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return !s.refused
+	if s.refused {
+		return "", accessDenied
+	}
+	return "simulator", accessAllowed
 }
 
 func (s *simLink) route() {

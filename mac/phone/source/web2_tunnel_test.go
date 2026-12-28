@@ -210,7 +210,7 @@ func TestWeb2TunnelRefusals(t *testing.T) {
 	g := webTunnelGateway(t)
 	g.webWait = time.Second
 	var refused atomic.Bool
-	g.check = func(_ context.Context, remote string) bool { return remote == "pipe" || !refused.Load() }
+	g.check = fakeCheck(func(_ context.Context, remote string) bool { return remote == "pipe" || !refused.Load() })
 	c := startWebClient(t, g)
 	ln := webListen(t, "tcp4")
 	port := webPort(ln)

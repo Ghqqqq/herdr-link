@@ -16,13 +16,20 @@ Lines of JSON, UTF-8, at most 4 KiB from a client.
 | action | Effect |
 |---|---|
 | `login` | starts the login; the state then carries `url`, which only ever is `https://login.tailscale.com/…` |
-| `allow` | authorises the phone `id` from `phones`. It is also "go on" for the phone that is already chosen |
+| `allow` | authorises the phone `id` from `phones`. Choosing the current primary resumes access for both identities. Choosing a different primary clears the previous grant, including its secondary |
+| `second.remove` | removes the secondary and ends its session, leaving the primary available. Omit `id`, or supply the displayed secondary ID to avoid removing a later replacement |
 | `pause`, `revoke`, `check`, `logout` | as today from the window |
 | `network.system` | save and apply the default policy, with system UDP, ordinary proxy lookup and Tailscale home selection |
 | `network.mixed` | save and enable physical UDP trials, proxy-first control and relay connections, and relay-based home selection |
 | `close` | the user turns the connection off: the host writes the empty file `iphone-net/closed` and ends with exit code 10. The app then ends too |
 
 The socket also accepts the two install actions below. Everything else, `quit` included, is ignored on the socket. Every action goes through the same queue and the same checks as those from stdin. No action has an answer of its own: the next state is the answer. The state holds the names and private addresses of the user's own devices: it goes to this socket and stdout only, never to `status.json` (that file stays as it is), a log or an error text.
+
+## One phone with two identities
+
+`chosen` remains the primary StableID selected on the Mac. The phone can also authorise its built-in Tailscale node from the primary connection as described in [protocol §15](protocol-v2.md#15-a-second-identity-of-the-same-phone). The private state adds `second`, either `null` or an object such as `{"id":"nSecond","name":"Example phone","online":true}`. When the saved node is missing from the current eligible peers its name is empty and `online` is false. Show the ID as well as the name for review. To remove that entry, send `{"action":"second.remove","id":"nSecond"}`. A failed save leaves the current grant in place and sets `info`.
+
+`phoneOnline` is true when either identity is online. Live probes follow the attached identity. With no session, `check` prefers the online primary and otherwise uses the online secondary. Both identities share one session slot. SSH requires the primary. Pause disables both identities. Revocation, logout and a change of owner clear both.
 
 ## Reading the network state
 
@@ -110,7 +117,7 @@ If the control socket is unavailable after an installation, use the installer ro
 1. From the repository root, run `python3 release/stage_ota.py`. It verifies the latest completed signed build under `release/out/iphone`. Use `--app PATH` to select a signed app yourself. The script writes `HerdrLink.ipa` and `install.json` in the private `~/.config/herdr/iphone-net/install/` directory. Tests use `--dir PATH` to stage elsewhere. Staging never opens a port.
 2. With the intended iPhone authorised, send `{"action":"install.open","minutes":30}` followed by a newline on `control.sock`. Read past the initial snapshot. The listener stays `closed` during verification and certificate issuance. When `install` becomes `open`, use `installLink` from that state. Both fields are exclusive to the control socket. Keep the link private and avoid logging the state.
 3. On that iPhone, keep Tailscale connected, open the link in Safari and tap **安装**. The host uses its own tsnet node and Tailscale certificate on port 443 (8443 if 443 is occupied). Only the authorised phone can fetch the page, manifest and IPA. iOS still checks signing, provisioning and device eligibility. Personal Team builds may be refused for over-the-air installation.
-4. Send `{"action":"install.close"}` to stop immediately, including any download. Otherwise the window expires after the requested time (default 30 minutes, maximum 120). Restarting the host always leaves it closed. Replacing or clearing the staged files invalidates the window. `python3 release/stage_ota.py --clear` moves just the pair to a private sibling directory named `.install-saved-…`.
+4. Send `{"action":"install.close"}` to stop immediately, including any download. Otherwise the window expires after the requested time (default 30 minutes, maximum 120). Restarting the host always leaves it closed. Changing either authorised identity or replacing or clearing the staged files invalidates the window. `python3 release/stage_ota.py --clear` moves just the pair to a private sibling directory named `.install-saved-…`.
 
 `no_build` means the pair is missing, unsafe, changed or failed its SHA-256 check. `no_https` means MagicDNS or HTTPS certificates are disabled, or the certificate could not be obtained. Check the tailnet DNS settings before retrying. Public certificate issuance records the node's DNS name in certificate transparency logs. `failed` indicates an invalid request, unavailable phone authorisation or listener failure. No failure enables public access, switches to HTTP or disconnects existing phone sessions.
 

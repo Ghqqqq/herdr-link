@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net"
 	"net/netip"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -99,7 +100,12 @@ func (h *hub) networkFacts(ctx context.Context, srv *tsnet.Server, lc *local.Cli
 	call, done := context.WithTimeout(ctx, time.Second)
 	defer done()
 	who, err := lc.WhoIs(call, peer.IP)
-	if err == nil && who != nil && who.Node != nil && who.UserProfile != nil && h.allowed(who.Node.View(), *who.UserProfile) && string(who.Node.StableID) == peer.ID {
+	h.Lock()
+	owner, allowed := h.Owner, h.authorizedLocked(peer.ID)
+	h.Unlock()
+	ip, _ := netip.ParseAddr(peer.IP)
+	if err == nil && allowed && who != nil && who.Node != nil && who.UserProfile != nil && string(who.Node.StableID) == peer.ID &&
+		eligibleNode(who.Node.View(), who.UserProfile.ID, owner) && slices.Contains(who.Node.Addresses, netip.PrefixFrom(ip, ip.BitLen())) {
 		f.LAN = nearby(localLinks(), who.Node.Endpoints)
 		if outward.IsValid() && outward.IsGlobalUnicast() && !outward.IsPrivate() {
 			for _, ap := range who.Node.Endpoints {
@@ -183,6 +189,18 @@ func (f linkFacts) guidance(route string, latency int) string {
 	return "仍在使用中继，可切到与 Mac 相同的 Wi-Fi 后再测"
 }
 
+// Probe the attached path. Without a session prefer an online primary.
+func (h *hub) phoneLocked() device {
+	if h.webCancel != nil && h.webPeer != "" {
+		return h.peers[h.webPeer]
+	}
+	p := h.peers[h.Device]
+	if h.shutdown == nil && !p.Online && h.peers[h.Second].Online {
+		return h.peers[h.Second]
+	}
+	return p
+}
+
 // A single bounded user-triggered check. Re-run Tailscale's own endpoint
 // discovery and warm the WireGuard path with one TSMP ping. No app data.
 func (h *hub) checkPhone(ctx context.Context, lc *local.Client, srv *tsnet.Server) {
@@ -191,8 +209,8 @@ func (h *hub) checkPhone(ctx context.Context, lc *local.Client, srv *tsnet.Serve
 		h.Unlock()
 		return
 	}
-	peer, ok := h.peers[h.Device]
-	if !ok || !peer.Online {
+	peer := h.phoneLocked()
+	if !h.authorizedLocked(peer.ID) || !peer.Online {
 		h.testResult = "手机 Tailscale 未在线"
 		h.facts = linkFacts{}
 		h.hint = ""
@@ -217,8 +235,8 @@ func (h *hub) checkPhone(ctx context.Context, lc *local.Client, srv *tsnet.Serve
 		valid := func() bool {
 			h.Lock()
 			defer h.Unlock()
-			cur, exists := h.peers[peer.ID]
-			return token == h.testSerial && h.Enabled && h.online && exists && h.user == h.Owner && h.Device == peer.ID && cur.IP == peer.IP && cur.Online
+			cur := h.phoneLocked()
+			return token == h.testSerial && h.authorizedLocked(peer.ID) && cur.ID == peer.ID && cur.IP == peer.IP && cur.Online
 		}
 		if m, ok := srv.Sys().MagicSock.GetOK(); ok && valid() {
 			m.ReSTUN("herdr-phone-check")

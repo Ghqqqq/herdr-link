@@ -17,9 +17,18 @@ import (
 	"time"
 )
 
+func fakeCheck(allowed func(context.Context, string) bool) func(context.Context, string) (string, nodeAccess) {
+	return func(ctx context.Context, remote string) (string, nodeAccess) {
+		if allowed(ctx, remote) {
+			return "iphone", accessAllowed
+		}
+		return "", accessDenied
+	}
+}
+
 func fakeGateway() *browserGateway {
-	return &browserGateway{host: "100.64.0.5", owner: &hub{wake: make(chan struct{}, 1), online: true, user: 42, permission: permission{Owner: 42, Device: "iphone", Enabled: true}},
-		check:   func(ctx context.Context, remote string) bool { return true },
+	return &browserGateway{host: "100.64.0.5", owner: &hub{peers: map[string]device{"iphone": {ID: "iphone"}}, wake: make(chan struct{}, 1), online: true, user: 42, permission: permission{Owner: 42, Device: "iphone", Enabled: true}},
+		check:   fakeCheck(func(context.Context, string) bool { return true }),
 		command: func(ctx context.Context) *exec.Cmd { return exec.CommandContext(ctx, "/bin/cat") }}
 }
 func TestSiteAccess(t *testing.T) {
@@ -38,7 +47,7 @@ func TestSiteAccess(t *testing.T) {
 		{"GET", g.host, "/state.json", "", true, 404},
 		{"GET", g.host, "/icon.png", "", true, 200},
 	} {
-		g.check = func(context.Context, string) bool { return tt.auth }
+		g.check = fakeCheck(func(context.Context, string) bool { return tt.auth })
 		r := httptest.NewRequest(tt.method, tt.uri, nil)
 		r.Host = tt.host
 		if tt.origin != "" {

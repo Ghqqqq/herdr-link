@@ -1,7 +1,8 @@
 package main
+
 import (
-  _ "tailscale.com/tsnet"
-  _ "tailscale.com/feature/ssh"
-  _ "tailscale.com/ssh/tailssh"
-  _ "github.com/creack/pty"
+	_ "github.com/creack/pty"
+	_ "tailscale.com/feature/ssh"
+	_ "tailscale.com/ssh/tailssh"
+	_ "tailscale.com/tsnet"
 )

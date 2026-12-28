@@ -26,13 +26,31 @@ var (
 	webNonce     = regexp.MustCompile(`^[A-Za-z0-9_-]{1,96}$`)
 )
 
-func addWebFeature(m live2Message) {
-	var features []string
+func welcomeFeatures(m live2Message, web, primary bool) {
+	var features []json.RawMessage
 	if raw, ok := m["features"]; ok && json.Unmarshal(raw, &features) != nil {
-		return
+		delete(m, "features")
 	}
-	if !slices.Contains(features, "web") {
-		m["features"], _ = json.Marshal(append(features, "web"))
+	out := features[:0]
+	for _, raw := range features {
+		var feature string
+		_ = json.Unmarshal(raw, &feature)
+		if feature == "node.allow" {
+			continue
+		}
+		if feature == "web" {
+			web = false
+		}
+		out = append(out, raw)
+	}
+	if web {
+		out = append(out, json.RawMessage(`"web"`))
+	}
+	if primary {
+		out = append(out, json.RawMessage(`"node.allow"`))
+	}
+	if out != nil {
+		m["features"], _ = json.Marshal(out)
 	}
 }
 
@@ -127,6 +145,7 @@ type webLease struct {
 	port           int
 	ticket         string
 	slots, lookups chan struct{}
+	drained        chan struct{}
 	once           sync.Once
 	mu             sync.Mutex
 	files          []*webFile
@@ -159,7 +178,7 @@ func (g *browserGateway) startWeb(c *live2Conn, nonce string) *webLease {
 	}
 	ctx, cancel := context.WithCancel(c.ctx)
 	l := &webLease{g: g, c: c, ctx: ctx, cancel: cancel, listener: ln, ticket: webKey(24), port: port,
-		slots: make(chan struct{}, 128), lookups: make(chan struct{}, 16)}
+		slots: make(chan struct{}, 128), lookups: make(chan struct{}, 16), drained: make(chan struct{})}
 	context.AfterFunc(ctx, l.close)
 	go l.accept()
 	c.sendWeb("web.ready", map[string]any{"nonce": nonce, "ticket": l.ticket, "port": port, "hosts": webHosts(ctx, g.previewHost)})
@@ -208,6 +227,7 @@ func (l *webLease) close() {
 	l.once.Do(func() {
 		l.cancel() // also interrupts both ends of every copy and any pending lookups
 		l.listener.Close()
+		<-l.drained
 		l.mu.Lock()
 		defer l.mu.Unlock()
 		for _, f := range l.files {
@@ -218,7 +238,10 @@ func (l *webLease) close() {
 }
 
 func (l *webLease) accept() {
-	defer l.close()
+	var tunnels sync.WaitGroup
+	defer close(l.drained)
+	defer tunnels.Wait()
+	defer l.cancel()
 	for {
 		conn, err := l.listener.Accept()
 		if err != nil {
@@ -231,7 +254,7 @@ func (l *webLease) accept() {
 		conn.SetReadDeadline(time.Now().Add(cmp.Or(l.g.webWait, 60*time.Second)))
 		select {
 		case l.slots <- struct{}{}:
-			go l.tunnel(conn)
+			tunnels.Go(func() { l.tunnel(conn) })
 		default:
 			webRefuse(conn)
 			conn.Close()
@@ -267,7 +290,7 @@ func (l *webLease) tunnel(phone net.Conn) {
 	key, target, ok := strings.Cut(header, " ")
 	peer := phone.RemoteAddr()
 	if !valid || !ok || subtle.ConstantTimeCompare([]byte(key), []byte(l.ticket)) != 1 ||
-		peer == nil || !l.current() || !l.g.check(l.ctx, peer.String()) || !l.current() {
+		peer == nil || !l.current() || !l.g.checkPeer(l.ctx, peer.String(), l.c.peer) || !l.current() {
 		webRefuse(phone)
 		return
 	}

@@ -242,7 +242,7 @@ func readControls(ctx context.Context, r io.Reader, commands chan<- control) {
 			continue
 		}
 		switch v.Action {
-		case "login", "allow", "pause", "revoke", "check", "logout", "close", "network.system", "network.mixed", "install.open", "install.close":
+		case "login", "allow", "second.remove", "pause", "revoke", "check", "logout", "close", "network.system", "network.mixed", "install.open", "install.close":
 			select {
 			case commands <- v:
 			case <-ctx.Done():

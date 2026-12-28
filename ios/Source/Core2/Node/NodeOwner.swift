@@ -217,7 +217,12 @@ enum ConnectionWay: String, CaseIterable {
             approved()
             changed()
         } else {
-            issue = event.code == "notVisible" ? "Mac 还没看到这个新身份，过几秒再点一次" : "Mac 没有允许。看看登录的是不是和 Mac 一样的账号"
+            switch event.code {
+            // It has only just joined, or the Mac was looking at something else.
+            case "notVisible", "changed", "busy": issue = "Mac 还没看到这个新身份，过几秒再点一次"
+            case "storage": issue = "Mac 没能存下来。看看它的磁盘是不是满了"
+            default: issue = "Mac 没有允许。看看登录的是不是和 Mac 一样的账号"
+            }
         }
     }
 

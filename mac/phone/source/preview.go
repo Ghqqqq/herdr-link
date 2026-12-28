@@ -146,7 +146,7 @@ func sameDevSite(u, target *url.URL) bool {
 	return false
 }
 
-func previewHandler(ctx context.Context, g *browserGateway, current func() bool, target *url.URL, address, ticket string, writes bool, transport *http.Transport) http.Handler {
+func previewHandler(ctx context.Context, g *browserGateway, current func() bool, peer string, target *url.URL, address, ticket string, writes bool, transport *http.Transport) http.Handler {
 	displayed := "http://" + address
 	proxy := &httputil.ReverseProxy{
 		Transport: transport, ErrorLog: log.New(io.Discard, "", 0),
@@ -219,7 +219,7 @@ func previewHandler(ctx context.Context, g *browserGateway, current func() bool,
 			return
 		}
 		cookie, e := r.Cookie(previewCookie)
-		if e != nil || subtle.ConstantTimeCompare([]byte(cookie.Value), []byte(ticket)) != 1 || !g.check(r.Context(), r.RemoteAddr) {
+		if e != nil || subtle.ConstantTimeCompare([]byte(cookie.Value), []byte(ticket)) != 1 || !g.checkPeer(r.Context(), r.RemoteAddr, peer) {
 			deny()
 			return
 		}
@@ -266,7 +266,7 @@ func previewHandler(ctx context.Context, g *browserGateway, current func() bool,
 	})
 }
 
-func (g *browserGateway) startPreview(parent context.Context, current func() bool, req previewRequest) (*previewLease, previewReply) {
+func (g *browserGateway) startPreview(parent context.Context, current func() bool, peer string, req previewRequest) (*previewLease, previewReply) {
 	fail := previewReply{Type: "preview.error", Nonce: req.Nonce, Message: "只支持 Mac 的本地开发地址和 1024–65535 端口"}
 	target, e := loopOrigin(req.Origin)
 	if e != nil || g.openPreview == nil || !current() || (g.previewAllowed != nil && !g.previewAllowed(req.Origin)) {
@@ -292,7 +292,7 @@ func (g *browserGateway) startPreview(parent context.Context, current func() boo
 	address := net.JoinHostPort(g.previewHost, fmt.Sprint(port))
 	ctx, cancel := context.WithTimeout(parent, previewTTL)
 	b := &previewLease{stop: cancel, transport: previewTransport(target), sockets: make(map[net.Conn]bool)}
-	b.server = &http.Server{Handler: previewHandler(ctx, g, current, target, address, ticket, req.AllowWrites, b.transport), BaseContext: func(net.Listener) context.Context { return ctx }, ConnState: b.track,
+	b.server = &http.Server{Handler: previewHandler(ctx, g, current, peer, target, address, ticket, req.AllowWrites, b.transport), BaseContext: func(net.Listener) context.Context { return ctx }, ConnState: b.track,
 		ReadHeaderTimeout: 7 * time.Second, IdleTimeout: 45 * time.Second, MaxHeaderBytes: 24 << 10, ErrorLog: log.New(io.Discard, "", 0)}
 	go func() { _ = b.server.Serve(l); b.close() }()
 	go func() { <-ctx.Done(); b.close() }()

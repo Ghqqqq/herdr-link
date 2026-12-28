@@ -52,10 +52,10 @@ func installDomain(st *ipnstate.Status) string {
 // Each open owns a fresh context and snapshot. A late certificate or listener
 // from an older window can never publish into its replacement.
 type installWindow struct {
-	phone, domain string
-	ctx           context.Context
-	cancel        context.CancelFunc
-	state         atomic.Pointer[installState]
+	phone, second, domain string
+	ctx                   context.Context
+	cancel                context.CancelFunc
+	state                 atomic.Pointer[installState]
 }
 
 func (w *installWindow) snapshot() installState {
@@ -74,9 +74,16 @@ func (s *controlServer) closeInstall() {
 	}
 }
 
+func (v update) secondID() string {
+	if v.Second != nil {
+		return v.Second.ID
+	}
+	return ""
+}
+
 func (s *controlServer) syncInstall(v update, domain string) {
 	w := s.install
-	if w != nil && w.ctx.Err() == nil && (!v.Enabled || v.Chosen != w.phone || w.domain != domain) {
+	if w != nil && w.ctx.Err() == nil && (!v.Enabled || v.Chosen != w.phone || v.secondID() != w.second || w.domain != domain) {
 		s.closeInstall()
 	}
 }
@@ -91,7 +98,7 @@ func (s *controlServer) changeInstall(parent context.Context, c control, v updat
 		minutes = 30
 	}
 	ctx, cancel := context.WithTimeout(parent, time.Duration(max(0, minutes))*time.Minute)
-	w := &installWindow{phone: v.Chosen, domain: domain, ctx: ctx, cancel: cancel}
+	w := &installWindow{phone: v.Chosen, second: v.secondID(), domain: domain, ctx: ctx, cancel: cancel}
 	s.install = w
 	if !v.Enabled || v.Chosen == "" || minutes < 0 {
 		cancel()

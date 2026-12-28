@@ -64,12 +64,12 @@ func TestPreviewLease(t *testing.T) {
 	g := fakeGateway()
 	var paired atomic.Bool
 	paired.Store(true)
-	g.check = func(context.Context, string) bool { return paired.Load() }
+	g.check = fakeCheck(func(context.Context, string) bool { return paired.Load() })
 	g.previewHost = "127.0.0.1"
 	g.openPreview = func() (net.Listener, error) { return net.Listen("tcp4", "127.0.0.1:0") }
 	client := &http.Client{Timeout: 3 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 	for _, writes := range []bool{false, true} {
-		lease, s := g.startPreview(t.Context(), func() bool { return true }, previewRequest{Nonce: "n", Origin: upstream.URL, AllowWrites: writes})
+		lease, s := g.startPreview(t.Context(), func() bool { return true }, "iphone", previewRequest{Nonce: "n", Origin: upstream.URL, AllowWrites: writes})
 		if lease == nil || s.Type != "preview.ready" || s.PreviewPort == 0 {
 			t.Fatal("no lease")
 		}

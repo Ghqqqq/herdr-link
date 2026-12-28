@@ -145,7 +145,22 @@ func (l *v2Listener) Accept() (net.Conn, error) {
 
 func dialLive(t *testing.T, g *browserGateway, version string) *websocket.Conn {
 	t.Helper()
+	return dialLiveFrom(t, g, version, "")
+}
+
+type phonePipe struct {
+	net.Conn
+	remote net.Addr
+}
+
+func (c phonePipe) RemoteAddr() net.Addr { return c.remote }
+
+func dialLiveFrom(t *testing.T, g *browserGateway, version, remote string) *websocket.Conn {
+	t.Helper()
 	a, b := net.Pipe()
+	if remote != "" {
+		a = phonePipe{a, net.TCPAddrFromAddrPort(netip.MustParseAddrPort(remote))}
+	}
 	t.Cleanup(func() { a.Close(); b.Close() })
 	go (&http.Server{Handler: g}).Serve(&v2Listener{conn: a})
 	transport := &http.Transport{DialContext: func(context.Context, string, string) (net.Conn, error) { return b, nil }}
@@ -254,10 +269,10 @@ func TestV2Forbidden(t *testing.T) {
 		{"cross site", "iphone", "ios-v2", "", "", "cross-site"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			g.check = func(context.Context, string) bool {
-				peer := &tailcfg.Node{StableID: tailcfg.StableNodeID(tt.device), User: 42}
+			g.check = fakeCheck(func(context.Context, string) bool {
+				peer := &tailcfg.Node{StableID: tailcfg.StableNodeID(tt.device), User: 42, Hostinfo: (&tailcfg.Hostinfo{OS: "iOS"}).View()}
 				return g.owner.allowed(peer.View(), tailcfg.UserProfile{ID: 42})
-			}
+			})
 			req := httptest.NewRequest("GET", "/v2/live"+tt.query, nil)
 			req.Host = g.host
 			if tt.client != "" {
@@ -336,12 +351,12 @@ func TestV2DisconnectDuringUpgrade(t *testing.T) {
 	for _, at := range []int32{1, 2} {
 		g := newV2Gateway(t)
 		var checks atomic.Int32
-		g.check = func(context.Context, string) bool {
+		g.check = fakeCheck(func(context.Context, string) bool {
 			if checks.Add(1) == at {
 				g.owner.change(control{Action: "disconnect"})
 			}
 			return true
-		}
+		})
 		if at == 1 {
 			req := httptest.NewRequest("GET", "/v2/live", nil)
 			req.Host = g.host
@@ -389,7 +404,7 @@ func TestV2Terminate(t *testing.T) {
 			case "change device":
 				h.change(control{Action: "allow", ID: "other"})
 			case "change owner", "peer lost":
-				status := &ipnstate.Status{BackendState: "Running", Self: &ipnstate.PeerStatus{UserID: 42}, TailscaleIPs: []netip.Addr{netip.MustParseAddr(g.host)}}
+				status := &ipnstate.Status{BackendState: "Running", Self: &ipnstate.PeerStatus{ID: "host", UserID: 42}, TailscaleIPs: []netip.Addr{netip.MustParseAddr(g.host)}}
 				if reason == "change owner" {
 					status.Self.UserID = 43
 				}
@@ -421,13 +436,13 @@ func TestV2AuthorizationLoss(t *testing.T) {
 			g.v2.checkEvery = 250 * time.Millisecond
 			var denied atomic.Bool
 			var failures atomic.Int32
-			g.check = func(context.Context, string) bool {
+			g.check = fakeCheck(func(context.Context, string) bool {
 				if denied.Load() {
 					failures.Add(1)
 					return false
 				}
 				return true
-			}
+			})
 			c := dialLive(t, g, "v2")
 			pid := readV2(t, c, "welcome")["pid"]
 			w := currentV2(t, h).worker
@@ -647,13 +662,13 @@ func TestV2Preview(t *testing.T) {
 func TestV1Fence(t *testing.T) {
 	g := newV2Gateway(t)
 	var checks, starts atomic.Int32
-	g.check = func(context.Context, string) bool {
+	g.check = fakeCheck(func(context.Context, string) bool {
 		if checks.Add(1) == 2 {
 			// WhoIs just approved A. The owner authorizes B before attach.
 			g.owner.change(control{Action: "allow", ID: "other"})
 		}
 		return true
-	}
+	})
 	g.command = func(ctx context.Context) *exec.Cmd {
 		starts.Add(1)
 		return exec.CommandContext(ctx, "/usr/bin/true")
@@ -712,7 +727,7 @@ func TestV2PersistenceFailure(t *testing.T) {
 	if action := os.Getenv("HERDR_TEST_SAVE_ACTION"); action != "" {
 		// Only this subprocess runs out of descriptors. Creating the temporary
 		// file fails but removing an existing file still works.
-		h := &hub{root: os.Getenv("HERDR_TEST_SAVE_DIR"), permission: permission{42, "iphone", true}}
+		h := &hub{root: os.Getenv("HERDR_TEST_SAVE_DIR"), permission: permission{Owner: 42, Device: "iphone", Enabled: true}}
 		var limit syscall.Rlimit
 		if syscall.Getrlimit(syscall.RLIMIT_NOFILE, &limit) != nil {
 			os.Exit(10)
@@ -758,7 +773,7 @@ func TestV2PersistenceFailure(t *testing.T) {
 }
 
 func v2Snapshot() *ipnstate.Status {
-	return &ipnstate.Status{BackendState: "Running", Self: &ipnstate.PeerStatus{UserID: 42},
+	return &ipnstate.Status{BackendState: "Running", Self: &ipnstate.PeerStatus{ID: "host", UserID: 42},
 		TailscaleIPs: []netip.Addr{netip.MustParseAddr("100.64.0.5")},
 		Peer:         map[key.NodePublic]*ipnstate.PeerStatus{{}: {ID: "iphone", UserID: 42, OS: "iOS", TailscaleIPs: []netip.Addr{netip.MustParseAddr("100.64.0.7")}}}}
 }
@@ -891,22 +906,30 @@ func TestV2StaleProbe(t *testing.T) {
 	}
 }
 
+func fakeStatusResponse() (*http.Response, error) {
+	body, err := json.Marshal(v2Snapshot())
+	return &http.Response{StatusCode: 200, Body: io.NopCloser(bytes.NewReader(body))}, err
+}
+
 func TestV2UnknownWhoIs(t *testing.T) {
 	g := newV2Gateway(t)
 	h := g.owner
 	h.state(v2Snapshot(), h.root)
 	var status atomic.Int32
 	status.Store(200)
-	lc := &local.Client{OmitAuth: true, Transport: v2Transport(func(*http.Request) (*http.Response, error) {
+	lc := &local.Client{OmitAuth: true, Transport: v2Transport(func(r *http.Request) (*http.Response, error) {
+		if strings.HasSuffix(r.URL.Path, "/status") {
+			return fakeStatusResponse()
+		}
 		code := status.Load()
 		if code == 0 {
 			return nil, context.DeadlineExceeded
 		}
-		return &http.Response{StatusCode: int(code), Body: io.NopCloser(strings.NewReader(`{"Node":{"StableID":"iphone","User":42},"UserProfile":{"ID":42}}`))}, nil
+		return &http.Response{StatusCode: int(code), Body: io.NopCloser(strings.NewReader(`{"Node":{"StableID":"iphone","User":42,"Hostinfo":{"OS":"iOS"},"Addresses":["100.64.0.7/32"]},"UserProfile":{"ID":42}}`))}, nil
 	})}
-	lookup := func(ctx context.Context, _ string) nodeAccess { return h.verifyNode(ctx, lc, "100.64.0.7:1234") }
-	g.v2.lookup = lookup
-	g.check = func(ctx context.Context, remote string) bool { return lookup(ctx, remote) == accessAllowed }
+	g.check = func(ctx context.Context, _ string) (string, nodeAccess) {
+		return h.verifyNode(ctx, lc, "100.64.0.7:1234")
+	}
 	g.v2.checkEvery = 150 * time.Millisecond
 	c := dialLive(t, g, "v2")
 	pid := readV2(t, c, "welcome")["pid"]
@@ -944,7 +967,7 @@ func TestV2UnknownWhoIs(t *testing.T) {
 	h.state(v2Snapshot(), h.root)
 	reapedV2(t, w, pid)
 	status.Store(404)
-	if lookup(t.Context(), "") != accessDenied {
+	if _, result := g.check(t.Context(), ""); result != accessDenied {
 		t.Fatal("missing peer treated as transient failure")
 	}
 }
@@ -982,23 +1005,24 @@ func TestV2UnknownDuringAttach(t *testing.T) {
 	var failNext atomic.Bool
 	old := make(chan context.Context, 1)
 	g.v2.checkEvery = 30 * time.Millisecond
-	g.v2.lookup = func(context.Context, string) nodeAccess {
-		if failNext.Swap(false) {
-			return accessUnknown
-		}
-		return accessAllowed
-	}
-	g.check = func(ctx context.Context, _ string) bool {
-		if checks.Add(1) == 4 {
+	g.check = func(ctx context.Context, _ string) (string, nodeAccess) {
+		g.owner.Lock()
+		w := g.owner.v2.worker
+		g.owner.Unlock()
+		if w != nil && ctx == w.ctx {
+			if failNext.Swap(false) {
+				return "", accessUnknown
+			}
+		} else if checks.Add(1) == 4 {
 			previous := <-old
 			failNext.Store(true)
 			select {
 			case <-previous.Done():
 			case <-ctx.Done():
-				return false
+				return "", accessDenied
 			}
 		}
-		return true
+		return "iphone", accessAllowed
 	}
 	first := dialLive(t, g, "v2")
 	pid := readV2(t, first, "welcome")["pid"]
@@ -1020,6 +1044,7 @@ func TestV2ContractFields(t *testing.T) {
 	readV2(t, c, "welcome")
 	for _, raw := range []string{
 		`{"type":"send","id":"term_1","agent":"claude","key":"opaque","mode":"submit","nonce":"abcdefgh","madeAt":1800000000123,"text":"<&>"}`,
+		`{"type":"look.picture","nonce":"picture1"}`,
 		`{"type":"term.key","id":"term_1","view":19,"key":"left","n":7}`,
 		`{"type":"term.echo","id":"term_1","view":19,"n":7,"echo":false,"dropped":true}`,
 		`{"type":"inbox","stale":true,"sessions":[{"key":"opaque","agent":"shell"}]}`,
@@ -1045,7 +1070,7 @@ func TestV2ContractClasses(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	c := &live2Conn{ctx: ctx, cancel: cancel, out: live2Queue{ready: make(chan struct{}, 1)}}
-	bulk := []string{"term.frame", "term.history", "feed.page", "feed.peek", "feed.detail", "crew.detail"}
+	bulk := []string{"term.frame", "term.history", "feed.page", "feed.peek", "feed.detail", "crew.detail", "look.picture"}
 	control := []string{"welcome", "inbox", "live", "result", "error", "term.echo", "term.closed", "feed.snapshot", "feed.delta", "crew", "pong"}
 	for _, kind := range slices.Concat(bulk, control) {
 		c.send(kind, []byte(kind))

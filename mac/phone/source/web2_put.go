@@ -28,8 +28,8 @@ var (
 	putToken = regexp.MustCompile(`^f_[0-9a-f]{32}$`)
 )
 
-// A worker is bound to one authorization for its entire lifetime. Keep
-// this identity out of the phone protocol, including across reconnects.
+// The owner and original primary own files sent from either connection.
+// Keep this identity out of the phone protocol.
 func fileDevice(p permission) string {
 	d := sha256.Sum256([]byte(strconv.FormatUint(uint64(p.Owner), 10) + "\x00" + p.Device))
 	return hex.EncodeToString(d[:])

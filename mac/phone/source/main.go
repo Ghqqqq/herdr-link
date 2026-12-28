@@ -46,7 +46,13 @@ type device struct {
 type permission struct {
 	Owner   tailcfg.UserID `json:"owner"`
 	Device  string         `json:"device"`
+	Second  string         `json:"second,omitempty"`
 	Enabled bool           `json:"enabled"`
+}
+type secondDevice struct {
+	ID     string `json:"id"`
+	Name   string `json:"name"`
+	Online bool   `json:"online"`
 }
 type update struct {
 	WebReady    bool      `json:"webReady"`
@@ -67,16 +73,17 @@ type update struct {
 	RTT    int    `json:"rtt"`
 	Region string `json:"region"`
 
-	State     string   `json:"state"`
-	Address   string   `json:"address"`
-	URL       string   `json:"url"`
-	Phones    []device `json:"phones"`
-	Chosen    string   `json:"chosen"`
-	Enabled   bool     `json:"enabled"`
-	Attached  bool     `json:"attached"`
-	Keys      []string `json:"keys"`
-	Available bool     `json:"available"`
-	Info      string   `json:"info"`
+	State     string        `json:"state"`
+	Address   string        `json:"address"`
+	URL       string        `json:"url"`
+	Phones    []device      `json:"phones"`
+	Chosen    string        `json:"chosen"`
+	Second    *secondDevice `json:"second"`
+	Enabled   bool          `json:"enabled"`
+	Attached  bool          `json:"attached"`
+	Keys      []string      `json:"keys"`
+	Available bool          `json:"available"`
+	Info      string        `json:"info"`
 }
 type control struct {
 	Action  string `json:"action"`
@@ -86,7 +93,12 @@ type control struct {
 type hub struct {
 	v2              live2State
 	access          accessGeneration
+	pendingNode     *nodeRequest
+	nextNode        time.Time
+	self            string
+	controllerDone  chan struct{}
 	webSerial       uint64
+	webPeer         string
 	webCancel       context.CancelFunc
 	webKind         string
 	inputCheck      string
@@ -141,8 +153,9 @@ func (h *hub) probe(ctx context.Context, lc *local.Client) {
 	if time.Since(h.lastProbe) < delay {
 		return
 	}
-	ip, err := netip.ParseAddr(h.peers[h.Device].IP)
-	if err != nil {
+	peer := h.phoneLocked()
+	ip, err := netip.ParseAddr(peer.IP)
+	if err != nil || !h.authorizedLocked(peer.ID) {
 		return
 	}
 	id, webID := h.session, h.webSerial
@@ -150,7 +163,7 @@ func (h *hub) probe(ctx context.Context, lc *local.Client) {
 	go func() {
 		for attempt := 0; attempt < 3; attempt++ {
 			h.Lock()
-			ok := h.session == id && webID == h.webSerial && (h.shutdown != nil || h.webCancel != nil) && h.Enabled && h.online && h.Owner == h.user
+			ok := h.session == id && webID == h.webSerial && (h.shutdown != nil || h.webCancel != nil) && h.authorizedLocked(peer.ID)
 			h.Unlock()
 			if !ok {
 				return
@@ -164,7 +177,7 @@ func (h *hub) probe(ctx context.Context, lc *local.Client) {
 			}
 			if route != "" || attempt == 2 {
 				h.Lock()
-				if h.session == id && webID == h.webSerial && (h.shutdown != nil || h.webCancel != nil) {
+				if h.session == id && webID == h.webSerial && (h.shutdown != nil || h.webCancel != nil) && h.authorizedLocked(peer.ID) {
 					h.path, h.rtt, h.region = route, value, relayCode(result, route)
 				}
 				h.Unlock()
@@ -187,22 +200,21 @@ func eligible(p *ipnstate.PeerStatus, me tailcfg.UserID) bool {
 		p.Expired || (p.KeyExpiry != nil && !p.KeyExpiry.IsZero() && time.Now().After(*p.KeyExpiry)) {
 		return false
 	}
-	return strings.EqualFold(p.OS, "iOS") || strings.EqualFold(p.OS, "iPhoneOS")
+	return phoneOS(p.OS)
 }
+
+func phoneOS(os string) bool {
+	return strings.EqualFold(os, "iOS") || strings.EqualFold(os, "iPhoneOS")
+}
+
+// SSH is granted only to the device selected on the Mac.
 func (h *hub) allowed(peer tailcfg.NodeView, user tailcfg.UserProfile) bool {
 	h.Lock()
 	defer h.Unlock()
 	if !h.online || !h.Enabled || h.user == 0 || h.user != h.Owner || h.Device == "" || !peer.Valid() {
 		return false
 	}
-	if user.ID != h.Owner || peer.User() != h.Owner || peer.IsTagged() || peer.Sharer() != 0 || peer.Expired() {
-		return false
-	}
-	if !peer.KeyExpiry().IsZero() && time.Now().After(peer.KeyExpiry()) {
-		return false
-	}
-	_, present := h.peers[h.Device]
-	return present && string(peer.StableID()) == h.Device
+	return h.presentLocked(h.Device) && string(peer.StableID()) == h.Device && eligibleNode(peer, user.ID, h.Owner)
 }
 func writePrivate(path string, v any) error {
 	b, err := json.Marshal(v)
@@ -226,13 +238,31 @@ func writePrivate(path string, v any) error {
 func (h *hub) change(r control) {
 	h.Lock()
 	defer h.Unlock()
+	h.changeLocked(r)
+}
+
+func (h *hub) changeLocked(r control) {
 	next := h.permission
 	switch r.Action {
 	case "allow":
-		if _, ok := h.peers[r.ID]; !ok || !h.online || r.ID == "" || h.user == 0 {
+		if !h.online || r.ID == "" || h.user == 0 {
 			return
 		}
-		next = permission{h.user, r.ID, true}
+		same := r.ID == h.Device && h.user == h.Owner
+		if !h.presentLocked(r.ID) && !(same && h.presentLocked(h.Second)) {
+			return
+		}
+		if !same {
+			next = permission{Owner: h.user, Device: r.ID}
+		}
+		next.Enabled = true
+	case "second.remove":
+		if h.Second != "" && (r.ID == "" || r.ID == h.Second) {
+			if err := h.setSecondLocked(""); err != nil {
+				h.info = "未能移除内置设备授权。请检查文件权限。"
+			}
+		}
+		return
 	case "revoke":
 		next = permission{}
 	case "pause":
@@ -249,6 +279,12 @@ func (h *hub) change(r control) {
 	default:
 		return
 	}
+	path := filepath.Join(h.root, "access.json")
+	err := writePrivate(path, next)
+	if err != nil && r.Action == "allow" {
+		h.info = "未能保存设备授权。请检查文件权限。"
+		return
+	}
 	if next != h.permission {
 		h.invalidateAccessLocked()
 	}
@@ -258,39 +294,43 @@ func (h *hub) change(r control) {
 	if h.webCancel != nil {
 		h.webCancel()
 	}
-	path := filepath.Join(h.root, "access.json")
-	if err := writePrivate(path, next); err != nil {
+	if err != nil {
+		// A failed pause or revocation must still stop access immediately.
 		h.invalidateAccessLocked()
-		h.Enabled = false
-		h.info = "未能保存设备授权。已暂停本次连接，请检查文件权限。"
-		if r.Action == "pause" || r.Action == "revoke" {
-			h.permission = next
-			if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
-				h.info = "本次访问已停止，但重启后授权可能恢复。请在重启前删除 ~/.config/herdr/iphone-net/access.json，或修复文件权限后重新撤销授权。"
-			} else {
-				h.info = "未能保存更改，已移除原有授权。请检查文件权限。"
-			}
+		h.permission = next
+		if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
+			h.info = "本次访问已停止，但重启后授权可能恢复。请在重启前删除 ~/.config/herdr/iphone-net/access.json，或修复文件权限后重新撤销授权。"
+		} else {
+			h.info = "未能保存更改，已移除原有授权。请检查文件权限。"
 		}
 		return
 	}
 	h.permission = next
+	h.resetCheckLocked()
+	h.info = ""
+}
+
+func (h *hub) resetCheckLocked() {
 	h.testSerial++
 	h.testing = false
 	h.testResult = ""
 	h.hint = ""
 	h.facts = linkFacts{}
-	h.info = ""
 }
 func (h *hub) state(data *ipnstate.Status, root string) update {
 	h.Lock()
 	defer h.Unlock()
 	v := update{State: "Starting", Phones: []device{}, Keys: []string{}}
+	previous := h.peers
 	h.peers = map[string]device{}
 	h.user = 0
+	h.self = ""
 	if data != nil {
 		v.State = data.BackendState
+		h.checkOwnerLocked(data)
 		if data.Self != nil && (data.Self.Tags == nil || data.Self.Tags.Len() == 0) {
 			h.user = data.Self.UserID
+			h.self = string(data.Self.ID)
 			v.Home = regionCode(data.Self.Relay)
 		}
 		if data.AuthURL != "" && v.State != "Running" {
@@ -308,18 +348,18 @@ func (h *hub) state(data *ipnstate.Status, root string) update {
 			if !eligible(p, h.user) {
 				continue
 			}
-			dev := device{ID: string(p.ID), Name: p.HostName, Online: p.Online}
-			if len(p.TailscaleIPs) > 0 {
-				dev.IP = p.TailscaleIPs[0].String()
-			}
+			dev := phoneDevice(p)
 			v.Phones = append(v.Phones, dev)
 			h.peers[dev.ID] = dev
 		}
 		sort.Slice(v.Phones, func(i, j int) bool { return v.Phones[i].ID < v.Phones[j].ID })
 	}
 	h.online = v.State == "Running" && v.Address != "" && h.user != 0
-	_, present := h.peers[h.Device]
-	if !h.online || h.user != h.Owner || !present || !h.Enabled {
+	if req := h.pendingNode; req != nil && (!req.matchesLocked(h) || !h.presentLocked(req.candidate) || uniquePeer(data, req.candidate) == nil) {
+		req.changed = true
+	}
+	v.Enabled = h.authorizedLocked(h.Device) || h.authorizedLocked(h.Second)
+	if !v.Enabled {
 		if data == nil && h.Enabled {
 			h.access.policy++
 			if w := h.v2.worker; w != nil {
@@ -335,6 +375,18 @@ func (h *hub) state(data *ipnstate.Status, root string) update {
 			h.shutdown()
 		}
 	} else {
+		// A peer can disappear and return while the other keeps the listener up.
+		for _, id := range []string{h.Device, h.Second} {
+			if old := previous[id]; old.ID != "" && (h.peers[id].IP != old.IP || !h.presentLocked(id)) {
+				h.access.policy++
+			}
+		}
+		if h.webCancel != nil && h.webPeer != "" && (!h.authorizedLocked(h.webPeer) || previous[h.webPeer].IP != h.peers[h.webPeer].IP) {
+			h.webCancel()
+		}
+		if h.shutdown != nil && !h.authorizedLocked(h.Device) {
+			h.shutdown()
+		}
 		if w := h.v2.worker; w != nil {
 			w.statusUnknown = false
 		}
@@ -342,13 +394,16 @@ func (h *hub) state(data *ipnstate.Status, root string) update {
 	}
 	if h.user == h.Owner {
 		v.Chosen = h.Device
+		if h.Second != "" {
+			p := h.peers[h.Second]
+			v.Second = &secondDevice{h.Second, p.Name, p.Online}
+		}
+		v.PhoneOnline = h.peers[h.Device].Online || h.peers[h.Second].Online
 	}
-	v.Enabled = h.Enabled && h.online && h.user == h.Owner && present
 	if v.Enabled {
 		v.Check = h.testResult
 		v.Hint = h.hint
 		v.Facts = h.facts
-		v.PhoneOnline = h.peers[h.Device].Online
 		if v.PhoneOnline {
 			v.Path, v.RTT, v.Region = h.facts.route, h.facts.rtt, h.facts.region
 		}
@@ -429,14 +484,12 @@ func (h *hub) serve(parent context.Context, conn net.Conn, home string) {
 	}
 	ctx, cancel := context.WithCancel(parent)
 	h.Lock()
-	if !h.Enabled || !h.online || h.Owner != h.user || h.Device != string(sess.Peer().StableID()) {
+	if h.Device != string(sess.Peer().StableID()) || !h.drainLocked(ctx, h.access, h.Device, false) {
 		h.Unlock()
 		cancel()
 		return
 	}
-	if h.shutdown != nil {
-		h.shutdown()
-	}
+	h.claimLocked()
 	h.shutdown = cancel
 	h.session++
 	h.inputCheck = ""
@@ -451,6 +504,7 @@ func (h *hub) serve(parent context.Context, conn net.Conn, home string) {
 		h.Lock()
 		if h.session == id {
 			h.shutdown = nil
+			h.releaseLocked()
 			h.cols = 0
 			h.rows = 0
 			h.inputCheck = ""
@@ -524,10 +578,13 @@ func (h *hub) serve(parent context.Context, conn net.Conn, home string) {
 			}
 		}
 	}()
-	go func() { _, _ = io.Copy(terminal, sess); cancel() }()
-	go func() { _, _ = io.Copy(sess, terminal); cancel() }()
+	var copies sync.WaitGroup
+	copies.Go(func() { _, _ = io.Copy(terminal, sess); cancel() })
+	copies.Go(func() { _, _ = io.Copy(sess, terminal); cancel() })
 	_ = child.Wait()
 	_ = sess.Exit(0)
+	terminal.Close()
+	copies.Wait()
 }
 func (h *hub) readInputTest(r io.Reader, id uint64) {
 	var b [1]byte
@@ -655,7 +712,10 @@ func runHost() int {
 	}
 	ota := installNetwork{
 		cert: lc.CertPair, listen: server.ListenTLS,
-		check: func(ctx context.Context, remote string) bool { return h.whoIsPhone(ctx, lc, remote) == accessAllowed },
+		check: func(ctx context.Context, remote string) bool {
+			_, result := h.verifyNode(ctx, lc, remote)
+			return result == accessAllowed
+		},
 	}
 	defer controls.closeInstall()
 	timer := time.NewTicker(2500 * time.Millisecond)

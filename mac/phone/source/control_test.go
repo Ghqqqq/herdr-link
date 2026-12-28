@@ -169,6 +169,7 @@ func TestControlBroadcastAndPrivacy(t *testing.T) {
 		t.Fatal("missing startup state")
 	}
 	v := update{State: "Running", Phones: []device{{ID: "private-id", Name: "private-phone", IP: "100.64.0.17", Online: true}},
+		Second: &secondDevice{ID: "private-secondary", Name: "private-second-name", Online: true},
 		Chosen: "private-id", Address: "100.64.0.10", URL: "https://login.tailscale.com/a/private", Keys: []string{"private-key"},
 		Enabled: true, Hint: "private-hint", Info: "private-info", Policy: "mixed", Via: "proxy", UDP: "bound", Home: "xyz", Path: "relay", RTT: 70, Region: "abc"}
 	s.publish(v)
@@ -349,6 +350,11 @@ func TestControlActions(t *testing.T) {
 	send("allow", "one")
 	if !h.Enabled || h.Device != "one" {
 		t.Fatal("allow")
+	}
+	h.Second = "two"
+	send("second.remove", "")
+	if !h.Enabled || h.Device != "one" || h.Second != "" {
+		t.Fatal("remove secondary")
 	}
 	send("pause", "")
 	if h.Enabled || h.Device != "one" {

@@ -76,6 +76,9 @@ func newInstall(t *testing.T) *installFixture {
 	t.Cleanup(f.client.CloseIdleConnections)
 	t.Cleanup(f.closeInstall)
 	lc := &local.Client{OmitAuth: true, Transport: v2Transport(func(r *http.Request) (*http.Response, error) {
+		if strings.HasSuffix(r.URL.Path, "/status") {
+			return fakeStatusResponse()
+		}
 		if !strings.HasSuffix(r.URL.Path, "/whois") || r.URL.Query().Get("addr") == "" {
 			t.Error("missing WhoIs address")
 		}
@@ -83,7 +86,7 @@ func newInstall(t *testing.T) *installFixture {
 		if f.deny.Load() {
 			node = "other"
 		}
-		body := fmt.Sprintf(`{"Node":{"StableID":%q,"User":42},"UserProfile":{"ID":42}}`, node)
+		body := fmt.Sprintf(`{"Node":{"StableID":%q,"User":42,"Hostinfo":{"OS":"iOS"},"Addresses":["100.64.0.7/32"]},"UserProfile":{"ID":42}}`, node)
 		return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(body))}, nil
 	})}
 	f.network = installNetwork{
@@ -97,7 +100,10 @@ func newInstall(t *testing.T) *installFixture {
 			}
 			return tls.NewListener(ln, template.TLS.Clone()), nil
 		},
-		check: func(ctx context.Context, addr string) bool { return h.whoIsPhone(ctx, lc, addr) == accessAllowed },
+		check: func(ctx context.Context, _ string) bool {
+			_, result := h.verifyNode(ctx, lc, "100.64.0.7:443")
+			return result == accessAllowed
+		},
 	}
 	return f
 }

@@ -35,7 +35,7 @@ func newPutClient(t *testing.T) *putClient {
 	}
 	c := &putClient{webClient: &webClient{}, root: filepath.Join(home, ".config/herdr/link-files")}
 	g := webGateway(t, "")
-	g.check = func(context.Context, string) bool { return !c.deny.Load() }
+	g.check = fakeCheck(func(context.Context, string) bool { return !c.deny.Load() })
 	g.v2.command = func(ctx context.Context) *exec.Cmd {
 		cmd := exec.CommandContext(ctx, "/opt/homebrew/bin/python3", "-I", "-B", "../../bridge/worker.py")
 		cmd.Env = []string{"HOME=" + home, "HERDR_SOCKET_PATH=" + filepath.Join(home, "unused.sock"),

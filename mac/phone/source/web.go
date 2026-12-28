@@ -7,14 +7,12 @@ import (
 	"context"
 	"embed"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"github.com/coder/websocket"
 	"io"
 	"log"
 	"net"
 	"net/http"
-	"net/netip"
 	"os/exec"
 	"path/filepath"
 	"strings"
@@ -78,7 +76,8 @@ type browserGateway struct {
 	previewHost    string
 	openPreview    func() (net.Listener, error)
 	host           string
-	check          func(context.Context, string) bool
+	nodes          nodeAPI
+	check          func(context.Context, string) (string, nodeAccess)
 	owner          *hub
 	command        func(context.Context) *exec.Cmd
 	v2             live2Config
@@ -90,17 +89,15 @@ func apiCommand(ctx context.Context, home string) *exec.Cmd {
 	return c
 }
 
-func (h *hub) isPhoneIP(ip string) bool {
-	h.Lock()
-	defer h.Unlock()
-	p, ok := h.peers[h.Device]
-	return ok && h.online && h.Enabled && h.user != 0 && h.Owner == h.user && p.IP == ip && p.ID == h.Device
+func (g *browserGateway) checkPeer(ctx context.Context, remote, peer string) bool {
+	id, result := g.check(ctx, remote)
+	return peer != "" && id == peer && result == accessAllowed
 }
 
 // Both protocols fence permission changes. A failed background lookup for
 // an idle v2 worker must also fence v2 upgrades without displacing v1.
 type accessGeneration struct {
-	policy, lookup uint64
+	policy, lookup, controller uint64
 }
 
 type nodeAccess uint8
@@ -110,31 +107,6 @@ const (
 	accessDenied
 	accessAllowed
 )
-
-func (h *hub) verifyNode(ctx context.Context, lc *local.Client, remote string) nodeAccess {
-	ap, err := netip.ParseAddrPort(remote)
-	if err != nil || !h.isPhoneIP(ap.Addr().Unmap().String()) {
-		return accessDenied
-	}
-	return h.whoIsPhone(ctx, lc, remote)
-}
-
-// MagicDNS may use either IP family. The peer's stable identity is authoritative.
-func (h *hub) whoIsPhone(ctx context.Context, lc *local.Client, remote string) nodeAccess {
-	call, cancel := context.WithTimeout(ctx, 1600*time.Millisecond)
-	defer cancel()
-	who, err := lc.WhoIs(call, remote)
-	if errors.Is(err, local.ErrPeerNotFound) {
-		return accessDenied
-	}
-	if err != nil || who == nil || who.Node == nil || who.UserProfile == nil {
-		return accessUnknown
-	}
-	if !h.allowed(who.Node.View(), *who.UserProfile) {
-		return accessDenied
-	}
-	return accessAllowed
-}
 
 type privateSite struct {
 	host   string
@@ -163,12 +135,12 @@ func (p *privateSite) sync(ctx context.Context, srv *tsnet.Server, lc *local.Cli
 			return
 		}
 		address := v.Address
-		lookup := func(c context.Context, remote string) nodeAccess { return h.verifyNode(c, lc, remote) }
 		g := &browserGateway{host: v.Address, owner: h, previewHost: address,
 			openPreview: func() (net.Listener, error) { return srv.Listen("tcp", net.JoinHostPort(address, "0")) },
-			check:       func(c context.Context, remote string) bool { return lookup(c, remote) == accessAllowed },
+			nodes:       lc,
+			check:       func(c context.Context, remote string) (string, nodeAccess) { return h.verifyNode(c, lc, remote) },
 			command:     func(c context.Context) *exec.Cmd { return apiCommand(c, home) },
-			v2:          live2Config{lookup: lookup, command: func(c context.Context) *exec.Cmd { return bridgeCommand(c, home) }}}
+			v2:          live2Config{command: func(c context.Context) *exec.Cmd { return bridgeCommand(c, home) }}}
 		p.host = v.Address
 		p.server = &http.Server{Handler: g, BaseContext: func(net.Listener) context.Context { return ctx },
 			ReadHeaderTimeout: 5 * time.Second, IdleTimeout: 30 * time.Second, WriteTimeout: 18 * time.Second,
@@ -202,10 +174,6 @@ func (g *browserGateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		g.upgradeV2(w, r, generation)
 		return
 	}
-	if !g.check(r.Context(), r.RemoteAddr) {
-		forbidden()
-		return
-	}
 	if r.URL.Path == "/v1/live" {
 		origin := r.Header.Get("Origin")
 		native := r.Header.Get("X-Herdr-Client") == "ios-v1"
@@ -217,7 +185,16 @@ func (g *browserGateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			forbidden()
 			return
 		}
-		g.upgrade(w, r, native)
+		upgrade, ok := g.allowLive(r, false)
+		if !ok {
+			forbidden()
+			return
+		}
+		g.upgrade(w, r, native, upgrade)
+		return
+	}
+	if _, result := g.check(r.Context(), r.RemoteAddr); result != accessAllowed {
+		forbidden()
 		return
 	}
 	a, ok := assets[r.URL.Path]
@@ -256,7 +233,7 @@ func (g *browserGateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	http.ServeContent(w, r, a[0], time.Time{}, bytes.NewReader(content))
 }
 
-func (g *browserGateway) upgrade(w http.ResponseWriter, r *http.Request, native bool) {
+func (g *browserGateway) upgrade(w http.ResponseWriter, r *http.Request, native bool, upgrade liveUpgrade) {
 	h := g.owner
 	ws, err := websocket.Accept(w, r, &websocket.AcceptOptions{CompressionMode: websocket.CompressionDisabled})
 	if err != nil {
@@ -266,22 +243,16 @@ func (g *browserGateway) upgrade(w http.ResponseWriter, r *http.Request, native 
 	ws.SetReadLimit(100 << 10)
 	ctx, cancel := context.WithTimeout(r.Context(), 8*time.Hour)
 	defer cancel()
-	h.Lock()
-	generation, identity := h.access.policy, h.permission
-	h.Unlock()
-	if !g.check(ctx, r.RemoteAddr) {
+	if !g.checkPeer(ctx, r.RemoteAddr, upgrade.peer) {
 		return
 	}
 	h.Lock()
-	if ctx.Err() != nil || h.access.policy != generation || h.permission != identity || h.Device == "" ||
-		!h.Enabled || !h.online || h.user != h.Owner || h.user == 0 {
+	if !h.drainLocked(ctx, upgrade.accessGeneration, upgrade.peer, false) {
 		h.Unlock()
 		return
 	}
-	// One browser controller at a time. A stale page can never replay its queue.
-	if h.webCancel != nil {
-		h.webCancel()
-	}
+	h.claimLocked()
+	h.webPeer = upgrade.peer
 	h.webSerial++
 	id := h.webSerial
 	h.webCancel = cancel
@@ -297,7 +268,8 @@ func (g *browserGateway) upgrade(w http.ResponseWriter, r *http.Request, native 
 		h.Lock()
 		if id == h.webSerial {
 			h.webCancel = nil
-			h.webKind = ""
+			h.webKind, h.webPeer = "", ""
+			h.releaseLocked()
 			if h.shutdown == nil {
 				h.path = ""
 				h.rtt = 0
@@ -309,8 +281,7 @@ func (g *browserGateway) upgrade(w http.ResponseWriter, r *http.Request, native 
 	current := func() bool {
 		h.Lock()
 		defer h.Unlock()
-		return ctx.Err() == nil && h.webSerial == id && h.webCancel != nil && h.online && h.Enabled && h.user == h.Owner &&
-			h.permission == identity && h.access.policy == generation
+		return ctx.Err() == nil && h.webSerial == id && h.webCancel != nil && h.authorizedLocked(upgrade.peer)
 	}
 	child := g.command(ctx)
 	in, err := child.StdinPipe()
@@ -325,8 +296,15 @@ func (g *browserGateway) upgrade(w http.ResponseWriter, r *http.Request, native 
 	if err = child.Start(); err != nil {
 		return
 	}
-	defer func() { cancel(); in.Close(); ws.CloseNow(); _ = child.Wait() }()
-	go func() {
+	var readers sync.WaitGroup
+	defer func() {
+		cancel()
+		in.Close()
+		ws.CloseNow()
+		_ = child.Wait()
+		readers.Wait()
+	}()
+	readers.Go(func() {
 		defer cancel()
 		var lease *previewLease
 		var requestID string
@@ -335,6 +313,9 @@ func (g *browserGateway) upgrade(w http.ResponseWriter, r *http.Request, native 
 			typ, p, err := ws.Read(ctx)
 			if err != nil || typ != websocket.MessageText || !current() {
 				return
+			}
+			if _, kind := decodeLive2(p); kind == "" || strings.HasPrefix(kind, "node.") {
+				continue
 			}
 			if req, handled := parsePreview(p); handled {
 				if !native || req.Nonce == "" {
@@ -354,7 +335,7 @@ func (g *browserGateway) upgrade(w http.ResponseWriter, r *http.Request, native 
 				lease.close()
 				lease = nil
 				var answer previewReply
-				lease, answer = g.startPreview(ctx, current, req)
+				lease, answer = g.startPreview(ctx, current, upgrade.peer, req)
 				requestID = req.Nonce
 				data, _ := json.Marshal(answer)
 				call, done := context.WithTimeout(ctx, 5*time.Second)
@@ -375,8 +356,8 @@ func (g *browserGateway) upgrade(w http.ResponseWriter, r *http.Request, native 
 				return
 			}
 		}
-	}()
-	go func() {
+	})
+	readers.Go(func() {
 		defer cancel()
 		t := time.NewTicker(18 * time.Second)
 		defer t.Stop()
@@ -385,7 +366,7 @@ func (g *browserGateway) upgrade(w http.ResponseWriter, r *http.Request, native 
 			case <-ctx.Done():
 				return
 			case <-t.C:
-				if !current() || !g.check(ctx, r.RemoteAddr) {
+				if !current() || !g.checkPeer(ctx, r.RemoteAddr, upgrade.peer) {
 					return
 				}
 				sub, done := context.WithTimeout(ctx, 8*time.Second)
@@ -396,13 +377,21 @@ func (g *browserGateway) upgrade(w http.ResponseWriter, r *http.Request, native 
 				}
 			}
 		}
-	}()
+	})
 	scanner := bufio.NewScanner(out)
 	scanner.Buffer(make([]byte, 65536), 2<<20)
 	for scanner.Scan() && current() {
 		row := scanner.Bytes()
-		if !json.Valid(row) || len(row) == 0 || row[0] != '{' {
+		m, kind := decodeLive2(row)
+		if m == nil {
 			return
+		}
+		if strings.HasPrefix(kind, "node.") || kind == "" {
+			continue
+		}
+		if kind == "welcome" {
+			welcomeFeatures(m, false, false)
+			row = bytes.TrimSpace(m.encode())
 		}
 		call, done := context.WithTimeout(ctx, 10*time.Second)
 		e := ws.Write(call, websocket.MessageText, row)
