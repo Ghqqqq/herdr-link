@@ -14,7 +14,8 @@
 | `Terminal/` | The Mac's screen | `TerminalScreen` header, menu, layout. `TerminalSession` size, frames, typing, paste of several lines, and `TerminalRack` (last pictures). `TerminalEcho` and `TerminalGuess` what may be shown before the Mac shows it, `PasteRun` steps of a paste, `TerminalPrompt` what is known about the line at the cursor, `FirstRun` (all pure). `TerminalGrid` with `CellWidth` turns frames into cells (pure). `TerminalCanvas` scrolls, selects, reads aloud. `TerminalInk` and `TerminalFrames` draw one line. `TerminalLinks`, `TerminalSelection` (pure). `KeyBar`, `KeyCatcher` keyboard input |
 | `NewTask/` | New task | `NewTaskPanel` with `AccessRow`, how the assistant starts: 完全放行 or 每次询问, one choice for all three, kept on the phone and part of the lasting order. The text is optional: without one the session is only opened, and `Launches.write` brings up its keyboard as soon as the inbox lists it. `Launches` tasks without a session yet, problems, folders |
 | `Settings/` | Usage, connection, demo, forget | `UsagePanel`, `ConnectionPanel` |
-| `Pairing/` | First start | `PairingScreen` |
+| `Pairing/` | First start | `PairingScreen`, `MacAddressField` the address of a Mac, also for one more |
+| `Macs/` | Several Macs | `MacViews`: `MacTag` on which one, `MacPills` one of several, `MacStrip` one that cannot be reached, `MacNameField`, `AddMacPanel`. `MacWords` (pure) |
 | `Preview/` | Web pages, see `web.md` | Every link opens here: `.opensPages(from: session, over: column)` on the view that holds the text, or `router.openPage(url, from:, over:)`. The page is the fourth column of the shell, above the one of its link or beside it. `PageScreen` page, buttons, address. `WebPage` one web view, where it goes and what went wrong. `WebPages` the page in front, the last ones in memory, a web view that is ready, and the way to the Mac. One connection stands ready while a page is open, and before the tap when an answer in sight links to the Mac and nothing moves (`watchesLinks`). `PageProblem` one sentence and one button (pure). `PageLinks` the modifier and links in plain words. Below it in `Core/`: `PageAddress` with `MacFile` what a link leads to (pure), `LocalTunnel` ports of the phone that stand in for the Mac |
 
 Shared, change only after asking the coordinator:
@@ -175,6 +176,13 @@ xcrun simctl launch <id> local.herdr.handheld --demo --latency 600 --screen inbo
 - A `ref` dies with the worker on the Mac. An order with an old one comes back as `gone` with nothing done. The list is then loaded again, the same conversation is looked for (assistant, title, path), and ordered once more under its new name, once.
 - The reason of a refusal stands above the search bar, not in the row: the row may be gone from the newer list. With the list closed the inbox says it, as for a task (`LaunchIssue.title`).
 
+**Several Macs.** `app.store` is `Macs` (`Core2/Macs`), all of them as one list. Each Mac is an `AppStore` with its own connection and its own folder, and knows nothing of the others.
+- What is about a session goes by its id: `store.conversation(id)`, `store.of(id)`, `app.canAct(id)`, `app.isOffline(id)`, `app.frozenAt(id)`. Without an id it is the Mac of the open session (`app.current`), or the one in front (`store.front`). In the inbox and in anything that waits for an answer always use the id, or keep the `AppStore` in a constant before the first `await`.
+- Every session of a second Mac carries a prefix on the phone (`AppStore.scope`), so that two Macs can call two sessions the same. `ScopedSocket` puts it on and takes it off. A new message with a session id in another field has to be added there.
+- The first Mac keeps the folder `HerdrLink2` and has no prefix, so nothing had to be moved. The others lie in `HerdrLink2-mac-<time>`. Which ones there are is what lies there; there is no list beside it that could be wrong.
+- With one Mac nothing says where it is: `card.mac` is nil and `store.several` false.
+- A new task goes to `app.launches.mac`, old conversations are those of `app.history.store`, the wallpaper comes from the first one.
+
 **Questions to the Mac.** `store.ask(_:)` sends one with a nonce and waits for its answer, 12 seconds, nil when none came. `store.abilities` is what `welcome` said, kept while the Mac is away.
 
 **What a start goes by.** The screen always says what is sent. `access` is one choice for all three on this phone. Without one, or after tapping back to it, the default of the Mac counts (`MacLook.start`), and it is sent as it was shown. Model and effort are kept for each assistant and only sent when chosen here. One that the Mac does not offer any more counts as not chosen. An old conversation goes on with its own model: the list has no room to say another one.
@@ -200,6 +208,8 @@ All of them are silent when 触感 is off (`Haptic.isOn`).
 - `AccessUITests/testTheQuestionAboutTheFolder` failed two times out of five here and one out of five in the version before: “批准已送达” stays for one second, and XCTest looks for the first time after one. It now also takes “正在处理你的回答”. When it fails it leaves “每次询问” on the simulator, and the tests of a new task after it fail with it.
 - `TalkHost.models` and `TalkHost.look` turn on `engine` and `look`, `changes` are the settings that the phone changed, `reload` says that Ghostty has to be told by hand.
 - `TalkHost.past` are the old conversations of the invented Mac, `asked` and `launches` what the phone wanted. `mac/qa/simhost.zsh` reads the real records of the user: never open the list with it.
+
+- Two Macs: `--rehearse few,second` (or `second-asleep`), and `100.88.12.36` can be added there and allows the phone at the third try. With test hosts `--fixture-port <a> --second-port <b>`, see `MacsUITests`.
 
 <!-- "Try it" -->
 `--screen history` opens the list, `--screen settings` now the page 设置 instead of the connection. A screenshot while a finger is down: `HistoryUITests.captureLater`.

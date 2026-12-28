@@ -22,6 +22,8 @@ import SwiftUI
     struct Wish: Equatable {
         var id: String?
         var canAsk: Bool
+        /// The picture was thrown away meanwhile.
+        var turn = 0
     }
 
     /// Around every word there is about as much of the picture as one of these. Red, green, blue, 0 to 255.
@@ -41,7 +43,9 @@ import SwiftUI
         var stamp: String
     }
 
-    @ObservationIgnored private let store: AppStore
+    @ObservationIgnored private let macs: Macs
+    /// With several Macs the phone looks like the first one, whichever session is open.
+    private var store: AppStore { macs.all[0] }
     @ObservationIgnored private let phone: PhoneSettings
     @ObservationIgnored private let folder: URL
     /// The user's own picture, and which one it is.
@@ -53,8 +57,8 @@ import SwiftUI
         var tiles: Tiles
     }
 
-    init(store: AppStore, phone: PhoneSettings, folder: URL = URL.cachesDirectory.appending(path: "HerdrLink-paper", directoryHint: .isDirectory)) {
-        self.store = store
+    init(store: Macs, phone: PhoneSettings, folder: URL = URL.cachesDirectory.appending(path: "HerdrLink-paper", directoryHint: .isDirectory)) {
+        macs = store
         self.phone = phone
         self.folder = folder
     }
@@ -75,7 +79,7 @@ import SwiftUI
 
     var wish: Wish {
         let id = wanted.flatMap { Self.isDrawn($0) ? nil : $0 }
-        return Wish(id: id, canAsk: id != nil && store.accepts && store.abilities.contains("look.picture"))
+        return Wish(id: id, canAsk: id != nil && store.accepts && store.abilities.contains("look.picture"), turn: turn)
     }
 
     func paper(dark: Bool) -> Paper? {
@@ -155,8 +159,11 @@ import SwiftUI
     }
 
     /// The picture goes with the Mac that it came from.
+    private var turn = 0
+
     func forget() {
         own = nil
+        turn += 1
         try? FileManager.default.removeItem(at: folder)
     }
 

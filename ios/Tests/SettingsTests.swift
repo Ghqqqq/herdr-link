@@ -64,7 +64,7 @@ import XCTest
         // The others have their own, and a terminal has none.
         XCTAssertNil(app.launches.start(.codex, in: .home, app: app))
         XCTAssertNil(rig.current.sent("launch").last?.model)
-        XCTAssertTrue(Engines(store: app.store, defaults: .standard).choice(for: .claude).model == "comet", "Kept on the phone")
+        XCTAssertTrue(Engines(store: app.store.front, defaults: .standard).choice(for: .claude).model == "comet", "Kept on the phone")
         // The Mac does not offer it any more. An empty answer proves nothing.
         await load(rig, app, .claude, [])
         XCTAssertEqual(app.launches.engines.choice(for: .claude).model, "comet")

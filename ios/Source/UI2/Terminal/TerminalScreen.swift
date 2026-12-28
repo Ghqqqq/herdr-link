@@ -34,7 +34,7 @@ private struct TerminalBody: View {
     private var isDrawer: Bool { pane.drawer > 0 }
     private var fontSize: Int { TerminalInk.sizes.contains(chosenSize) ? chosenSize : TerminalInk.standard(UIContentSizeCategory(type)) }
     /// A key would really be written now.
-    private var isReady: Bool { session.link.ready && session.isLive && !session.isRenewing && app.store.accepts }
+    private var isReady: Bool { session.link.ready && session.isLive && !session.isRenewing && app.canAct(session.id) }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -133,7 +133,7 @@ private struct TerminalBody: View {
             if pane.rail == nil { BarItemView(item: back, size: Size.touch).floating(in: Circle(), interactive: true) }
             VStack(alignment: .leading, spacing: 0) {
                 Text(pane.isSingle || isShell ? card.map(app.actions.title) ?? "终端" : "终端").role(.name).foregroundStyle(Tone.ink).lines(1)
-                if let card { LinkCaption(active: pane.leads) { Text(Words.place(card)).foregroundStyle(Tone.dim).lines(1) }.role(.note) }
+                if let card { LinkCaption(active: pane.leads) { Text(Words.whole(card)).foregroundStyle(Tone.dim).lines(1) }.role(.note) }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
             .accessibilityElement(children: .combine).accessibilityAddTraits(.isHeader)

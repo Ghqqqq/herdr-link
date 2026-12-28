@@ -117,7 +117,7 @@ struct PageScreen: View {
     private func apply(_ remedy: PageProblem.Remedy) {
         switch remedy {
         case .retry: page.reload()
-        case .reconnect: app.store.refresh()
+        case .reconnect: app.reconnect(app.store.front)
         case .close: app.router.closePage()
         case .copy: copy()
         case .safari(let url): UIApplication.shared.open(url)

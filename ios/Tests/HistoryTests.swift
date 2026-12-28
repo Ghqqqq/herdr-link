@@ -67,7 +67,7 @@ import XCTest
 
     func testTheKeptPageStaysUntilTheNewOneIsAsLong() async throws {
         let (rig, app) = try rig()
-        app.store.keepHistory((0..<10).map { chat($0) })
+        app.store.front.keepHistory((0..<10).map { chat($0) })
         app.history.show(in: .inbox)
         XCTAssertEqual(app.history.chats.count, 10, "There at once")
         await turn()
@@ -154,7 +154,7 @@ import XCTest
 
     func testTheMacHasNewNames() async throws {
         let (rig, app) = try rig()
-        app.store.keepHistory([chat(1, "Harbor", ref: "h_old")])
+        app.store.front.keepHistory([chat(1, "Harbor", ref: "h_old")])
         app.history.show(in: .inbox)
         await turn()
         app.history.open(app.history.chats[0], app: app)

@@ -98,6 +98,8 @@ func TestIsolatedBridge(t *testing.T) {
 	}
 	host := create("stand-in")
 	defer host.server.Close()
+	other := create("second")
+	defer other.server.Close()
 	phone := create("phone")
 	owner := handle(register(phone))
 	defer HLNodeStop(owner, 0)
@@ -105,11 +107,8 @@ func TestIsolatedBridge(t *testing.T) {
 		t.Fatal("missing identity")
 	}
 	target, _ := host.server.TailscaleIPs()
+	second, _ := other.server.TailscaleIPs()
 	payload := bytes.Repeat([]byte("x"), maxText)
-	live, err := host.server.Listen("tcp", ":80")
-	if err != nil {
-		t.Fatal("listener")
-	}
 	server := http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/v2/live" || r.Header.Get("X-Herdr-Client") != "ios-v2" {
 			w.WriteHeader(403)
@@ -130,62 +129,98 @@ func TestIsolatedBridge(t *testing.T) {
 		}
 		ws.Read(ctx)
 	})}
-	go server.Serve(live)
 	defer server.Close()
-	raw, err := host.server.Listen("tcp", ":49321")
-	if err != nil {
-		t.Fatal("raw")
-	}
-	defer raw.Close()
-	go func() {
-		conn, err := raw.Accept()
+	for _, mac := range []*node{host, other} {
+		live, err := mac.server.Listen("tcp", ":80")
 		if err != nil {
-			return
+			t.Fatal("listener")
 		}
-		defer conn.Close()
-		conn.SetDeadline(time.Now().Add(10 * time.Second))
-		got, err := io.ReadAll(conn)
-		if err == nil && bytes.Equal(got, payload[:maxChunk]) {
-			conn.Write([]byte("after FIN"))
+		go server.Serve(live)
+		raw, err := mac.server.Listen("tcp", ":49321")
+		if err != nil {
+			t.Fatal("raw")
 		}
-	}()
+		defer raw.Close()
+		go func() {
+			conn, err := raw.Accept()
+			if err != nil {
+				return
+			}
+			defer conn.Close()
+			conn.SetDeadline(time.Now().Add(10 * time.Second))
+			got, err := io.ReadAll(conn)
+			if err == nil && bytes.Equal(got, payload[:maxChunk]) {
+				conn.Write([]byte("after FIN"))
+			}
+		}()
+	}
 	id := HLReserve(owner, 0)
 	defer HLClose(id)
-	endpoint := append([]byte(target.String()), 0)
-	open := func(h handle, p uint16) int {
+	open := func(h handle, ip netip.Addr, p uint16) int {
+		endpoint := append([]byte(ip.String()), 0)
 		return int(HLOpen(h, (*char)(unsafe.Pointer(&endpoint[0])), portNumber(p)))
 	}
-	if result := open(id, 80); result != 0 {
+	if result := open(id, target, 80); result != 0 {
 		t.Fatalf("open WS %d", result)
 	}
-	if HLWrite(id, unsafe.Pointer(&payload[0]), maxCommand+1, 0) >= 0 || HLWrite(id, unsafe.Pointer(&payload[0]), maxCommand, 0) != 0 {
-		t.Fatal("command limit")
+	wrong := HLReserve(owner, id)
+	if wrong == 0 || open(wrong, second, 49321) != -1 {
+		t.Fatal("child accepted another Mac")
 	}
-	buf := make([]byte, maxText)
-	if HLRead(id, unsafe.Pointer(&buf[0]), maxText) != maxText || !bytes.Equal(buf, payload) {
-		t.Fatal("2 MiB")
-	}
+	HLClose(wrong)
 	stream := HLReserve(owner, id)
-	if stream == 0 || open(stream, 49321) != 0 {
+	if stream <= wrong || open(stream, target, 49321) != 0 || HLReserve(owner, stream) != 0 {
 		t.Fatal("raw open")
 	}
-	if HLWrite(stream, unsafe.Pointer(&payload[0]), maxChunk, 1) != 0 {
-		t.Fatal("half-close")
-	}
-	n := HLRead(stream, unsafe.Pointer(&buf[0]), 100)
-	if n != 9 || string(buf[:n]) != "after FIN" {
-		t.Fatal("no answer after FIN")
-	}
-	for i := 2; i < maxHandles; i++ {
+	for i := 1; i < 31; i++ {
 		if HLReserve(owner, id) == 0 {
 			t.Fatal("early cap")
 		}
 	}
 	if HLReserve(owner, id) != 0 {
-		t.Fatal("unbounded")
+		t.Fatal("per-parent cap")
+	}
+	id2 := HLReserve(owner, 0)
+	defer HLClose(id2)
+	if id2 == 0 || open(id2, second, 80) != 0 {
+		t.Fatal("second main")
+	}
+	stream2 := HLReserve(owner, id2)
+	if stream2 == 0 || open(stream2, second, 49321) != 0 || HLReserve(owner, id2) != 0 {
+		t.Fatal("shared cap")
+	}
+	a, b := get(uint64(stream)), get(uint64(stream2))
+	if a.ip != target || b.ip != second || a.peer == b.peer ||
+		a.peer != get(uint64(id)).peer || b.peer != get(uint64(id2)).peer {
+		t.Fatal("wrong parent")
+	}
+	if _, _, err := phone.dial(ctx, netip.AddrPortFrom(second, 49321), a.peer); err != denied {
+		t.Fatal("wrong stable ID")
+	}
+	for i := 2; i < maxMains; i++ {
+		if HLReserve(owner, 0) == 0 {
+			t.Fatal("tunnels starved a main")
+		}
+	}
+	if HLReserve(owner, 0) != 0 {
+		t.Fatal("handle cap")
 	}
 	HLClose(id)
-	if get(uint64(stream)) != nil || HLReserve(owner, id) != 0 {
+	if get(uint64(stream)) != nil || HLReserve(owner, id) != 0 || a.ctx.Err() != context.Canceled {
 		t.Fatal("child survived parent")
+	}
+	if HLWrite(id2, unsafe.Pointer(&payload[0]), maxCommand+1, 0) >= 0 || HLWrite(id2, unsafe.Pointer(&payload[0]), maxCommand, 0) != 0 {
+		t.Fatal("command limit")
+	}
+	buf := make([]byte, maxText)
+	if HLRead(id2, unsafe.Pointer(&buf[0]), maxText) != maxText || !bytes.Equal(buf, payload) {
+		t.Fatal("2 MiB")
+	}
+	if HLWrite(stream2, unsafe.Pointer(&payload[0]), maxChunk, 1) != 0 {
+		t.Fatal("half-close")
+	}
+	n := HLRead(stream2, unsafe.Pointer(&buf[0]), 100)
+	if n != 9 || string(buf[:n]) != "after FIN" {
+		t.Fatal("no answer after FIN")
 	}
 }

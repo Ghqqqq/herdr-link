@@ -79,17 +79,17 @@ struct FilesKey: View {
         #if DEBUG && targetEnvironment(simulator)
         if let drawn = DrawnFiles.asked { return take(drawn) }
         #endif
-        if app.store.files(in: id).count >= FileRules.most { return app.store.desk.say("一条消息最多带 \(FileRules.most) 个文件", in: id) }
+        if app.store.files(in: id).count >= FileRules.most { return app.store.of(id).desk.say("一条消息最多带 \(FileRules.most) 个文件", in: id) }
         if pick == .camera, [.denied, .restricted].contains(AVCaptureDevice.authorizationStatus(for: .video)) {
-            return app.store.desk.say("现在不能用相机。请在系统设置里允许 Herdr Link 使用相机", in: id)
+            return app.store.of(id).desk.say("现在不能用相机。请在系统设置里允许 Herdr Link 使用相机", in: id)
         }
         wasWriting = focus.isActive
         picks = pick
     }
 
     private func take(_ choices: [FileChoice], orSay note: String? = nil) {
-        if choices.isEmpty, let note { app.store.desk.say(note, in: id) }
-        app.store.desk.take(choices, for: id)
+        if choices.isEmpty, let note { app.store.of(id).desk.say(note, in: id) }
+        app.store.of(id).desk.take(choices, for: id)
     }
 }
 

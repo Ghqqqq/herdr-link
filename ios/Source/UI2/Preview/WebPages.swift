@@ -11,7 +11,7 @@ import WebKit
     /// Text of the last measurement, `--meter` only.
     private(set) var meter = "-"
 
-    @ObservationIgnored let store: AppStore
+    @ObservationIgnored let store: Macs
     @ObservationIgnored let tunnel = LocalTunnel()
     /// The finger pulls the page. The shell moves it.
     @ObservationIgnored var pulled: ((UIPanGestureRecognizer) -> Void)?
@@ -37,7 +37,8 @@ import WebKit
     static let patience = Duration.seconds(900)
 
     /// `calm`: how long a conversation has to stand still.
-    init(store: AppStore, calm: Duration = .milliseconds(900)) {
+    convenience init(store: AppStore, calm: Duration = .milliseconds(900)) { self.init(store: Macs(store), calm: calm) }
+    init(store: Macs, calm: Duration = .milliseconds(900)) {
         self.store = store
         self.calm = calm
         store.webChanged = { [weak self] in self?.macChanged() }
@@ -49,7 +50,7 @@ import WebKit
         }
     }
 
-    func link(_ url: URL, session: SessionID?) -> PageLink? { PageLink(url, session: session, hosts: store.webHosts) }
+    func link(_ url: URL, session: SessionID?) -> PageLink? { PageLink(url, session: session, hosts: store.of(session).webHosts) }
 
     // MARK: Opening and closing
 
@@ -77,7 +78,12 @@ import WebKit
         let doors = page.doors, isOld = !doors.isEmpty && page.news != news(of: page)
         if !doors.isEmpty { beginMac() }
         Task {
-            for (port, goal) in doors { _ = await tunnel.open(port, to: goal) }
+            for (port, goal) in doors {
+                // It may have left for another one, or for another Mac, before its ports were open.
+                guard current === page, !page.isOver else { return }
+                _ = await tunnel.open(port, to: goal)
+            }
+            guard current === page, !page.isOver else { return }
             page.nameFiles()
             if page.problem != nil { page.returned() } else if isOld { page.reload() } else { page.returned() }
         }
@@ -133,14 +139,26 @@ import WebKit
         current?.end()
         current = nil
         drop()
+        // It was made for the Mac that is leaving.
+        warming?.cancel()
+        warming = nil
+        spare = nil
     }
 
-    /// What pages of the Mac have stored, or everything.
-    static func erase(all: Bool) {
-        let data = WKWebsiteDataStore.default(), kinds = WKWebsiteDataStore.allWebsiteDataTypes()
-        if all { data.removeData(ofTypes: kinds, modifiedSince: .distantPast) {}; return }
-        data.fetchDataRecords(ofTypes: kinds) { records in
-            data.removeData(ofTypes: kinds, for: records.filter { PageAddress.isLoopback($0.displayName) }) {}
+    /// What pages keep on the phone. Every Mac has its own: the same address is another page there.
+    /// A Mac from before there were several keeps the place that it always had.
+    static func data(of mac: AppStore) -> WKWebsiteDataStore { mac.web.map { WKWebsiteDataStore(forIdentifier: $0) } ?? .default() }
+
+    /// Everything that pages have stored while they came from this Mac.
+    static func erase(of mac: AppStore) {
+        let id = mac.web
+        data(of: mac).removeData(ofTypes: WKWebsiteDataStore.allWebsiteDataTypes(), modifiedSince: .distantPast) {
+            // The empty place itself, once no page holds it any more.
+            guard let id else { return }
+            Task { @MainActor in
+                try? await Task.sleep(for: .seconds(2))
+                try? await WKWebsiteDataStore.remove(forIdentifier: id)
+            }
         }
     }
 
@@ -150,12 +168,14 @@ import WebKit
 
     private func takeWeb() -> WKWebView {
         defer { spare = nil }
-        return spare ?? Self.makeWeb()
+        // Only one that was made for this pairing.
+        if let spare, spare.configuration.websiteDataStore.identifier == Self.data(of: store.front).identifier { return spare }
+        return Self.makeWeb(for: store.front)
     }
 
-    private static func makeWeb() -> WKWebView {
+    private static func makeWeb(for mac: AppStore) -> WKWebView {
         let configuration = WKWebViewConfiguration()
-        configuration.websiteDataStore = .default()
+        configuration.websiteDataStore = data(of: mac)
         configuration.allowsInlineMediaPlayback = true
         configuration.dataDetectorTypes = []
         configuration.userContentController.addUserScript(WebPage.paintScript)
@@ -177,10 +197,10 @@ import WebKit
         guard spare == nil, warming == nil else { return }
         warming = Task { [weak self] in
             try? await Task.sleep(for: .milliseconds(900))
-            guard let self else { return }
+            guard let self, !Task.isCancelled else { return }
             self.warming = nil
             guard self.spare == nil, !self.isAway else { return }
-            let web = Self.makeWeb()
+            let web = Self.makeWeb(for: self.store.front)
             // Starts the process of the page, which is what takes the time.
             web.loadHTMLString("", baseURL: nil)
             self.spare = web
@@ -235,6 +255,7 @@ import WebKit
         let first = key.utf8.reduce(UInt64(14_695_981_039_346_656_037)) { ($0 ^ UInt64($1)) &* 1_099_511_628_211 }
         for step in 0..<20 {
             let port = UInt16(20_000 + (first &+ UInt64(step * 37)) % 9_000)
+            if Task.isCancelled { return nil }
             if store.webPorts.contains(Int(LocalTunnel.remote(port))) { continue }
             if await tunnel.open(port, to: .file(token)) { return port }
         }

@@ -15,10 +15,10 @@ import SwiftUI
     private(set) var isAutomatic = false
     /// How high the terminal was left over each conversation.
     @ObservationIgnored private var shares: [SessionID: CGFloat] = [:]
-    @ObservationIgnored private let store: AppStore
+    @ObservationIgnored private let store: Macs
     @ObservationIgnored let pages: WebPages
 
-    init(store: AppStore, pages: WebPages? = nil) {
+    init(store: Macs, pages: WebPages? = nil) {
         self.store = store
         self.pages = pages ?? WebPages(store: store)
     }
@@ -30,6 +30,7 @@ import SwiftUI
     private func show(_ id: SessionID, terminal: Bool, automatic: Bool, isShell known: Bool? = nil) {
         let isShell = known ?? store.sessions.first { $0.id == id }.map { $0.agent == .shell } ?? false
         pages.close()
+        store.face(id)
         if let previous = route.session {
             if previous != id {
                 leave(previous)
@@ -47,7 +48,8 @@ import SwiftUI
         } else {
             shownSession = id
             store.conversation(id).open()
-            if automatic { store.focus = nil }
+            // Opening it has said so to its own Mac. The others have to forget theirs.
+            store.focus = automatic ? nil : id
             if terminal { shownTerminal = id }
         }
         route = Route(session: id, isShell: isShell, terminal: terminal && !isShell, share: shares[id] ?? Drawer.half)
@@ -93,6 +95,7 @@ import SwiftUI
         if column == .session { engage() }
         // A terminal that goes out of sight rests, and comes back when the page has gone.
         if column != .terminal, route.showsTerminal, let id = route.session { closeTerminal(id) }
+        if let session { store.face(session) }
         pages.open(link, from: session)
         if route.page != column { route.page = column }
         return true
@@ -136,6 +139,14 @@ import SwiftUI
     private func leave(_ id: SessionID) {
         closeTerminal(id)
         store.conversation(id).close()
+    }
+
+    /// The session that is open rests on its Mac, before everything on the phone goes.
+    /// `returns`: only for a while. Its Mac remembers it for the way back.
+    func quit(returns: Bool = false) {
+        guard let id = route.session else { return }
+        leave(id)
+        if !returns { store.focus = nil }
     }
 
     /// After pairing, forgetting or switching to the demo nothing old may stay.

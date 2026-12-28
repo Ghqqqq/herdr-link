@@ -13,7 +13,7 @@ struct UserRow: View {
 
     var body: some View {
         let found = FileMarks.split(item.text ?? "")
-        let ask = FeedWords.ask(found.text), files = item.nonce.flatMap { app.store.sentFiles[$0]?.files } ?? []
+        let ask = FeedWords.ask(found.text), files = item.nonce.flatMap { app.store.of(chat.id).sentFiles[$0]?.files } ?? []
         VStack(alignment: .trailing, spacing: 6) {
             if !files.isEmpty { SentShelf(files: files) } else if !found.names.isEmpty { SentNames(names: found.names) }
             if ask.pictures > 0, files.isEmpty {
@@ -48,7 +48,7 @@ struct UserRow: View {
     @ViewBuilder private var status: some View {
         switch item.delivery {
         case .queued:
-            let isLoading = item.nonce.flatMap { app.store.sentFiles[$0] }?.files.contains { app.store.desk.progress[$0.id] != nil } == true
+            let isLoading = item.nonce.flatMap { app.store.of(chat.id).sentFiles[$0] }?.files.contains { app.store.of(chat.id).desk.progress[$0.id] != nil } == true
             line(item.afterStop ? "正在打断，停下就发" : app.isOffline ? "等待发送，连上后自动送出" : isLoading ? "正在上传，传完自动送出" : "等待发送") {
                 action("撤回", id: "withdraw") { withdraw() }
             }

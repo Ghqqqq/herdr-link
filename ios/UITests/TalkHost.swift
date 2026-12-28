@@ -37,6 +37,8 @@ final class TalkHost {
     private(set) var port: UInt16 = 0
     /// Pages of this Mac. Nil: a Mac that cannot do that yet.
     var lab: WebLab?
+    /// As it calls itself, for tests without pages.
+    var name: String?
     /// Answer to a path: files, their first page and its name, or a reason.
     enum Shared { case page(token: String, path: String, name: String), no(String) }
     var share: (String) -> Shared = { _ in .no("missing") }
@@ -343,13 +345,14 @@ final class TalkHost {
         let id = message["id"] as? String ?? "", nonce = message["nonce"] as? String ?? ""
         switch message["type"] as? String {
         case "hello":
-            let features = (lab == nil ? [] : ["web"]) + (commands == nil ? [] : ["commands", "send2", "menu"]) + (takesFiles ? ["files"] : [])
+            let features = (lab == nil && name == nil ? [] : ["web"]) + (commands == nil ? [] : ["commands", "send2", "menu"]) + (takesFiles ? ["files"] : [])
             write(features.isEmpty ? ["type": "welcome"] : ["type": "welcome", "features": features])
             watchesPorts = false
             write(inbox)
             if let open = message["open"] as? Message, let id = open["id"] as? String { snapshot(id) }
         case "ping": write(["type": "pong", "t": message["t"] ?? 0])
         case "web.open":
+            if let name { return write(["type": "web.ready", "nonce": nonce, "port": 40000, "ticket": String(repeating: "a", count: 48), "hosts": [name + ".local"]]) }
             guard let lab else { return }
             write(["type": "web.ready", "nonce": nonce, "port": Int(lab.tunnelPort), "ticket": lab.renew(), "hosts": ["lab-mac.local"]])
         case "web.watch":

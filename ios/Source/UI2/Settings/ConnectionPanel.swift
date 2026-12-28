@@ -2,20 +2,22 @@ import SwiftUI
 
 /// How the phone reaches the Mac, what to do when it does not, and the way out.
 struct ConnectionPanel: View {
+    let mac: AppStore
     let done: () -> Void
     @Environment(AppModel.self) private var app
     @State private var leaving: Bool
     @State private var copied = false
 
     /// `leaving`: begins with the question whether to forget this Mac.
-    init(leaving: Bool = false, done: @escaping () -> Void) {
+    init(mac: AppStore, leaving: Bool = false, done: @escaping () -> Void) {
+        self.mac = mac
         _leaving = State(initialValue: leaving)
         self.done = done
     }
 
     var body: some View {
         // As high as its content. Scrolls only when it does not fit.
-        LinkGuide { story in
+        LinkGuide(mac: mac) { story in
             ViewThatFits(in: .vertical) {
                 content(story)
                 ScrollView { content(story) }.scrollBounceBehavior(.basedOnSize)
@@ -31,13 +33,13 @@ struct ConnectionPanel: View {
                 farewell
             } else {
                 LinkStoryView(story: story)
-                if let issue = app.store.storageIssue { Text(issue).role(.live).foregroundStyle(Tone.bad) }
-                if story.isTrouble, !app.store.isDemo {
-                    Button("现在再试一次") { app.reconnect() }.buttonStyle(.pill(.ink)).accessibilityIdentifier("retryLink")
+                if let issue = mac.storageIssue { Text(issue).role(.live).foregroundStyle(Tone.bad) }
+                if story.isTrouble, !mac.isDemo {
+                    Button("现在再试一次") { app.reconnect(mac) }.buttonStyle(.pill(.ink)).accessibilityIdentifier("retryLink")
                 }
                 facts
-                if !app.store.isDemo { NodeSignIn(store: app.store) }
-                if app.store.isDemo { demo } else { real }
+                if !mac.isDemo { NodeSignIn(store: mac) }
+                if mac.isDemo { demo } else { real }
                 Text("Herdr Link \(Self.version)").role(.note).foregroundStyle(Tone.quiet).frame(maxWidth: .infinity)
             }
         }
@@ -52,12 +54,12 @@ struct ConnectionPanel: View {
 
     private var facts: some View {
         VStack(spacing: 0) {
-            if case .online(let route) = app.store.link {
+            if case .online(let route) = mac.link {
                 if route.rtt > 0 { FactRow(label: "来回一次", value: LinkStory.seconds(route.rtt)) }
-            } else if let date = app.store.inboxAt {
+            } else if let date = mac.inboxAt {
                 FactRow(label: "内容停在", value: Words.stamp(date.linkMilliseconds))
             }
-            if let address = app.store.pairedAddress {
+            if let address = mac.pairedAddress {
                 Button {
                     UIPasteboard.general.string = address
                     Haptic.tick.play()
@@ -66,7 +68,7 @@ struct ConnectionPanel: View {
                 } label: { FactRow(label: "Mac 的地址", value: copied ? "已复制" : address) }
                     .buttonStyle(.fade).accessibilityHint("复制地址")
             }
-            if case .online(let route) = app.store.link, route.kind == .relay, !app.store.isDemo {
+            if case .online(let route) = mac.link, route.kind == .relay, !mac.isDemo {
                 Text("两台设备在同一个无线局域网里，通常会自己变快。想马上试，在 Mac 的 Herdr Link 里点「测延迟」。").role(.note).foregroundStyle(Tone.quiet)
                     .frame(maxWidth: .infinity, alignment: .leading).padding(.top, Space.s)
             }
@@ -88,18 +90,18 @@ struct ConnectionPanel: View {
     }
 
     private var farewell: some View {
-        let drafts = app.store.drafts.count + app.store.leftovers.count + (app.store.taskDraft.isEmpty ? 0 : 1)
+        let drafts = mac.drafts.count + mac.leftovers.count + (mac.taskDraft.isEmpty ? 0 : 1)
         return VStack(alignment: .leading, spacing: Space.l) {
             VStack(alignment: .leading, spacing: Space.xs) {
-                Text("忘记这台 Mac？").role(.section).foregroundStyle(Tone.ink).accessibilityAddTraits(.isHeader)
-                Text("手机上保存的对话\(drafts > 0 ? "、\(drafts) 份草稿" : "")和还没送出的消息会删掉，找不回来。Mac 上的会话照常继续。")
+                Text(app.store.several ? "忘记 \(app.store.title(mac))？" : "忘记这台 Mac？").role(.section).foregroundStyle(Tone.ink).accessibilityAddTraits(.isHeader)
+                Text("手机上保存的对话\(drafts > 0 ? "、\(drafts) 份草稿" : "")和还没送出的消息会删掉，找不回来。Mac 上的会话照常继续\(app.store.several ? "，别的 Mac 不受影响" : "")。")
                     .role(.live).foregroundStyle(Tone.ink).fixedSize(horizontal: false, vertical: true)
-                Text("以后再连，要重新填写 \(app.store.pairedAddress ?? "地址")。Mac 仍然允许这台手机，想收回就在 Mac 的 Herdr Link 里点「撤销授权」。")
+                Text("以后再连，要重新填写 \(mac.pairedAddress ?? "地址")。Mac 仍然允许这台手机，想收回就在 Mac 的 Herdr Link 里点「撤销授权」。")
                     .role(.live).foregroundStyle(Tone.dim).fixedSize(horizontal: false, vertical: true)
             }
             HStack(spacing: Space.s) {
                 Button("返回") { leaving = false }.buttonStyle(.pill(.raised)).accessibilityIdentifier("forgetBack")
-                Button(role: .destructive) { done(); app.forget() } label: { Text("忘记并删除").foregroundStyle(Tone.bad) }
+                Button(role: .destructive) { done(); app.forget(mac) } label: { Text("忘记并删除").foregroundStyle(Tone.bad) }
                     .buttonStyle(.pill(.raised)).accessibilityIdentifier("forgetConfirm")
             }
         }

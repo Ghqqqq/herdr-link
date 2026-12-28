@@ -159,7 +159,7 @@ struct Composer: View {
             ZStack(alignment: .bottom) {
                 MessageEditor(text: writing($chat.draft, under: shown), focus: focus, placeholder: rules.placeholder, height: isTall ? tallHeight : nil,
                               onReturn: { returned(rules) }, composing: { composing($0, under: shown) },
-                              onPicture: takesFiles ? { app.store.desk.take(Clipboard.pictures(), for: chat.id) } : nil)
+                              onPicture: takesFiles ? { app.store.of(chat.id).desk.take(Clipboard.pictures(), for: chat.id) } : nil)
                     .padding(.leading, isTall || left == 0 ? Space.l - 3 : left + Space.xs)
                     .padding(.trailing, isTall ? Space.l - 3 : keys + Space.xs)
                     .padding(.bottom, isTall ? Size.touch : 0)
@@ -286,7 +286,7 @@ struct Composer: View {
 
     private func act(_ owner: DraftOwner) {
         switch owner.way {
-        case .drop: for file in app.store.files(in: chat.id) { app.store.desk.remove(file.id, from: chat.id) }
+        case .drop: for file in app.store.files(in: chat.id) { app.store.of(chat.id).desk.remove(file.id, from: chat.id) }
         case .copy:
             UIPasteboard.general.string = chat.draft
             Haptic.tick.play()

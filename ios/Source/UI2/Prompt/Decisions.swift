@@ -78,7 +78,7 @@ import SwiftUI
     private var unfolded: Set<Prompt.ID> = []
     @ObservationIgnored var gate = AnswerGate()
     @ObservationIgnored private var watches: [AnswerGate.Spot: Weak] = [:]
-    @ObservationIgnored let store: AppStore
+    @ObservationIgnored let store: Macs
 
     private struct Weak { weak var watch: CardWatch? }
 
@@ -91,7 +91,8 @@ import SwiftUI
     /// nothing slides under a finger that is still answering.
     @ObservationIgnored var rest: @MainActor (SessionID) async -> Void = { _ in try? await Task.sleep(for: Decisions.hold) }
 
-    init(store: AppStore) {
+    convenience init(store: AppStore) { self.init(store: Macs(store)) }
+    init(store: Macs) {
         self.store = store
         // What stood there before the phone was put away was not in view since.
         NotificationCenter.default.addObserver(forName: UIApplication.didBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
@@ -116,23 +117,35 @@ import SwiftUI
         closeAll()
     }
 
-    /// Every card has to stand again.
-    private func closeAll() {
-        gate.closeAll()
-        watches.values.forEach { $0.watch?.wake() }
+    /// Every card has to stand again, or every one of a single Mac.
+    private func closeAll(of mac: AppStore? = nil) {
+        guard let mac, store.several else {
+            gate.closeAll()
+            watches.values.forEach { $0.watch?.wake() }
+            return
+        }
+        for (spot, card) in watches where store.of(spot.session) === mac {
+            gate.close(spot)
+            card.watch?.wake()
+        }
     }
 
-    @ObservationIgnored private var wasReady = false
+    @ObservationIgnored private var ready: Set<ObjectIdentifier> = []
 
     /// The list from the last start is there before any screen is.
     private func observe() {
         // The buttons come back in the place of “连上后才能批准”.
-        if store.accepts != wasReady { wasReady = store.accepts; closeAll() }
+        for mac in store.all where mac.accepts != ready.contains(ObjectIdentifier(mac)) {
+            if mac.accepts { ready.insert(ObjectIdentifier(mac)) } else { ready.remove(ObjectIdentifier(mac)) }
+            closeAll(of: mac)
+        }
         follow(store.sessions)
         withObservationTracking {
             _ = store.sessions
-            _ = store.link
-            _ = store.accepts
+            for mac in store.all {
+                _ = mac.link
+                _ = mac.accepts
+            }
         } onChange: { [weak self] in
             Task { @MainActor in self?.observe() }
         }
@@ -164,17 +177,17 @@ import SwiftUI
     /// The card as it is shown. While the Mac cannot be asked, the text of the last
     /// request stays, without a way to answer it.
     func shown(_ card: SessionCard) -> SessionCard {
-        guard card.state == .needsYou, card.prompt == nil, !isLive, let known = waiting[card.id]?.prompt else { return card }
+        guard card.state == .needsYou, card.prompt == nil, !isLive(card.id), let known = waiting[card.id]?.prompt else { return card }
         var card = card
         card.prompt = known
         return card
     }
 
-    private var isLive: Bool { if case .online = store.link { return true } else { return false } }
+    private func isLive(_ id: SessionID) -> Bool { if case .online = store.of(id).link { return true } else { return false } }
 
     /// Holds between the change of the inbox and `follow`, so that the card never leaves in between.
     private func settledElsewhere(_ id: SessionID) -> Bool {
-        guard isLive, entries[id] == nil, waiting[id] != nil, let card = store.sessions.first(where: { $0.id == id }) else { return false }
+        guard isLive(id), entries[id] == nil, waiting[id] != nil, let card = store.sessions.first(where: { $0.id == id }) else { return false }
         return card.state != .needsYou
     }
 
@@ -212,7 +225,7 @@ import SwiftUI
     @discardableResult
     func answer(_ prompt: Prompt, on card: SessionCard, with answer: Answer, asking: Prompt.Option? = nil, at place: AnswerGate.Spot.Place) -> Bool {
         let spot = AnswerGate.Spot(session: card.id, place: place)
-        guard store.accepts, isIdle(card.id), let watch = watches[spot]?.watch else { return false }
+        guard store.of(card.id).accepts, isIdle(card.id), let watch = watches[spot]?.watch else { return false }
         var touch = FingerWatch.current
         if case .text = answer {
             touch?.point = nil
@@ -418,12 +431,10 @@ import SwiftUI
             case .sending, .elsewhere: break
             }
         }
-        if isLive {
-            for (id, card) in waiting where entries[id] == nil && now[id] != nil && now[id]?.state != .needsYou {
-                let entry = Entry(card: card, phase: .elsewhere)
-                entries[id] = entry
-                Task { await release(id, entry.token) }
-            }
+        for (id, card) in waiting where entries[id] == nil && now[id] != nil && now[id]?.state != .needsYou && isLive(id) {
+            let entry = Entry(card: card, phase: .elsewhere)
+            entries[id] = entry
+            Task { await release(id, entry.token) }
         }
         for (id, begun) in written {
             // Somebody is writing, and the question above has become another one.
@@ -436,14 +447,14 @@ import SwiftUI
             farewells[card.id] = nil
             // A list keeps its own state, and goes without a word when it was closed.
             if card.prompt?.kind == .menu { continue }
-            if card.prompt != nil { next[card.id] = card } else if !isLive { next[card.id] = waiting[card.id] }
+            if card.prompt != nil { next[card.id] = card } else if !isLive(card.id) { next[card.id] = waiting[card.id] }
         }
         if next != waiting { waiting = next }
-        if isLive {
+        if store.all.allSatisfy({ if case .online = $0.link { return true } else { return false } }) {
             let open = Set(next.values.compactMap { $0.prompt?.id })
             if !unfolded.isSubset(of: open) { unfolded.formIntersection(open) }
-            for id in trails.keys where now[id]?.state != .needsYou { trails[id] = nil }
-            for id in ticks.keys where next[id]?.prompt?.multi != true { ticks[id] = nil }
         }
+        for id in trails.keys where now[id]?.state != .needsYou && isLive(id) { trails[id] = nil }
+        for id in ticks.keys where next[id]?.prompt?.multi != true && isLive(id) { ticks[id] = nil }
     }
 }

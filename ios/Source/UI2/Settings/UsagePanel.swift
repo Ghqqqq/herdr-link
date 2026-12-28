@@ -38,11 +38,24 @@ struct UsagePanel: View {
     }
 
     private var content: some View {
+        VStack(alignment: .leading, spacing: Space.xl) {
+            ForEach(app.store.all, id: \.scope) { mac in
+                if app.store.several { MacTag(name: app.store.title(mac)) }
+                accounts(mac)
+            }
+            Text("这里是 Codex 账号还剩多少。两个限额分开计算，哪个先用完，Codex 就停到它恢复。恢复的时间在 Mac 首页按 U 能看到。")
+                .role(.note).foregroundStyle(Tone.quiet).fixedSize(horizontal: false, vertical: true)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.bottom, Space.s)
+    }
+
+    private func accounts(_ mac: AppStore) -> some View {
         // The account in use comes first, the others keep their order.
-        let usage = app.store.usage.filter(\.active) + app.store.usage.filter { !$0.active }
+        let usage = mac.usage.filter(\.active) + mac.usage.filter { !$0.active }
         return VStack(alignment: .leading, spacing: Space.xl) {
             if usage.isEmpty {
-                Text(app.store.inboxAt == nil ? "连上 Mac 后才能看到。" : "Mac 还没有 Codex 的用量数据。").role(.said).foregroundStyle(Tone.dim)
+                Text(mac.inboxAt == nil ? "连上 Mac 后才能看到。" : "Mac 还没有 Codex 的用量数据。").role(.said).foregroundStyle(Tone.dim)
                     .padding(.vertical, Space.s)
             }
             ForEach(Array(usage.enumerated()), id: \.offset) { _, account in
@@ -61,11 +74,8 @@ struct UsagePanel: View {
                     if account.stale { Text("这是一阵子前的数值，Mac 还没有更新").role(.note).foregroundStyle(Tone.dim) }
                 }
             }
-            Text("这里是 Codex 账号还剩多少。两个限额分开计算，哪个先用完，Codex 就停到它恢复。恢复的时间在 Mac 首页按 U 能看到。")
-                .role(.note).foregroundStyle(Tone.quiet).fixedSize(horizontal: false, vertical: true)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(.bottom, Space.s)
     }
 }
 

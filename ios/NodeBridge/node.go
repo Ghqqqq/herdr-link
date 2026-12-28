@@ -26,7 +26,12 @@ const (
 	maxText    = 2 << 20
 	maxCommand = 100 << 10
 	maxChunk   = (128 << 10) + 128 // initial HL1 line and first browser piece
-	maxHandles = 32
+	// Keep eight main slots free of page traffic. Even a Mac using all
+	// 31 of its tunnels leaves one of the 32 shared tunnels for another.
+	maxMains     = 8
+	maxPerParent = 31
+	maxChildren  = 32
+	maxHandles   = maxMains + maxChildren
 )
 
 var tailnet = netip.MustParsePrefix("100.64.0.0/10")
@@ -191,26 +196,33 @@ func reserve(owner, parent uint64) uint64 {
 	if n == nil || n.id != owner || len(registry.handles) >= maxHandles {
 		return 0
 	}
-	ctx, cancel := context.WithCancel(context.Background())
-	c := &channel{n: n, parent: parent, ctx: ctx, cancel: cancel}
-	if parent != 0 {
+	mains, siblings := 0, 0
+	for _, c := range registry.handles {
+		if c.parent == 0 {
+			mains++
+		} else if c.parent == parent {
+			siblings++
+		}
+	}
+	c := &channel{n: n, parent: parent}
+	if parent == 0 {
+		if mains >= maxMains {
+			return 0
+		}
+	} else {
 		ws := registry.handles[parent]
-		if ws == nil {
-			cancel()
+		if ws == nil || ws.parent != 0 || siblings >= maxPerParent || len(registry.handles)-mains >= maxChildren {
 			return 0
 		}
 		ws.mu.Lock()
 		open := ws.live != nil
 		c.ip, c.peer = ws.ip, ws.peer
 		ws.mu.Unlock()
-		if !open {
-			cancel()
+		if !open || c.peer == "" || !tailnet.Contains(c.ip) {
 			return 0
 		}
-	} else if len(registry.handles) != 0 {
-		cancel()
-		return 0
 	}
+	c.ctx, c.cancel = context.WithCancel(context.Background())
 	registry.serial++
 	registry.handles[registry.serial] = c
 	return registry.serial

@@ -74,6 +74,7 @@ struct PageLink: Hashable {
     @ObservationIgnored private var usedLease: WebLease?
     @ObservationIgnored private var files: [UInt16: Mount] = [:]
     @ObservationIgnored private var isCrashed = false
+    @ObservationIgnored private(set) var isOver = false
     @ObservationIgnored private var lastCrash: Date?
     /// When a file had to be named to the Mac again.
     @ObservationIgnored private var named: Date?
@@ -118,6 +119,7 @@ struct PageLink: Hashable {
 
     /// Nothing of it is needed any more.
     func end() {
+        isOver = true
         work?.cancel()
         noteEnd?.cancel()
         watches = []
@@ -314,6 +316,7 @@ struct PageLink: Hashable {
 
     /// Files need a new word with every lease. Connections wait for it meanwhile.
     func nameFiles() {
+        guard !isOver else { return }
         let lease = pages.store.webLease
         for (port, mount) in files where mount.lease != lease {
             pages.tunnel.point(port, to: .file(nil))
@@ -323,6 +326,8 @@ struct PageLink: Hashable {
                 guard let self else { return }
                 // Without a word the Mac refuses, and then the page says why.
                 let answer = await self.pages.store.webFile(mount.file.path, in: mount.session)
+                // The port may be that of another page or another Mac by now.
+                guard !self.isOver, self.files[port]?.lease == lease, self.pages.store.webLease == lease else { return }
                 let token = (try? answer.get())?.token ?? "none"
                 self.files[port]?.token = token
                 self.pages.tunnel.point(port, to: .file(token))

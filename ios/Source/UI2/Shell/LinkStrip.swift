@@ -70,11 +70,13 @@ enum LinkNotice: Equatable {
 /// the same place. Only for the leading column.
 struct LinkCaption<Content: View>: View {
     var active = true
+    /// In the inbox, which belongs to all Macs.
+    var isHome = false
     @ViewBuilder var content: Content
     @Environment(AppModel.self) private var app
 
     var body: some View {
-        let notice = active ? app.link.notice.flatMap { $0.isPassing ? $0 : nil } : nil
+        let notice = active ? (isHome ? app.homeLink : app.link).notice.flatMap { $0.isPassing ? $0 : nil } : nil
         ZStack(alignment: .leading) {
             content.opacity(notice == nil ? 1 : 0).accessibilityHidden(notice != nil)
             if let notice {

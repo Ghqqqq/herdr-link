@@ -4,7 +4,8 @@ import Foundation
 /// Plays Macs that are hard to get otherwise: asleep, refusing, silent, or with
 /// sixty untidy sessions. `--rehearse crowd|few|leftover|crowd-lost|asleep|refused|allowed-later|silent|new`,
 /// add `,paired` to start with an address and `,no-tailscale` or `,no-network`
-/// for the phone. Simulator only, never in a release.
+/// for the phone. `,second` begins with two Macs, and `100.88.12.36` can be added as one
+/// more, which allows the phone at the third try. Simulator only, never in a release.
 @MainActor final class Rehearsal {
     enum Mac: String { case crowd, few, leftover, lost = "crowd-lost", asleep, refused, later = "allowed-later", silent, new }
 
@@ -23,6 +24,10 @@ import Foundation
 
     let mac: Mac
     private let paired: Bool
+    /// How it calls itself. Nil: it does not say.
+    fileprivate var name: String?
+    private var others: [String: Rehearsal] = [:]
+    private let second: Bool
     fileprivate var attempts = 0
     fileprivate var sessions: [SessionCard] = []
 
@@ -32,6 +37,12 @@ import Foundation
         guard let mac = parts.first.flatMap(Mac.init(rawValue:)) else { return nil }
         self.mac = mac
         paired = parts.contains("paired")
+        second = parts.contains("second") || parts.contains("second-asleep")
+        if second {
+            name = "Studio-Mac"
+            others["100.88.12.35"] = Rehearsal(parts.contains("second-asleep") ? .asleep : .few, name: "Reise-MacBook")
+        }
+        others["100.88.12.36"] = Rehearsal(.later, name: "Mini")
         sessions = Self.crowd(Date().linkMilliseconds)
         if mac == .few { sessions = [1, 3, 5, 10, 11].map { sessions[$0] } }
         if mac == .leftover {
@@ -39,6 +50,29 @@ import Foundation
             // Two sessions in folders called the same, from a Mac that does not say more.
             for index in [3, 4] { sessions[index].folder = "api"; sessions[index].path = nil }
         }
+    }
+
+    /// Another Mac. Its sessions have the same ids as those of the first one.
+    private init(_ mac: Mac, name: String) {
+        self.mac = mac
+        self.name = name
+        paired = true
+        second = false
+        sessions = [0, 4, 6, 8].map { Self.crowd(Date().linkMilliseconds - 60_000)[$0] }
+        let titles = ["Backup prüfen", "Fotos sortieren", "翻译说明书", "Blog aufräumen"]
+        for index in sessions.indices { sessions[index].title = titles[index]; sessions[index].folder = ["fotos", "privat", "docs", "blog"][index] }
+    }
+
+    func macs() -> Macs {
+        guard second || paired || mac == .few else { return Macs(store()) }
+        let first = store()
+        var made = 0
+        let macs = Macs(MacShelf(folders: { [] }) { [unowned self] name in
+            made += 1
+            return made == 1 ? first : AppStore(disk: MemoryDisk(), scope: MacShelf.scope(name), factory: { RehearsalSocket(self.others[$0.address] ?? self) })
+        })
+        if second { _ = try? macs.add("100.88.12.35") }
+        return macs
     }
 
     func store() -> AppStore {
@@ -180,7 +214,7 @@ import Foundation
                 return
             }
             later(0.4) { socket in
-                socket.received?(HostMessage(type: "welcome"))
+                socket.received?(HostMessage(type: "welcome", features: socket.host.name == nil ? nil : ["web"]))
                 socket.received?(socket.host.inbox)
             }
             if host.mac == .crowd {
@@ -196,6 +230,9 @@ import Foundation
                 })
             }
         case "ping": later(0.4) { $0.received?(HostMessage(type: "pong", t: message.t)) }
+        case "web.open":
+            guard let name = host.name else { return }
+            later(0.1) { $0.received?(HostMessage(type: "web.ready", nonce: message.nonce, port: 40000, ticket: String(repeating: "a", count: 48), hosts: [name + ".local"])) }
         case "feed.open": later(0.4) { $0.received?(HostMessage(type: "feed.none", id: message.id, reason: .noRecord)) }
         default:
             let answers = host.answer(message)

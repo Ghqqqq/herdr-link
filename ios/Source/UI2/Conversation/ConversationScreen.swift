@@ -9,6 +9,8 @@ struct ConversationScreen: View {
     @State private var memory = FeedMemory()
     @State private var renaming = false
     @State private var startsTask = false
+    /// Set when the panel comes back for another reason than this session.
+    @State private var startsOn: AppStore?
     @State private var closes = false
     /// Where the crew strip stands. Measured, because large text and the
     /// connection strip push it down.
@@ -38,8 +40,8 @@ struct ConversationScreen: View {
             .panel("常用语", isPresented: Binding { memory.editsPhrases } set: { memory.editsPhrases = $0 }, fills: true) { PhrasesEditor() }
             .panel("重命名", isPresented: $renaming) { if let card { RenamePanel(card: card) { renaming = false } } }
             .panel("关闭会话", isPresented: $closes, asks: true) { ClosePanel(id: id, column: .session) { closes = false } }
-            .panel("新任务", isPresented: $startsTask, scrolls: false) { NewTaskPanel(here: id) { startsTask = false } }
-            .reopensTask(isFree: !startsTask && !renaming && !closes && memory.worker == nil && memory.reading == nil) { startsTask = true }
+            .panel("新任务", isPresented: $startsTask, scrolls: false) { NewTaskPanel(here: id, on: startsOn) { startsTask = false } }
+            .reopensTask(isFree: !startsTask && !renaming && !closes && memory.worker == nil && memory.reading == nil) { startsOn = $0; startsTask = true }
             .opensPages(from: id, over: .session)
             .onChange(of: pane.isShown, initial: true) { _, isShown in app.router.pages.comes(id, isShown) }
             .onDisappear { app.router.pages.comes(id, false) }
@@ -143,7 +145,7 @@ struct ConversationScreen: View {
     @ViewBuilder private func more(_ chat: Conversation, _ card: SessionCard?) -> some View {
             Button("跳到我上一句", systemImage: "arrow.up.message") { memory.jump += 1 }
                 .disabled(!chat.items.contains { $0.kind == .user })
-            Button("在这里开新任务", systemImage: "square.and.pencil") { startsTask = true }
+            Button("在这里开新任务", systemImage: "square.and.pencil") { startsOn = nil; startsTask = true }
             Button("重命名", systemImage: "pencil") { renaming = true }
             // With very large text a held key shows its symbol instead of its menu.
             if let card, !memory.focus.isMarked, app.actions.canInterrupt(card, with: chat) {
@@ -182,6 +184,7 @@ struct ConversationHeader: View {
                     let state = app.actions.closing.contains(card.id) ? "正在关闭" : Words.state(card)
                     LinkCaption(active: pane.leads) {
                         ViewThatFits(in: .horizontal) {
+                            if card.mac != nil { Text("\(state)，\(Words.whole(card))") }
                             Text("\(state)，\(Words.place(card))")
                             Text("\(state)，在 \(card.folder)")
                             Text(state)

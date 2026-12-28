@@ -25,10 +25,11 @@ extension Pending {
     /// Closed on this phone, also when nobody knows whether it worked. When such a
     /// session disappears, that is no news.
     @ObservationIgnored private var ended: Set<SessionID> = []
-    @ObservationIgnored private let store: AppStore
+    @ObservationIgnored private let store: Macs
     @ObservationIgnored private let toaster: Toaster
 
-    init(store: AppStore, toaster: Toaster) {
+    convenience init(store: AppStore, toaster: Toaster) { self.init(store: Macs(store), toaster: toaster) }
+    init(store: Macs, toaster: Toaster) {
         self.store = store
         self.toaster = toaster
     }
@@ -58,12 +59,12 @@ extension Pending {
             return
         }
         stopping.insert(id)
-        let pairing = store.pairing
-        let pending = store.stop(seen)
+        let mac = store.of(id), pairing = mac.pairing
+        let pending = mac.stop(seen)
         Task {
             let result = await pending.outcome()
             // The end of a pairing settles everything, but nobody asks any more.
-            guard pairing == store.pairing else { return }
+            guard pairing == mac.pairing else { return }
             stopping.remove(id)
             switch result {
             case .done, .sending: Haptic.success.play()
@@ -75,7 +76,7 @@ extension Pending {
 
     /// The main turn runs, and what is written is a message. A command that throws something away asks on its own first.
     func canInterrupt(_ card: SessionCard?, with chat: Conversation) -> Bool {
-        guard let card, store.accepts, card.state != .needsYou, !stopping.contains(card.id), chat.draftTarget == .same,
+        guard let card, store.of(card.id).accepts, card.state != .needsYou, !stopping.contains(card.id), chat.draftTarget == .same,
               FeedWords.turn(chat.turn, card, hasRecord: chat.unavailable == nil) == .working,
               !chat.draft.allSatisfy(\.isWhitespace), InputRule.issue(chat.draft, submit: true) == nil else { return false }
         return CommandSearch.called(chat.draft, in: store.commands(in: card.id) ?? [])?.careful != true
@@ -87,13 +88,13 @@ extension Pending {
         guard !stopping.contains(id), let nonce = chat.sendAfterStop() else { return false }
         Haptic.send.play()
         stopping.insert(id)
-        let pairing = store.pairing
-        let pending = store.stop(seen)
+        let mac = store.of(id), pairing = mac.pairing
+        let pending = mac.stop(seen)
         Task {
             let result = await pending.outcome()
-            guard pairing == store.pairing else { return }
+            guard pairing == mac.pairing else { return }
             stopping.remove(id)
-            store.stopped(nonce, in: id, problem: Self.problem(result, code: pending.code, now: store.sessions.first { $0.id == id }))
+            mac.stopped(nonce, in: id, problem: Self.problem(result, code: pending.code, now: mac.sessions.first { $0.id == id }))
         }
         return true
     }
@@ -117,19 +118,19 @@ extension Pending {
         closing.insert(id)
         ended.insert(id)
         UIAccessibility.post(notification: .announcement, argument: "正在关闭")
-        let pairing = store.pairing
-        let pending = store.close(seen, working: stopsWork)
+        let mac = store.of(id), pairing = mac.pairing
+        let pending = mac.close(seen, working: stopsWork)
         Task {
             let result = await pending.outcome()
-            guard pairing == store.pairing else { return }
-            let isListed = store.sessions.contains { $0.id == id }
+            guard pairing == mac.pairing else { return }
+            let isListed = mac.sessions.contains { $0.id == id }
             switch result {
             case .done, .sending:
                 Haptic.success.play()
                 // The list without it follows. Never leave a row that cannot be used.
                 guard isListed else { break }
                 try? await Task.sleep(for: .seconds(10))
-                guard pairing == store.pairing else { return }
+                guard pairing == mac.pairing else { return }
             case .rejected(let reason):
                 // Somebody else was faster. That is what the user wanted.
                 guard isListed else { break }
@@ -153,17 +154,17 @@ extension Pending {
     func wasClosedHere(_ id: SessionID?) -> Bool { id.map(ended.contains) ?? false }
 
     /// Closing needs a Mac that answers and somebody whose name it knows.
-    func canClose(_ card: SessionCard) -> Bool { store.accepts && card.unsupportedAgent != true && !closing.contains(card.id) }
+    func canClose(_ card: SessionCard) -> Bool { store.of(card.id).accepts && card.unsupportedAgent != true && !closing.contains(card.id) }
 
     func rename(_ id: SessionID, to title: String, from column: Column) {
         let name = title.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !name.isEmpty else { return }
         names[id] = name
-        let pairing = store.pairing
-        let pending = store.rename(id, to: name)
+        let mac = store.of(id), pairing = mac.pairing
+        let pending = mac.rename(id, to: name)
         Task {
             let result = await pending.outcome()
-            guard pairing == store.pairing else { return }
+            guard pairing == mac.pairing else { return }
             names[id] = nil
             if case .rejected(let reason) = result { toaster.show(reason, symbol: "exclamationmark.triangle", in: column) }
             if result == .unknown { toaster.show("不确定名称有没有改好", symbol: "exclamationmark.triangle", in: column) }

@@ -22,6 +22,9 @@ import SwiftUI
     private(set) var sessions: [SessionCard] = []
     private(set) var drafts: Set<SessionID> = []
     private(set) var pairing = UUID()
+    /// As the Mac calls itself, and as the user calls it here.
+    private(set) var host: String?
+    private(set) var name: String?
     private(set) var leftovers: [Leftover] = []
     var taskDraft: String = "" {
         didSet {
@@ -96,6 +99,12 @@ import SwiftUI
     private let externalAvailable: () -> Bool
     private let makeEmbedded: @MainActor (PrivateMac, UInt64) -> LiveSocket
     let clock: LinkClock
+    /// Stands before the id of every session of this Mac, on the phone alone. Empty for the first one.
+    let scope: String
+    /// The record on the phone was read, or there is none.
+    @ObservationIgnored var restored: (() -> Void)?
+    /// Something that was there has ended: a pairing or the demo.
+    @ObservationIgnored var ended: (() -> Void)?
     private let disk: CoreDisk
     private let connection: Connection
     private let factory: (PrivateMac) -> LiveSocket
@@ -134,7 +143,7 @@ import SwiftUI
     @ObservationIgnored private var pendingPair: PrivateMac?
 
     init(clock: LinkClock? = nil, path: LinkPath? = nil, disk: CoreDisk? = nil,
-         phone: PhoneSettings? = nil, driver: NodeDriver? = nil,
+         phone: PhoneSettings? = nil, driver: NodeDriver? = nil, scope: String = "",
          externalAvailable: @escaping () -> Bool = {
              if case .ready = PhoneNetwork.now { return true }
              return false
@@ -144,6 +153,8 @@ import SwiftUI
          factory: ((PrivateMac) -> LiveSocket)? = nil) {
         let clock = clock ?? SystemLinkClock()
         self.clock = clock
+        self.scope = scope
+        _ = Self.sweep
         self.phone = phone ?? PhoneSettings()
         self.externalAvailable = factory != nil && driver == nil ? { true } : externalAvailable
         self.makeEmbedded = makeEmbedded
@@ -180,7 +191,7 @@ import SwiftUI
             return max(0, end.timeIntervalSince(self.clock.now))
         }
         connection.lost = { [weak self] status in self?.lostWay(status) ?? false }
-        self.phone.wayChanged = { [weak self] in self?.selectWay() }
+        self.phone.follow(self) { [weak self] in self?.selectWay() }
         node.changed = { [weak self] in self?.nodeChanged() }
         node.approved = { [weak self] in self?.preferOld = false }
         node.remember = { [weak self] id in
@@ -196,13 +207,23 @@ import SwiftUI
         let token = incarnation
         disk.load { [weak self] saved, cached in
             guard let self, self.incarnation == token else { return }
+            defer { self.restored?() }
             self.isRestoring = false
             let requested = self.pendingPair
             self.pendingPair = nil
             guard var saved, let mac = PrivateMac(saved.address),
                   requested == nil || requested == mac else {
+                // The phone may only have been locked, or somebody's words are broken. Nothing is written over them.
+                self.isUnread = saved.flatMap { PrivateMac($0.address) } == nil && self.disk.hasRecord
                 if let requested { self.pair(requested) }
                 return
+            }
+            self.isUnread = false
+            // Written while it was still being read.
+            var isJoined = false
+            if let early = self.record.taskDraft, !early.isEmpty, early != saved.taskDraft {
+                saved.taskDraft = [saved.taskDraft, early].compactMap { $0 }.joined(separator: "\n")
+                isJoined = true
             }
             let oldTask = saved.drafts.removeValue(forKey: Self.legacyTask)
             saved.recipients?[Self.legacyTask] = nil
@@ -241,6 +262,8 @@ import SwiftUI
             self.launchIssues = saved.launchIssues ?? []
             self.cleared = saved.cleared ?? [:]
             self.pairedAddress = saved.address
+            self.host = saved.host
+            self.name = saved.name
             self.read = saved.read
             if var cached, cached.address == saved.address {
                 cached.trim()
@@ -270,7 +293,7 @@ import SwiftUI
                 if self.sessions.first(where: { $0.id == id })?.agent != .shell { self.feed = current }
             }
             self.expireMessages()
-            if oldTask != nil || !composing.isEmpty || isolated { self.persist() }
+            if oldTask != nil || !composing.isEmpty || isolated || isJoined { self.persist() }
             self.connect(mac)
         }
     }
@@ -289,11 +312,13 @@ import SwiftUI
 
     private func pair(_ mac: PrivateMac) {
         if pairedAddress != mac.address {
+            guard !isUnread else { storageIssue = LinkIssue.storage.localizedDescription; return }
             reset()
             do { try disk.erase() }
             catch { storageIssue = "无法清除之前的本地数据，请检查手机存储后重试"; return }
             pairedAddress = mac.address
             record = PhoneRecord(address: mac.address)
+            record.web = UUID()
             cache = InboxCache(address: mac.address)
             persist()
         }
@@ -311,7 +336,7 @@ import SwiftUI
     private var prefersNode: Bool { phone.connectionWay == .builtIn && node.available && !isDemo }
 
     private func selectWay() {
-        guard !isDemo, let address = pairedAddress, let mac = PrivateMac(address) else { return }
+        guard !isDemo, !isResting, let address = pairedAddress, let mac = PrivateMac(address) else { return }
         if prefersNode, usingWay == .external, record.embeddedID == nil {
             // Keep the authenticated primary in place for enrollment.
             node.start(grant: nil)
@@ -328,15 +353,17 @@ import SwiftUI
             attemptingWay = .builtIn
             if nodeDeadline == nil { nodeDeadline = clock.now.addingTimeInterval(8) }
             guard let owner = node.owner, node.identity != nil else { return nil }
-            return makeEmbedded(mac, owner)
+            return scoped(makeEmbedded(mac, owner))
         }
         nodeDeadline = nil
         attemptingWay = .external
         // A previous embedded preference can survive an external-only update.
         // Gate automatic fallback even when this binary has no native module.
         guard phone.connectionWay == .external || externalAvailable() else { return nil }
-        return factory(mac)
+        return scoped(factory(mac))
     }
+
+    private func scoped(_ socket: LiveSocket) -> LiveSocket { scope.isEmpty ? socket : ScopedSocket(socket, scope: scope) }
 
     private func established() {
         guard !isDemo else { return }
@@ -392,8 +419,28 @@ import SwiftUI
         catch { storageIssue = "无法清除本地数据，请解锁手机后重试" }
     }
 
+    /// Empty: as the Mac calls itself.
+    func rename(to name: String) {
+        let name = String(name.trimmingCharacters(in: .whitespacesAndNewlines).prefix(40))
+        guard pairedAddress != nil, !isDemo else { return }
+        self.name = name.isEmpty ? nil : name
+        record.name = self.name
+        persist()
+    }
+
+    /// The first of its names on the local network, without the ending.
+    private func noteHost(_ hosts: [String]) {
+        guard let found = hosts.first(where: { $0.hasSuffix(".local") }).map({ String($0.dropLast(6).prefix(63)) }), !found.isEmpty, found != host else { return }
+        host = found
+        record.host = found
+        persist()
+    }
+
     private func reset() {
         pairing = UUID()
+        if pairedAddress != nil || isDemo { ended?() }
+        host = nil
+        name = nil
         draftTimer = nil
         orphanedIDs.removeAll()
         leftovers = []
@@ -472,7 +519,43 @@ import SwiftUI
 
     func refresh() { preferOld = false; nodeDeadline = nil; connection.restart() }
 
+    /// There is a record that could not be read. Its folder is closed until it can.
+    private(set) var isUnread = false
+    @ObservationIgnored private var rereads = 0
+
+    /// Which Mac it is, or is going to be once its folder was looked at.
+    var goal: String? { pairedAddress ?? pendingPair?.address }
+
+    /// Something of the user is only here: words, files, or an order that nobody has confirmed.
+    var holdsWords: Bool {
+        !taskDraft.isEmpty || !drafts.isEmpty || !launchIssues.isEmpty || !leftovers.isEmpty || !record.outbox.isEmpty
+            || record.launches?.isEmpty == false || record.answers?.isEmpty == false || record.returned?.isEmpty == false || record.attached?.isEmpty == false
+    }
+
+    /// The text of the panel for a new task goes from one Mac to another. True: this one has it on
+    /// disk, or has let go of it there. Nothing is in between.
+    func keepTask(_ text: String) -> Bool {
+        var next = record
+        next.taskDraft = text.isEmpty ? nil : text
+        guard commit(next) else { return false }
+        taskDraft = text
+        return true
+    }
+
+    /// Nil: the common place, see `PhoneRecord.web`.
+    var web: UUID? { record.web }
+
+    @ObservationIgnored private(set) var isResting = false
+
+    /// Known, but it stays quiet, whatever changes on the phone. Nothing of it is touched.
+    func rest() {
+        isResting = true
+        connection.stop()
+        node.stop()
+    }
+
     func scene(_ phase: ScenePhase) {
+        if phase == .active, isUnread, rereads < 2, pairedAddress == nil, !isRestoring, !isDemo { rereads += 1; restore() }
         if phase != .inactive { node.foreground(phase == .active) }
         connection.scene(phase)
         stayForFiles(phase)
@@ -2082,7 +2165,7 @@ extension AppStore {
 
     func webFile(_ path: String, in id: SessionID) async -> Result<WebFile, WebFileProblem> {
         // The Mac ends the connection when a message has not the right form.
-        guard path.utf8.count <= 4096, !path.contains(where: { $0.isNewline || $0 == "\0" }), id.hasPrefix("term_") else { return .failure(.kind) }
+        guard path.utf8.count <= 4096, !path.contains(where: { $0.isNewline || $0 == "\0" }), id.hasPrefix(scope + "term_") else { return .failure(.kind) }
         guard webLease != nil else { return .failure(.lost) }
         let nonce = UUID().uuidString
         return await withCheckedContinuation { next in
@@ -2125,6 +2208,7 @@ extension AppStore {
                 }
                 webLease = WebLease(address: address, port: UInt16(port), ticket: ticket, route: route)
                 webHosts = (event.hosts ?? []).prefix(32).filter { !$0.isEmpty && $0.utf8.count <= 253 }
+                noteHost(webHosts)
             }
             webChanged?()
         case "web.error":
@@ -2428,6 +2512,9 @@ extension AppStore {
     }
 
     /// Nothing stays longer than fourteen days, and nothing that no draft or message knows.
+    /// Copies that were on their way when the app ended. Once: later they may be those of another Mac.
+    private static let sweep: Void = { try? FileManager.default.removeItem(at: URL.temporaryDirectory.appending(path: "chosen")) }()
+
     private func cleanFiles() {
         let now = clock.now.linkMilliseconds, waiting = Set(record.outbox.map(\.nonce))
         for id in (record.attached ?? [:]).keys { record.attached?[id]?.removeAll { $0.at < now - FileRules.days } }
@@ -2442,7 +2529,6 @@ extension AppStore {
         for name in (try? FileManager.default.contentsOfDirectory(atPath: disk.files.path)) ?? [] where !names.contains(name) {
             try? FileManager.default.removeItem(at: disk.files.appending(path: name))
         }
-        try? FileManager.default.removeItem(at: URL.temporaryDirectory.appending(path: "chosen"))
         publishFiles()
     }
 

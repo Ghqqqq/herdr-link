@@ -58,7 +58,7 @@ func TestCReservationAndCancellation(t *testing.T) {
 	owner := handle(register(&node{}))
 	defer func() { registry.Lock(); registry.owner = nil; registry.Unlock() }()
 	id := HLReserve(owner, 0)
-	if id == 0 || HLReserve(owner, 0) != 0 || HLReserve(owner, id) != 0 || HLReserve(owner+1, 0) != 0 {
+	if id == 0 || HLReserve(owner, id) != 0 || HLReserve(owner+1, 0) != 0 {
 		t.Fatal("reservation")
 	}
 	c := get(uint64(id))
@@ -94,4 +94,28 @@ func TestCReservationAndCancellation(t *testing.T) {
 		t.Fatal("reused")
 	}
 	HLClose(next)
+}
+
+func TestMainReservations(t *testing.T) {
+	owner := handle(register(&node{}))
+	defer func() { registry.Lock(); registry.owner = nil; registry.Unlock() }()
+	var mains [8]handle
+	last := owner
+	for i := range mains {
+		id := HLReserve(owner, 0)
+		if id <= last {
+			t.Fatalf("main %d missing or reused", i)
+		}
+		defer HLClose(id)
+		mains[i], last = id, id
+	}
+	if HLReserve(owner, 0) != 0 {
+		t.Fatal("ninth main")
+	}
+	HLClose(mains[0])
+	next := HLReserve(owner, 0)
+	defer HLClose(next)
+	if next <= last || get(uint64(mains[0])) != nil || get(uint64(mains[1])) == nil {
+		t.Fatal("reconnect disturbed another main or reused a handle")
+	}
 }

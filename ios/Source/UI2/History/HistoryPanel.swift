@@ -53,7 +53,7 @@ private struct HistoryPanel: View {
         // The rows go from edge to edge, as in the inbox.
         .padding(.horizontal, -Margin.text)
         .padding(.bottom, -Space.l)
-        .onChange(of: app.store.accepts) { _, accepts in if accepts { history.again() } }
+        .onChange(of: app.history.store.accepts) { _, accepts in if accepts { history.again() } }
     }
 }
 
@@ -63,16 +63,21 @@ private struct HistoryStart: View {
 
     var body: some View {
         let kind = app.history.agent ?? .claude
-        let row = AccessRow(access: Binding { app.launches.access(for: kind) } set: { app.launches.choose($0, for: kind) }, agent: kind)
-        ZStack(alignment: .leading) {
-            if app.isOffline {
-                row.hidden()
-                VStack(alignment: .leading, spacing: 0) {
-                    Text("没有连上 Mac").role(.liveStrong).foregroundStyle(Tone.ink)
-                    Text(app.history.chats.isEmpty ? "连上后就能看到以前的对话" : "这是上次看到的，连上后才能接着聊").role(.note).foregroundStyle(Tone.dim)
-                }
-                .padding(.horizontal, Space.s).accessibilityElement(children: .combine).accessibilityIdentifier("historyOffline")
-            } else { row }
+        let row = AccessRow(access: Binding { app.launches.access(for: kind, on: app.history.store) } set: { app.launches.choose($0, for: kind, on: app.history.store) }, agent: kind)
+        VStack(alignment: .leading, spacing: 0) {
+            if app.store.several {
+                MacPills(chosen: app.history.store, isLocked: app.history.opening != nil) { app.history.look(at: $0) }.padding(.horizontal, Space.xs).padding(.bottom, Space.xs)
+            }
+            ZStack(alignment: .leading) {
+                if app.history.store.isAway {
+                    row.hidden()
+                    VStack(alignment: .leading, spacing: 0) {
+                        Text(app.store.several ? "没有连上 \(app.store.title(app.history.store))" : "没有连上 Mac").role(.liveStrong).foregroundStyle(Tone.ink)
+                        Text(app.history.chats.isEmpty ? "连上后就能看到以前的对话" : "这是上次看到的，连上后才能接着聊").role(.note).foregroundStyle(Tone.dim)
+                    }
+                    .padding(.horizontal, Space.s).accessibilityElement(children: .combine).accessibilityIdentifier("historyOffline")
+                } else { row }
+            }
         }
         .padding(.horizontal, Space.m).padding(.bottom, Space.xs)
         .hairline()
@@ -151,8 +156,8 @@ private struct HistoryEnd: View {
             switch history.phase {
             // The top of the list says that the Mac is away.
             case .loading,
-                 .failed where !app.store.accepts:
-                if !app.isOffline { Text(isEmpty ? "正在 Mac 上找" : "正在取更早的").opacity(isSlow ? 1 : 0) }
+                 .failed where !app.history.store.accepts:
+                if !app.history.store.isAway { Text(isEmpty ? "正在 Mac 上找" : "正在取更早的").opacity(isSlow ? 1 : 0) }
             case .ready where isEmpty:
                 Text(nothing(history)).accessibilityIdentifier("historyEmpty")
                 if history.agent != nil { Button("看全部助手的") { history.agent = nil }.buttonStyle(.pill(.raised)) }
@@ -261,7 +266,7 @@ private struct HistoryRefusal: View {
         case .again: app.history.open(refusal.chat, app: app)
         case .new:
             app.history.close()
-            app.launches.openPanel(for: refusal.chat.agent, in: pane.column)
+            app.launches.openPanel(for: refusal.chat.agent, on: app.history.store, in: pane.column)
         case .sessions: app.history.close()
         }
     }

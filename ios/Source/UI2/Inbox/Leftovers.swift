@@ -114,7 +114,7 @@ struct LeftoverPanel: View {
     }
 
     private func actions(_ shown: Leftover) -> some View {
-        let targets = LeftoverWords.targets(app.store.sessions, for: shown)
+        let targets = LeftoverWords.targets(app.store.sessions.filter { app.store.of($0.id) === app.store.of(shown.id) }, for: shown)
         return VStack(spacing: Space.s) {
             // What may have arrived is not offered for a second time.
             if !shown.isUncertain, !targets.isEmpty {

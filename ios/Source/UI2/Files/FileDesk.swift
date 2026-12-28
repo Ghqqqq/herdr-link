@@ -62,14 +62,15 @@ struct FileChoice: Sendable {
         let new = choices.prefix(max(0, room)).map { (Waiting(id: UUID().uuidString, isPicture: $0.isPicture), $0) }
         guard !new.isEmpty else { return }
         reading[id, default: []] += new.map(\.0)
-        let epoch = Purge.epoch, now = store.clock.now.linkMilliseconds
+        // Held until all of them are read, also when its Mac is forgotten meanwhile.
+        let store = store, pairing = store.pairing, now = store.clock.now.linkMilliseconds
         Task {
             for (place, choice) in new {
                 let result = await Task.detached(priority: .userInitiated) { () -> Result<(Attachment, URL), Error> in
                     do { return .success(try await Self.prepare(choice, id: place.id, at: now)) } catch { return .failure(error) }
                 }.value
                 // Another Mac by now, or taken away while it was read.
-                guard epoch == Purge.epoch, reading[id]?.contains(place) == true else { continue }
+                guard pairing == store.pairing, reading[id]?.contains(place) == true else { continue }
                 switch result {
                 case .success((let file, let url)):
                     if let reason = FileRules.refusal(file.name, file.size, beside: store.files(in: id)) { notes[id] = reason }
@@ -78,7 +79,7 @@ struct FileChoice: Sendable {
                 }
                 reading[id]?.removeAll { $0 == place }
             }
-            if epoch == Purge.epoch, reading[id]?.isEmpty == true { reading[id] = nil }
+            if pairing == store.pairing, reading[id]?.isEmpty == true { reading[id] = nil }
         }
     }
 

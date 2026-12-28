@@ -123,6 +123,9 @@ final class SettingsUITests: WalkCase {
         tap("newTask")
         wait("taskDraft")
         settle()
+        // The app remembers the last one, also from the test before.
+        tap("agent-claude")
+        settle()
         let keys = app.keyboards.firstMatch.frame.minY
         XCTAssertLessThanOrEqual(item("startTask").frame.maxY, keys)
         scrollToEngine()

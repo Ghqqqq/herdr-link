@@ -68,7 +68,7 @@ import XCTest
         XCTAssertEqual(again.launchIssues.first?.access, .ask)
         let launches = Launches(store: again, defaults: defaults)
         XCTAssertEqual(launches.access, .full, "Chosen for something else meanwhile")
-        launches.take(try XCTUnwrap(launches.problems.first))
+        _ = launches.take(try XCTUnwrap(launches.problems.first))
         XCTAssertEqual(launches.access, .ask)
         XCTAssertEqual(launches.agent, .codex)
         XCTAssertEqual(launches.draft, "go")
@@ -85,7 +85,7 @@ import XCTest
         for access in LaunchAccess.allCases {
             let app = AppModel(options: LaunchOptions(["--demo", "--latency", "0"]))
             for _ in 0..<100 where app.store.sessions.isEmpty { try await Task.sleep(for: .milliseconds(20)) }
-            let pending = app.store.launch(.claude, like: nil, text: "go", access: access)
+            let pending = app.store.front.launch(.claude, like: nil, text: "go", access: access)
             for _ in 0..<100 where pending.id == nil { try await Task.sleep(for: .milliseconds(20)) }
             let card = try XCTUnwrap(app.store.sessions.first { $0.id == pending.id })
             XCTAssertEqual(card.state, access == .ask ? .needsYou : .working)

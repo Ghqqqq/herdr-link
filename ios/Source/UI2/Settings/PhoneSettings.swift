@@ -9,12 +9,18 @@ import SwiftUI
         var scheme: ColorScheme? { self == .system ? nil : self == .dark ? .dark : .light }
     }
 
-    @ObservationIgnored var wayChanged: (() -> Void)?
+    @ObservationIgnored private var followers: [(owner: () -> AnyObject?, act: () -> Void)] = []
+    /// Every Mac has a connection of its own, and all of them take the same way.
+    func follow(_ owner: AnyObject, _ act: @escaping () -> Void) {
+        followers.removeAll { $0.owner() == nil }
+        followers.append(({ [weak owner] in owner }, act))
+    }
+
     var connectionWay: ConnectionWay {
         didSet {
             guard oldValue != connectionWay else { return }
             defaults.set(connectionWay.rawValue, forKey: "connectionWay")
-            wayChanged?()
+            for follower in followers where follower.owner() != nil { follower.act() }
         }
     }
 

@@ -96,10 +96,13 @@ struct SessionEngine: Codable, Equatable {
     @ObservationIgnored private let defaults: UserDefaults
     nonisolated static let key = "launchEngines"
 
+    /// What was chosen belongs to a Mac: another one may not have that model.
+    var key: String { store.scope.isEmpty ? Self.key : Self.key + "." + store.scope }
+
     init(store: AppStore, defaults: UserDefaults) {
         self.store = store
         self.defaults = defaults
-        chosen = defaults.data(forKey: Self.key).flatMap { try? JSONDecoder().decode([String: EngineChoice].self, from: $0) } ?? [:]
+        chosen = defaults.data(forKey: store.scope.isEmpty ? Self.key : Self.key + "." + store.scope).flatMap { try? JSONDecoder().decode([String: EngineChoice].self, from: $0) } ?? [:]
     }
 
     /// The list is asked for again every time, the last one stands there meanwhile.
@@ -121,7 +124,7 @@ struct SessionEngine: Codable, Equatable {
 
     func choose(_ choice: EngineChoice, for kind: AgentKind) {
         chosen[kind.rawValue] = choice.isEmpty ? nil : choice
-        defaults.set(try? JSONEncoder().encode(chosen), forKey: Self.key)
+        defaults.set(try? JSONEncoder().encode(chosen), forKey: key)
     }
 
     /// Another Mac may have other ones.

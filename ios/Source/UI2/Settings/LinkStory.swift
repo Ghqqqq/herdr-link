@@ -85,14 +85,17 @@ struct LinkStory: Equatable {
 
 extension AppModel {
     /// Tries again at once. A refusal ends all attempts, so it needs a new start.
-    func reconnect() {
-        if case .refused = store.link, let address = store.pairedAddress { try? store.pair(address) } else { store.refresh() }
+    func reconnect(_ mac: AppStore) {
+        if case .refused = mac.link, let address = mac.pairedAddress { try? mac.pair(address) } else { mac.refresh() }
     }
+
+    func reconnect() { for mac in store.all { reconnect(mac) } }
 }
 
 /// Follows the connection while it is on the screen: keeps the advice still,
 /// looks at the network of the phone, and asks again after a refusal.
 struct LinkGuide<Content: View>: View {
+    let mac: AppStore
     var isFirst = false
     @ViewBuilder let content: (LinkStory) -> Content
     @Environment(AppModel.self) private var app
@@ -100,7 +103,7 @@ struct LinkGuide<Content: View>: View {
     @State private var shown: LinkStory?
 
     var body: some View {
-        let store = app.store
+        let store = mac
         let story = LinkStory(link: store.link, waitingReason: store.waitingReason, phone: phone, isDemo: store.isDemo, isFirst: isFirst, embedded: store.attemptingWay == .builtIn)
         content(LinkStory.next(shown, story))
             .onChange(of: story, initial: true) { _, new in shown = LinkStory.next(shown, new) }
@@ -112,10 +115,10 @@ struct LinkGuide<Content: View>: View {
                     // Tailscale was just switched on: no need to wait for the next attempt.
                     if now != phone {
                         phone = now
-                        if case .ready = now, case .waiting = store.link { app.reconnect() }
+                        if case .ready = now, case .waiting = store.link { app.reconnect(store) }
                     }
                     round += 1
-                    if round.isMultiple(of: 4), case .refused = store.link { app.reconnect() }
+                    if round.isMultiple(of: 4), case .refused = store.link { app.reconnect(store) }
                 }
             }
     }

@@ -472,14 +472,15 @@ import SwiftUI
 /// of the others, so that opening one shows something at once.
 @MainActor final class TerminalRack {
     private struct Picture { var id: SessionID; var grid: TerminalGrid; var history: [TerminalRow] }
-    private let store: AppStore
+    private let store: Macs
     private var current: TerminalSession?
     private var pictures: [Picture] = []
 
-    init(store: AppStore) { self.store = store }
+    convenience init(store: AppStore) { self.init(store: Macs(store)) }
+    init(store: Macs) { self.store = store }
 
     func session(_ id: SessionID) -> TerminalSession {
-        let link = store.terminal(id)
+        let mac = store.of(id), link = mac.terminal(id)
         // After a change of pairing the same id belongs to another link.
         if let current, current.id == id, current.link === link { return current }
         remember()
@@ -487,8 +488,8 @@ import SwiftUI
         let isShell = store.sessions.first { $0.id == id }.map { $0.agent == .shell } ?? true
         let canvas = TerminalCanvas(size: TerminalInk.current())
         if let known = pictures.first(where: { $0.id == id }) { canvas.recall(known.grid, history: known.history) }
-        let next = TerminalSession(id: id, link: link, canvas: canvas, predicts: isShell, accepts: { [weak store] in store?.accepts == true },
-                                   occupant: { [weak store] in store?.sessions.first { $0.id == id }.map { ($0.agent, $0.key) } })
+        let next = TerminalSession(id: id, link: link, canvas: canvas, predicts: isShell, accepts: { [weak mac] in mac?.accepts == true },
+                                   occupant: { [weak mac] in mac?.sessions.first { $0.id == id }.map { ($0.agent, $0.key) } })
         current = next
         return next
     }

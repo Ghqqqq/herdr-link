@@ -12,18 +12,18 @@ import SwiftUI
     /// Why it did not work, and what was wanted.
     private(set) var problems: [SessionID: (reason: String, wanted: EngineChoice?)] = [:]
     @ObservationIgnored private var turns: [SessionID: Int] = [:]
-    @ObservationIgnored private let store: AppStore
+    @ObservationIgnored private let store: Macs
     @ObservationIgnored private let toaster: Toaster
 
-    init(store: AppStore, toaster: Toaster) {
+    init(store: Macs, toaster: Toaster) {
         self.store = store
         self.toaster = toaster
     }
 
     /// Something to show at the editor: what is known, or a way to choose.
     func isOffered(_ card: SessionCard?) -> Bool {
-        guard let card, card.canReceiveDraft, store.abilities.contains("engine") else { return false }
-        return store.accepts || card.engine?.value.isEmpty == false
+        guard let card, card.canReceiveDraft, store.of(card.id).abilities.contains("engine") else { return false }
+        return store.of(card.id).accepts || card.engine?.value.isEmpty == false
     }
 
     func show(_ id: SessionID) {
@@ -44,14 +44,15 @@ import SwiftUI
 
     /// What there is, and once more what is in force.
     func load(_ id: SessionID) async {
-        guard store.accepts else { return }
-        let answer = await store.ask(PhoneMessage(type: "engine.list", id: id))
-        store.noteEngine(answer?.current, of: id)
+        let mac = store.of(id)
+        guard mac.accepts else { return }
+        let answer = await mac.ask(PhoneMessage(type: "engine.list", id: id))
+        mac.noteEngine(answer?.current, of: id)
         if let list = answer?.models, !list.isEmpty {
             models[id] = list
             if answer?.shared == true { shared.insert(id) } else { shared.remove(id) }
             if problems[id]?.wanted == nil { problems[id] = nil }
-        } else if store.accepts, models[id] == nil { problems[id] = ("没有收到 Mac 的回音", nil) }
+        } else if mac.accepts, models[id] == nil { problems[id] = ("没有收到 Mac 的回音", nil) }
     }
 
     /// It goes out at once. A later tap counts instead of an earlier one.
@@ -166,10 +167,10 @@ private struct SessionEnginePage: View {
         let tuning = app.tuning, problem = tuning.problems[id], sending = tuning.sending[id]
         if let card = app.store.sessions.first(where: { $0.id == id }) {
             EnginePicker(models: tuning.models[id], current: card.engine?.value ?? EngineChoice(), waiting: sending ?? card.engine?.waiting, isSending: sending != nil,
-                         isShared: tuning.shared.contains(id), issue: app.store.accepts ? problem?.reason : "连上 Mac 后才能换",
-                         retry: app.store.accepts ? { tuning.again(card) } : nil) { tuning.choose($0, for: card) }
-                .disabled(!app.store.accepts)
-                .task(id: app.store.accepts) { await tuning.load(id) }
+                         isShared: tuning.shared.contains(id), issue: app.canAct(id) ? problem?.reason : "连上 Mac 后才能换",
+                         retry: app.canAct(id) ? { tuning.again(card) } : nil) { tuning.choose($0, for: card) }
+                .disabled(!app.canAct(id))
+                .task(id: app.canAct(id)) { await tuning.load(id) }
         }
     }
 }

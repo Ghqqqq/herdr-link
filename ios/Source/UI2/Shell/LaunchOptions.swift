@@ -25,6 +25,8 @@ struct LaunchOptions: Equatable {
     #if DEBUG && targetEnvironment(simulator)
     var fixturePort: UInt16?
     var webOffset = 0
+    /// `--second-port <n>`: one more test host, as a second Mac.
+    var secondPort: UInt16?
     #endif
 
     init(_ arguments: [String] = []) {
@@ -47,18 +49,24 @@ struct LaunchOptions: Equatable {
         #if DEBUG && targetEnvironment(simulator)
         fixturePort = value("--fixture-port").flatMap(UInt16.init)
         webOffset = value("--web-offset").flatMap(Int.init) ?? 0
+        secondPort = value("--second-port").flatMap(UInt16.init)
         #endif
     }
 
     #if DEBUG && targetEnvironment(simulator)
     /// A store for the test host on this Mac. Every host has its own folder, so nothing
     /// mixes with the demo, with a real pairing or with what another test left unsent.
-    @MainActor var fixtureStore: AppStore? {
-        if let rehearsal = Rehearsal.current { return rehearsal.store() }
+    @MainActor var fixtureMacs: Macs? {
+        if let rehearsal = Rehearsal.current { return rehearsal.macs() }
         guard let port = fixturePort, PrivateSocket(fixturePort: port) != nil else { return nil }
-        let folder = URL.applicationSupportDirectory.appending(path: "HerdrLink2-fixture-\(port)", directoryHint: .isDirectory)
-        let store = AppStore(disk: ProtectedDisk(directory: folder), factory: { PrivateSocket(fixturePort: port) ?? PrivateSocket($0) })
+        let root = URL.applicationSupportDirectory.appending(path: "fixture-\(port)", directoryHint: .isDirectory), phone = PhoneSettings(), second = secondPort
+        // The address says which of the two hosts is meant.
+        let store = Macs(.files(in: root) { disk, scope in
+            AppStore(disk: disk, phone: phone, scope: scope, factory: { mac in PrivateSocket(fixturePort: mac.address == "100.64.0.2" ? second ?? port : port) ?? PrivateSocket(mac) })
+        })
         try? store.pair("100.64.0.1")
+        // It is there already when the test starts the app again.
+        if second != nil, !store.several { _ = try? store.add("100.64.0.2") }
         WebPages.fixtureHost = "127.0.0.1"
         LocalTunnel.fixtureOffset = webOffset
         return store

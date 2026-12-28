@@ -10,15 +10,7 @@ struct PairingScreen: View {
     @State private var sky = Sky()
     @State private var address = ""
     @State private var problem: String?
-    @State private var phone = PhoneNetwork.now
-    /// The system greys its button out when there is nothing to paste. Then it is not shown.
-    @State private var canPaste = UIPasteboard.general.hasStrings
     @FocusState private var focused: Bool
-
-    private var input: PairingInput {
-        if case .ready(let own) = phone { return PairingInput(address, phone: own) }
-        return PairingInput(address)
-    }
 
     var body: some View {
         GeometryReader { proxy in
@@ -57,7 +49,7 @@ struct PairingScreen: View {
 
     /// The address is known, the Mac has not answered yet.
     private var contact: some View {
-        LinkGuide(isFirst: true) { story in
+        LinkGuide(mac: app.store.front, isFirst: true) { story in
             VStack(alignment: .leading, spacing: Space.l) {
                 LinkStoryView(story: story, isLarge: true)
                 VStack(spacing: Space.s) {
@@ -71,7 +63,7 @@ struct PairingScreen: View {
                     .buttonStyle(.pill(.raised)).accessibilityIdentifier("changeAddress")
                 }
                 // Somebody new begins with the app that Tailscale itself offers.
-                if !app.store.isDemo, app.store.phone.connectionWay == .builtIn { NodeSignIn(store: app.store) }
+                if !app.store.isDemo, app.store.phone.connectionWay == .builtIn { NodeSignIn(store: app.store.front) }
                 Text("地址 \(app.store.pairedAddress ?? "")").role(.note).monospacedDigit().foregroundStyle(Tone.quiet)
                     .frame(maxWidth: .infinity)
             }
@@ -107,77 +99,19 @@ struct PairingScreen: View {
                 Text("在 Mac 的菜单栏打开 Herdr Link，允许这台手机，再把面板上 100 开头的地址填到这里。").role(.live).foregroundStyle(Tone.dim)
                     .fixedSize(horizontal: false, vertical: true)
             }
-            VStack(alignment: .leading, spacing: Space.s) {
-                HStack(spacing: 0) {
-                    TextField("Mac 的地址", text: $address, prompt: Text("100.x.x.x").foregroundStyle(Tone.quiet))
-                        .font(.body.monospaced()).keyboardType(.decimalPad).textInputAutocapitalization(.never).autocorrectionDisabled()
-                        .focused($focused).submitLabel(.go).onSubmit(connect)
-                        .padding(.leading, Space.l).frame(minHeight: Size.bar)
-                        .accessibilityIdentifier("address")
-                        .onChange(of: address) { _, value in
-                            // Nothing is taken away while somebody types, apart from line breaks.
-                            let clean = String(PairingInput.plain(value).filter { !$0.isNewline }.prefix(80))
-                            if clean != value { address = clean }
-                            problem = nil
-                        }
-                    if address.isEmpty, canPaste {
-                        // The Mac copies its address, and both share one clipboard.
-                        PasteButton(payloadType: String.self) { texts in
-                            guard let text = texts.first else { return }
-                            Task { @MainActor in paste(text) }
-                        }
-                        .labelStyle(.titleOnly).buttonBorderShape(.capsule)
-                        // The system writes white on it, in both appearances.
-                        .tint(Color(uiColor: UIColor(rgb: Tone.Role.dim.light)))
-                        .padding(.trailing, 7).accessibilityIdentifier("pasteAddress")
-                    } else if !address.isEmpty {
-                        Button { address = ""; focused = true } label: {
-                            Image(systemName: "xmark.circle.fill").font(.system(size: 17)).foregroundStyle(Tone.dim)
-                                .frame(width: Size.touch, height: Size.touch)
-                        }
-                        .buttonStyle(.fade).accessibilityLabel("清空")
-                    }
-                }
-                .background(Tone.surface, in: Capsule())
-                .overlay { Capsule().strokeBorder(focused ? Tone.tint : Tone.line, lineWidth: 1).allowsHitTesting(false) }
-                if let problem = problem ?? app.store.storageIssue { Text(problem).role(.note).foregroundStyle(Tone.bad) }
-                else if let remark = input.remark(for: address) {
-                    Text(remark).role(.note).foregroundStyle(input.address == nil ? Tone.bad : Tone.dim)
-                        .fixedSize(horizontal: false, vertical: true)
-                        .accessibilityIdentifier(input.address == nil ? "invalidAddress" : "addressNote")
-                }
-            }
-            if phone == .noTailscale || phone == .offline {
-                Label(phone == .offline ? "手机现在没有联网。" : "手机上的 Tailscale 还没有连接，先打开它。", systemImage: "exclamationmark.triangle")
-                    .role(.live).foregroundStyle(Tone.dim).fixedSize(horizontal: false, vertical: true)
-                    .accessibilityIdentifier("phoneNetwork")
-            }
+            MacAddressField(address: $address, problem: problem ?? app.store.storageIssue, focused: $focused, connect: connect)
+                .onChange(of: address) { problem = nil }
             VStack(spacing: Space.s) {
-                Button("连接", action: connect).buttonStyle(.pill(.ink)).disabled(input.address == nil).accessibilityIdentifier("connect")
+                Button("连接", action: connect).buttonStyle(.pill(.ink)).disabled(PairingInput.now(address).address == nil).accessibilityIdentifier("connect")
                 Button("先看演示") { app.startDemo(latency: 300) }.buttonStyle(.pill(.raised)).accessibilityIdentifier("demo")
             }
             Text("两台设备要登录同一个 Tailscale 账号。允许后，这台手机可以操作 Mac 上的终端，只连接你自己的 Mac。").role(.note).foregroundStyle(Tone.quiet)
                 .fixedSize(horizontal: false, vertical: true)
         }
-        .task {
-            while !Task.isCancelled {
-                try? await Task.sleep(for: .seconds(1))
-                // Asks only whether there is text, never for the text.
-                if canPaste != UIPasteboard.general.hasStrings { canPaste.toggle() }
-                let now = PhoneNetwork.now
-                if now != phone { phone = now }
-            }
-        }
-    }
-
-    /// Only the address is taken over from what was copied.
-    private func paste(_ text: String) {
-        address = PairingInput(text).address ?? text.trimmingCharacters(in: .whitespacesAndNewlines)
-        Haptic.tick.play()
     }
 
     private func connect() {
-        guard let mac = input.address else { return }
+        guard let mac = PairingInput.now(address).address else { return }
         focused = false
         do { try app.store.pair(mac) } catch { problem = error.localizedDescription }
     }

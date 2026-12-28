@@ -128,7 +128,7 @@ struct PromptAnswers: View {
 
     private var blocked: String? {
         // While the link is only being checked the words stay. They would flash.
-        if !app.canAct { return app.store.waitingReason != nil ? "Herdr 恢复后才能" : app.isOffline ? "连上后才能" : "" }
+        if !app.canAct(card.id) { return app.store.of(card.id).waitingReason != nil ? "Herdr 恢复后才能" : app.isOffline(card.id) ? "连上后才能" : "" }
         // A long change is still being laid out, or lines of it were not in view yet.
         let isGrowing = fold == .unknown && (!isInbox || app.decisions.isUnfolded(prompt))
         return isGrowing || watch.hasMore(prompt) ? "看完才能" : nil
@@ -163,7 +163,7 @@ struct PromptAnswers: View {
                     .accessibilityIdentifier("reject-\(card.id)")
             } else if prompt.kind == .plan, prompt.freeText {
                 Button("说说怎么改", action: startWriting).buttonStyle(.pill(.lit)).accessibilityIdentifier("write-\(card.id)")
-                    .disabled(!app.canAct)
+                    .disabled(!app.canAct(card.id))
             }
             if let accept = choices.accept {
                 let word = prompt.kind == .choice ? "提交" : "批准"
@@ -205,7 +205,7 @@ struct PromptAnswers: View {
                 ForEach(choices.wider) { option in
                     Button { open { confirming = option } } label: { WiderLabel(option: option, single: choices.wider.count == 1) }
                         .buttonStyle(.link)
-                        .disabled(!app.canAct).opacity(app.canAct ? 1 : 0.5)
+                        .disabled(!app.canAct(card.id)).opacity(app.canAct(card.id) ? 1 : 0.5)
                         .accessibilityHint("会再确认一次")
                         .accessibilityIdentifier("wider-\(card.id)-\(option.id)")
                 }
@@ -236,7 +236,7 @@ struct PromptAnswers: View {
                                    tall: choices.picks.contains { $0.hint != nil })
                     }
                     .buttonStyle(FadeStyle(pressed: 0.7))
-                    .disabled(fixed || (isTick ? !app.canAct : blocked != nil))
+                    .disabled(fixed || (isTick ? !app.canAct(card.id) : blocked != nil))
                     .accessibilityIdentifier("option-\(card.id)-\(option.id)")
                 }
             }

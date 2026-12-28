@@ -196,16 +196,17 @@ import Observation
         guard let newest = recorded.compactMap(\.at).max() else { return }
         let asked = recorded.lazy.filter { $0.kind == .user }.compactMap(\.at).max() ?? 0
         let late = rows.filter { row in
-            guard row.isLocal, row.delivery == .delivered, !row.isCommand, let at = row.at else { return false }
-            // While Claude works a message can wait to be read. A later one that was read ends that.
-            return (turn == .idle ? newest : asked) >= at + Self.patience
+            guard row.isLocal, row.delivery == .delivered, !row.isCommand, let at = row.sentAt ?? row.at else { return false }
+            // While Claude works a message can wait to be read. A later one that was read ends that,
+            // and so does time: a turn can go on for hours without a word of the user in sight.
+            return (turn == .idle ? newest : asked) >= at + Self.patience || newest >= at + Self.longest
         }
         guard !late.isEmpty else { return }
         let names = Set(late.map(\.id))
         rows.removeAll { names.contains($0.id) }
         for row in late {
             let place = rows.lastIndex { other in
-                names.contains(other.id) || !other.isLocal && other.at.map { $0 <= row.at ?? 0 } == true
+                names.contains(other.id) || !other.isLocal && other.at.map { $0 <= row.sentAt ?? row.at ?? 0 } == true
             }
             rows.insert(row, at: (place ?? -1) + 1)
         }
@@ -214,6 +215,8 @@ import Observation
 
     // The clocks of the phone and the Mac need not agree to the second.
     private static let patience: Int64 = 60_000
+    /// Longer than one step of a turn takes. After it whatever was waiting has been read.
+    private static let longest: Int64 = 12 * 60_000
 
     private func localIndex(_ nonce: String) -> Int? {
         items.lastIndex { $0.isLocal && $0.nonce == nonce }
@@ -457,13 +460,17 @@ import Observation
                 continue
             }
             if let match, let index = merged.firstIndex(where: { $0.isLocal && $0.nonce == match }) {
-                if !snapshot && !prepend {
+                // One that had left the end comes to where the Mac has it, behind what is recorded already.
+                let hasLeft = merged[(index + 1)...].contains { !$0.isLocal }
+                if !snapshot && !prepend && !hasLeft {
                     merged[index] = row
                     indices[row.id] = index
                     insertion = max(insertion, index + 1)
                     continue
                 }
                 merged.remove(at: index)
+                for (key, value) in indices where value > index { indices[key] = value - 1 }
+                if index < insertion { insertion -= 1 }
             }
             if prepend { older.append(row); continue }
             // What came after a command stands below it.

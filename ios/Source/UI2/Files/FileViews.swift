@@ -11,7 +11,7 @@ struct FileShelf: ViewModifier {
     @State private var shown: Attachment?
 
     func body(content: Content) -> some View {
-        let desk = app.store.desk, files = app.store.files(in: id), reading = desk.reading[id] ?? []
+        let desk = app.store.of(id).desk, files = app.store.files(in: id), reading = desk.reading[id] ?? []
         let note = desk.notes[id], problem = files.lazy.compactMap { desk.problems[$0.id]?.words }.first
         VStack(alignment: .leading, spacing: 0) {
             VStack(alignment: .leading, spacing: 0) {
@@ -46,7 +46,7 @@ struct FileShelf: ViewModifier {
         return ScrollView(.horizontal) {
             HStack(spacing: 0) {
                 ForEach(Array(places.enumerated()), id: \.element.0) { index, place in
-                    FileTile(file: place.1, isPicture: place.2, place: (index + 1, places.count), look: { shown = $0 }) { app.store.desk.remove(place.0, from: id) }
+                    FileTile(file: place.1, isPicture: place.2, place: (index + 1, places.count), look: { shown = $0 }) { app.store.of(id).desk.remove(place.0, from: id) }
                         .transition(.opacity)
                 }
             }
@@ -70,7 +70,7 @@ private struct FileTile: View {
     private static let side: CGFloat = 72
 
     var body: some View {
-        let desk = app.store.desk, problem = file.flatMap { desk.problems[$0.id] }, part = file.map { desk.progress[$0.id] } ?? 0
+        let desk = app.current.desk, problem = file.flatMap { desk.problems[$0.id] }, part = file.map { desk.progress[$0.id] } ?? 0
         Button {
             guard let file else { return }
             if problem != nil { desk.again([file.id]) } else if file.isPicture { look(file) }
@@ -213,7 +213,7 @@ struct SentShelf: View {
         Button { shown = file } label: {
             SmallPicture(file: file, side: min(size.width, size.height)).frame(width: size.width, height: size.height)
                 .overlay {
-                    if let part = app.store.desk.progress[file.id] {
+                    if let part = app.current.desk.progress[file.id] {
                         Color.black.opacity(0.4)
                         Ring(part: part)
                     }

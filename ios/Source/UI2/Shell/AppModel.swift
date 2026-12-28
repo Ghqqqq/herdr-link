@@ -4,18 +4,19 @@ import SwiftUI
 /// to every column as `@Environment(AppModel.self)`. The parts are constants, so
 /// a view is only updated by the values that it really reads.
 @MainActor @Observable final class AppModel {
-    let store: AppStore
+    let store: Macs
     let router: Router
     let decisions: Decisions
     let actions: Actions
     let launches: Launches
     let history: History
     var phone: PhoneSettings { store.phone }
-    let mac: MacSettings
     let wallpaper: Wallpaper
     let tuning: SessionEngines
     let toaster = Toaster()
+    /// About the Mac of the open session, and about all of them in the inbox.
     let link = LinkWatch()
+    let homeLink = LinkWatch()
     let sky = Sky()
     let terminals: TerminalRack
     let options: LaunchOptions
@@ -24,21 +25,29 @@ import SwiftUI
     /// The Mac that version 1.2 was connected to, until it is taken over.
     private(set) var earlierMac = EarlierPairing.address()
 
-    init(store: AppStore? = nil, options: LaunchOptions = LaunchOptions()) {
-        let store = store ?? AppStore()
+    convenience init(store: AppStore, options: LaunchOptions = LaunchOptions()) { self.init(store: Macs(store), options: options) }
+
+    /// One for each Mac, and one node for all of them.
+    static func macs() -> Macs {
+        let phone = PhoneSettings(), node = NodeHub(NativeNode())
+        return Macs(.files { AppStore(disk: $0, phone: phone, driver: node.seat(), scope: $1) })
+    }
+
+    init(store: Macs? = nil, options: LaunchOptions = LaunchOptions()) {
+        let store = store ?? Self.macs()
         self.store = store
         self.options = options
-        known = store.pairing
+        known = store.ending
         router = Router(store: store)
         decisions = Decisions(store: store)
         actions = Actions(store: store, toaster: toaster)
         launches = Launches(store: store)
         history = History(store: store)
-        mac = MacSettings(store: store)
         wallpaper = Wallpaper(store: store, phone: store.phone)
         tuning = SessionEngines(store: store, toaster: toaster)
         terminals = TerminalRack(store: store)
         router.terminalLeft = { [terminals] in terminals.rest($0) }
+        store.turning = { [weak router] in router?.pages.forget() }
         target = options.target
         ScenePainter.warmUp()
         if options.demo { startDemo(latency: options.latency) }
@@ -55,17 +64,21 @@ import SwiftUI
         router.open(id, terminal: options.screen == .terminal)
     }
 
+    /// Counts how often everything on the screen has lost its Mac.
+    private(set) var era = 0
+
     /// Nothing of one Mac is left when another one, or the demo, takes its place.
     func purge() {
+        era += 1
         router.reset()
         router.pages.forget()
         terminals.forget()
         actions.forget()
         history.forget()
-        mac.forget()
+        settings = [:]
         wallpaper.forget()
         tuning.forget()
-        launches.engines.forget()
+        launches.forget()
         toaster.clear()
         Purge.run()
     }
@@ -73,34 +86,59 @@ import SwiftUI
     /// The pairing that everything in memory belongs to.
     @ObservationIgnored private var known: UUID
 
-    /// A pairing begins in several places. This one follows the store.
+    /// A pairing ends in several places. This one follows the store. One more Mac ends nothing.
     func pairingChanged() {
-        guard known != store.pairing else { return }
-        known = store.pairing
+        guard known != store.ending else { return }
+        known = store.ending
+        if let id = router.route.session, store.of(id).pairedAddress != nil { router.quit() }
         purge()
-        WebPages.erase(all: false)
     }
 
     func startDemo(latency: Int) {
+        router.quit(returns: true)
         purge()
         store.startDemo(latency: .milliseconds(latency), state: options.state)
-        known = store.pairing
+        known = store.ending
     }
 
     func endDemo() {
         purge()
         store.endDemo()
-        known = store.pairing
+        known = store.ending
     }
 
-    func forget() {
+    /// The others keep everything. What the phone has open belongs to nobody then, so it closes.
+    func forget(_ mac: AppStore? = nil) {
+        // While its Mac is still there, so that nothing invisible stays open on it.
+        router.quit()
         purge()
         ReturnPoint.clear()
-        WebPages.erase(all: true)
-        store.forget()
-        known = store.pairing
-        EarlierPairing.clear()
+        let mac = mac ?? store.front
+        WebPages.erase(of: mac)
+        launches.leave(mac)
+        store.forget(mac)
+        known = store.ending
+        if mac.scope.isEmpty { EarlierPairing.clear() }
     }
+
+    /// One that never answered. Nothing was said with it, so the rest of the app does not hear of it.
+    func withdraw(_ mac: AppStore) {
+        launches.leave(mac)
+        settings[ObjectIdentifier(mac)] = nil
+        store.forget(mac)
+        known = store.ending
+    }
+
+    /// Settings of a Mac, as they are shown while a change is on its way.
+    @ObservationIgnored private var settings: [ObjectIdentifier: MacSettings] = [:]
+    func settings(of mac: AppStore) -> MacSettings {
+        if let known = settings[ObjectIdentifier(mac)] { return known }
+        let new = MacSettings(store: mac)
+        settings[ObjectIdentifier(mac)] = new
+        return new
+    }
+    /// Of the first one, which also gives the phone its wallpaper.
+    var mac: MacSettings { settings(of: store.all[0]) }
 
     /// Where the user was when the app went into the background.
     @ObservationIgnored private var left: ReturnPoint?
@@ -122,7 +160,7 @@ import SwiftUI
         guard phase == .active else { return }
         router.markVisible()
         // The user may come back from allowing this phone on the Mac.
-        if case .refused = store.steadyLink { reconnect() }
+        for mac in store.all { if case .refused = mac.steadyLink { reconnect(mac) } }
     }
 
     /// Somebody who comes from 1.2 does not type the address again. Called once
@@ -130,7 +168,7 @@ import SwiftUI
     func takeOverEarlierMac() {
         guard let address = earlierMac else { return }
         earlierMac = nil
-        guard store.pairedAddress == nil, !store.isDemo else { return }
+        guard !store.isPaired, !store.isDemo else { return }
         try? store.pair(address)
     }
 
@@ -141,9 +179,11 @@ import SwiftUI
     /// an inbox that says “还没有会话” would be a lie.
     /// Drafts or an open session prove that it did answer once. Then only the
     /// cache is gone, and nobody may be asked to start over.
-    var isFirstContact: Bool {
-        !store.isDemo && store.pairedAddress != nil && store.inboxAt == nil && store.sessions.isEmpty
-            && store.drafts.isEmpty && store.focus == nil && store.launchIssues.isEmpty
+    var isFirstContact: Bool { !store.several && !store.isDemo && isNew(store.front) }
+
+    /// Nothing is known of this one but its address.
+    func isNew(_ mac: AppStore) -> Bool {
+        mac.pairedAddress != nil && mac.inboxAt == nil && mac.sessions.isEmpty && mac.focus == nil && !mac.holdsWords
     }
 
     /// The clock stands on the last column when that is alone, or on a Duo when
@@ -165,17 +205,28 @@ import SwiftUI
     /// Unread sessions, for the sky, the title and the rows.
     var unread: Set<SessionID> { Set(store.sessions.lazy.map(\.id).filter(store.isUnread)) }
 
-    var isOffline: Bool {
-        switch store.steadyLink {
+    /// The Mac of the session that is open. Without one, the one that was open last.
+    var current: AppStore { router.route.session.map { store.of($0) } ?? store.front }
+    var isOffline: Bool { current.isAway }
+    func isOffline(_ id: SessionID) -> Bool { store.of(id).isAway }
+
+    /// Answers, stop and launch are never queued, so they need a link that takes
+    /// them now. After coming back it is checked first, for one round trip.
+    var canAct: Bool { current.accepts }
+    func canAct(_ id: SessionID) -> Bool { store.of(id).accepts }
+
+    /// While offline clocks stop at the last thing the Mac said.
+    var frozenAt: Date? { current.frozenAt }
+    func frozenAt(_ id: SessionID) -> Date? { store.of(id).frozenAt }
+}
+
+extension AppStore {
+    var isAway: Bool {
+        switch steadyLink {
         case .online, .connecting: return false
         case .none, .waiting, .refused: return true
         }
     }
 
-    /// Answers, stop and launch are never queued, so they need a link that takes
-    /// them now. After coming back it is checked first, for one round trip.
-    var canAct: Bool { store.accepts }
-
-    /// While offline clocks stop at the last thing the Mac said.
-    var frozenAt: Date? { isOffline ? (store.inboxAt ?? Date()) : nil }
+    var frozenAt: Date? { isAway ? (inboxAt ?? Date()) : nil }
 }

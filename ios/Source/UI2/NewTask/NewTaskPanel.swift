@@ -4,6 +4,8 @@ import SwiftUI
 struct NewTaskPanel: View {
     /// The session from which the panel was opened: the task starts in its folder.
     var here: SessionID?
+    /// The Mac that it is about, whatever session is open.
+    var on: AppStore?
     let done: () -> Void
     @Environment(AppModel.self) private var app
     @Environment(Pane.self) private var pane
@@ -18,6 +20,9 @@ struct NewTaskPanel: View {
     @Environment(\.dynamicTypeSize) private var type
     /// More than a menu can show at a glance.
     private static let many = 9
+
+    /// What is asked for again when one of them changes.
+    private struct Wish: Equatable { var mac: String, agent: AgentKind? }
 
     var body: some View {
         // Very large text: the last line with the start key stays above the keyboard and
@@ -39,25 +44,28 @@ struct NewTaskPanel: View {
         .motion(.strip, value: isFinding)
         .motion(.strip, value: isTuning)
         // So that the list is there before anybody asks for it.
-        .task(id: app.store.accepts ? app.launches.agent : nil) { await app.launches.engines.load(app.launches.agent) }
-        .task(id: app.store.accepts) { await app.store.askLook() }
+        .task(id: Wish(mac: mac.scope, agent: mac.accepts ? app.launches.agent : nil)) { if mac.accepts { await app.launches.engines.load(app.launches.agent) } }
+        .task(id: Wish(mac: mac.scope, agent: mac.accepts ? .shell : nil)) { await mac.askLook() }
         // In the same movement as the panel, not after it.
         .onAppear {
+            app.launches.begin(on: on, from: here ?? app.store.focus)
             fix()
             // When the task has come back, the folder is next, not the text.
             if app.launches.agent != .shell, !app.launches.mustChoose { focus.focusWhenReady() }
         }
         // Opened before the Mac has said what there is.
-        .onChange(of: app.store.sessions.isEmpty) { fix() }
+        .onChange(of: mac.sessions.isEmpty) { fix() }
         .onChange(of: app.launches.draft) { refusal = nil }
         .onChange(of: folder) { refusal = nil }
         // Nothing may be typed into a field that cannot be seen.
         .onChange(of: app.launches.agent) { _, agent in if agent == .shell { focus.dismiss() } else { focus.focus() } }
     }
 
-    private var folders: [Launches.Folder] { Launches.folders(app.store.sessions) }
+    /// Where it starts. Everything below is about this one.
+    private var mac: AppStore { app.launches.mac }
+    private var folders: [Launches.Folder] { Launches.folders(mac.sessions) }
     private var place: Launches.Folder { folder ?? opening }
-    private var isThere: Bool { !app.launches.mustChoose && Launches.isThere(place, app.store.sessions) }
+    private var isThere: Bool { !app.launches.mustChoose && Launches.isThere(place, mac.sessions) }
     private var isBlank: Bool { app.launches.draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
     /// Why the text cannot be sent as it is.
     private var issue: String? { isBlank || app.launches.agent == .shell ? nil : InputRule.issue(app.launches.draft, submit: true) }
@@ -66,8 +74,9 @@ struct NewTaskPanel: View {
         @Bindable var launches = app.launches
         let agent = launches.agent, place = place, isThere = isThere, blank = isBlank
         // One more line has to fit above the keyboard of a low screen.
-        let hasEngine = app.store.abilities.contains("engine"), isLow = hasEngine && pane.size.height < 720
+        let hasEngine = mac.abilities.contains("engine"), isLow = hasEngine && pane.size.height < 720
         return VStack(alignment: .leading, spacing: isLow ? Space.s : Space.m) {
+            if app.store.several, !isTight { MacPills(chosen: mac, choose: go) }
             // The editor stays while a shell is chosen, and with it the text.
             MessageEditor(text: $launches.draft, focus: focus, placeholder: isLow ? "想让它做什么" : "想让它做什么，也可以先不写", maxLines: 6, id: "taskDraft")
                 .padding(.horizontal, Space.l)
@@ -107,16 +116,46 @@ struct NewTaskPanel: View {
         .overlay { if !keepsStart { pageAbove } }
     }
 
+    /// The start key has to stay above the keyboard of a low screen. Then the Macs are a menu
+    /// beside the folder, which says the chosen one.
+    private var isTight: Bool { app.store.several && pane.size.height < 720 }
+
+    private func go(to next: AppStore) {
+        // Unfinished Pinyin belongs to the text that is on the screen, not to the next one.
+        focus.commit()
+        guard !focus.isMarked else { return }
+        app.launches.turn(to: next)
+        // Its folders are other ones.
+        folder = nil
+        refusal = nil
+        fix()
+    }
+
+    private var macKey: some View {
+        let macs = app.store.all, names = macs.map(app.store.title)
+        return StillMenu(state: [names, mac.scope]) {
+            Picker("Mac", selection: Binding { mac.scope } set: { scope in if let next = macs.first(where: { $0.scope == scope }) { go(to: next); Haptic.tick.play() } }) {
+                ForEach(Array(macs.enumerated()), id: \.element.scope) { index, one in Text(names[index]).tag(one.scope) }
+            }
+        } face: {
+            Image(systemName: "desktopcomputer").font(.system(.footnote, weight: .medium)).foregroundStyle(Tone.ink)
+                .frame(width: Size.button, height: Size.button).background(Tone.raised, in: Circle()).contentShape(Circle())
+        }
+        .equatable()
+        .accessibilityLabel("Mac").accessibilityValue(app.store.title(mac)).accessibilityIdentifier("onMac")
+    }
+
     /// Where it starts, and the key. One line also with very large text.
     private var startLine: some View {
         let launches = app.launches, agent = launches.agent, folders = folders, place = place, isThere = isThere
         return HStack(spacing: Space.s) {
+            if isTight { macKey }
             if folders.count > Self.many {
                 Button { isFinding = true } label: { folderLabel(place, isThere, detail(place)) }.buttonStyle(.fade)
                     .accessibilityLabel(spoken(place, isThere)).accessibilityIdentifier("folder")
             } else {
                 let options = folders.map { folder in
-                    Option(folder: folder, sessions: Launches.unclear(folder, app.store.sessions).map { .init(folder: Launches.Folder($0), name: Self.beside(app.actions.title($0))) })
+                    Option(folder: folder, sessions: Launches.unclear(folder, mac.sessions).map { .init(folder: Launches.Folder($0), name: Self.beside(app.actions.title($0))) })
                 }
                 let detail = detail(place)
                 StillMenu(state: [options, place, isThere, detail, type]) { choices(options, isThere ? place : nil) } face: { folderLabel(place, isThere, detail) }
@@ -132,7 +171,7 @@ struct NewTaskPanel: View {
                 }
             } label: { Text(startLabel(agent, isBlank: isBlank)).lineLimit(1).minimumScaleFactor(0.5) }
             .buttonStyle(.pill(.ink))
-            .disabled(!app.store.accepts || !isThere || focus.isMarked || issue != nil)
+            .disabled(!mac.accepts || !isThere || focus.isMarked || issue != nil)
             .accessibilityIdentifier("startTask")
         }
         // Two keys side by side: with larger text neither could be read to its end.
@@ -142,7 +181,7 @@ struct NewTaskPanel: View {
     /// Folders, or model and effort: they lie over the panel, which keeps its size.
     @ViewBuilder private var pageAbove: some View {
         if isFinding {
-            FolderFinder(folders: folders, sessions: app.store.sessions, chosen: isThere ? place : nil, title: app.actions.title) { choice in
+            FolderFinder(folders: folders, sessions: mac.sessions, chosen: isThere ? place : nil, title: app.actions.title) { choice in
                 if let choice { choose(choice) }
                 // The keyboard goes back to the task before the field is gone.
                 if app.launches.agent != .shell { focus.focus() }
@@ -169,13 +208,13 @@ struct NewTaskPanel: View {
     }
 
     /// Until the user has begun to write something new.
-    private func offersHistory(_ blank: Bool) -> Bool { app.store.hasHistory && blank && app.launches.agent != .shell }
+    private func offersHistory(_ blank: Bool) -> Bool { mac.hasHistory && blank && app.launches.agent != .shell }
 
     private var historyKey: some View {
         Button {
             focus.dismiss()
             done()
-            app.history.show(in: pane.column)
+            app.history.show(in: pane.column, of: mac)
         } label: {
             Label("接着以前的", systemImage: "clock.arrow.circlepath").role(.liveStrong).foregroundStyle(Tone.ink).frame(minHeight: Size.touch)
         }
@@ -183,11 +222,11 @@ struct NewTaskPanel: View {
     }
 
     private var opening: Launches.Folder {
-        Launches.start(Launches.folders(app.store.sessions), sessions: app.store.sessions, here: here ?? app.store.focus, last: app.launches.lastFolder)
+        Launches.start(Launches.folders(mac.sessions), sessions: mac.sessions, here: [here ?? app.store.focus].compactMap { $0 }.first { app.store.of($0) === mac }, last: app.launches.lastFolder)
     }
 
     private func fix() {
-        if folder == nil, !app.launches.mustChoose, !app.store.sessions.isEmpty { folder = opening }
+        if folder == nil, !app.launches.mustChoose, !mac.sessions.isEmpty { folder = opening }
     }
 
     private func choose(_ option: Launches.Folder) {
@@ -198,20 +237,21 @@ struct NewTaskPanel: View {
 
     /// Why there is no choice any more.
     private func missing(_ place: Launches.Folder) -> String {
-        app.launches.mustChoose || app.store.sessions.contains { $0.id == place.like } ? Launches.moved : "那个会话已经关闭，请重新选目录"
+        app.launches.mustChoose || mac.sessions.contains { $0.id == place.like } ? Launches.moved : "那个会话已经关闭，请重新选目录"
     }
 
     /// What the key does: a task begins, or somebody only comes and listens.
     private func startLabel(_ agent: AgentKind, isBlank: Bool) -> String {
-        if app.store.accepts { return agent == .shell ? "打开终端" : isBlank ? "直接打开" : "开始" }
+        if mac.accepts { return agent == .shell ? "打开终端" : isBlank ? "直接打开" : "开始" }
         // The first moment after coming back to the app.
-        return app.isOffline ? "连上后才能新建" : "正在连接"
+        return mac.isAway ? "连上后才能新建" : "正在连接"
     }
 
     /// Which of several folders with this name it is.
     private func detail(_ place: Launches.Folder) -> String? {
+        if isTight { return app.store.title(mac) }
         if let parent = place.parent { return "在 \(parent) 里" }
-        guard let card = Launches.unclear(place, app.store.sessions).first(where: { $0.id == place.like }) else { return nil }
+        guard let card = Launches.unclear(place, mac.sessions).first(where: { $0.id == place.like }) else { return nil }
         return Self.beside(app.actions.title(card))
     }
 
@@ -308,8 +348,8 @@ private struct EngineSheet: View {
             ScrollView {
                 EnginePicker(models: models, current: engines.choice(for: kind),
                              follow: .init(name: "跟随 Mac", note: app.launches.macEngine(kind)),
-                             issue: !app.store.accepts ? "连上 Mac 后才能选" : models == nil && engines.failed.contains(kind) ? "没有收到 Mac 的回音" : nil,
-                             retry: app.store.accepts ? { Task { await engines.load(kind) } } : nil) { engines.choose($0, for: kind) }
+                             issue: !app.launches.mac.accepts ? "连上 Mac 后才能选" : models == nil && engines.failed.contains(kind) ? "没有收到 Mac 的回音" : nil,
+                             retry: app.launches.mac.accepts ? { Task { await engines.load(kind) } } : nil) { engines.choose($0, for: kind) }
             }
             .scrollIndicators(.hidden)
         }
@@ -339,20 +379,19 @@ struct BackLine: View {
 extension View {
     /// Opens the panel of a new task again when the Mac has refused it because the
     /// folder had moved. Never over something else: `isFree`, nothing else is open.
-    func reopensTask(isFree: Bool, open: @escaping () -> Void) -> some View { modifier(TaskComeback(isFree: isFree, open: open)) }
+    func reopensTask(isFree: Bool, open: @escaping (AppStore?) -> Void) -> some View { modifier(TaskComeback(isFree: isFree, open: open)) }
 }
 
 private struct TaskComeback: ViewModifier {
     let isFree: Bool
-    let open: () -> Void
+    let open: (AppStore?) -> Void
     @Environment(AppModel.self) private var app
     @Environment(Pane.self) private var pane
 
     func body(content: Content) -> some View {
         content.onChange(of: app.launches.comeback) { _, column in
             guard column == pane.column, isFree, pane.isShown else { return }
-            app.launches.resume()
-            open()
+            open(app.launches.resume())
         }
     }
 }

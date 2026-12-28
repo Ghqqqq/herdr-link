@@ -1,35 +1,34 @@
 import SwiftUI
 
-/// The page 设置: this phone, what new sessions start with, and the look of the Mac.
+/// The page 设置: this phone, its Macs, what new sessions start with, and the look of a Mac.
 struct SettingsPanel: View {
     let usage: () -> Void
-    let link: () -> Void
-    let forget: () -> Void
+    let link: (AppStore) -> Void
+    let forget: (AppStore) -> Void
+    let add: () -> Void
     @Environment(AppModel.self) private var app
-    @State private var editing: AgentKind?
+    /// The page of one of several Macs.
+    @State private var opened: AppStore?
+    @State private var editing: Editing?
     @State private var editsPhrases = false
 
+    private struct Editing: Equatable {
+        var kind: AgentKind
+        var mac: AppStore
+        static func == (a: Editing, b: Editing) -> Bool { a.kind == b.kind && a.mac === b.mac }
+    }
+
     var body: some View {
-        let story = LinkStory(link: app.store.steadyLink, waitingReason: app.store.waitingReason, phone: .now, isDemo: app.store.isDemo, embedded: app.store.attemptingWay == .builtIn)
         ScrollView {
             VStack(alignment: .leading, spacing: Space.xxl) {
                 phone
-                VStack(spacing: 0) {
-                    WayRow(name: "连接", value: app.store.usingWay?.label ?? story.title, id: "settingsLink", act: link)
-                    WayRow(name: "额度", id: "settingsUsage", act: usage)
-                    if !app.store.isDemo { WayRow(name: "忘记这台 Mac", id: "settingsForget", act: forget) }
-                }
-                // Only what the Mac can take now. They stand last, so that nothing jumps when they go.
-                if app.mac.isOffered {
-                    starts
-                    look
-                }
+                if app.store.several { macs } else { single(app.store.all[0]) }
             }
             .padding(.bottom, Space.xl)
         }
         .scrollIndicators(.hidden)
         .motion(.strip, value: app.mac.isOffered)
-        .accessibilityHidden(editing != nil || editsPhrases)
+        .accessibilityHidden(editing != nil || editsPhrases || opened != nil)
         .overlay {
             if editsPhrases {
                 VStack(alignment: .leading, spacing: 0) {
@@ -41,18 +40,27 @@ struct SettingsPanel: View {
         }
         .motion(.strip, value: editsPhrases)
         .overlay {
-            if let kind = editing, app.mac.isOffered { StartPage(kind: kind) { editing = nil }.transition(.opacity) }
+            if let opened, app.store.all.contains(where: { $0 === opened }) {
+                MacPage(mac: opened, link: { link(opened) }, forget: { forget(opened) }, edit: { editing = Editing(kind: $0, mac: opened) }) { self.opened = nil }
+                    .accessibilityHidden(editing != nil).transition(.opacity)
+            }
+        }
+        .motion(.strip, value: opened.map { ObjectIdentifier($0) })
+        .overlay {
+            if let editing, app.settings(of: editing.mac).isOffered { StartPage(kind: editing.kind, mac: editing.mac) { self.editing = nil }.transition(.opacity) }
         }
         .motion(.strip, value: editing)
-        .task(id: app.store.accepts) {
-            await app.store.askLook()
-            for kind in [AgentKind.claude, .codex, .agy] { await app.launches.engines.load(kind) }
+        .task(id: app.store.all.map(\.accepts)) {
+            for mac in app.store.all where mac.accepts {
+                await mac.askLook()
+                for kind in [AgentKind.claude, .codex, .agy] { await app.launches.engines(of: mac).load(kind) }
+            }
         }
     }
 
     private var phone: some View {
         @Bindable var phone = app.phone
-        return Group(title: "这台手机") {
+        return SettingsGroup(title: "这台手机") {
             ChoiceRow(name: "外观", value: phone.look.rawValue, choices: PhoneSettings.Look.allCases.map { .init(id: $0.rawValue, label: $0.name) }, id: "look") {
                 phone.look = .init(rawValue: $0) ?? .system
             }
@@ -68,43 +76,100 @@ struct SettingsPanel: View {
         }
     }
 
-    private var starts: some View {
-        Group(title: "新会话", note: "在 Mac 上新开的也这样开始。新任务里另外选过的，按那里的来。") {
-            ForEach([AgentKind.claude, .codex, .agy], id: \.self) { kind in
-                let start = app.mac.start(kind)
-                WayRow(kind: kind, name: Words.agent(kind), value: engine(kind).words("跟随助手") + "，" + Launches.name(start.access ?? .full), id: "start-\(kind.rawValue)") { editing = kind }
+    @ViewBuilder private func single(_ mac: AppStore) -> some View {
+        let story = LinkStory(link: mac.steadyLink, waitingReason: mac.waitingReason, phone: .now, isDemo: mac.isDemo, embedded: mac.attemptingWay == .builtIn)
+        VStack(spacing: 0) {
+            WayRow(name: "连接", value: mac.usingWay?.label ?? story.title, id: "settingsLink") { link(mac) }
+            WayRow(name: "额度", id: "settingsUsage", act: usage)
+            if app.store.canAdd { WayRow(name: "添加一台 Mac", id: "settingsAdd", act: add) }
+            if !mac.isDemo { WayRow(name: "忘记这台 Mac", id: "settingsForget") { forget(mac) } }
+        }
+        // Only what the Mac can take now. They stand last, so that nothing jumps when they go.
+        if app.settings(of: mac).isOffered { MacDefaults(mac: mac) { editing = Editing(kind: $0, mac: mac) } }
+    }
+
+    private var macs: some View {
+        SettingsGroup(title: "我的 Mac") {
+            ForEach(Array(app.store.all.enumerated()), id: \.element.scope) { index, mac in
+                WayRow(name: app.store.title(mac), value: MacWords.state(mac), id: "settingsMac-\(index)") { opened = mac }
             }
+            if app.store.canAdd { WayRow(name: "添加一台 Mac", id: "settingsAdd", act: add) }
+            WayRow(name: "额度", id: "settingsUsage", act: usage)
         }
     }
+}
 
-    private func engine(_ kind: AgentKind) -> EngineChoice {
-        let start = app.mac.start(kind)
-        return EngineChoice(model: start.model, effort: start.effort).named(app.launches.engines.models[kind])
-    }
+/// One of several Macs: its name, its connection, and what can be set there.
+private struct MacPage: View {
+    let mac: AppStore
+    let link: () -> Void
+    let forget: () -> Void
+    let edit: (AgentKind) -> Void
+    let done: () -> Void
+    @Environment(AppModel.self) private var app
 
-    private var look: some View {
-        Group(title: "Mac", note: app.mac.issue ?? (app.mac.needsReload ? "已经存好。回到 Mac 上按 ⌘⇧, 生效" : nil), isWrong: app.mac.issue != nil) {
-            ForEach(app.store.look?.items ?? []) { item in
-                ChoiceRow(name: item.label, value: app.mac.value(item), choices: item.choices, id: "mac-\(item.key)") { app.mac.set([(item.key, $0)]) }
-            }
-        }
-    }
-
-    /// Rows under a title, and one sentence below them.
-    private struct Group<Content: View>: View {
-        let title: String
-        var note: String?
-        var isWrong = false
-        @ViewBuilder let content: Content
-
-        var body: some View {
-            VStack(alignment: .leading, spacing: 0) {
-                Text(title).role(.section).foregroundStyle(Tone.ink).padding(.bottom, Space.xs).accessibilityAddTraits(.isHeader)
-                content
-                if let note {
-                    Text(note).role(.note).foregroundStyle(isWrong ? Tone.bad : Tone.dim).fixedSize(horizontal: false, vertical: true)
-                        .padding(.top, Space.s).accessibilityIdentifier("note-\(title)")
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            BackLine(title: app.store.title(mac), id: "macBack", act: done)
+            ScrollView {
+                VStack(alignment: .leading, spacing: Space.xxl) {
+                    VStack(spacing: 0) {
+                        MacNameField(mac: mac)
+                        WayRow(name: "连接", value: mac.usingWay?.label ?? MacWords.state(mac), id: "macLink", act: link)
+                        WayRow(name: "忘记这台 Mac", id: "macForget", act: forget)
+                    }
+                    if app.settings(of: mac).isOffered { MacDefaults(mac: mac, edit: edit) }
                 }
+                .padding(.bottom, Space.xl)
+            }
+            .scrollIndicators(.hidden).scrollDismissesKeyboard(.interactively)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+        .background(Tone.surface)
+        .motion(.strip, value: app.settings(of: mac).isOffered)
+    }
+}
+
+/// What new sessions start with on this Mac, and how it looks.
+private struct MacDefaults: View {
+    let mac: AppStore
+    let edit: (AgentKind) -> Void
+    @Environment(AppModel.self) private var app
+
+    var body: some View {
+        let settings = app.settings(of: mac)
+        SettingsGroup(title: "新会话", note: "在 Mac 上新开的也这样开始。新任务里另外选过的，按那里的来。") {
+            ForEach([AgentKind.claude, .codex, .agy], id: \.self) { kind in
+                let start = settings.start(kind)
+                WayRow(kind: kind, name: Words.agent(kind), value: engine(start, kind).words("跟随助手") + "，" + Launches.name(start.access ?? .full), id: "start-\(kind.rawValue)") { edit(kind) }
+            }
+        }
+        SettingsGroup(title: app.store.several ? "外观" : "Mac", note: settings.issue ?? (settings.needsReload ? "已经存好。回到 Mac 上按 ⌘⇧, 生效" : nil), isWrong: settings.issue != nil) {
+            ForEach(mac.look?.items ?? []) { item in
+                ChoiceRow(name: item.label, value: settings.value(item), choices: item.choices, id: "mac-\(item.key)") { settings.set([(item.key, $0)]) }
+            }
+        }
+    }
+
+    private func engine(_ start: MacLook.Start, _ kind: AgentKind) -> EngineChoice {
+        EngineChoice(model: start.model, effort: start.effort).named(app.launches.engines(of: mac).models[kind])
+    }
+}
+
+/// Rows under a title, and one sentence below them.
+private struct SettingsGroup<Content: View>: View {
+    let title: String
+    var note: String?
+    var isWrong = false
+    @ViewBuilder let content: Content
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            Text(title).role(.section).foregroundStyle(Tone.ink).padding(.bottom, Space.xs).accessibilityAddTraits(.isHeader)
+            content
+            if let note {
+                Text(note).role(.note).foregroundStyle(isWrong ? Tone.bad : Tone.dim).fixedSize(horizontal: false, vertical: true)
+                    .padding(.top, Space.s).accessibilityIdentifier("note-\(title)")
             }
         }
     }
@@ -171,21 +236,22 @@ private struct RowFace: View {
 /// What new sessions of one assistant start with, on the Mac and from the phone.
 private struct StartPage: View {
     let kind: AgentKind
+    let mac: AppStore
     let done: () -> Void
     @Environment(AppModel.self) private var app
 
     var body: some View {
-        let engines = app.launches.engines, start = app.mac.start(kind), models = engines.models[kind]
+        let engines = app.launches.engines(of: mac), settings = app.settings(of: mac), start = settings.start(kind), models = engines.models[kind]
         VStack(alignment: .leading, spacing: 0) {
             BackLine(title: Words.agent(kind), id: "startBack", act: done)
             ScrollView {
                 VStack(alignment: .leading, spacing: Space.l) {
-                    AccessRow(access: Binding { start.access ?? .full } set: { app.mac.set($0, for: kind) }, agent: kind)
-                    if app.store.abilities.contains("engine") {
+                    AccessRow(access: Binding { start.access ?? .full } set: { settings.set($0, for: kind) }, agent: kind)
+                    if mac.abilities.contains("engine") {
                         EnginePicker(models: models, current: EngineChoice(model: start.model, effort: start.effort).named(models),
                                      follow: .init(name: "跟随助手", note: "由 \(Words.agent(kind)) 自己决定"),
-                                     issue: app.mac.issue ?? (models == nil && engines.failed.contains(kind) ? "没有收到 Mac 的回音" : nil),
-                                     retry: models == nil ? { Task { await engines.load(kind) } } : nil) { app.mac.set($0, for: kind) }
+                                     issue: settings.issue ?? (models == nil && engines.failed.contains(kind) ? "没有收到 Mac 的回音" : nil),
+                                     retry: models == nil ? { Task { await engines.load(kind) } } : nil) { settings.set($0, for: kind) }
                     }
                 }
                 .padding(.bottom, Space.xl)

@@ -150,7 +150,8 @@ enum ConnectionWay: String, CaseIterable {
             } else { state = loginDeadline == nil ? .starting : .browser }
         case "approval": state = .administrator
         case "signedOut", "expired":
-            if let deadline = loginDeadline {
+            // Without a handle somebody else has signed out, and this login is over.
+            if let deadline = loginDeadline, value.owner != nil {
                 if clock.now >= deadline { state = .failed("登录超时，请再试一次") }
                 else if let raw = value.login, !raw.isEmpty {
                     if let url = Self.loginURL(raw) {
@@ -170,7 +171,8 @@ enum ConnectionWay: String, CaseIterable {
         if previous != identity { session = UUID(); clearRequest(); issue = nil }
         if wasReady != usable || previous != identity { changed() }
         if case .failed = state { return }
-        guard active, owner != nil else { return }
+        // Signed out for another Mac, it hears here that somebody has logged in again.
+        guard active, owner != nil || state == .signedOut else { return }
         let interval: TimeInterval = state == .ready || state == .permission ? 30 : (state == .signedOut || state == .expired ? 10 : 1)
         poll = clock.after(interval) { [weak self] in self?.request(.status) }
     }

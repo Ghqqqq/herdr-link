@@ -10,9 +10,15 @@ import SwiftUI
         var access: LaunchAccess
         /// Empty when nobody has chosen one.
         var engine = ""
+        /// Only when there are several.
+        var mac: String?
+        /// The one that the words are about, see `AppStore.pairing`.
+        var pairing: UUID?
+        /// What `engine` says in words.
+        var choice = EngineChoice()
 
         /// “Claude Code 在 lumen，Opus 5.6 · high，完全放行”
-        var words: String { ["\(Words.agent(kind)) 在 \(folder.title)", engine, Launches.name(access)].filter { !$0.isEmpty }.joined(separator: "，") }
+        var words: String { ["\(Words.agent(kind)) 在 \(mac.map { $0 + " 的 " } ?? "")\(folder.title)", engine, Launches.name(access)].filter { !$0.isEmpty }.joined(separator: "，") }
     }
 
     private(set) var plan: Plan?

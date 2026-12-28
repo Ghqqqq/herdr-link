@@ -59,11 +59,11 @@ struct ClosePanel: View {
                 let row = type.isAccessibilitySize ? AnyLayout(VStackLayout(spacing: Space.s)) : AnyLayout(HStackLayout(spacing: Space.s))
                 row {
                     Button("取消", action: done).buttonStyle(.pill(.raised)).accessibilityIdentifier("closeCancel")
-                    Button(app.canAct ? "关闭" : "连上后才能关闭") {
+                    Button(app.canAct(id) ? "关闭" : "连上后才能关闭") {
                         app.actions.close(card, stopsWork: note.stopsWork, from: column)
                         done()
                     }
-                    .buttonStyle(.pill(.danger)).disabled(!app.canAct || isFresh).accessibilityIdentifier("closeConfirm")
+                    .buttonStyle(.pill(.danger)).disabled(!app.canAct(id) || isFresh).accessibilityIdentifier("closeConfirm")
                 }
                 .onChange(of: note.stopsWork) { _, stops in
                     if stops { UIAccessibility.post(notification: .announcement, argument: note.text) }

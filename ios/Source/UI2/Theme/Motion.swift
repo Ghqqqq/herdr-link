@@ -28,7 +28,7 @@ enum Motion {
     }
 
     /// `Motion.expand.run { open.toggle() }` from an action.
-    @MainActor func run(_ change: () -> Void) {
+    @discardableResult @MainActor func run<Value>(_ change: () -> Value) -> Value {
         withAnimation(animation(reduced: UIAccessibility.isReduceMotionEnabled), change)
     }
 }

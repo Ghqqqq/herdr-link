@@ -236,6 +236,77 @@ final class DailyTests: XCTestCase {
         XCTAssertEqual(chat.items.map(\.text), ["before", "one", "from the Mac"])
     }
 
+    /// As on the phone of the user: sent last night, and today Claude has worked for hours. What is
+    /// loaded are only its steps, and not one message of the user among them.
+    @MainActor func testAMessageOfYesterdayIsNotTheNewestThing() throws {
+        let (rig, _, start) = try unnamed(["one", "two", "three"]), day: Int64 = 14 * 60 * 60_000
+        rig.clock.advance(Int(day))
+        let store = rig.make(), chat = store.conversation(rig.id)
+        kept.append(store)
+        rig.current.welcome()
+        rig.current.inbox([rig.card()])
+        chat.open()
+        let steps = (0..<60).map { FeedItem(id: "t\($0)", kind: .tool, at: start + day - Int64(60 - $0) * 20_000, text: "step \($0)") }
+        let socket = rig.current
+        socket.emit(HostMessage(type: "feed.snapshot", id: rig.id, gen: "g2", cursor: "c2", items: steps, hasMore: true, turn: .working))
+        socket.emit(HostMessage(type: "feed.delta", id: rig.id, gen: "g2", cursor: "c3", items: [FeedItem(id: "now", kind: .assistant, at: start + day, text: "newest")], turn: .working))
+        XCTAssertEqual(chat.items.count, 64)
+        XCTAssertEqual(chat.items.last?.text, "newest")
+        XCTAssertEqual(chat.items.prefix(3).map(\.text), ["one", "two", "three"])
+        // Only one that was sent just now waits at the end, also when a step takes long.
+        chat.draft = "four"
+        chat.send(.submit)
+        socket.result(try XCTUnwrap(socket.sent("send").last))
+        socket.emit(HostMessage(type: "feed.delta", id: rig.id, gen: "g2", cursor: "c4", items: [FeedItem(id: "t99", kind: .tool, at: start + day + 300_000, text: "still at it")], turn: .working))
+        XCTAssertEqual(chat.items.last?.text, "four")
+        socket.emit(HostMessage(type: "feed.delta", id: rig.id, gen: "g2", cursor: "c5", items: [FeedItem(id: "t100", kind: .tool, at: start + day + 900_000, text: "much later")], turn: .working))
+        XCTAssertEqual(chat.items.suffix(3).map(\.text), ["four", "still at it", "much later"])
+        // The same when the app starts with what is on the phone.
+        store.scene(.background)
+        XCTAssertEqual(rig.make().conversation(rig.id).items.last?.text, "much later")
+    }
+
+    /// It stood back at its place, and then the Mac names it after all: behind what it has recorded.
+    @MainActor func testARecordThatComesLateStandsWhereTheMacHasIt() async throws {
+        let (rig, chat, start) = try unnamed(["one"])
+        let steps = (0..<60).map { FeedItem(id: "t\($0)", kind: .tool, at: start + 800_000 + Int64($0), text: "step \($0)") }
+        rig.current.snapshot(rig.id, items: steps, gen: "g2", more: true)
+        rig.current.emit(HostMessage(type: "feed.delta", id: rig.id, gen: "g2", cursor: "c3", items: [FeedItem(id: "t60", kind: .tool, at: start + 801_000, text: "step 60")], turn: .working))
+        XCTAssertEqual(chat.items.first?.text, "one")
+        rig.current.emit(HostMessage(type: "feed.delta", id: rig.id, gen: "g2", cursor: "c4",
+                                     items: [FeedItem(id: "u1", kind: .user, at: start + 802_000, text: "one"), FeedItem(id: "t61", kind: .tool, at: start + 803_000, text: "step 61")], turn: .working))
+        XCTAssertEqual(chat.items.first?.text, "step 0")
+        XCTAssertEqual(chat.items.suffix(3).map(\.text), ["step 60", "one", "step 61"])
+        XCTAssertEqual(chat.items.count, 63, "Once")
+        // A later change of a step finds the right one.
+        rig.current.emit(HostMessage(type: "feed.delta", id: rig.id, gen: "g2", cursor: "c5", items: [FeedItem(id: "t60", kind: .tool, at: start + 801_000, text: "changed")], turn: .working))
+        XCTAssertEqual(chat.items.suffix(3).map(\.text), ["changed", "one", "step 61"])
+        // Older ones are asked for from the first that the Mac has.
+        rig.current.onWrite = { [weak rig] message in
+            guard let rig, message.type == "feed.before" else { return }
+            rig.current.emit(HostMessage(type: "feed.page", id: rig.id, gen: "g2", items: [], hasMore: false, nonce: message.nonce))
+        }
+        await chat.loadOlder()
+        XCTAssertEqual(rig.current.sent("feed.before").map(\.before), ["t0"])
+    }
+
+    /// Written without a connection, and delivered a quarter of an hour later: it waits from then on.
+    @MainActor func testTheTimeWithoutAConnectionDoesNotCount() throws {
+        let (rig, store, chat) = try online()
+        let start = rig.clock.now.linkMilliseconds
+        rig.current.emit(HostMessage(type: "feed.snapshot", id: rig.id, gen: "g1", cursor: "c1", items: [FeedItem(id: "a1", kind: .assistant, at: start - 10, text: "before")], hasMore: false, turn: .working))
+        rig.current.closed?(nil)
+        chat.draft = "written in the train"
+        chat.send(.submit)
+        rig.clock.advance(900_000)
+        store.refresh()
+        rig.current.welcome()
+        rig.current.inbox([rig.card()])
+        rig.current.result(try XCTUnwrap(rig.current.sent("send").last))
+        more(rig, [FeedItem(id: "a2", kind: .tool, at: start + 890_000, text: "meanwhile"), FeedItem(id: "a3", kind: .tool, at: start + 901_000, text: "now")], turn: .working)
+        XCTAssertEqual(chat.items.map(\.text), ["before", "meanwhile", "now", "written in the train"])
+    }
+
     @MainActor func testAFreshMessageStaysAtTheEnd() throws {
         let (rig, chat, start) = try unnamed(["one"])
         more(rig, [FeedItem(id: "a2", kind: .assistant, at: start + 5000, text: "just now")], turn: .idle)

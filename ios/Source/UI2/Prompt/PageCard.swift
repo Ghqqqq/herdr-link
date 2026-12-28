@@ -19,7 +19,7 @@ extension Decisions {
 
     /// A row of a list, or closing it. The Mac looks once more before it presses a key.
     func choose(_ option: String, on card: SessionCard) {
-        guard store.accepts, let list = card.list, choice(in: card)?.phase != .sending else { return }
+        guard store.of(card.id).accepts, let list = card.list, choice(in: card)?.phase != .sending else { return }
         Haptic.decide.play()
         let mine = PageChoice(page: list.id, option: option, phase: .sending)
         choices[card.id] = mine
@@ -103,11 +103,11 @@ struct PageBody: View {
                 Text(reason).role(.live).foregroundStyle(Tone.bad).fixedSize(horizontal: false, vertical: true).accessibilityIdentifier("pageRefused")
             }
             if let beyond { Text(beyond).role(.note).foregroundStyle(Tone.dim).fixedSize(horizontal: false, vertical: true) }
-            if !app.canAct { Text("连上后才能选").role(.note).foregroundStyle(Tone.dim) }
+            if !app.canAct(card.id) { Text("连上后才能选").role(.note).foregroundStyle(Tone.dim) }
             HStack(spacing: Space.s) {
                 if list != nil {
                     Button(isBusy && choice?.option == Decisions.esc ? "正在关闭" : "关闭") { app.decisions.choose(Decisions.esc, on: card) }
-                        .disabled(!app.canAct || isBusy).accessibilityIdentifier("pageClose")
+                        .disabled(!app.canAct(card.id) || isBusy).accessibilityIdentifier("pageClose")
                 }
                 if beyond != nil || card.prompt == nil { Button("打开终端") { app.router.open(card.id, terminal: true) }.accessibilityIdentifier("pageTerminal") }
             }
@@ -129,7 +129,7 @@ struct PageBody: View {
                 Button { app.decisions.choose(option.id, on: card) } label: {
                     PageRow(option: option, isChosen: isBusy && choice?.option == option.id)
                 }
-                .buttonStyle(FadeStyle(pressed: 0.7)).disabled(!app.canAct || isBusy)
+                .buttonStyle(FadeStyle(pressed: 0.7)).disabled(!app.canAct(card.id) || isBusy)
                 .accessibilityIdentifier("row-\(option.id)")
             }
             if shown.count < options.count {

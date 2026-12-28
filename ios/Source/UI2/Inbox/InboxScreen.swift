@@ -2,18 +2,22 @@ import SwiftUI
 
 /// The first screen. Requests on top, then running work, then the rest.
 struct InboxScreen: View {
-    private enum Sheet: String { case task, settings, usage, link, forget, rename, leftover, close }
+    private enum Sheet: String { case task, settings, usage, link, forget, add, rename, leftover, close }
 
     @Environment(AppModel.self) private var app
     @Environment(Pane.self) private var pane
     @State private var scroll = InboxScroll()
     @State private var calm = InboxCalm()
     @State private var sheet: Sheet?
+    /// Whose connection the panel is about.
+    @State private var mac: AppStore?
     @State private var renaming: SessionCard?
     @State private var leaving: SessionID?
     @State private var leftover: Leftover?
     /// Where “在这里开新任务” was chosen.
     @State private var here: SessionID?
+    /// The Mac that a new task is about, when it is not the one of `here`.
+    @State private var on: AppStore?
     /// Answer to pulling the list down. Stands in the subtitle for a moment.
     @State private var news: String?
     @State private var refreshing = false
@@ -31,13 +35,14 @@ struct InboxScreen: View {
         }
         .rail(bar)
         .showsHistory()
-        .panel("新任务", isPresented: showing(.task), scrolls: false) { NewTaskPanel(here: here) { sheet = nil } }
-        .reopensTask(isFree: isFree) { newTask() }
+        .panel("新任务", isPresented: showing(.task), scrolls: false) { NewTaskPanel(here: here, on: on) { sheet = nil } }
+        .reopensTask(isFree: isFree) { newTask(on: $0) }
         .panel("额度", isPresented: showing(.usage)) { UsagePanel() }
-        .panel("连接", isPresented: showing(.link)) { ConnectionPanel { sheet = nil } }
-        .panel("连接", isPresented: showing(.forget)) { ConnectionPanel(leaving: true) { sheet = nil } }
+        .panel(linkTitle, isPresented: showing(.link)) { ConnectionPanel(mac: linked) { sheet = nil } }
+        .panel(linkTitle, isPresented: showing(.forget)) { ConnectionPanel(mac: linked, leaving: true) { sheet = nil } }
+        .panel("添加一台 Mac", isPresented: showing(.add)) { AddMacPanel { sheet = nil } }
         .panel("设置", isPresented: showing(.settings), fills: true) {
-            SettingsPanel(usage: { sheet = .usage }, link: { sheet = .link }, forget: { sheet = .forget })
+            SettingsPanel(usage: { sheet = .usage }, link: { mac = $0; sheet = .link }, forget: { mac = $0; sheet = .forget }, add: { sheet = .add })
         }
         .panel("重命名", isPresented: showing(.rename)) {
             if let renaming { RenamePanel(card: renaming) { sheet = nil } }
@@ -49,24 +54,29 @@ struct InboxScreen: View {
             if let leftover { LeftoverPanel(leftover: leftover) { sheet = nil } }
         }
         .onAppear(perform: prepare)
-        .task(id: app.store.steadyLink) {
-            guard case .waiting(let since) = app.store.steadyLink else { isLongGone = false; return }
+        .task(id: app.store.bestSteadyLink) {
+            guard case .waiting(let since) = app.store.bestSteadyLink else { isLongGone = false; return }
             try? await Task.sleep(for: .seconds(max(0, 8 - Date().timeIntervalSince(since))))
             if !Task.isCancelled { isLongGone = true }
         }
         // A panel about one Mac does not stay for the next.
-        .onChange(of: [app.store.pairedAddress, app.store.isDemo ? "demo" : nil]) { sheet = nil; leftover = nil; renaming = nil; leaving = nil; here = nil }
+        .onChange(of: app.era) { sheet = nil; mac = nil; leftover = nil; renaming = nil; leaving = nil; here = nil; on = nil }
         .onChange(of: app.decisions.held.count) { old, new in if new > old { calm.touch() } }
     }
 
     /// What does not pass by itself gets a line of its own, with a way to the advice.
     private var showsStrip: Bool {
+        // Each of several has a line of its own.
+        guard !app.store.several else { return false }
         switch app.store.steadyLink {
         case .refused: return true
         case .waiting: return isLongGone || app.store.waitingReason != nil
         case .none, .connecting, .online: return app.store.storageIssue != nil
         }
     }
+
+    private var linked: AppStore { mac ?? app.store.all[0] }
+    private var linkTitle: String { app.store.several ? app.store.title(linked) : "连接" }
 
     private func tell(_ sentence: String) {
         news = sentence
@@ -105,8 +115,9 @@ struct InboxScreen: View {
         Binding { sheet == item } set: { if !$0, sheet == item { sheet = nil } }
     }
 
-    private func newTask(in id: SessionID? = nil) {
+    private func newTask(in id: SessionID? = nil, on mac: AppStore? = nil) {
         here = id
+        on = mac
         sheet = .task
     }
 
@@ -119,7 +130,9 @@ struct InboxScreen: View {
 
     /// The panel says what is wrong when it could not start.
     private func start(_ plan: QuickStart.Plan) {
-        if app.launches.start(plan.kind, in: plan.folder, usesDraft: false, app: app) != nil { newTask() }
+        // Exactly the one that stood there, whatever has opened meanwhile.
+        guard let mac = app.store.all.first(where: { $0.pairing == plan.pairing }) else { return newTask() }
+        if app.launches.start(plan.kind, in: plan.folder, on: mac, usesDraft: false, access: plan.access, engine: plan.choice, app: app) != nil { newTask(on: mac) }
     }
 
     private var hold: Hold {
@@ -129,16 +142,17 @@ struct InboxScreen: View {
         }
     }
 
-    private func showHistory() { app.history.show(in: .inbox) }
+    private func showHistory() { app.history.show(in: .inbox, of: app.store.all.contains { $0 === app.store.front && $0.hasHistory } ? nil : app.store.all.first(where: \.hasHistory)) }
 
     private var bar: BarSet {
         // The gauge turns into a number when it is getting tight.
         let low = UsageLevel.low(app.store.usage)
         return BarSet(
             top: BarItem("gauge.with.dots.needle.33percent", low.map { "额度，还剩 \($0)%" } ?? "额度", id: "usage", alarm: low.map { "\($0)%" }) { sheet = .usage },
-            second: BarItem(menu: "ellipsis", "更多", id: "inboxMore", state: []) {
+            second: BarItem(menu: "ellipsis", "更多", id: "inboxMore", state: [app.store.several]) {
                 Button("刷新", systemImage: "arrow.clockwise") { Task { await refresh() } }
-                Button("连接", systemImage: "info.circle") { sheet = .link }
+                // Several stand in the settings, each with its connection.
+                if !app.store.several { Button("连接", systemImage: "info.circle") { mac = nil; sheet = .link } }
                 Button("设置", systemImage: "gearshape") { sheet = .settings }
             },
             first: BarItem("square.and.pencil", "新任务", id: "newTask", hold: hold, action: tapNewTask),
@@ -186,11 +200,15 @@ struct InboxScreen: View {
             // Always there, so that nothing is inserted above the requests.
             VStack(spacing: 0) {
                 if pane.leads, showsStrip {
-                    LinkStrip(always: true) { sheet = .link }.padding(.horizontal, Margin.text).padding(.bottom, Space.xs)
+                    LinkStrip(always: true) { mac = nil; sheet = .link }.padding(.horizontal, Margin.text).padding(.bottom, Space.xs)
+                }
+                if app.store.several {
+                    ForEach(app.store.all, id: \.scope) { one in MacStrip(mac: one) { mac = one; sheet = .link } }
+                        .padding(.horizontal, Margin.text).padding(.bottom, Space.xs)
                 }
             }
         case .problem(let problem):
-            LaunchProblemCard(problem: problem) { newTask() }
+            LaunchProblemCard(problem: problem) { newTask(on: $0) }
                 .padding(.horizontal, Margin.bar).padding(.bottom, 10)
         case .launch(let launch):
             LaunchRow(launch: launch)
@@ -214,7 +232,7 @@ struct InboxScreen: View {
         let unread = row != nil && digest.unread.contains(card.id)
         return ZStack(alignment: .top) {
             if let row {
-                InboxRow(card: card, title: app.actions.title(card), unread: unread, draft: draft(card), frozen: app.frozenAt,
+                InboxRow(card: card, title: app.actions.title(card), unread: unread, draft: draft(card), frozen: app.frozenAt(card.id),
                          selected: isOpen(card), stopping: app.actions.stopping.contains(card.id),
                          closing: app.actions.closing.contains(card.id), day: row.day, last: row.last) {
                     app.router.open(card.id)
@@ -261,7 +279,7 @@ struct InboxScreen: View {
 
     /// Only the main turn can be stopped. Workers go on by themselves.
     private func canStop(_ card: SessionCard) -> Bool {
-        card.state == .working && card.turn == .working && app.canAct && !app.actions.stopping.contains(card.id) && !app.actions.closing.contains(card.id)
+        card.state == .working && card.turn == .working && app.canAct(card.id) && !app.actions.stopping.contains(card.id) && !app.actions.closing.contains(card.id)
     }
 
     @ViewBuilder private func swipe(_ card: SessionCard) -> some View {
@@ -316,7 +334,7 @@ struct InboxScreen: View {
         var isAnswered = false, isOver = false
         for _ in 0..<70 where !isOver {
             try? await Task.sleep(for: .milliseconds(100))
-            switch app.store.steadyLink {
+            switch app.store.bestSteadyLink {
             case .online where app.store.inboxAt != before: isAnswered = true; isOver = true
             case .waiting, .refused, .none: isOver = true
             case .online, .connecting: break
@@ -411,7 +429,7 @@ private struct InboxSky: View {
     @State private var text: CGFloat = 63
 
     var body: some View {
-        let model = SceneModel(sessions: app.store.sessions.map(app.store.withoutCleared), link: app.store.steadyLink, unread: digest.unread,
+        let model = SceneModel(sessions: app.store.sessions.map(app.store.withoutCleared), link: app.store.bestSteadyLink, unread: digest.unread,
                                choice: app.phone.sky, hour: Calendar.current.component(.hour, from: Date()), paper: app.mac.paper)
         let metrics = SkyMetrics(single: pane.isSingle, size: pane.size, top: pane.insets.top, text: text,
                                  keyboard: pane.keyboard > 120, largest: type > .accessibility2)
@@ -434,7 +452,7 @@ private struct InboxSky: View {
                     .lineLimit(type.isAccessibilitySize ? 2 : 1).minimumScaleFactor(0.7)
                     .contentTransition(reduced ? .identity : .numericText())
                     .accessibilityAddTraits(.isHeader).accessibilityIdentifier("inboxTitle")
-                LinkCaption(active: pane.leads && captioned && news == nil) {
+                LinkCaption(active: pane.leads && captioned && news == nil, isHome: true) {
                     Text(news ?? digest.subtitle).foregroundStyle(Tone.dim).lineLimit(2)
                         .contentTransition(.opacity).accessibilityIdentifier("inboxSubtitle")
                 }.role(.live)
@@ -502,7 +520,7 @@ private struct InboxBar: View {
                 }
                 .lineLimit(1)
                 // No line of its own while everything is fine.
-                if app.link.notice?.isPassing == true { LinkCaption { EmptyView() }.role(.note) }
+                if app.homeLink.notice?.isPassing == true { LinkCaption(isHome: true) { EmptyView() }.role(.note) }
             }
                 .padding(.leading, Space.s)
                 .transition(.opacity)

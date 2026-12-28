@@ -15,7 +15,7 @@ struct HerdrLinkApp: App {
             return AppModel(store: Rehearsal.unitStore(), options: options)
         }
         // --fixture-port: the real bridge through mac/qa/simhost.zsh.
-        if let store = options.fixtureStore { return AppModel(store: store, options: options) }
+        if let macs = options.fixtureMacs { return AppModel(store: macs, options: options) }
         #endif
         return AppModel(options: options)
     }

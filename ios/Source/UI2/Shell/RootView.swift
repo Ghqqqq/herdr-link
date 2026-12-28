@@ -17,7 +17,10 @@ struct RootView: View {
                 #endif
             } else if app.options.screen == .pairing, !app.store.isDemo {
                 PairingScreen()
-            } else if app.store.pairedAddress != nil || app.store.isDemo, !app.isFirstContact {
+            } else if app.store.isLoading {
+                // A moment. Nobody may write into something that is still being read.
+                EmptyView()
+            } else if app.store.isPaired || app.store.isDemo, !app.isFirstContact {
                 workspace.transition(.opacity)
             } else if !app.store.isRestoring, app.earlierMac == nil {
                 PairingScreen().transition(.opacity)
@@ -38,23 +41,32 @@ struct RootView: View {
             if !Task.isCancelled { clock = next }
         }
         .onChange(of: phase) { _, value in app.sceneChanged(value) }
-        .onChange(of: app.store.pairing) { app.pairingChanged() }
+        .onChange(of: app.store.ending) { app.pairingChanged() }
         .onChange(of: app.store.isRestoring, initial: true) { _, restoring in 
             guard !restoring else { return }
             app.takeOverEarlierMac()
             app.router.restore(ReturnPoint.load())
         }
-        .onChange(of: app.store.steadyLink) { old, new in linkChanged(old, new) }
-        .onChange(of: app.store.fallingBack) { _, fallback in
+        .onChange(of: app.store.bestSteadyLink) { old, new in linkChanged(old, new) }
+        .onChange(of: app.store.all.contains(where: \.fallingBack)) { _, fallback in
             if fallback { app.toaster.show("当前通过 Tailscale App 连接", in: .inbox) }
         }
         .task(id: notice) { await app.link.follow(notice) }
+        .task(id: homeNotice) { await app.homeLink.follow(homeNotice) }
         .task(id: app.wallpaper.wish) { await app.wallpaper.follow(app.wallpaper.wish) }
         .onChange(of: app.store.sessions) { old, new in sessionsChanged(old, new) }
     }
 
     private var notice: LinkNotice? {
-        LinkNotice(link: app.store.steadyLink, inboxAt: app.store.inboxAt, storageIssue: app.store.storageIssue, reason: app.store.waitingReason)
+        let mac = app.current
+        return LinkNotice(link: mac.steadyLink, inboxAt: mac.inboxAt, storageIssue: mac.storageIssue, reason: mac.waitingReason)
+    }
+
+    /// Above the list. With several Macs only what is true for all of them: each has its own line for the rest.
+    private var homeNotice: LinkNotice? {
+        guard app.store.several else { return notice }
+        guard let next = LinkNotice(link: app.store.bestSteadyLink, inboxAt: app.store.inboxAt), next.isPassing else { return nil }
+        return next
     }
 
     private var workspace: some View {
@@ -95,7 +107,7 @@ struct RootView: View {
             Task { try? await Task.sleep(for: .milliseconds(900)); app.router.prepare() }
         }
         // The first list after a start is not news.
-        guard app.store.inboxAt != nil, case .online = app.store.steadyLink else { return }
+        guard app.store.inboxAt != nil, case .online = app.store.bestSteadyLink else { return }
         let open = app.router.route.session
         if app.router.leaveIfGone(since: old) { app.toaster.show(app.actions.wasClosedHere(open) ? "已关闭" : "这个会话已经在 Mac 上关闭", in: .inbox) }
         if phase == .active { app.router.markVisible() }

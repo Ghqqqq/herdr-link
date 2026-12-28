@@ -27,15 +27,34 @@ import SwiftUI
     /// False while `all` is only what was kept.
     @ObservationIgnored private var isFresh = false
     @ObservationIgnored private var task: Task<Void, Never>?
-    @ObservationIgnored private let store: AppStore
+    @ObservationIgnored private let macs: Macs
+    /// Whose conversations are shown. One list for each Mac.
+    private(set) var store: AppStore
 
-    init(store: AppStore) { self.store = store }
+    init(store: Macs) {
+        macs = store
+        self.store = store.front
+    }
+
+    /// Looks at another Mac, with the same words and the same assistant.
+    func look(at mac: AppStore) {
+        guard mac !== store else { return }
+        let query = query, agent = agent
+        clear()
+        change(to: mac)
+        all.chats = mac.keptHistory
+        self.query = query
+        self.agent = agent
+        // Words and assistant ask by themselves.
+        if isPlain { fetch() }
+    }
 
     var chats: [PastChat] { (found ?? all).chats }
     private var isPlain: Bool { agent == nil && query.allSatisfy(\.isWhitespace) }
 
-    func show(in column: Column) {
+    func show(in column: Column, of mac: AppStore? = nil) {
         clear()
+        change(to: mac ?? macs.front)
         all.chats = store.keptHistory
         self.column = column
         fetch()
@@ -49,8 +68,17 @@ import SwiftUI
     /// Nothing of one Mac may be left for the next.
     func forget() {
         column = nil
-        opening = nil
         clear()
+        attempt = nil
+        opening = nil
+        store = macs.front
+    }
+
+    private func change(to mac: AppStore) {
+        guard mac !== store else { return }
+        attempt = nil
+        opening = nil
+        store = mac
     }
 
     private func clear() {
@@ -150,6 +178,8 @@ import SwiftUI
 
     /// The one that is on its way.
     private(set) var opening: String?
+    /// Which try that is. Another Mac in the list ends it for the list: the inbox tells the rest.
+    @ObservationIgnored private var attempt: UUID?
     var refusal: Refusal?
 
     func open(_ chat: PastChat, app: AppModel) {
@@ -163,19 +193,22 @@ import SwiftUI
         if chat.gone == true { return refuse(chat, "folder_gone", nil) }
         guard store.accepts else { return refuse(chat, "offline", "连上 Mac 后才能接着聊") }
         opening = chat.ref
-        let access = app.launches.access(for: agent ?? .claude)
+        let mine = UUID()
+        attempt = mine
+        let access = app.launches.access(for: agent ?? .claude, on: store), store = store
         Task {
             var chat = chat
-            var pending = await app.launches.resume(chat, access: access, app: app)
+            var pending = await app.launches.resume(chat, on: store, access: access, app: app)
             // The Mac has started anew and calls the same conversation otherwise. Nothing has begun yet.
-            if pending.code == "gone", let twin = await renewed(chat) {
+            if pending.code == "gone", attempt == mine, let twin = await renewed(chat), attempt == mine {
                 settle(pending)
                 opening = twin.ref
                 chat = twin
-                pending = await app.launches.resume(chat, access: access, app: app)
+                pending = await app.launches.resume(chat, on: store, access: access, app: app)
             }
-            // The Mac was forgotten meanwhile.
-            guard opening == chat.ref else { return }
+            // The Mac was forgotten meanwhile, or the list shows another one.
+            guard attempt == mine else { return }
+            attempt = nil
             opening = nil
             var reason: String?
             switch pending.state {

@@ -88,7 +88,7 @@ struct PromptCard: View {
     /// The main answers as actions of the text, so that they follow right after it was read.
     @ViewBuilder private func spoken(_ prompt: Prompt, _ fold: Fold) -> some View {
         let choices = PromptChoices(prompt)
-        if app.canAct, isLit, fold == .whole, prompt.kind != .choice {
+        if app.canAct(card.id), isLit, fold == .whole, prompt.kind != .choice {
             if let accept = choices.accept {
                 Button(choices.label(accept, in: prompt)) { answer(prompt, accept) }
             }
@@ -114,11 +114,17 @@ struct PromptCard: View {
                     Text(place == .session ? Words.state(shown) : app.actions.title(card)).role(.name).foregroundStyle(Tone.ink)
                         .lineLimit(place == .session ? nil : 2)
                     Spacer(minLength: 0)
-                    ElapsedText(start: card.stateAt, frozen: app.frozenAt, prefix: "等了 ").role(.note).monospacedDigit().foregroundStyle(Tone.dim)
+                    ElapsedText(start: card.stateAt, frozen: app.frozenAt(card.id), prefix: "等了 ").role(.note).monospacedDigit().foregroundStyle(Tone.dim)
                         .layoutPriority(1)
                 }
-                Text(place == .brief ? shown.prompt.map { $0.kind == .menu ? $0.title : Ask($0, agent: card.agent).summary } ?? Words.state(card) : Words.place(card))
-                    .role(place == .brief ? .live : .note).foregroundStyle(Tone.dim).lineLimit(2)
+                HStack(alignment: .firstTextBaseline, spacing: Space.s) {
+                    Text(place == .brief ? shown.prompt.map { $0.kind == .menu ? $0.title : Ask($0, agent: card.agent).summary } ?? Words.state(card) : Words.place(card))
+                        .role(place == .brief ? .live : .note).foregroundStyle(Tone.dim).lineLimit(2)
+                    if place != .session, let mac = card.mac {
+                        Spacer(minLength: 0)
+                        MacTag(name: mac).layoutPriority(1)
+                    }
+                }
             }
         }
         .contentShape(Rectangle())
@@ -153,9 +159,9 @@ private struct UnreadableRequest: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: Space.m) {
-            Text(app.isOffline || app.store.waitingReason != nil ? "连上后才能看到问题和回答。" : isNew ? "正在看它在问什么。" : "它在等你，要到终端里处理。")
+            Text(app.isOffline(card.id) || app.store.of(card.id).waitingReason != nil ? "连上后才能看到问题和回答。" : isNew ? "正在看它在问什么。" : "它在等你，要到终端里处理。")
                 .role(.live).foregroundStyle(Tone.dim).fixedSize(horizontal: false, vertical: true)
-            if app.canAct, !isNew {
+            if app.canAct(card.id), !isNew {
                 Button("打开终端") { app.router.open(card.id, terminal: true) }.buttonStyle(.pill(.lit))
                     .accessibilityIdentifier("terminal-\(card.id)")
             }

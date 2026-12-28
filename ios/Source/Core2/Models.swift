@@ -110,6 +110,8 @@ struct SessionCard: Codable, Equatable, Identifiable {
     var page: String?
     /// Model and effort, as the assistant itself says.
     var engine: SessionEngine?
+    /// Which Mac it runs on, when there are several. Only for reading, see `Macs.sessions`.
+    var mac: String?
 
     /// What can be chosen from, or a page that can only be closed.
     var list: Prompt? {
@@ -374,6 +376,8 @@ struct FeedItem: Codable, Equatable, Identifiable {
     var isCommand = false
     /// It leaves when the running turn has ended.
     var afterStop = false
+    /// When it reached the Mac. It may have been written long before, without a connection.
+    var sentAt: Int64?
     // A recorded Mac row may still have an unconfirmed phone action.
     var recorded = false
     var isLocal: Bool { delivery != nil && !recorded }

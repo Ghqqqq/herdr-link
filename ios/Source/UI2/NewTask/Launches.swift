@@ -14,6 +14,8 @@ import SwiftUI
         var text: String
         /// Name of the old conversation that it goes on with.
         var title: String?
+        /// Where it starts, when there are several Macs.
+        var mac: String?
     }
 
     /// Orders on their way. What went wrong with one is told by the core.
@@ -21,25 +23,82 @@ import SwiftUI
     /// Unsent text of the new task panel. The core keeps it: neither closing the
     /// panel nor the end of the app loses it, and forgetting the Mac deletes it.
     var draft: String {
-        get { store.taskDraft }
-        set { if store.taskDraft != newValue { store.taskDraft = newValue } }
+        get { mac.taskDraft }
+        set { if mac.taskDraft != newValue { mac.taskDraft = newValue } }
     }
     /// The draft for the bar at the bottom of the inbox.
     var draftLine: String? {
         let line = RowText.flat(draft)
         return line.isEmpty ? nil : line
     }
-    /// Model and effort, for each assistant.
-    let engines: Engines
-    @ObservationIgnored private let store: AppStore
+    @ObservationIgnored private let macs: Macs
     @ObservationIgnored private let defaults: UserDefaults
 
-    init(store: AppStore, defaults: UserDefaults = .standard) {
-        self.store = store
+    convenience init(store: AppStore, defaults: UserDefaults = .standard) { self.init(store: Macs(store), defaults: defaults) }
+    init(store: Macs, defaults: UserDefaults = .standard) {
+        macs = store
         self.defaults = defaults
+        target = defaults.string(forKey: Self.macKey)
         agent = defaults.string(forKey: "lastAgent").flatMap(AgentKind.init(rawValue:)) ?? .claude
         chosenAccess = defaults.string(forKey: Self.accessKey).flatMap(LaunchAccess.init(rawValue:))
-        engines = Engines(store: store, defaults: defaults)
+    }
+
+    // MARK: Which Mac
+
+    private static let macKey = "lastTaskMac"
+    /// The prefix of its sessions, which stays the same as long as the Mac is known.
+    private var target: String? { didSet { defaults.set(target, forKey: Self.macKey) } }
+    /// Where the next task starts: as chosen in the panel, or where the last one went.
+    var mac: AppStore {
+        let ready = macs.all.filter { !$0.isRestoring }
+        return ready.first { $0.scope == target } ?? ready.first { $0 === macs.front } ?? ready.first ?? macs.front
+    }
+
+    /// The panel opens. `owner`: a text went back to its Mac, or there is another reason for this
+    /// one. It counts before the session that is open. Otherwise a task from inside of a session begins on its Mac.
+    func begin(on owner: AppStore?, from id: SessionID?) {
+        if let owner { target = owner.scope }
+        else if let id { turn(to: macs.of(id)) }
+        // From now on it is this one, also when another session comes to the front meanwhile.
+        else { target = mac.scope }
+    }
+
+    /// What was written goes along, unless something is waiting there already.
+    func turn(to next: AppStore) {
+        let old = mac, text = old.taskDraft
+        guard !next.isRestoring else { return }
+        target = next.scope
+        guard old !== next else { return }
+        choosesFor = nil
+        guard !text.isEmpty, next.taskDraft.isEmpty || next.taskDraft == text else { return }
+        // First it lies there, then it goes here. A crash in between leaves two, never none.
+        guard next.keepTask(text) else { return }
+        _ = old.keepTask("")
+    }
+
+    @ObservationIgnored private var lists: [ObjectIdentifier: Engines] = [:]
+    /// Model and effort, for each assistant of a Mac.
+    var engines: Engines { engines(of: mac) }
+    func engines(of mac: AppStore) -> Engines {
+        if let known = lists[ObjectIdentifier(mac)] { return known }
+        let new = Engines(store: mac, defaults: defaults)
+        lists[ObjectIdentifier(mac)] = new
+        return new
+    }
+
+    /// Nothing of the open lists stays.
+    func forget() {
+        lists.values.forEach { $0.forget() }
+        lists = [:]
+    }
+
+    /// The Mac is forgotten: not even the name of its folder is left.
+    func leave(_ mac: AppStore) {
+        defaults.removeObject(forKey: placeKey(mac))
+        // The next one may take its place, and has nothing to do with what was chosen there.
+        defaults.removeObject(forKey: engines(of: mac).key)
+        lists[ObjectIdentifier(mac)] = nil
+        if target == mac.scope { target = nil }
     }
 
     /// The assistant and the folder of the last task are the best guess for the next.
@@ -57,9 +116,9 @@ import SwiftUI
         get { access(for: agent) }
         set { choose(newValue, for: agent) }
     }
-    func access(for kind: AgentKind) -> LaunchAccess { chosenAccess ?? store.look?.start(kind).access ?? .full }
-    func choose(_ access: LaunchAccess, for kind: AgentKind) {
-        chosenAccess = access == store.look?.start(kind).access ?? .full ? nil : access
+    func access(for kind: AgentKind, on other: AppStore? = nil) -> LaunchAccess { chosenAccess ?? (other ?? mac).look?.start(kind).access ?? .full }
+    func choose(_ access: LaunchAccess, for kind: AgentKind, on other: AppStore? = nil) {
+        chosenAccess = access == (other ?? mac).look?.start(kind).access ?? .full ? nil : access
     }
     nonisolated static let accessKey = "launchAccess"
 
@@ -83,48 +142,56 @@ import SwiftUI
     nonisolated static let placeKey = "lastTaskPlace"
     @ObservationIgnored private var demoFolder: Folder?
     var lastFolder: Folder? {
-        if store.isDemo { return demoFolder }
-        guard let place = defaults.data(forKey: Self.placeKey).flatMap({ try? JSONDecoder().decode(Place.self, from: $0) }),
-              place.mac == store.pairedAddress else { return nil }
+        let mac = mac
+        if mac.isDemo { return demoFolder }
+        guard let place = defaults.data(forKey: placeKey(mac)).flatMap({ try? JSONDecoder().decode(Place.self, from: $0) }),
+              place.mac == mac.pairedAddress else { return nil }
         return place.like == nil ? .home : Folder(name: place.name, like: place.like, path: place.path)
     }
 
-    private func remember(_ folder: Folder) {
-        if store.isDemo { demoFolder = folder; return }
-        let place = Place(mac: store.pairedAddress ?? "", name: folder.name, like: folder.like, path: folder.path)
-        defaults.set(try? JSONEncoder().encode(place), forKey: Self.placeKey)
+    /// Every Mac has its last folder.
+    private func placeKey(_ mac: AppStore) -> String { mac.scope.isEmpty ? Self.placeKey : Self.placeKey + "." + mac.scope }
+
+    private func remember(_ folder: Folder, on mac: AppStore) {
+        if mac.isDemo { demoFolder = folder; return }
+        target = mac.scope
+        let place = Place(mac: mac.pairedAddress ?? "", name: folder.name, like: folder.like, path: folder.path)
+        defaults.set(try? JSONEncoder().encode(place), forKey: placeKey(mac))
     }
 
     /// Returns why it was refused at once. The text is still in the panel then:
     /// the core takes it out only together with the lasting order.
     /// `column`: where the panel was open. It comes back there when the folder has moved.
     /// `usesDraft`: false leaves the text of the panel where it is and only opens a session.
-    func start(_ kind: AgentKind, in folder: Folder, from column: Column = .inbox, usesDraft: Bool = true, app: AppModel) -> String? {
-        guard !mustChoose, Self.isThere(folder, store.sessions) else {
-            choosesFor = store.pairing
+    /// `on`: what was shown to the user. Without it the Mac of the panel.
+    func start(_ kind: AgentKind, in folder: Folder, on shown: AppStore? = nil, from column: Column = .inbox, usesDraft: Bool = true,
+               access said: LaunchAccess? = nil, engine: EngineChoice? = nil, app: AppModel) -> String? {
+        let mac = shown ?? mac
+        guard choosesFor != mac.pairing, Self.isThere(folder, mac.sessions) else {
+            choosesFor = mac.pairing
             return Self.moved
         }
         // Without a task the session is only opened, and the first words follow there.
-        let isBlank = !usesDraft || draft.allSatisfy(\.isWhitespace), text = kind == .shell || isBlank ? "" : draft
-        let before = app.router.route
-        let pending = store.launch(kind, like: folder.like, path: folder.sent, text: text.isEmpty ? nil : text, access: access(for: kind),
-                                   engine: kind == .shell ? EngineChoice() : engines.choice(for: kind))
+        let isBlank = !usesDraft || mac.taskDraft.allSatisfy(\.isWhitespace), text = kind == .shell || isBlank ? "" : mac.taskDraft
+        let before = app.router.route, era = app.era
+        let pending = mac.launch(kind, like: folder.like, path: folder.sent, text: text.isEmpty ? nil : text, access: said ?? access(for: kind, on: mac),
+                                 engine: kind == .shell ? EngineChoice() : engine ?? engines(of: mac).choice(for: kind))
         if case .rejected(let reason) = pending.state {
             Haptic.failure.play()
             guard pending.code == "changed" else { return reason }
-            choosesFor = store.pairing
+            choosesFor = mac.pairing
             return Self.moved
         }
         Haptic.send.play()
-        if isBlank, usesDraft { draft = "" }
-        remember(folder)
-        let item = Item(pairing: store.pairing, kind: kind, like: folder.like, folder: folder.name, text: text)
+        if isBlank, usesDraft { mac.taskDraft = "" }
+        remember(folder, on: mac)
+        let item = Item(pairing: mac.pairing, kind: kind, like: folder.like, folder: folder.name, text: text, mac: macs.several ? macs.title(mac) : nil)
         items.append(item)
         Task {
             let outcome = await pending.outcome()
             items.removeAll { $0.id == item.id }
             // Nothing of a Mac that was forgotten meanwhile may come back.
-            guard item.pairing == store.pairing else { return }
+            guard item.pairing == mac.pairing, era == app.era else { return }
             switch outcome {
             case .done, .sending:
                 guard let id = pending.id else { return }
@@ -132,19 +199,19 @@ import SwiftUI
                 if app.router.route == before {
                     // Busy: no assistant came, only the terminal is there.
                     app.router.open(id, isShell: kind == .shell ? true : pending.code == "busy" ? nil : false)
-                    if kind != .shell, text.isEmpty { await write(in: id, app: app) }
+                    if kind != .shell, text.isEmpty { await write(in: id, on: mac, app: app) }
                 }
-                await watch(pending, id: id, app: app)
+                await watch(pending, id: id, on: mac, app: app)
             case .rejected, .unknown:
                 Haptic.failure.play()
                 // The session stood in another folder. The core has put the text back
                 // into the panel. Everything else has an issue in the inbox.
                 guard outcome != .unknown, pending.code == "changed" else { return }
-                choosesFor = store.pairing
+                choosesFor = mac.pairing
                 // It opens again where it was, but not when the user has gone
                 // somewhere else or has begun something else.
                 if app.router.route == before {
-                    comeback = column
+                    ask(for: mac, in: column)
                     try? await Task.sleep(for: .milliseconds(80))
                     if comeback == nil { return }
                     comeback = nil
@@ -158,7 +225,7 @@ import SwiftUI
 
     /// What an assistant starts with when nothing is chosen here, in words.
     func macEngine(_ kind: AgentKind) -> String {
-        guard let start = store.look?.start(kind) else { return "用它在 Mac 上的设置" }
+        guard let start = mac.look?.start(kind) else { return "用它在 Mac 上的设置" }
         let choice = EngineChoice(model: start.model, effort: start.effort).named(engines.models[kind])
         return choice.isEmpty ? "由 \(Words.agent(kind)) 自己决定" : "Mac 上定的是 \(choice.words("默认模型"))"
     }
@@ -166,25 +233,28 @@ import SwiftUI
     /// What holding the key of a new task starts: the last assistant in the last folder.
     /// Nil when it cannot start now, or when the folder has to be chosen again.
     var quick: QuickStart.Plan? {
-        guard store.accepts, !mustChoose else { return nil }
+        let mac = mac
+        guard mac.accepts, !mustChoose else { return nil }
         let last = defaults.string(forKey: "lastAssistant").flatMap(AgentKind.init(rawValue:)) ?? .claude
-        let folder = Self.start(Self.folders(store.sessions), sessions: store.sessions, here: nil, last: lastFolder)
+        let folder = Self.start(Self.folders(mac.sessions), sessions: mac.sessions, here: nil, last: lastFolder)
         let kind = agent == .shell ? last : agent
-        return QuickStart.Plan(kind: kind, folder: folder, access: access(for: kind), engine: engines.choice(for: kind).words())
+        let choice = engines(of: mac).choice(for: kind)
+        return QuickStart.Plan(kind: kind, folder: folder, access: access(for: kind, on: mac), engine: choice.words(), mac: macs.several ? macs.title(mac) : nil,
+                               pairing: mac.pairing, choice: choice)
     }
 
     /// Goes on with an old conversation, and shows its session when the user has not
     /// gone somewhere else meanwhile. There is something to read first, so no keyboard.
     /// `access`: what the list said when the finger came down.
-    func resume(_ chat: PastChat, access: LaunchAccess, app: AppModel) async -> Pending {
-        let before = app.router.route
-        let pending = store.resume(chat, access: access)
+    func resume(_ chat: PastChat, on mac: AppStore, access: LaunchAccess, app: AppModel) async -> Pending {
+        let before = app.router.route, era = app.era
+        let pending = mac.resume(chat, access: access)
         Haptic.send.play()
-        let item = Item(pairing: store.pairing, kind: chat.agent, folder: chat.folder, text: "", title: chat.title)
+        let item = Item(pairing: mac.pairing, kind: chat.agent, folder: chat.folder, text: "", title: chat.title, mac: macs.several ? macs.title(mac) : nil)
         items.append(item)
         let outcome = await pending.outcome()
         items.removeAll { $0.id == item.id }
-        guard outcome == .done, item.pairing == store.pairing, let id = pending.id, app.router.route == before else { return pending }
+        guard outcome == .done, item.pairing == mac.pairing, era == app.era, let id = pending.id, app.router.route == before else { return pending }
         // Busy: only the terminal is there. It says itself what is wrong.
         app.router.open(id, isShell: pending.code == "busy" ? nil : false)
         if pending.code == "busy" { app.toaster.show("\(Words.agent(chat.agent)) 没有启动，先开好了终端", symbol: "exclamationmark.triangle", in: .session) }
@@ -193,22 +263,22 @@ import SwiftUI
 
     /// The keyboard for the first words, once the inbox knows who gets them. Not
     /// when the user has gone somewhere else meanwhile.
-    private func write(in id: SessionID, app: AppModel) async {
-        let pairing = store.pairing
+    private func write(in id: SessionID, on mac: AppStore, app: AppModel) async {
+        let pairing = mac.pairing, era = app.era
         for _ in 0..<100 {
-            guard pairing == store.pairing, app.router.route.session == id else { return }
-            if store.sessions.contains(where: { $0.id == id }) { app.router.wantsKeyboard = id; return }
+            guard pairing == mac.pairing, era == app.era, app.router.route.session == id else { return }
+            if mac.sessions.contains(where: { $0.id == id }) { app.router.wantsKeyboard = id; return }
             try? await Task.sleep(for: .milliseconds(50))
         }
     }
 
     /// The Mac may find out later that the assistant was not ready.
-    private func watch(_ pending: Pending, id: SessionID, app: AppModel) async {
-        let pairing = store.pairing
+    private func watch(_ pending: Pending, id: SessionID, on mac: AppStore, app: AppModel) async {
+        let pairing = mac.pairing, era = app.era
         for _ in 0..<80 {
-            guard pairing == store.pairing else { return }
+            guard pairing == mac.pairing, era == app.era else { return }
             if pending.notSent {
-                let asks = store.sessions.first { $0.id == id }?.prompt?.options.isEmpty == false
+                let asks = mac.sessions.first { $0.id == id }?.prompt?.options.isEmpty == false
                 app.toaster.show(asks ? "先回答它的问题，你的话留在输入框里" : "助手还没准备好，文字留在输入框里。到终端看看它在等什么",
                                  in: app.router.route.session == id ? .session : .inbox)
                 return
@@ -224,18 +294,27 @@ import SwiftUI
 
     /// The Mac found another folder than the one on the screen. Nothing starts
     /// before the user has chosen again.
-    var mustChoose: Bool { choosesFor == store.pairing }
+    var mustChoose: Bool { choosesFor == mac.pairing }
     func chose() { if choosesFor != nil { choosesFor = nil } }
     /// The next Mac has nothing to do with it.
     private var choosesFor: UUID?
 
     /// The column in which a panel is asked to open again.
     private(set) var comeback: Column?
-    func resume() { comeback = nil }
-    /// Opens the panel, from a place that does not have it.
-    func openPanel(for kind: AgentKind, in column: Column) {
-        agent = kind
+    @ObservationIgnored private weak var asked: AppStore?
+    private func ask(for mac: AppStore, in column: Column) {
+        asked = mac
         comeback = column
+    }
+    /// It opens now, for this Mac.
+    @discardableResult func resume() -> AppStore? {
+        comeback = nil
+        return asked
+    }
+    /// Opens the panel, from a place that does not have it.
+    func openPanel(for kind: AgentKind, on mac: AppStore, in column: Column) {
+        agent = kind
+        ask(for: mac, in: column)
         Task {
             try? await Task.sleep(for: .milliseconds(80))
             comeback = nil
@@ -244,11 +323,11 @@ import SwiftUI
 
     /// Everything that did not become a session, with its text.
     var problems: [Problem] {
-        store.launchIssues.map { issue in
+        macs.launchIssues.map { issue in
             var reason = Self.unclear
             if case .failed(let text) = issue.delivery { reason = text }
             // The task was to start next to a session that does not exist any more.
-            if reason.contains("已不存在"), let ref = issue.ref, !store.sessions.contains(where: { $0.id == ref }) { reason = Self.closed }
+            if reason.contains("已不存在"), let ref = issue.ref, !macs.sessions.contains(where: { $0.id == ref }) { reason = Self.closed }
             return Problem(id: issue.id, kind: issue.kind, like: issue.ref, text: issue.text ?? "", reason: reason, access: issue.access, title: issue.title)
         }
     }
@@ -266,18 +345,23 @@ import SwiftUI
         var isUnclear: Bool { reason == Launches.unclear }
     }
 
-    /// Only tasks for the Mac that is connected now.
-    var running: [Item] { items.filter { $0.pairing == store.pairing } }
+    /// Only tasks for Macs that are still there.
+    var running: [Item] { items.filter { item in macs.all.contains { $0.pairing == item.pairing } } }
 
-    func dismiss(_ problem: Problem) { store.dismissLaunchIssue(problem.id) }
+    func dismiss(_ problem: Problem) { macs.dismissLaunchIssue(problem.id) }
 
     /// Gives the text back to the panel, with the assistant and the way to start
     /// that were chosen for it. The core moves it in one step.
-    func take(_ problem: Problem) {
-        guard store.recoverLaunchIssue(problem.id) else { return }
+    /// The Mac that has the text now. Nil: it could not be moved and stands where it was.
+    @discardableResult func take(_ problem: Problem) -> AppStore? {
+        guard let mac = macs.recoverLaunchIssue(problem.id) else { return nil }
+        target = mac.scope
         agent = problem.kind
         if let access = problem.access { self.access = access }
+        return mac
     }
+
+    func owner(of problem: Problem) -> AppStore? { macs.owner(ofIssue: problem.id) }
 
     // MARK: Folders
 
@@ -397,7 +481,7 @@ struct LaunchRow: View {
             AnimalView(kind: launch.kind, pose: .a)
             VStack(alignment: .leading, spacing: 1) {
                 Text(launch.title ?? (launch.text.isEmpty ? Words.agent(launch.kind) : RowText.flat(launch.text))).role(.name).foregroundStyle(Tone.ink).lines(1)
-                Text(launch.title == nil ? "正在 Mac 上新建" : "正在 Mac 上打开").role(.live).foregroundStyle(Tone.dim)
+                Text("正在 \(launch.mac ?? "Mac") 上\(launch.title == nil ? "新建" : "打开")").role(.live).foregroundStyle(Tone.dim)
                 Text("\(Words.agent(launch.kind)) 在 \(launch.like == nil && launch.title == nil ? Launches.Folder.home.title : launch.folder)").role(.note).foregroundStyle(Tone.quiet).lines(1)
             }
             Spacer(minLength: 0)
@@ -411,7 +495,7 @@ struct LaunchRow: View {
 /// A task that did not become a session. Its text is never lost.
 struct LaunchProblemCard: View {
     let problem: Launches.Problem
-    let putBack: () -> Void
+    let putBack: (AppStore) -> Void
     @Environment(AppModel.self) private var app
 
     var body: some View {
@@ -431,9 +515,13 @@ struct LaunchProblemCard: View {
             HStack(spacing: Space.s) {
                 Button("知道了") { Motion.move.run { app.launches.dismiss(problem) } }.buttonStyle(.pill(.raised)).accessibilityIdentifier("launchDismiss")
                 if !problem.text.isEmpty {
-                    Button("改一改再发") { Motion.move.run { app.launches.take(problem) }; putBack() }.buttonStyle(.pill(.ink)).accessibilityIdentifier("launchPutBack")
+                    Button("改一改再发") { if let mac = Motion.move.run({ app.launches.take(problem) }) { putBack(mac) } }.buttonStyle(.pill(.ink)).accessibilityIdentifier("launchPutBack")
                 } else if problem.title != nil {
-                    Button("再找找") { Motion.move.run { app.launches.dismiss(problem) }; app.history.show(in: .inbox) }.buttonStyle(.pill(.ink)).accessibilityIdentifier("launchHistory")
+                    Button("再找找") {
+                        let mac = app.launches.owner(of: problem)
+                        Motion.move.run { app.launches.dismiss(problem) }
+                        app.history.show(in: .inbox, of: mac)
+                    }.buttonStyle(.pill(.ink)).accessibilityIdentifier("launchHistory")
                 }
             }
         }

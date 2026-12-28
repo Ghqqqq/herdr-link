@@ -52,7 +52,8 @@ struct OutgoingItem: Codable, Equatable {
     var local: FeedItem {
         FeedItem(id: "local-" + nonce, kind: .user, at: madeAt, text: text, nonce: nonce, delivery: delivery,
                  mayDuplicate: delivery == .unknown || duplicateRisk == true, deliveryMessage: deliveryMessage,
-                 deliveryCode: deliveryCode, refusal: refusal, isCommand: isCommand == true, afterStop: afterStop == true)
+                 deliveryCode: deliveryCode, refusal: refusal, isCommand: isCommand == true, afterStop: afterStop == true,
+                 sentAt: deliveredAt ?? attemptedAt)
     }
 
     func matches(_ row: FeedItem) -> Bool {
@@ -188,6 +189,11 @@ struct ReturnedDraft: Codable {
 struct PhoneRecord: Codable {
     var embeddedID: String?
     var address: String
+    /// As the Mac calls itself, and as the user calls it.
+    var host: String?
+    var name: String?
+    /// Under which name WebKit keeps what its pages store. Nil: in the common place, as before there were several Macs.
+    var web: UUID?
     var focus: SessionID?
     var drafts: [SessionID: String] = [:]
     var outbox: [OutgoingItem] = []
@@ -356,12 +362,16 @@ struct InboxCache: Codable {
     func withdraw(_ record: PhoneRecord) -> Bool
     func cache(_ snapshot: InboxCache)
     func flush()
+    /// Only for a user who forgets the Mac.
     func erase() throws
+    /// Something was saved here, readable or not. When nobody can tell, it counts as there.
+    var hasRecord: Bool { get }
     /// Where the chosen files lie. Goes with everything else in `erase`.
     var files: URL { get }
 }
 
 extension CoreDisk {
+    var hasRecord: Bool { false }
     var files: URL { URL.temporaryDirectory.appending(path: "files", directoryHint: .isDirectory) }
 }
 
@@ -445,5 +455,13 @@ extension CoreDisk {
         if FileManager.default.fileExists(atPath: directory.path) {
             try FileManager.default.removeItem(at: directory)
         }
+    }
+
+    var hasRecord: Bool { Self.mayExist(directory.appending(path: "phone")) }
+
+    /// False only when the system says that there is nothing. A question that failed is no answer.
+    nonisolated static func mayExist(_ url: URL) -> Bool {
+        var info = stat()
+        return lstat(url.path, &info) == 0 || errno != ENOENT && errno != ENOTDIR
     }
 }

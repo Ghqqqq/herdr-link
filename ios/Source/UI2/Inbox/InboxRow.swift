@@ -43,7 +43,13 @@ struct InboxRow: View, Equatable {
                     } else if let line = text.line {
                         Text("\(draftMark(text))\(line)").role(.live).foregroundStyle(Tone.dim).lines(1)
                     }
-                    footer(text).role(.note).foregroundStyle(Tone.quiet).lines(1)
+                    if let mac = card.mac {
+                        HStack(alignment: .firstTextBaseline, spacing: Space.s) {
+                            footer(text).role(.note).foregroundStyle(Tone.quiet).lines(1)
+                            Spacer(minLength: 0)
+                            MacTag(name: mac).layoutPriority(1)
+                        }
+                    } else { footer(text).role(.note).foregroundStyle(Tone.quiet).lines(1) }
                 }
             }
             .padding(.vertical, Space.m).padding(.horizontal, selected ? Space.m : Margin.text)
@@ -70,7 +76,7 @@ struct InboxRow: View, Equatable {
     }
 
     private func value(_ text: RowText) -> String {
-        [closing ? "正在关闭" : stopping ? "正在停止" : nil, text.isDraft ? "草稿" : nil, text.line, Words.place(card), text.time].compactMap { $0 }.joined(separator: "，")
+        [closing ? "正在关闭" : stopping ? "正在停止" : nil, text.isDraft ? "草稿" : nil, text.line, Words.whole(card), text.time].compactMap { $0 }.joined(separator: "，")
     }
 
     private func time(_ stamp: String?) -> some View {
@@ -126,15 +132,15 @@ struct RenamePanel: View {
                 .opacity(name.isEmpty ? 0 : 1).disabled(name.isEmpty)
             }
             .background(Tone.raised, in: Capsule())
-            Button(app.canAct ? "保存名称" : "连上后才能改名", action: save).buttonStyle(.pill(.ink))
-                .disabled(!app.canAct || trimmed.isEmpty)
+            Button(app.canAct(card.id) ? "保存名称" : "连上后才能改名", action: save).buttonStyle(.pill(.ink))
+                .disabled(!app.canAct(card.id) || trimmed.isEmpty)
                 .accessibilityIdentifier("renameSave")
         }
         .onAppear { name = app.actions.title(card); focused = true }
     }
 
     private func save() {
-        guard app.canAct, !trimmed.isEmpty else { return }
+        guard app.canAct(card.id), !trimmed.isEmpty else { return }
         if trimmed != app.actions.title(card) { app.actions.rename(card.id, to: trimmed, from: .inbox) }
         done()
     }

@@ -18,6 +18,9 @@ enum Words {
         return card.folder.isEmpty ? agent(card.agent) : "\(agent(card.agent)) 在 \(card.folder)"
     }
 
+    /// Where only one session is on the screen: with several Macs also on which one.
+    static func whole(_ card: SessionCard) -> String { [place(card), card.mac].compactMap { $0 }.joined(separator: "，") }
+
     static func state(_ card: SessionCard) -> String {
         switch card.state {
         case .needsYou:
