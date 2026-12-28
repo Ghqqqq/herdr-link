@@ -275,10 +275,17 @@ def deploy(device, app, expected):
     require(running(device) and installed_version(device) == expected, "未确认新版持续运行。")
 
 
+def may_replace(old, new=VERSION):
+    """Never back to an older one: its data may be more than that one can read."""
+    def order(version):
+        return tuple(int(part) for part in version[0].split(".")), int(version[1])
+    return old == OLD or (3, 0, 0) <= order(old)[0] <= order(new)[0] and order(old)[1] <= order(new)[1]
+
+
 def install(target, restore=False):
     device = phone(target)
     old = installed_version(device)
-    require(old == OLD or old[0] == VERSION[0] and int(old[1]) <= int(VERSION[1]), "当前版本与本次更新不匹配，停止覆盖。")
+    require(may_replace(old), "当前版本与本次更新不匹配，停止覆盖。")
     require(not running(device), "请先保存草稿，完全退出手机上的 Herdr Link 后再双击。")
     if restore:
         require(old == VERSION, "手机上已是旧版。")
