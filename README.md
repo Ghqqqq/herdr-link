@@ -12,10 +12,6 @@ out which worker. There is no server in between.
 
 <a href="#on-the-phone">On the phone</a> &nbsp;·&nbsp; <a href="#on-the-mac">On the Mac</a> &nbsp;·&nbsp; <a href="#the-family">The family</a> &nbsp;·&nbsp; <a href="#how-it-fits-together">How it fits together</a> &nbsp;·&nbsp; <a href="#try-it">Try it</a> &nbsp;·&nbsp; <a href="README.zh-CN.md">中文</a>
 
-> A personal project that is used every day on one Mac and one iPhone. The app and
-> the home speak Chinese. The Mac installer updates an existing setup; a first
-> installation on another Mac is [not automatic yet](#what-is-missing).
-
 ## On the phone
 
 <table>
@@ -142,15 +138,14 @@ release/install-mac.zsh --apply
 For an iPhone, choose your own team in Xcode. With a free Apple account the app
 runs for seven days, then it has to be installed again.
 
-### What is missing
+### Next
 
-- A first installation. `install-mac.zsh` expects a paired Herdr Link from an
-  earlier version, and the build checks itself against a separate Herdr in `.lab/`.
-- An interface in English.
-- A build of the iPhone app that can be installed without Xcode.
+- A guided first installation. Today `install-mac.zsh` updates a Herdr Link that is
+  already paired, and the build checks itself against a separate Herdr in `.lab/`.
+- An interface in English beside the Chinese one.
+- The iPhone app without Xcode.
 
 ## License
 
 Apache-2.0. See [LICENSE](LICENSE) and [NOTICE](NOTICE) for what comes from others.
 Herdr, Ghostty, Tailscale, Claude, Codex and Antigravity belong to their makers.
-This project is not affiliated with them.

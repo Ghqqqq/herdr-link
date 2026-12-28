@@ -8,8 +8,6 @@ Herdr Link 给 [Herdr](https://herdr.dev)（给 agent 用的终端复用器）�
 
 <a href="#手机上">手机上</a> &nbsp;·&nbsp; <a href="#mac-上">Mac 上</a> &nbsp;·&nbsp; <a href="#一家人">一家人</a> &nbsp;·&nbsp; <a href="#怎么连起来的">怎么连起来的</a> &nbsp;·&nbsp; <a href="#试一试">试一试</a> &nbsp;·&nbsp; <a href="README.md">English</a>
 
-> 这是个人项目，每天在一台 Mac 和一部 iPhone 上使用。Mac 安装器只能更新已经装好的环境，在另一台 Mac 上从零安装[还没有做成自动的](#还缺什么)。
-
 ## 手机上
 
 <table>
@@ -121,12 +119,12 @@ release/install-mac.zsh --apply
 
 装到 iPhone 时，在 Xcode 里选自己的开发团队。免费的 Apple 账号每次只能用 7 天，到期要重装。
 
-### 还缺什么
+### 接下来
 
-- 从零安装。`install-mac.zsh` 需要一个已经配对过的旧版，构建时还会用到 `.lab/` 里单独的 Herdr。
+- 从零安装的向导。目前 `install-mac.zsh` 更新的是已经配对过的 Herdr Link，构建时会用到 `.lab/` 里单独的 Herdr。
 - 英文界面。
 - 不用 Xcode 就能装的 iPhone 版本。
 
 ## 许可
 
-Apache-2.0，见 [LICENSE](LICENSE)，用到的第三方内容见 [NOTICE](NOTICE)。Herdr、Ghostty、Tailscale、Claude、Codex 和 Antigravity 属于各自的作者，本项目与它们没有关联。
+Apache-2.0，见 [LICENSE](LICENSE)，用到的第三方内容见 [NOTICE](NOTICE)。Herdr、Ghostty、Tailscale、Claude、Codex 和 Antigravity 属于各自的作者。
