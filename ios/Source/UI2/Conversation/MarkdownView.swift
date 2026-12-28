@@ -1,0 +1,226 @@
+import SwiftUI
+
+/// Text by an assistant. `MarkdownPages` has everything prepared.
+struct MarkdownView: View {
+    let text: String
+    /// What the text stands on. Fades of wide code and tables end in it.
+    var ground: Color = Tone.ground
+    /// Headings that stand below a title of their own, in plans and reports.
+    var isPart = false
+    /// Opens long code in the reader.
+    var read: ((Reading) -> Void)?
+
+    @Environment(\.showsAllCode) private var showsAll
+
+    var body: some View {
+        let page = MarkdownPages.page(text, exact: showsAll)
+        VStack(alignment: .leading, spacing: Space.m) {
+            MarkdownColumn(blocks: page.blocks, ground: ground, isPart: isPart, read: read).foregroundStyle(Tone.ink)
+            if page.isCut {
+                Text("很长，这里只显示开头。").role(.note).foregroundStyle(Tone.dim)
+                if let read {
+                    Button("看全部") { read(Reading(title: "全文", kind: .words(text))) }.role(.liveStrong).foregroundStyle(Tone.ink)
+                        .frame(minHeight: Size.touch).buttonStyle(.fade).accessibilityIdentifier("readAll")
+                }
+            }
+        }
+    }
+
+    /// A heading belongs to what follows it, so it stands further from what was before.
+    static func gap(_ kind: MarkdownPages.Kind) -> CGFloat {
+        switch kind {
+        case .heading(let level, _): return level <= 2 ? 24 : 20
+        case .rule: return 18
+        default: return 12
+        }
+    }
+}
+
+private struct MarkdownColumn: View {
+    let blocks: [MarkdownPages.Block]
+    let ground: Color
+    let isPart: Bool
+    let read: ((Reading) -> Void)?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            ForEach(blocks) { block in
+                MarkdownBlock(block: block, ground: ground, isPart: isPart, read: read)
+                    .padding(.top, block.id == blocks.first?.id ? 0 : MarkdownView.gap(block.kind) * (isPart ? 0.8 : 1))
+            }
+        }
+    }
+}
+
+private struct MarkdownBlock: View {
+    let block: MarkdownPages.Block
+    let ground: Color
+    let isPart: Bool
+    let read: ((Reading) -> Void)?
+
+    var body: some View {
+        switch block.kind {
+        case .heading(let level, let text):
+            Text(text).role(level <= 2 && !isPart ? .section : .name).fixedSize(horizontal: false, vertical: true).accessibilityAddTraits(.isHeader)
+        case .paragraph(let text): Text(text).role(.body).fixedSize(horizontal: false, vertical: true)
+        case .list(let items):
+            VStack(alignment: .leading, spacing: 6) { ForEach(items) { MarkdownItem(item: $0) } }
+        case .code(let code): CodeBlock(code: code, read: read)
+        case .quote(let blocks):
+            MarkdownColumn(blocks: blocks, ground: ground, isPart: true, read: read).foregroundStyle(Tone.dim).padding(.leading, 14)
+                .overlay(alignment: .leading) { Capsule().fill(Tone.raised).frame(width: 3) }
+        case .table(let table): MarkdownTable(table: table, ground: ground, read: read)
+        case .rule: Rectangle().fill(Tone.line).frame(height: 0.5).padding(.bottom, 6)
+        }
+    }
+}
+
+private struct MarkdownItem: View {
+    let item: Markdown.ListItem
+    var body: some View {
+        HStack(alignment: .firstTextBaseline, spacing: 8) {
+            Group {
+                if let checked = item.checked {
+                    Image(systemName: checked ? "checkmark.square" : "square").font(.footnote).accessibilityLabel(checked ? "已完成" : "未完成")
+                } else if let number = item.number { Text("\(number).").role(.body).monospacedDigit() }
+                else { Text(item.depth == 0 ? "•" : "◦").role(.body) }
+            }
+            .foregroundStyle(Tone.quiet).fixedSize().frame(minWidth: item.number == nil ? 12 : 20, alignment: .trailing)
+            Text(item.text).role(.body).fixedSize(horizontal: false, vertical: true)
+        }
+        .padding(.leading, CGFloat(min(4, item.depth)) * 20)
+        .accessibilityElement(children: .combine)
+    }
+}
+
+/// Code moves sideways. Long code shows its beginning, the rest is one tap away.
+struct CodeBlock: View {
+    let code: CodeText
+    var read: ((Reading) -> Void)?
+    @Environment(\.showsAllCode) private var showsAll
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            if showsAll {
+                WholeCode(source: code.source).padding(.leading, 14).padding(.trailing, 44).padding(.vertical, 12)
+            } else {
+                SideScroll(ground: Tone.surface) {
+                    Text(code.text).role(.code).foregroundStyle(Tone.ink).fixedSize()
+                        .padding(.leading, 14).padding(.trailing, 44).padding(.vertical, 12)
+                }
+            }
+            if !showsAll, code.isCut, let read {
+                Button { read(Reading(title: "代码", kind: .code(code.source, language: code.language))) } label: {
+                    Text(code.hidden > 0 ? "看全部 \(code.lines) 行" : "看全部").role(.liveStrong).foregroundStyle(Tone.ink)
+                        .frame(maxWidth: .infinity, minHeight: Size.touch).hairline(.top)
+                }
+                .buttonStyle(.fade)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Tone.surface, in: RoundedRectangle.soft(Radius.code))
+        .overlay(alignment: .topTrailing) { CopyKey(text: code.source, label: "复制代码", ground: Tone.surface) }
+        .clipShape(RoundedRectangle.soft(Radius.code))
+    }
+}
+
+/// All of a text, with broken lines. In parts, because one picture has a limit.
+struct WholeCode: View {
+    let source: String
+
+    /// Together they are the text again. Pure, tested.
+    static func parts(_ source: String) -> [String] {
+        var parts: [String] = [], part: [Substring] = [], count = 0
+        func close() { if !part.isEmpty { parts.append(part.joined(separator: "\n")); part = []; count = 0 } }
+        for line in source.split(separator: "\n", omittingEmptySubsequences: false) {
+            if part.count == 12 || count + line.count > 1200 { close() }
+            guard line.count > 1200 else { part.append(line); count += line.count; continue }
+            var rest = line
+            while !rest.isEmpty { parts.append(String(rest.prefix(1200))); rest = rest.dropFirst(1200) }
+        }
+        close()
+        return parts
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            ForEach(Array(Self.parts(source).enumerated()), id: \.offset) { _, part in
+                Text(verbatim: part.isEmpty ? " " : part).role(.code).foregroundStyle(Tone.ink)
+                    .fixedSize(horizontal: false, vertical: true).frame(maxWidth: .infinity, alignment: .leading)
+            }
+        }
+    }
+}
+
+/// Copies with one tap and says so in place.
+struct CopyKey: View {
+    let text: String
+    var label = "复制"
+    /// Keeps the symbol readable above text that moves below it.
+    var ground: Color = .clear
+    @State private var copied = false
+
+    var body: some View {
+        Button {
+            UIPasteboard.general.string = text
+            Haptic.tick.play()
+            copied = true
+        } label: {
+            Image(systemName: copied ? "checkmark" : "doc.on.doc").font(.system(size: 13, weight: .medium)).foregroundStyle(Tone.dim)
+                .contentTransition(.symbolEffect(.replace))
+                .frame(width: 30, height: 30)
+                .background(ground.opacity(0.92), in: Circle())
+                .frame(width: Size.touch, height: Size.touch)
+        }
+        .buttonStyle(.fade).accessibilityLabel(copied ? "已复制" : label)
+        .task(id: copied) {
+            guard copied else { return }
+            try? await Task.sleep(for: .seconds(1.6))
+            copied = false
+        }
+    }
+}
+
+/// Fits into the text when it can. A really wide table moves sideways.
+private struct MarkdownTable: View {
+    let table: TableText
+    let ground: Color
+    let read: ((Reading) -> Void)?
+    @Environment(\.showsAllCode) private var showsAll
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            if showsAll, let source = table.source {
+                WholeCode(source: source)
+            } else {
+                ViewThatFits(in: .horizontal) {
+                    grid(floor: 88)
+                    if showsAll { WholeCode(source: TableText.plain([table.header] + table.rows, aligned: false)) }
+                    else { SideScroll(ground: ground) { grid(floor: 190) } }
+                }
+            }
+            if !showsAll, let source = table.source {
+                if let read {
+                    Button("看全部 \(table.total) 行") { read(Reading(title: "表格", kind: .code(source, language: nil))) }
+                        .role(.liveStrong).foregroundStyle(Tone.ink).frame(minHeight: Size.touch).buttonStyle(.fade)
+                } else { Text("还有 \(table.total - table.rows.count) 行没有显示。").role(.note).foregroundStyle(Tone.dim).padding(.top, Space.s) }
+            }
+        }
+    }
+
+    private func grid(floor: CGFloat) -> some View {
+        ColumnsLayout(columns: table.header.count, spacing: 14, floor: floor) {
+            ForEach(Array(table.header.enumerated()), id: \.offset) {
+                Text($1).role(.note).foregroundStyle(Tone.quiet).padding(.bottom, 6)
+            }
+            ForEach(Array(table.rows.enumerated()), id: \.offset) { index, row in
+                Rectangle().fill(Tone.line)
+                ForEach(Array(row.enumerated()), id: \.offset) {
+                    Text($1).role(.live).monospacedDigit().padding(.vertical, 9)
+                }
+            }
+        }
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel("表格，\(table.total) 行")
+    }
+}

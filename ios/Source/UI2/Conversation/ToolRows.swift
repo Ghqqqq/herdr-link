@@ -1,0 +1,317 @@
+import SwiftUI
+
+/// Everything the assistant did between two messages, in one quiet line.
+struct ActivityRow: View {
+    let id: String
+    let items: [FeedItem]
+    let chat: Conversation
+    let memory: FeedMemory
+
+    var body: some View {
+        let open = memory.isOpen(id)
+        VStack(alignment: .leading, spacing: 0) {
+            if FeedWords.isBare(items) {
+                line.frame(maxWidth: .infinity, minHeight: Size.touch, alignment: .leading).padding(.vertical, -5)
+            } else {
+                FoldLine(open: open) {
+                    memory.toggle(id)
+                    if items.count == 1 { memory.load(items[0], from: chat) }
+                } label: { line }
+                    .accessibilityIdentifier("activity-\(id)")
+            }
+            if open {
+                VStack(alignment: .leading, spacing: items.count == 1 ? 0 : 2) {
+                    ForEach(items) { ToolStep(item: $0, chat: chat, memory: memory, alone: items.count == 1) }
+                }
+                .padding(.top, 2).padding(.bottom, Space.s)
+                .transition(.opacity)
+            }
+        }
+    }
+
+    private var line: some View {
+        HStack(spacing: Space.s) {
+            ToolIcon(tool: icon, isPicture: items.count == 1 && isPicture(items[0]))
+            let words = Text(PathWords.home(FeedWords.summary(items))).role(.live).foregroundStyle(Tone.dim)
+            // Assistants try things. A step that failed is a detail, not an alarm.
+            if let failures = FeedWords.failures(items) {
+                ViewThatFits(in: .horizontal) {
+                    HStack(spacing: Space.s) { words.lineLimit(1); Text(failures).role(.live).foregroundStyle(Tone.quiet).lineLimit(1) }
+                    words.lines(1)
+                }
+            } else { words.lines(1) }
+        }
+        .accessibilityElement(children: .combine)
+    }
+
+    /// What most of the steps were.
+    private var icon: FeedItem.Tool {
+        var counts: [FeedItem.Tool: Int] = [:]
+        for item in items { counts[item.tool ?? .other, default: 0] += 1 }
+        counts[.other] = counts.count > 1 ? 0 : counts[.other]
+        return items.map { $0.tool ?? .other }.max { (counts[$0] ?? 0) < (counts[$1] ?? 0) } ?? .other
+    }
+}
+
+private func isPicture(_ item: FeedItem) -> Bool { item.tool == .read && PathWords.isPicture(item.sub ?? item.label ?? "") }
+
+struct ToolIcon: View {
+    let tool: FeedItem.Tool
+    var isPicture = false
+    var body: some View {
+        Image(systemName: symbol).font(.system(.footnote, weight: .medium)).foregroundStyle(Tone.quiet).frame(minWidth: 20)
+            .accessibilityHidden(true)
+    }
+
+    private var symbol: String {
+        switch tool {
+        case .run: return "terminal"
+        case .read: return isPicture ? "photo" : "doc.text"
+        case .search: return "magnifyingglass"
+        case .edit: return "pencil"
+        case .web: return "globe"
+        case .agent: return "arrow.turn.down.right"
+        case .other: return "wrench.and.screwdriver"
+        }
+    }
+}
+
+/// One step of an open line. What it was for, the command, then what came out.
+private struct ToolStep: View {
+    let item: FeedItem
+    let chat: Conversation
+    let memory: FeedMemory
+    let alone: Bool
+    private var key: String { "step-" + item.id }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: Space.xs) {
+            if item.more == true, !alone {
+                Button {
+                    memory.toggle(key)
+                    memory.load(item, from: chat)
+                } label: { line }
+                    .buttonStyle(.fade).accessibilityIdentifier(key)
+            } else if !alone || hasWords { line }
+            if item.more == true, alone || memory.isOpen(key) { DetailView(item: item, chat: chat, memory: memory).padding(.leading, 28) }
+        }
+    }
+
+    /// The closed line has said it already, unless there is a command or a folder.
+    private var hasWords: Bool { item.tool == .run ? item.sub != nil : (FeedWords.place(item)?.folder.isEmpty == false || item.tool == .web) }
+
+    private var line: some View {
+        HStack(alignment: .firstTextBaseline, spacing: Space.s) {
+            if alone { Color.clear.frame(width: 20, height: 1) } else { ToolIcon(tool: item.tool ?? .other, isPicture: isPicture(item)) }
+            words
+            Spacer(minLength: Space.s)
+            if item.state == .failed { Text("失败").role(.note).foregroundStyle(Tone.bad) }
+            if item.state == .cancelled { Text("没有运行").role(.note).foregroundStyle(Tone.quiet) }
+            if item.state == .running { MarkView(mark: .working) }
+            if item.more == true, !alone { Chevron(open: memory.isOpen(key)) }
+        }
+        .frame(minHeight: item.more == true && !alone ? Size.touch : 30)
+        .contentShape(Rectangle())
+    }
+
+    @ViewBuilder private var words: some View {
+        VStack(alignment: .leading, spacing: 2) {
+            if let place = FeedWords.place(item) {
+                if !alone { Text(place.name).role(.live).foregroundStyle(Tone.ink).lines(1).truncationMode(.middle) }
+                if !place.folder.isEmpty { FolderText(folder: place.folder) }
+            } else {
+                if !alone { Text(FeedWords.purpose(item) ?? FeedWords.done(item)).role(.live).foregroundStyle(Tone.ink).lineLimit(3) }
+                if let sub = item.sub, !sub.isEmpty { command(sub) }
+            }
+        }
+    }
+
+    @ViewBuilder private func command(_ sub: String) -> some View {
+        if item.tool == .web, let url = URL(string: sub), url.host() != nil {
+            Link(destination: url) { Text(sub).role(.note).foregroundStyle(Tone.tint).underline().lineLimit(2).multilineTextAlignment(.leading) }
+        } else if item.tool == .run {
+            Text(Words.command(PathWords.home(sub))).role(.code).foregroundStyle(Tone.dim).lineLimit(alone || memory.isOpen(key) ? nil : 2)
+                .fixedSize(horizontal: false, vertical: true).accessibilityLabel(sub)
+                .contextMenu { Button("复制命令", systemImage: "doc.on.doc") { UIPasteboard.general.string = sub; Haptic.tick.play() } }
+        }
+    }
+}
+
+/// The folder of a file: as much of its end as fits.
+struct FolderText: View {
+    let folder: String
+    /// Space in front, which goes away together with the text.
+    var gap: CGFloat = 0
+    var body: some View {
+        ViewThatFits(in: .horizontal) {
+            ForEach(PathWords.folders(folder), id: \.self) { Text($0).lineLimit(1).padding(.leading, gap) }
+            Text("").frame(width: 0)
+        }
+        .role(.note).foregroundStyle(Tone.quiet).accessibilityLabel("在 \(folder)")
+    }
+}
+
+/// Output or diff that is fetched on demand.
+private struct DetailView: View {
+    let item: FeedItem
+    let chat: Conversation
+    let memory: FeedMemory
+    @State private var waits = false
+
+    var body: some View {
+        content.task(id: FeedMemory.key(item, in: chat)) { memory.load(item, from: chat) }
+    }
+
+    @ViewBuilder private var content: some View {
+        switch memory.detail(item, in: chat) {
+        case .diff(let diff, let isPart):
+            if diff.rows.isEmpty { note("没有可以显示的改动") }
+            else { DiffView(diff: diff) { memory.reading = Reading(title: item.label ?? "改动", kind: .diff(diff), isPart: isPart) } }
+        case .output(let text, let preview, let isPart):
+            if text.isEmpty { note("没有输出") } else { output(text, preview, isPart) }
+        case .failed(let reason):
+            HStack(spacing: Space.s) {
+                Text(reason).foregroundStyle(Tone.dim)
+                Button("再试一次") { memory.load(item, from: chat) }.fontWeight(.semibold).foregroundStyle(Tone.ink)
+                    .frame(minHeight: Size.touch).buttonStyle(.fade)
+            }.role(.note)
+        case .loading, nil:
+            note("正在取内容").opacity(waits ? 1 : 0)
+                .task { try? await Task.sleep(for: .milliseconds(400)); waits = true }
+        }
+    }
+
+    private func note(_ text: String) -> some View { Text(text).role(.note).foregroundStyle(Tone.dim).padding(.vertical, Space.xs) }
+
+    /// Beginning and end. A tap opens all of it.
+    private func output(_ text: String, _ preview: OutputText.Preview, _ isPart: Bool) -> some View {
+        Button {
+            memory.reading = Reading(title: "输出", kind: .output(text), isPart: isPart)
+        } label: {
+            VStack(alignment: .leading, spacing: 0) {
+                SideScroll(ground: Tone.surface) {
+                    VStack(alignment: .leading, spacing: 5) {
+                        Text(preview.head).fixedSize()
+                        if preview.hidden > 0 {
+                            Text("中间还有 \(preview.hidden) 行").role(.note).foregroundStyle(Tone.quiet).padding(.vertical, 2)
+                            Text(preview.tail).fixedSize()
+                        }
+                    }
+                    .role(.diff).foregroundStyle(Tone.dim).padding(.horizontal, Space.m).padding(.vertical, 10)
+                }
+                if preview.isCut || isPart {
+                    Text(preview.hidden > 0 ? "看全部 \(preview.lines) 行" : "看全部").role(.liveStrong).foregroundStyle(Tone.ink)
+                        .frame(maxWidth: .infinity, minHeight: Size.touch).hairline(.top)
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(Tone.surface, in: RoundedRectangle.soft(Radius.code))
+            .clipShape(RoundedRectangle.soft(Radius.code))
+        }
+        .buttonStyle(FadeStyle(pressed: 0.7))
+        .accessibilityLabel("输出，\(preview.lines) 行").accessibilityHint("打开全部").accessibilityIdentifier("output-\(item.id)")
+    }
+}
+
+/// Changed files. Name first, then how much, then where.
+struct EditRow: View {
+    let items: [FeedItem]
+    let chat: Conversation
+    let memory: FeedMemory
+
+    private var id: String { items[0].id }
+    /// Every change stands alone below the line. One change opens directly.
+    private var isList: Bool { items.count > 1 }
+
+    var body: some View {
+        let change = FeedWords.change(items)
+        let open = memory.isOpen(id)
+        VStack(alignment: .leading, spacing: 0) {
+            FoldLine(open: open) {
+                memory.toggle(id)
+                if !isList { memory.load(items[0], from: chat) }
+            } label: {
+                ToolIcon(tool: .edit)
+                ChangeLine(change: change)
+                if items.contains(where: { $0.state == .failed }) { Text("没改成").role(.live).foregroundStyle(Tone.bad).layoutPriority(3) }
+            }
+            .accessibilityIdentifier("edit-\(id)")
+            if open {
+                VStack(alignment: .leading, spacing: 0) {
+                    if isList { ForEach(items) { step($0) } }
+                    else {
+                        if let files = items[0].files, files.count > 1 { ForEach(files, id: \.path) { file($0) }.padding(.leading, 28) }
+                        detail(items[0])
+                    }
+                }
+                .padding(.top, 4).padding(.bottom, Space.s)
+                .transition(.opacity)
+            }
+        }
+    }
+
+    @ViewBuilder private func detail(_ item: FeedItem) -> some View {
+        if item.more == true { DetailView(item: item, chat: chat, memory: memory).padding(.top, Space.xs) }
+    }
+
+    private func step(_ item: FeedItem) -> some View {
+        let key = "step-" + item.id
+        return VStack(alignment: .leading, spacing: 0) {
+            Button {
+                memory.toggle(key)
+                memory.load(item, from: chat)
+            } label: {
+                HStack(spacing: Space.s) {
+                    ChangeLine(change: FeedWords.change([item]))
+                    Spacer(minLength: Space.s)
+                    Chevron(open: memory.isOpen(key))
+                }
+                .frame(minHeight: 40).padding(.leading, 28)
+            }
+            .buttonStyle(.fade).disabled(item.more != true)
+            if memory.isOpen(key) { detail(item).padding(.bottom, Space.s) }
+        }
+    }
+
+    private func file(_ file: FeedItem.File) -> some View {
+        let place = PathWords.parts(file.path)
+        return ChangeLine(change: .init(title: place.name, folder: place.folder, added: file.add, deleted: file.del, isFile: true))
+            .frame(minHeight: 30)
+    }
+}
+
+private struct ChangeLine: View {
+    let change: FeedWords.Change
+    @Environment(\.dynamicTypeSize) private var type
+
+    var body: some View {
+        Group {
+            if type.isAccessibilitySize {
+                VStack(alignment: .leading, spacing: 2) { title; counts }.frame(maxWidth: .infinity, alignment: .leading)
+            } else {
+                HStack(alignment: .firstTextBaseline, spacing: 0) {
+                    title.layoutPriority(2)
+                    counts.fixedSize().padding(.leading, Space.s).layoutPriority(3)
+                    if !change.folder.isEmpty { FolderText(folder: change.folder, gap: Space.s) }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
+        }
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("\(change.title)，\(change.remark.map { $0 + "，" } ?? "")新增 \(change.added) 行，删除 \(change.deleted) 行")
+    }
+
+    private var title: some View {
+        Text(change.title).role(change.isFile ? .path : .live).foregroundStyle(change.isFile ? Tone.ink : Tone.dim)
+            .lineLimit(type.isAccessibilitySize ? 2 : 1).truncationMode(.middle)
+    }
+
+    private var counts: some View {
+        HStack(spacing: 5) {
+            if let remark = change.remark { Text(remark).foregroundStyle(Tone.dim) }
+            if change.added > 0 || change.deleted == 0 { Text("+\(change.added)").foregroundStyle(Tone.add) }
+            if change.deleted > 0 { Text("−\(change.deleted)").foregroundStyle(Tone.bad) }
+        }
+        .role(.live).monospacedDigit()
+    }
+}

@@ -1,0 +1,12 @@
+{
+  "ansi": "\r\n\u001b[0m\u001b[38;2;168;168;168m  ⎿  /plan to preview\u001b[0m\r\n\u001b[0m\u001b[38;2;177;185;249m▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔\u001b[0m\r\n   \u001b[0m\u001b[1m\u001b[38;2;177;185;249mReady to code?\u001b[0m\r\n   \u001b[0m\u001b[38;2;168;168;168mHere is Claude's plan:\u001b[0m\r\n\r\n  \u001b[0m\u001b[38;2;80;80;80m╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌\u001b[0m\r\n   \u001b[0m\u001b[1m\u001b[3m\u001b[4mUI scrolling test plan: colours\u001b[0m\r\n\r\n   \u001b[0m\u001b[1mContext\u001b[0m\r\n\r\n   This plan exists to test the plan approval UI, in particular scrolling and the rendering of headings, tables,\r\n   code blocks and lists. It needs no code changes or shell commands. After you accept it, the only step is to reply\r\n   with a fixed phrase.\r\n\r\n   \u001b[0m\u001b[1mExample colour table\u001b[0m\r\n\r\n   ┌────────┬──────────┐\r\n   │ Colour │ Hex code │\r\n   ├────────┼──────────┤\r\n   │ Red    │ #FF0000  │\r\n   ├────────┼──────────┤\r\n   │ Orange │ #FFA500  │\r\n   ├────────┼──────────┤\r\n   │ Yellow │ #FFFF00  │\r\n   ├────────┼──────────┤\r\n   │ Green  │ #008000  │\r\n   ├────────┼──────────┤\r\n   │ Blue   │ #0000FF  │\r\n   ├────────┼──────────┤\r\n   │ Indigo │ #4B0082  │                                                                                              \u001b[0m\u001b[38;2;168;168;168m↓\u001b[0m\r\n  \u001b[0m\u001b[38;2;177;185;249m───────────────────────────────────────────────────────────────────────────────────────────────────────────────────\u001b[0m\r\n   Would you like to proceed?\r\n\r\n   \u001b[0m\u001b[38;2;177;185;249m❯\u001b[0m \u001b[0m\u001b[38;2;168;168;168m1. \u001b[0m\u001b[38;2;177;185;249mYes, and use auto mode\u001b[0m\r\n     \u001b[0m\u001b[38;2;168;168;168m2. \u001b[0mYes, manually approve edits\r\n     \u001b[0m\u001b[38;2;168;168;168m3. Tell Claude what to change\u001b[0m\r\n        \u001b[0m\u001b[38;2;168;168;168mshift+tab to approve with this feedback\u001b[0m\r\n\r\n   \u001b[0m\u001b[38;2;168;168;168mctrl+g to edit in VS Code · ~/.claude/plans/colours.md · esc to cancel\u001b[0m",
+  "truncated": false,
+  "rect": {
+    "width": 119
+  },
+  "scroll": {
+    "offset_from_bottom": 0,
+    "max_offset_from_bottom": 0,
+    "viewport_rows": 40
+  }
+}

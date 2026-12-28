@@ -1,0 +1,346 @@
+import Foundation
+
+struct FeedRequest: Codable, Equatable {
+    var id: SessionID
+    var gen: String?
+    var cursor: String?
+    var limit = 60
+}
+
+struct PhoneMessage: Encodable, Equatable {
+    var type: String
+    var client: String?
+    var open: FeedRequest?
+    var t: Int64?
+    var id: SessionID?
+    var ids: [SessionID]?
+    var gen: String?
+    var cursor: String?
+    var limit: Int?
+    var before: String?
+    var item: String?
+    var worker: String?
+    var nonce: String?
+    var nonces: [String]?
+    var text: String?
+    var mode: SendMode?
+    var madeAt: Int64?
+    var turnAt: Int64?
+    var prompt: String?
+    var fp: String?
+    var option: String?
+    var options: [String]?
+    var kind: AgentKind?
+    var ref: SessionID?
+    var path: String?
+    /// Old conversations: which ones to list, and the one that a launch goes on with.
+    var query: String?
+    var after: String?
+    var resume: String?
+    /// Model and effort of a start, and the new value of a setting of the Mac.
+    var model: String?
+    var effort: String?
+    var value: String?
+    var title: String?
+    var cols: Int?
+    var rows: Int?
+    var n: Int?
+    var key: String?
+    var direction: String?
+    var lines: Int?
+    var on: Bool?
+    /// The user was told that running work ends with it.
+    var working: Bool?
+    /// Only for the launch of an assistant.
+    var access: LaunchAccess?
+    var agent: AgentKind?
+    var view: Int?
+    /// The recipient key of a card, on terminal input that is meant for it alone.
+    var to: String?
+    // How a refused message goes on.
+    var sure: Bool?
+    var close: Bool?
+    var mac: MacText?
+    // Files of a message, and the announcement of one.
+    var files: [String]?
+    var file: FilePut?
+
+    func encoded() -> String? {
+        guard let data = try? file.map({ try JSONEncoder().encode($0) }) ?? JSONEncoder().encode(self), data.count <= 100 * 1024 else { return nil }
+        return String(decoding: data, as: UTF8.self)
+    }
+}
+
+/// A file that will come over the tunnel. Its `kind` is not one of an assistant, so it is a message of its own.
+struct FilePut: Encodable, Equatable {
+    var type = "file.put"
+    var nonce: String
+    var name: String
+    var size: Int
+    var kind: String
+}
+
+// Decoded sequentially in the socket's reader. Data's JSON representation is
+// base64, so a frame callback never has to validate or decode a frame string.
+struct HostMessage: Decodable {
+    var type: String
+    var t: Int64?
+    var sessions: [SessionCard]?
+    var usage: [Usage]?
+    var stale: Bool?
+    var route: String?
+    var rtt: Int?
+    var id: SessionID?
+    var gen: String?
+    var cursor: String?
+    var items: [FeedItem]?
+    var hasMore: Bool?
+    /// Old conversations. They arrive under `items`, which is something else elsewhere.
+    var chats: [PastChat]?
+    var after: String?
+    var models: [EngineModel]?
+    /// Of a session: in the answer to a question, and to a change.
+    var current: SessionEngine?
+    var engine: SessionEngine?
+    /// It can only be kept for all new sessions as well.
+    var shared: Bool?
+    /// Settings of the Mac. Their `items` are again something else.
+    var look: MacLook?
+    var reload: Bool?
+    var turn: Turn?
+    var reason: Unavailable?
+    var nonce: String?
+    var item: String?
+    var body: String?
+    var diff: Bool?
+    var truncated: Bool?
+    var status: String?
+    var created: Bool?
+    var code: String?
+    var message: String?
+    var lines: [String]?
+    var cols: Int?
+    var rows: Int?
+    var full: Bool?
+    var bytes: Data?
+    var n: Int?
+    var echo: Bool?
+    var features: [String]?
+    var port: Int?
+    var ports: [Int]?
+    var ticket: String?
+    var hosts: [String]?
+    var token: String?
+    var path: String?
+    var name: String?
+    /// Why a file has no page. `reason` belongs to conversations.
+    var fileReason: String?
+    var run: CrewRun?
+    var workers: [Worker]?
+    var worker: String?
+    var log: [WorkerDetail.Entry]?
+    var report: WorkerDetail.Report?
+    var view: Int?
+    var dropped: Bool?
+    // Commands, and what the Mac showed when it refused a message.
+    var commandsRev: String?
+    var commands: [Command]?
+    var screen: [String]?
+    var draft: String?
+    var canClose: Bool?
+
+    static func decode(_ text: String) -> Self? {
+        guard text.utf8.count <= 2 * 1024 * 1024 else { return nil }
+        let data = Data(text.utf8)
+        var message = try? JSONDecoder().decode(Self.self, from: data)
+        if message == nil || message?.type == "history" || message?.type == "look" { message = PastChat.page(data) ?? MacLook.answer(data) ?? message }
+        if message?.type == "web.file.error" { message?.fileReason = (try? JSONDecoder().decode(FileReason.self, from: data))?.reason }
+        if message == nil || message?.type == "commands" { message = CommandsReply.message(data) ?? message }
+        return message
+    }
+}
+
+private struct FileReason: Decodable { var reason: String }
+
+/// Its `items` are not those of a conversation.
+private struct CommandsReply: Decodable {
+    var type: String
+    var id: SessionID
+    var rev: String
+    var items: [Command]
+
+    static func message(_ data: Data) -> HostMessage? {
+        guard let reply = try? JSONDecoder().decode(Self.self, from: data), reply.type == "commands" else { return nil }
+        var message = HostMessage(type: reply.type, id: reply.id)
+        message.commandsRev = reply.rev
+        message.commands = reply.items
+        return message
+    }
+}
+
+// These optional fields use the same tolerant decoding as the disk snapshot.
+private extension KeyedDecodingContainer {
+    func decodeIfPresent(_ type: [Worker].Type, forKey key: Key) -> [Worker]? {
+        guard contains(key) else { return nil }
+        return try? decode(CrewState.Roster.self, forKey: key).workers
+    }
+
+    func decodeIfPresent(_ type: CrewRun.Type, forKey key: Key) -> CrewRun? {
+        guard contains(key) else { return nil }
+        return try? decode(type, forKey: key)
+    }
+}
+
+@MainActor protocol LiveSocket: AnyObject {
+    var opened: (() -> Void)? { get set }
+    var received: ((HostMessage) -> Void)? { get set }
+    var closed: ((Int?) -> Void)? { get set }
+    func start()
+    func write(_ command: PhoneMessage)
+    func offer(_ command: PhoneMessage) -> Bool
+    func end()
+}
+
+extension LiveSocket {
+    func offer(_ command: PhoneMessage) -> Bool {
+        write(command)
+        return true
+    }
+}
+
+private final class UpgradeDelegate: NSObject, URLSessionWebSocketDelegate {
+    let didOpen: @Sendable () -> Void
+    let didFail: @Sendable (Int?) -> Void
+
+    init(open: @escaping @Sendable () -> Void, fail: @escaping @Sendable (Int?) -> Void) {
+        didOpen = open
+        didFail = fail
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask,
+                    willPerformHTTPRedirection response: HTTPURLResponse, newRequest request: URLRequest,
+                    completionHandler: @escaping (URLRequest?) -> Void) {
+        completionHandler(nil)
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, didReceive challenge: URLAuthenticationChallenge,
+                    completionHandler: @escaping (URLSession.AuthChallengeDisposition, URLCredential?) -> Void) {
+        completionHandler(.cancelAuthenticationChallenge, nil)
+    }
+
+    func urlSession(_ session: URLSession, webSocketTask: URLSessionWebSocketTask,
+                    didOpenWithProtocol protocol: String?) {
+        didOpen()
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+        let response = task.response as? HTTPURLResponse
+        let embedded = (error as NSError?)?.userInfo.values.compactMap { $0 as? HTTPURLResponse }.first
+        didFail(response?.statusCode ?? embedded?.statusCode)
+    }
+}
+
+@MainActor final class PrivateSocket: LiveSocket {
+    var opened: (() -> Void)?
+    var received: ((HostMessage) -> Void)?
+    var closed: ((Int?) -> Void)?
+    private let endpoint: URL
+    private var session: URLSession?
+    private var socket: URLSessionWebSocketTask?
+    private var reader: Task<Void, Never>?
+    private var writer: Task<Void, Never>?
+    private var outgoing: AsyncStream<String>.Continuation?
+
+    init(_ mac: PrivateMac) {
+        endpoint = URL(string: "ws://\(mac.address)/v2/live")!
+    }
+
+    #if DEBUG && targetEnvironment(simulator)
+    init?(fixturePort port: UInt16) {
+        guard port > 1023 else { return nil }
+        endpoint = URL(string: "ws://127.0.0.1:\(port)/v2/live")!
+    }
+    #endif
+
+    var request: URLRequest {
+        var request = SecureChannel.request(endpoint)
+        request.setValue("ios-v2", forHTTPHeaderField: "X-Herdr-Client")
+        return request
+    }
+
+    func start() {
+        let delegate = UpgradeDelegate(open: { [weak self] in
+            Task { @MainActor in self?.upgraded() }
+        }, fail: { [weak self] status in
+            Task { @MainActor in self?.closed?(status) }
+        })
+        let session = URLSession(configuration: SecureChannel.configuration(), delegate: delegate, delegateQueue: nil)
+        let task = session.webSocketTask(with: request)
+        self.session = session
+        socket = task
+        task.maximumMessageSize = 2 * 1024 * 1024
+        task.resume()
+    }
+
+    private func upgraded() {
+        guard let socket else { return }
+        guard socket.currentRequest?.url == endpoint else { closed?(nil); return }
+        let stream = AsyncStream<String>.makeStream(bufferingPolicy: .bufferingOldest(512))
+        outgoing = stream.continuation
+        writer = Task { [weak self, endpoint] in
+            do {
+                for await text in stream.stream {
+                    guard !Task.isCancelled, socket.currentRequest?.url == endpoint else { return }
+                    try await socket.send(.string(text))
+                }
+            } catch { self?.closed?(nil) }
+        }
+        reader = Task.detached(priority: .userInitiated) { [weak self, endpoint] in
+            do {
+                while !Task.isCancelled {
+                    let incoming = try await socket.receive()
+                    guard !Task.isCancelled, socket.currentRequest?.url == endpoint,
+                          case let .string(text) = incoming else { break }
+                    if let event = HostMessage.decode(text) { await self?.deliver(event) }
+                }
+            } catch { /* Forward a single loss signal through the connection owner. */ }
+            await self?.lost()
+        }
+        opened?()
+    }
+
+    private func deliver(_ event: HostMessage) { received?(event) }
+    private func lost() { closed?(nil) }
+
+    func write(_ command: PhoneMessage) {
+        _ = offer(command)
+    }
+
+    func offer(_ command: PhoneMessage) -> Bool {
+        guard let text = command.encoded(), case .enqueued = outgoing?.yield(text) else {
+            closed?(nil)
+            return false
+        }
+        return true
+    }
+
+    func end() {
+        opened = nil
+        received = nil
+        closed = nil
+        reader?.cancel()
+        writer?.cancel()
+        outgoing?.finish()
+        socket?.cancel(with: .goingAway, reason: nil)
+        session?.invalidateAndCancel()
+        socket = nil
+        session = nil
+    }
+
+    deinit {
+        reader?.cancel()
+        writer?.cancel()
+        outgoing?.finish()
+        session?.invalidateAndCancel()
+    }
+}

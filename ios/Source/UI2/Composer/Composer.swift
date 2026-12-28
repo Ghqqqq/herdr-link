@@ -1,0 +1,437 @@
+import SwiftUI
+
+/// What the bottom bar of a session offers right now. Pure, tested.
+struct ComposerRules: Equatable {
+    enum Send: Equatable {
+        /// A new message. Works without a connection, it is queued then.
+        case message
+        /// The answer to the request on the screen. Needs a connection.
+        case answer
+    }
+
+    var placeholder: String
+    var send: Send?
+    var showsStop: Bool
+    /// Why the text cannot be sent as it is.
+    var issue: String?
+    /// A message can call a command. An answer cannot.
+    var takesCommands = false
+
+    /// `gone`: the session was closed on the Mac. `target`: who would get the
+    /// draft now. Only the assistant it was begun for may.
+    init(card: SessionCard?, turn: Turn, draft: String, online: Bool, marked: Bool, gone: Bool = false, target: DraftTarget = .same, accepts: Bool = true, files: [Attachment] = []) {
+        let blank = draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        issue = blank ? nil : InputRule.issue(draft, submit: true)
+        let ready = !blank && !marked && issue == nil
+        showsStop = false
+        if gone {
+            placeholder = "会话已经在 Mac 上关闭"
+            send = nil
+            return
+        }
+        if card?.agent == .shell {
+            // Text in a shell is a command. It never comes from here.
+            placeholder = "助手已经退出，这里只剩终端"
+            send = nil
+            return
+        }
+        let mine = target == .same
+        if card?.state == .needsYou {
+            if let prompt = card?.prompt, prompt.freeText {
+                placeholder = !online ? "连上后才能回答" : prompt.kind == .plan ? "说说怎么改" : prompt.kind == .choice ? "或者直接写回答" : "直接回答"
+                // The dialogs of the agents take a single line.
+                if issue == nil, draft.trimmingCharacters(in: .newlines).contains("\n") { issue = "这里只能写一行，请去掉换行" }
+                send = ready && issue == nil && online && mine && accepts ? .answer : nil
+            } else {
+                // The draft stays until the request is settled.
+                placeholder = "先处理上面的请求"
+                send = nil
+            }
+            return
+        }
+        let working = turn == .working
+        placeholder = !online ? "先写好，连上后送出" : working ? "补充一句" : "回一句"
+        issue = issue ?? FileRules.issue(files)
+        // Files need no words. With them a “/” is one.
+        send = (ready || blank && !files.isEmpty && !marked) && issue == nil && mine ? .message : nil
+        takesCommands = mine && files.isEmpty
+        // Only the main turn can be stopped. Workers are not a reason for the key.
+        showsStop = working && online
+    }
+}
+
+/// A draft belongs to the assistant it was begun for. When somebody else is at
+/// the other end now, this says so and offers what can be done. Pure, tested.
+struct DraftOwner: Equatable {
+    enum Way: Equatable { case adopt, copy, drop }
+
+    var sentence: String
+    /// After “放着”.
+    var brief: String
+    var way: Way
+    var action: String
+
+    /// `leftBy`: who was there before the shell, when that is known. nil: nothing to say.
+    /// `files`: they belong to the draft as well.
+    init?(_ target: DraftTarget, card: SessionCard?, leftBy: AgentKind?, draft: String, files: Int = 0) {
+        let isBlank = draft.allSatisfy(\.isWhitespace)
+        guard let card, !isBlank || files > 0 else { return nil }
+        let what = isBlank ? "这些文件" : "这段话", made = isBlank ? "选" : "写"
+        var writer = leftBy
+        if case .otherAgent(let agent) = target { writer = agent }
+        let known = writer.flatMap { $0 == .shell ? nil : Words.agent($0) }
+        brief = known.map { "草稿是写给 \($0) 的" } ?? "草稿是写给之前的助手的"
+        if target == .shell || card.agent == .shell {
+            sentence = (known.map { "\(what)是\(made)给 \($0) 的。" } ?? "") + "助手已经退出，这里只剩终端，不能从这里发。"
+            way = isBlank ? .drop : .copy
+            action = isBlank ? "移除" : "复制"
+            return
+        }
+        let now = Words.agent(card.agent)
+        switch target {
+        case .same, .shell: return nil
+        case .newConversation:
+            sentence = "\(what)是在上一个对话里\(made)的。\(now) 已经开始新的对话。"
+            brief = "草稿是上一个对话里的"
+            way = .adopt
+            action = "发到新的对话"
+        case .otherAgent:
+            sentence = "\(what)是\(made)给 \(known ?? "之前的助手") 的，现在这里是 \(now)。"
+            way = .adopt
+            action = "发给现在的助手"
+        }
+    }
+}
+
+/// The bar at the bottom of a session: editor, stop, send. A long draft can
+/// have the whole column. It is the same editor then, only higher, so neither
+/// the caret nor Pinyin is lost.
+struct Composer: View {
+    let chat: Conversation
+    let card: SessionCard?
+    let focus: EditorFocus
+    /// Height of the conversation above it.
+    let room: CGFloat
+    let sent: () -> Void
+    @Environment(AppModel.self) private var app
+    @Environment(Pane.self) private var pane
+    @State private var isTall = false
+    /// “放着”: the user has read for whom the draft is.
+    @State private var isLeft = false
+    @State private var noteHeight: CGFloat = 0
+    @State private var shelfHeight: CGFloat = 0
+    /// A command that throws something away. The second tap sends it.
+    @State private var asking: Command?
+    @ScaledMetric(relativeTo: .subheadline) private var listHeight: CGFloat = 330
+
+    private var rules: ComposerRules {
+        let turn = FeedWords.turn(chat.turn, card, hasRecord: chat.unavailable == nil)
+        return ComposerRules(card: card, turn: turn, draft: chat.draft, online: app.canAct, marked: focus.isMarked, gone: chat.isGone, target: chat.draftTarget,
+                             accepts: app.decisions.accepts(chat.id), files: app.store.files(in: chat.id))
+    }
+
+    var body: some View {
+        @Bindable var chat = chat
+        let rules = rules
+        // What stands above at this moment. By the time a letter comes it may be another one.
+        let shown = shownRequest
+        let stopping = app.actions.stopping.contains(chat.id)
+        let showsSend = !rules.showsStop || rules.send != nil
+        let commands = commands(rules)
+        let found = focus.isActive ? CommandSearch.word(chat.draft, for: card?.agent).map { CommandSearch.find($0, in: commands) } ?? [] : []
+        let asking = rules.takesCommands ? asking : nil
+        let lists = asking != nil || !found.isEmpty
+        // “/” only means something at the beginning, so the key makes room for the first letter.
+        let showsSlash = !commands.isEmpty && chat.draft.isEmpty
+        // Never while something is being typed, also when that is Pinyin and not in the draft yet.
+        let showsEngine = chat.draft.isEmpty && !focus.isMarked && !chat.isGone && app.tuning.isOffered(card)
+        let keys = CGFloat((rules.showsStop ? 1 : 0) + (showsSend ? 1 : 0) + (showsSlash ? 1 : 0)) * Size.touch
+        let takesFiles = !chat.isGone && app.store.takesFiles(card)
+        // Keys to the left of the words.
+        let left = CGFloat((takesFiles ? 1 : 0) + (focus.isActive ? 1 : 0)) * Size.touch
+        VStack(alignment: .leading, spacing: 6) {
+            if !chat.isGone, let owner = DraftOwner(chat.draftTarget, card: card, leftBy: leftBy, draft: chat.draft, files: app.store.files(in: chat.id).count) {
+                note(owner).onGeometryChange(for: CGFloat.self) { $0.size.height } action: { noteHeight = $0 + 6 }.onDisappear { noteHeight = 0 }
+            }
+            if let issue = rules.issue {
+                Text(issue).role(.note).foregroundStyle(Tone.bad).padding(.leading, Space.l).accessibilityIdentifier("draftIssue")
+            }
+            ZStack(alignment: .bottom) {
+                MessageEditor(text: writing($chat.draft, under: shown), focus: focus, placeholder: rules.placeholder, height: isTall ? tallHeight : nil,
+                              onReturn: { returned(rules) }, composing: { composing($0, under: shown) },
+                              onPicture: takesFiles ? { app.store.desk.take(Clipboard.pictures(), for: chat.id) } : nil)
+                    .padding(.leading, isTall || left == 0 ? Space.l - 3 : left + Space.xs)
+                    .padding(.trailing, isTall ? Space.l - 3 : keys + Space.xs)
+                    .padding(.bottom, isTall ? Size.touch : 0)
+                HStack(alignment: .bottom, spacing: 0) {
+                    if takesFiles { FilesKey(id: chat.id, focus: focus) }
+                    if focus.isActive {
+                        BarKey(symbol: "keyboard.chevron.compact.down", label: "收起键盘", id: "dismissKeyboard") { focus.dismiss() }
+                    }
+                    // The placeholder comes first, the model takes what is left.
+                    if showsEngine { Text(rules.placeholder).role(.said).lineLimit(1).padding(.leading, focus.isActive ? 0 : Space.l).layoutPriority(1).hidden() }
+                    Spacer(minLength: 0)
+                    if isTall { Text("\(chat.draft.count) 字").role(.note).monospacedDigit().foregroundStyle(Tone.quiet).frame(minHeight: Size.bar).padding(.trailing, Space.s) }
+                    if showsEngine, let card { EngineKey(card: card) { focus.dismiss(); app.tuning.show(card.id) } }
+                    if showsSlash { BarKey(symbol: "line.diagonal", label: "命令", id: "slash", size: 18) { chat.draft = "/"; focus.focus() } }
+                    if rules.showsStop {
+                        BarKey(symbol: "stop.fill", label: "停止", id: "stop", fill: Tone.raised) { if let card { app.actions.stop(card, from: .session) } }
+                            .disabled(stopping).opacity(stopping ? 0.45 : 1)
+                    }
+                    if showsSend { sendKey(rules) }
+                }
+            }
+            .overlay(alignment: .topTrailing) {
+                if isTall || focus.overflows {
+                    BarKey(symbol: isTall ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right",
+                           label: isTall ? "缩小输入框" : "放大输入框", id: "expandEditor", ink: Tone.dim, size: 13) {
+                        Motion.expand.run { isTall.toggle() }
+                    }
+                    .transition(.opacity)
+                }
+            }
+            .modifier(FileShelf(id: chat.id, waits: card?.state == .needsYou, height: $shelfHeight))
+            .padding(.horizontal, 3)
+            // The glass answers the finger at once, the keyboard takes its time. But a
+            // menu that opens from such glass takes no finger once it is higher than one line.
+            .floating(in: RoundedRectangle.soft(25), interactive: !takesFiles)
+        }
+        .overlay(alignment: .top) {
+            // Stands on the upper edge and grows upwards.
+            Color.clear.frame(height: 0).overlay(alignment: .bottom) {
+                if lists {
+                    CommandPanel(items: found, asking: asking, room: min(listHeight, max(120, room - Space.s)), choose: choose, answer: answer)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .padding(.bottom, Space.s)
+                        .transition(.opacity)
+                        .accessibilityAction(.escape) { answer(false) }
+                }
+            }
+        }
+        .motion(.strip, value: lists)
+        .onChange(of: lists, initial: true) {
+            focus.listsCommands = lists
+            if lists, asking == nil { UIAccessibility.post(notification: .announcement, argument: "输入框上方有 \(found.count) 个命令") }
+        }
+        .onChange(of: chat.draft) { if let asking = self.asking, CommandSearch.called(chat.draft, in: [asking]) == nil { self.asking = nil } }
+        .padding(.horizontal, Margin.bar)
+        .motion(.strip, value: focus.isActive)
+        .readingWidth()
+        .background { EdgeFade(edge: .bottom).padding(.top, -20).ignoresSafeArea() }
+        .onAppear(perform: takeFocus)
+        .onChange(of: app.router.wantsKeyboard) { takeFocus() }
+        .onChange(of: chat.draft.isEmpty, initial: true) { _, isEmpty in
+            if isEmpty { app.decisions.began(false, in: chat.id, under: nil) } else { app.decisions.appeared(in: chat.id, under: nil) }
+        }
+        // An empty page has nothing to be large for.
+        .onChange(of: chat.draft.isEmpty) { _, empty in if empty, isTall { Motion.expand.run { isTall = false } } }
+        .onChange(of: chat.draftTarget) { isLeft = false }
+    }
+
+    /// What the card above shows, also while the Mac cannot be asked.
+    private var shownRequest: Prompt.ID? {
+        guard let card, card.state == .needsYou else { return nil }
+        return app.decisions.shown(card).prompt?.id
+    }
+
+    /// Pinyin reaches the draft only when it is chosen. What counts is where it was begun.
+    private func composing(_ isComposing: Bool, under shown: Prompt.ID?) {
+        chat.isComposing = isComposing
+        guard chat.draft.isEmpty else { return }
+        app.decisions.began(isComposing, in: chat.id, under: shown)
+    }
+
+    /// Notes with the first character which request stood above it.
+    private func writing(_ draft: Binding<String>, under shown: Prompt.ID?) -> Binding<String> {
+        Binding { draft.wrappedValue } set: { text in
+            let isFirst = draft.wrappedValue.isEmpty && !text.isEmpty
+            draft.wrappedValue = text
+            if isFirst { app.decisions.typed(in: chat.id, under: shown) }
+        }
+    }
+
+    // MARK: For whom the draft is
+
+    private var leftBy: AgentKind? {
+        chat.draftTarget == .shell ? app.store.leftovers.first { $0.id == chat.id }?.agent : nil
+    }
+
+    @ViewBuilder private func note(_ owner: DraftOwner) -> some View {
+        Group {
+            if isLeft {
+                Button { Motion.strip.run { isLeft = false } } label: {
+                    HStack(spacing: Space.s) {
+                        Text(owner.brief).role(.note).foregroundStyle(Tone.dim).lines(1)
+                        Spacer(minLength: 0)
+                        Image(systemName: "chevron.up").font(.system(.caption2, weight: .bold)).foregroundStyle(Tone.quiet).accessibilityHidden(true)
+                    }
+                    .padding(.horizontal, Space.l).frame(minHeight: Size.touch)
+                }
+                .buttonStyle(.fade).accessibilityIdentifier("draftLeft")
+            } else {
+                VStack(alignment: .leading, spacing: Space.s) {
+                    Text(owner.sentence).role(.live).foregroundStyle(Tone.ink).fixedSize(horizontal: false, vertical: true)
+                        .accessibilityIdentifier("draftOwner")
+                    HStack(spacing: Space.s) {
+                        Button("放着") { Motion.strip.run { isLeft = true } }.buttonStyle(.pill(.raised)).accessibilityIdentifier("draftLeave")
+                        Button(owner.action) { act(owner) }.buttonStyle(.pill(.raised)).accessibilityIdentifier("draftAdopt")
+                    }
+                }
+                .padding(Space.l)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Tone.surface, in: RoundedRectangle.soft(Radius.option))
+    }
+
+    private func act(_ owner: DraftOwner) {
+        switch owner.way {
+        case .drop: for file in app.store.files(in: chat.id) { app.store.desk.remove(file.id, from: chat.id) }
+        case .copy:
+            UIPasteboard.general.string = chat.draft
+            Haptic.tick.play()
+            app.toaster.show("已复制", symbol: "checkmark", in: .session)
+        case .adopt:
+            focus.commit()
+            // Exactly the conversation that the sentence was about.
+            let now = app.store.sessions.first { $0.id == chat.id }
+            guard let card, let now, now.agent == card.agent, now.key == card.key, chat.adoptDraft() else {
+                app.toaster.show("会话刚刚变了，请再看一眼", in: .session)
+                return
+            }
+            // A request or a missing connection can stand in the way. The draft
+            // is an ordinary one then and waits for the key.
+            let rules = rules
+            if rules.send == .message { submit(rules) }
+        }
+    }
+
+    // MARK: Commands
+
+    private func commands(_ rules: ComposerRules) -> [Command] { rules.takesCommands ? app.store.commands(in: chat.id) ?? [] : [] }
+
+    /// One that takes more words waits for them in the editor.
+    private func choose(_ command: Command) {
+        // A request can have come up in this moment. The text would answer it.
+        guard rules.takesCommands else { return }
+        focus.commit()
+        chat.draft = command.hint.isEmpty ? command.name : command.name + " "
+        if command.hint.isEmpty { submit(rules) } else { Haptic.tick.play(); focus.focus() }
+    }
+
+    private func answer(_ isMeant: Bool) {
+        if !isMeant { asking = nil; chat.draft = "" } else if rules.takesCommands { submit(rules) }
+    }
+
+    /// From below the header down to the keys.
+    private var tallHeight: CGFloat {
+        max(120, pane.size.height - pane.insets.top - Size.touch - 28 - max(max(pane.keyboard, pane.drawer) + 8, pane.insets.bottom) - Size.touch - noteHeight - shelfHeight)
+    }
+
+    /// Still, because the session goes on working while its menu is open.
+    private func sendKey(_ rules: ComposerRules) -> some View {
+        let interrupts = canInterrupt(rules), fills = rules.send == .message && app.canAct, draft = chat.draft
+        return Still(state: ["\(rules)", interrupts, fills, draft, card?.key, card?.stateAt]) {
+            BarKey(symbol: "arrow.up", label: rules.send == .answer ? "发送回答" : "发送", id: "send",
+                   fill: rules.send == nil ? nil : Tone.ink, ink: rules.send == nil ? Tone.quiet : Tone.ground) { submit(rules) }
+                .disabled(rules.send == nil)
+                // Holding a key is hard to find without seeing it.
+                .accessibilityActions { if interrupts { Button("打断并发送", action: interrupt) } }
+                .contextMenu {
+                    if interrupts { Button("打断并发送", systemImage: "stop.circle", action: interrupt) }
+                    if fills {
+                        Button("只填入，不提交", systemImage: "text.cursor") {
+                            guard chat.send(.fill) else { return }
+                            Haptic.send.play()
+                            sent()
+                        }
+                            .disabled(draft.contains("\n"))
+                    }
+                }
+        }
+        .equatable()
+    }
+
+    // MARK: Stop first
+
+    private func canInterrupt(_ rules: ComposerRules) -> Bool { rules.send == .message && app.actions.canInterrupt(card, with: chat) }
+
+    private func interrupt() {
+        guard let card, canInterrupt(rules) else { return }
+        guard app.decisions.isMessage(in: chat.id) else { app.toaster.show(Decisions.gone, in: .session); return }
+        if app.actions.interrupt(card, with: chat) { sent() }
+    }
+
+    /// Return on a real keyboard. A tap on the return key of the screen only
+    /// begins a new line.
+    private func returned(_ rules: ComposerRules) {
+        if rules.send != nil { submit(rules) }
+    }
+
+    private func submit(_ rules: ComposerRules) {
+        switch rules.send {
+        case .message:
+            guard app.decisions.isMessage(in: chat.id) else { app.toaster.show(Decisions.gone, in: .session); return }
+            if let command = CommandSearch.called(chat.draft, in: commands(rules)) {
+                if command.careful, asking != command { asking = command; return }
+                chat.draft = chat.draft.trimmingCharacters(in: .whitespacesAndNewlines)
+                // The card needs the room.
+                if command.asks, chat.draft == command.name { focus.dismiss() }
+            }
+            asking = nil
+            // The core looks once more for whom it is.
+            guard chat.send(.submit) else { return }
+            Haptic.send.play()
+            sent()
+        case .answer:
+            guard let card, let prompt = card.prompt else { return }
+            // The store takes the text out of the draft once it accepts the answer.
+            let text = chat.draft.trimmingCharacters(in: .newlines)
+            if chat.draft != text { chat.draft = text }
+            if app.decisions.answer(prompt, on: card, with: .text(text), at: .session) { sent() } else { answerOnceItStands(prompt, on: card, with: text) }
+        case nil: break
+        }
+    }
+
+    /// The keyboard may still be moving the card, and the gate takes no answer then. The words
+    /// were written for this request, so the tap counts as soon as it stands, unless anything
+    /// has changed or the card itself says why not.
+    private func answerOnceItStands(_ prompt: Prompt, on card: SessionCard, with text: String) {
+        Task {
+            for _ in 0..<5 {
+                guard app.decisions.phase(chat.id) == .open(nil), chat.draft == text, !focus.isMarked else { return }
+                try? await Task.sleep(for: .milliseconds(200))
+                guard chat.draft == text else { return }
+                if app.decisions.answer(prompt, on: card, with: .text(text), at: .session) { return sent() }
+            }
+        }
+    }
+
+    private func takeFocus() {
+        guard app.router.wantsKeyboard == chat.id else { return }
+        app.router.wantsKeyboard = nil
+        // After the column has started to move, so that both animations are smooth.
+        Task { try? await Task.sleep(for: .milliseconds(320)); focus.focus() }
+    }
+}
+
+/// Round key in a bottom bar: 34 points to see, 44 to touch, 50 high.
+struct BarKey: View {
+    let symbol: String
+    let label: String
+    let id: String
+    var fill: Color?
+    var ink: Color = Tone.ink
+    var size: CGFloat = 16
+    let action: () -> Void
+    var body: some View {
+        Button(action: action) {
+            Image(systemName: symbol).font(.system(size: size, weight: .semibold)).foregroundStyle(ink)
+                .frame(width: Size.key, height: Size.key)
+                .background(fill ?? .clear, in: Circle())
+                .frame(width: Size.touch, height: Size.bar)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.fade).accessibilityLabel(label).accessibilityIdentifier(id).largeSymbol(symbol, label)
+    }
+}

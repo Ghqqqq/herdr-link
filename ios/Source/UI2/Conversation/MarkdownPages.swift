@@ -1,0 +1,356 @@
+import SwiftUI
+
+/// Code as it stands in the feed: coloured, and not longer than one screen.
+struct CodeText: Equatable, Sendable {
+    /// More lines than this open in the reader, and so does the end of very
+    /// long ones: a line is one picture, and memory for that has a limit.
+    static let limit = 26, columns = 400
+
+    var source: String
+    var language: String?
+    var text: AttributedString
+    var lines: Int
+    /// Lines that are not shown here.
+    var hidden: Int
+    /// Lines or the ends of lines are missing here.
+    var isCut: Bool
+
+    init(_ source: String, language: String?) {
+        self.source = source
+        self.language = language
+        let all = source.split(separator: "\n", omittingEmptySubsequences: false)
+        lines = all.count
+        hidden = all.count > Self.limit + 4 ? all.count - Self.limit : 0
+        let first = hidden > 0 ? all.prefix(Self.limit) : all[...]
+        let isWide = first.contains { $0.utf8.count > Self.columns && $0.count > Self.columns }
+        isCut = hidden > 0 || isWide
+        let shown = isWide ? first.map { $0.count > Self.columns ? $0.prefix(Self.columns) + "…" : $0 }.joined(separator: "\n")
+            : hidden > 0 ? first.joined(separator: "\n") : source
+        // Tabs are eight columns wide in a text view. Two are enough on a phone.
+        text = Syntax.text(shown.replacingOccurrences(of: "\t", with: "  "), language: language)
+    }
+}
+
+/// A table as it stands in the feed. All of its cells are measured at once, so
+/// only so many are shown. The reader has the rest as plain text.
+struct TableText: Equatable, Sendable {
+    static let cells = 240
+    /// Larger ones are not a table for a phone. Core2 has the same limit.
+    static let maximum = (columns: 40, cells: 4_000)
+
+    var header: [AttributedString]
+    var rows: [[AttributedString]]
+    /// Rows of the whole table.
+    var total: Int
+    /// All of it, when rows are missing here.
+    var source: String?
+
+    static func fits(columns: Int, rows: Int) -> Bool {
+        columns > 0 && columns <= maximum.columns && rows < maximum.cells / columns
+    }
+
+    /// In columns, as far as their widths stay reasonable.
+    static func plain(_ lines: [[AttributedString]], aligned: Bool = true) -> String {
+        let words = lines.map { $0.map { String($0.characters).replacingOccurrences(of: "\n", with: " ") } }
+        var widths: [Double] = []
+        if aligned {
+            for line in words { for (index, cell) in line.enumerated() {
+                if index == widths.count { widths.append(0) }
+                widths[index] = min(40, max(widths[index], OutputText.columns(cell)))
+            } }
+        }
+        return words.map { line in
+            guard aligned else { return line.joined(separator: " | ") }
+            return line.enumerated().map { index, cell in
+                index == line.count - 1 ? cell : cell + String(repeating: " ", count: max(0, Int((widths[index] - OutputText.columns(cell)).rounded(.up))))
+            }.joined(separator: "  ")
+        }.joined(separator: "\n")
+    }
+}
+
+/// Keeps what was made from text of the Mac until the Mac is forgotten. Asking
+/// whether that has happened and storing are one step, and so is emptying: what
+/// is late is refused, what was just in time is removed. Thread-safe.
+final class PrivateCache<Value>: @unchecked Sendable {
+    private final class Box { let value: Value; init(_ value: Value) { self.value = value } }
+    private let cache = NSCache<NSString, Box>()
+    private let lock = NSLock()
+
+    init(_ name: String, limit: Int) {
+        cache.countLimit = limit
+        Purge.register(name) { [self] in lock.withLock { cache.removeAllObjects() } }
+    }
+
+    subscript(text: String) -> Value? { cache.object(forKey: text as NSString)?.value }
+
+    /// `epoch`: `Purge.epoch` from the moment when the text was read, before
+    /// anything was awaited. The number changes before the cache is emptied.
+    func keep(_ value: Value, for text: String, since epoch: Int) {
+        lock.withLock { if epoch == Purge.epoch { cache.setObject(Box(value), forKey: text as NSString) } }
+    }
+}
+
+/// Parsed Markdown for the screen. Core2 parses, this adds what only the
+/// interface knows, and keeps the result. Thread-safe.
+enum MarkdownPages {
+    struct Block: Identifiable, Equatable, Sendable {
+        let id: Int
+        let kind: Kind
+    }
+
+    enum Kind: Equatable, Sendable {
+        case paragraph(AttributedString)
+        case heading(level: Int, text: AttributedString)
+        case list([Markdown.ListItem])
+        case quote([Block])
+        case code(CodeText)
+        case table(TableText)
+        case rule
+    }
+
+    struct Page: Equatable, Sendable {
+        var blocks: [Block]
+        /// The message goes on. Say so, and offer all of it.
+        var isCut: Bool
+        /// It has a link to a page or a file on the Mac.
+        var linksMac = false
+    }
+
+    /// Paragraphs and list items of one message that are laid out. A message of
+    /// 64 KB can be twenty thousand lines of one letter.
+    static let most = 600
+
+    private struct Budget {
+        var left = MarkdownPages.most
+        var isCut = false
+        mutating func take(_ count: Int) -> Int {
+            let given = min(left, count)
+            left -= given
+            if given < count { isCut = true }
+            return given
+        }
+    }
+
+    private static let cache = PrivateCache<Page>("markdown", limit: 600)
+
+    static func blocks(_ text: String) -> [Block] { page(text).blocks }
+
+    /// `epoch`: `Purge.epoch` from the moment when the text was read.
+    /// `exact`: no path is shortened and no link is touched, see `PlanPage`.
+    static func page(_ text: String, since epoch: Int = Purge.epoch, exact: Bool = false) -> Page {
+        let key = exact ? "\u{0}" + text : text
+        if let hit = cache[key] { return hit }
+        var budget = Budget()
+        let blocks = parse(exact ? text : MarkdownSource.plainLinks(text), depth: 0, &budget, exact)
+        let page = Page(blocks: blocks, isCut: budget.isCut, linksMac: linksMac(blocks))
+        cache.keep(page, for: key, since: epoch)
+        return page
+    }
+
+    private static func linksMac(_ blocks: [Block]) -> Bool {
+        func leads(_ text: AttributedString) -> Bool {
+            text.runs.contains { run in
+                switch run.link.flatMap({ PageAddress($0) }) {
+                case .local?, .file?: return true
+                case .web?, nil: return false
+                }
+            }
+        }
+        return blocks.contains { block in
+            switch block.kind {
+            case .paragraph(let text), .heading(_, let text): return leads(text)
+            case .list(let items): return items.contains { leads($0.text) }
+            case .quote(let inside): return linksMac(inside)
+            case .table(let table): return table.rows.contains { $0.contains(where: leads) }
+            case .code, .rule: return false
+            }
+        }
+    }
+
+    /// For the tests of `Purge`.
+    static func isKept(_ text: String) -> Bool { cache[text] != nil }
+
+    private static func parse(_ text: String, depth: Int, _ budget: inout Budget, _ exact: Bool) -> [Block] {
+        var result: [Block] = []
+        for block in Markdown.parse(text) {
+            guard budget.take(1) == 1 else { break }
+            switch block.kind {
+            case .quote(let words):
+                // A quote can hold headings, lists and code of its own.
+                let inside = depth < 3 ? MarkdownSource.quoted(text, at: block.id) : ""
+                let blocks = inside.contains("\n") ? parse(inside, depth: depth + 1, &budget, exact)
+                    : budget.take(1) == 1 ? [Block(id: 0, kind: .paragraph(dressed(words, exact: exact)))] : []
+                result.append(Block(id: block.id, kind: .quote(blocks)))
+            case .list(let items):
+                let count = budget.take(items.count)
+                result.append(Block(id: block.id, kind: .list(items.prefix(count).map {
+                    .init(id: $0.id, depth: $0.depth, number: $0.number, checked: $0.checked, text: dressed($0.text, exact: exact))
+                })))
+            default: result.append(dressed(block, exact))
+            }
+        }
+        return result
+    }
+
+    /// Runs away from the main thread, so that scrolling never has to parse.
+    /// Ends early when the task is cancelled or the Mac is forgotten. `epoch`
+    /// comes from the caller, because this begins at some later moment.
+    nonisolated static func prepare(_ texts: [String], since epoch: Int) async {
+        for text in texts {
+            guard !Task.isCancelled, epoch == Purge.epoch else { return }
+            _ = page(text, since: epoch)
+        }
+    }
+
+    private static func table(_ header: [AttributedString], _ rows: [[AttributedString]], _ exact: Bool) -> Kind {
+        let width = header.count
+        // Counted before anything is filled up: a short row is not an error, but
+        // fifteen thousand of them below four thousand columns are.
+        guard TableText.fits(columns: width, rows: rows.count) else { return .code(CodeText(TableText.plain([header] + rows, aligned: false), language: nil)) }
+        let room = max(5, TableText.cells / width), count = rows.count > room + 3 ? room : rows.count
+        let code = TextRole.code.font
+        let shown = rows.prefix(count).map { row in (0..<width).map { $0 < row.count ? dressed(row[$0], code: code, exact: exact) : AttributedString() } }
+        return .table(TableText(header: header.map { dressed($0, code: code, exact: exact) }, rows: shown, total: rows.count,
+                                source: count < rows.count ? TableText.plain([header] + rows) : nil))
+    }
+
+    private static func dressed(_ block: Markdown.Block, _ exact: Bool) -> Block {
+        let kind: Kind
+        switch block.kind {
+        case .paragraph(let text): kind = .paragraph(dressed(text, exact: exact))
+        case .heading(let level, let text): kind = .heading(level: level, text: dressed(text, exact: exact))
+        case .quote(let text): kind = .paragraph(dressed(text, exact: exact)) // `parse` has these two
+        case .list(let items): kind = .list(items)
+        case .table(let header, let rows): kind = table(header, rows, exact)
+        case .code(let language, let text): kind = .code(CodeText(text, language: language))
+        case .rule: kind = .rule
+        }
+        return Block(id: block.id, kind: kind)
+    }
+
+    /// Monospaced letters look larger, so code is one step smaller than its text.
+    private static func dressed(_ source: AttributedString, code: Font = .callout.monospaced(), exact: Bool = false) -> AttributedString {
+        var result = AttributedString()
+        for run in source.runs {
+            var part = AttributedString(source[run.range])
+            if run.inlinePresentationIntent?.contains(.code) == true {
+                let words = String(part.characters)
+                if !exact, PathWords.isPath(words) {
+                    // Copying takes the original, this is only what is read.
+                    // A line may end in front of “…”, which the system would forbid.
+                    let short = PathWords.short(words)
+                    part.characters.replaceSubrange(part.startIndex..<part.endIndex, with: (short.hasPrefix("…") ? "\u{200B}" : "") + Words.command(short))
+                }
+                // Works on the page, on panels and on the warm card of a request.
+                part.backgroundColor = Tone.ink.opacity(0.07)
+                part.font = code
+            } else if !exact {
+                let words = String(part.characters)
+                var short = PathWords.home(words)
+                if short.contains("<br") { for mark in ["<br>", "<br/>", "<br />"] { short = short.replacingOccurrences(of: mark, with: "\n") } }
+                if short != words { part.characters.replaceSubrange(part.startIndex..<part.endIndex, with: short) }
+            }
+            if run.link != nil {
+                part.underlineStyle = .single
+                part.foregroundColor = Tone.tint
+            }
+            result.append(part)
+        }
+        return result
+    }
+}
+
+/// Assistants write links to files on the Mac: `[Cache.swift](/Users/…/Cache.swift:42)`.
+/// The phone cannot follow them, so they become names: `Cache.swift:42`. Pages and
+/// pictures stay links, because they can be opened, see `MacFile`.
+enum MarkdownSource {
+    /// The lines of the quote that begins at a byte, without their marks.
+    static func quoted(_ text: String, at offset: Int) -> String {
+        let bytes = text.utf8
+        guard offset < bytes.count else { return "" }
+        var lines: [Substring] = []
+        // Line by line, because a message can have thousands of quotes.
+        var start = bytes.index(bytes.startIndex, offsetBy: offset)
+        while start < bytes.endIndex {
+            let end = bytes[start...].firstIndex(of: 10) ?? bytes.endIndex
+            let body = text[start..<end].drop { $0 == " " || $0 == "\t" }
+            guard body.first == ">" else { break }
+            let rest = body.dropFirst()
+            lines.append(rest.first == " " ? rest.dropFirst() : rest)
+            start = end < bytes.endIndex ? bytes.index(after: end) : end
+        }
+        return lines.joined(separator: "\n")
+    }
+
+    static func plainLinks(_ text: String) -> String {
+        guard text.contains("](") else { return text }
+        var fence: Substring?
+        var isChanged = false
+        let lines = text.split(separator: "\n", omittingEmptySubsequences: false).map { line -> String in
+            let body = line.drop { $0 == " " }
+            if let mark = ["```", "~~~"].first(where: body.hasPrefix) {
+                if fence == nil { fence = Substring(mark) } else if fence == Substring(mark) { fence = nil }
+                return String(line)
+            }
+            // Nobody writes such a line by hand, and every bracket looks for its end.
+            guard fence == nil, line.utf8.count <= 4_000, line.contains("](") else { return String(line) }
+            let new = replaced(line)
+            if new != line { isChanged = true }
+            return new
+        }
+        return isChanged ? lines.joined(separator: "\n") : text
+    }
+
+    private static func replaced(_ line: Substring) -> String {
+        var result = ""
+        var rest = line
+        while let open = rest.firstIndex(where: { $0 == "[" || $0 == "`" }) {
+            if rest[open] == "`" {
+                // Code is never touched.
+                let after = rest[open...].drop { $0 == "`" }
+                let mark = rest[open..<after.startIndex]
+                let end = after.range(of: mark)?.upperBound ?? after.startIndex
+                result += rest[..<end]
+                rest = rest[end...]
+                continue
+            }
+            let inside = rest[rest.index(after: open)...]
+            guard let close = inside.firstIndex(of: "]"), inside[close...].hasPrefix("]("),
+                  let end = inside[close...].firstIndex(of: ")") else {
+                result += rest[..<inside.startIndex]
+                rest = inside
+                continue
+            }
+            let label = inside[..<close], target = inside[inside.index(close, offsetBy: 2)..<end]
+            let isPicture = rest[..<open].last == "!"
+            if let page = MacFile(link: String(target))?.url {
+                // The phone can open these. Written so that nothing in the path gets in the way.
+                let words = label.contains { !$0.isWhitespace } ? String(label) : PathWords.parts(MacFile(link: String(target))?.path ?? "").name
+                result += (isPicture ? rest[..<open].dropLast() : rest[..<open]) + "[\(words)](\(page.absoluteString.replacingOccurrences(of: "(", with: "%28").replacingOccurrences(of: ")", with: "%29")))"
+            } else if let name = name(label, target) {
+                result += isPicture ? rest[..<open].dropLast() : rest[..<open]
+                result += name
+            } else { result += rest[...end] }
+            rest = rest[inside.index(after: end)...]
+        }
+        return result + rest
+    }
+
+    /// nil: a link that a browser can open.
+    private static func name(_ label: Substring, _ target: Substring) -> String? {
+        let goal = target.trimmingCharacters(in: CharacterSet(charactersIn: "<> "))
+        let start = goal.lowercased()
+        guard !goal.isEmpty, !["http://", "https://", "mailto:", "localhost"].contains(where: start.hasPrefix) else { return nil }
+        let text = label.filter { $0 != "`" }
+        if start.hasPrefix("#") { return String(text) }
+        // “:42”, “:42:7” and “#L42” are worth keeping.
+        var line = ""
+        if let hash = goal.range(of: "#L") { line = String(goal[hash.upperBound...].prefix(while: \.isNumber)) }
+        else if let colon = goal.firstIndex(of: ":") { line = String(goal[goal.index(after: colon)...].prefix(while: \.isNumber)) }
+        guard text.contains(where: { !$0.isWhitespace }) else { return "`\(PathWords.parts(goal).name)`" }
+        // Words such as “the notes” stay words. Only names look like code.
+        let isName = !text.contains(" ") && (text.contains(".") || text.contains("/"))
+        guard isName else { return String(text) }
+        return "`\(text)\(line.isEmpty || text.contains(":") ? "" : ":" + line)`"
+    }
+}

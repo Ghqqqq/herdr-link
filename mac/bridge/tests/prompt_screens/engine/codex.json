@@ -1,0 +1,69 @@
+{
+ "advanced-open": [
+  "  Advanced Reasoning",
+  "  Uses more of the allowance",
+  "",
+  "› 1. Max    A difficult task",
+  "  2. Ultra  A larger task",
+  "",
+  "  enter session · esc back"
+ ],
+ "advanced-down": [
+  "  Advanced Reasoning",
+  "  Uses more of the allowance",
+  "",
+  "  1. Max    A difficult task",
+  "› 2. Ultra  A larger task",
+  "",
+  "  enter session · esc back"
+ ],
+ "after-esc": [
+  "\u001b[0m\u001b[38;2;128;128;128m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────\u001b[0m",
+  "\u001b[0m\u001b[1m› \u001b[0m\u001b[2mAsk Codex to do anything\u001b[0m",
+  "\u001b[0m\u001b[38;2;128;128;128m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────\u001b[0m",
+  "  \u001b[0m\u001b[38;2;246;226;183mGPT-6.3 Astra low fast \u001b[0m· \u001b[0m\u001b[38;2;171;223;167m~/example \u001b[0m· \u001b[0m\u001b[38;2;137;220;235mexample\u001b[0m",
+  "  \u001b[0m\u001b[1m←\u001b[0m for agents · \u001b[0m\u001b[1m?\u001b[0m for shortcuts                                                                                          ⚠ \u001b[0m\u001b[38;2;196;167;103m3 warnings\u001b[0m · \u001b[0m\u001b[1mf2\u001b[0m to view"
+ ],
+ "effort-of-second": [
+  "  \u001b[0m\u001b[1mSelect Reasoning Level for GPT-6.2 Astra\u001b[0m",
+  " ",
+  " ",
+  "\u001b[0m\u001b[1m\u001b[7m› 1. Low (default)    \u001b[0m\u001b[7mFast responses with lighter reasoning\u001b[0m\u001b[1m\u001b[7m                                                                                         \u001b[0m",
+  "  2. Medium           \u001b[0m\u001b[2mBalances speed and reasoning depth for everyday tasks\u001b[0m",
+  "  3. High             \u001b[0m\u001b[2mGreater reasoning depth for complex problems\u001b[0m",
+  "  4. Extra high       \u001b[0m\u001b[2mExtra high reasoning depth for complex problems\u001b[0m",
+  "  5. More reasoning…  \u001b[0m\u001b[2mMax and Ultra consume usage limits faster\u001b[0m",
+  " ",
+  "  \u001b[0m\u001b[1menter\u001b[0m\u001b[2m default · \u001b[0m\u001b[1ms\u001b[0m\u001b[2m session · \u001b[0m\u001b[1mesc\u001b[0m\u001b[2m back                                                                                                              \u001b[0m"
+ ],
+ "model-1": [
+  "  \u001b[0m\u001b[1mSelect Model and Effort\u001b[0m",
+  " ",
+  " ",
+  "\u001b[0m\u001b[1m\u001b[7m› 1. GPT-6.3 Astra (current)  \u001b[0m\u001b[7mOur most capable and intuitive model.\u001b[0m\u001b[1m\u001b[7m                                                                                 \u001b[0m",
+  "  2. GPT-6.2 Astra            \u001b[0m\u001b[2mPrevious generation model for complex coding and professional work.\u001b[0m",
+  "  3. GPT-6.2 Sol              \u001b[0m\u001b[2mFast, go-to model for coding and everyday work.\u001b[0m",
+  "  4. GPT-6.1 Terra            \u001b[0m\u001b[2mEfficient model that excels at visual understanding and computer use.\u001b[0m",
+  "  5. GPT-6.1 Sol              \u001b[0m\u001b[2mPrevious generation model for coding and everyday work.\u001b[0m",
+  "  6. GPT-6 Astra              \u001b[0m\u001b[2mPrevious generation model for complex coding and professional work.\u001b[0m",
+  "  7. GPT-6 Sol                \u001b[0m\u001b[2mLegacy model for coding and everyday work.\u001b[0m",
+  "  8. GPT-6 Luna               \u001b[0m\u001b[2mFast and affordable model for easier tasks.\u001b[0m",
+  "\u001b[0m\u001b[38;2;99;168;248m↓\u001b[0m",
+  "  \u001b[0m\u001b[1menter\u001b[0m\u001b[2m select · \u001b[0m\u001b[1mesc\u001b[0m\u001b[2m back                                                                                                                           \u001b[0m"
+ ],
+ "model-2": [
+  "  \u001b[0m\u001b[1mSelect Model and Effort\u001b[0m",
+  " ",
+  " ",
+  "  1. GPT-6.3 Astra (current)  \u001b[0m\u001b[2mOur most capable and intuitive model.\u001b[0m",
+  "\u001b[0m\u001b[1m\u001b[7m› 2. GPT-6.2 Astra            \u001b[0m\u001b[7mPrevious generation model for complex coding and professional work.\u001b[0m\u001b[1m\u001b[7m                                                   \u001b[0m",
+  "  3. GPT-6.2 Sol              \u001b[0m\u001b[2mFast, go-to model for coding and everyday work.\u001b[0m",
+  "  4. GPT-6.1 Terra            \u001b[0m\u001b[2mEfficient model that excels at visual understanding and computer use.\u001b[0m",
+  "  5. GPT-6.1 Sol              \u001b[0m\u001b[2mPrevious generation model for coding and everyday work.\u001b[0m",
+  "  6. GPT-6 Astra              \u001b[0m\u001b[2mPrevious generation model for complex coding and professional work.\u001b[0m",
+  "  7. GPT-6 Sol                \u001b[0m\u001b[2mLegacy model for coding and everyday work.\u001b[0m",
+  "  8. GPT-6 Luna               \u001b[0m\u001b[2mFast and affordable model for easier tasks.\u001b[0m",
+  "\u001b[0m\u001b[38;2;99;168;248m↓\u001b[0m",
+  "  \u001b[0m\u001b[1menter\u001b[0m\u001b[2m select · \u001b[0m\u001b[1mesc\u001b[0m\u001b[2m back                                                                                                                           \u001b[0m"
+ ]
+}

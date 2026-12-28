@@ -1,0 +1,159 @@
+{
+  "command": {
+    "cols": 120,
+    "rows": 40,
+    "ansi": [
+      "  Would you like to run the following command?",
+      "",
+      "  Environment: local",
+      "",
+      "  Reason: The sandbox is read-only. Allow touch ink21.txt in the current directory?",
+      "",
+      "  $ touch ink21.txt",
+      "",
+      "",
+      "› 1. Yes, proceed (y)",
+      "  2. Yes, and don't ask again for commands that start with `touch ink21.txt` (p)",
+      "  3. No, and tell Codex what to do differently (esc)",
+      "",
+      "  Press enter to confirm or esc to cancel"
+    ]
+  },
+  "create": {
+    "cols": 120,
+    "rows": 40,
+    "ansi": [
+      "• Added ink22.md (+1 -0)",
+      "    1 +Mercury",
+      "    + Show details",
+      "",
+      "",
+      "  Would you like to make the following edits?",
+      "",
+      "  Description: Apply proposed file edits",
+      "  Destination: /Users/dem/Documents/herdr-link/.lab/proj/ink22.md",
+      "",
+      "",
+      "› 1. Yes, proceed (y)",
+      "  2. Yes, and don't ask again for these files (a)",
+      "  3. No, and tell Codex what to do differently (esc)",
+      "",
+      "  Press enter to confirm or esc to cancel"
+    ]
+  },
+  "refused": {
+    "cols": 120,
+    "rows": 40,
+    "ansi": [
+      "  Would you like to run the following command?",
+      "",
+      "  Environment: local",
+      "",
+      "  Reason: The sandbox is read-only. Allow touch ink23.txt in the current directory?",
+      "",
+      "  $ touch ink23.txt",
+      "",
+      "",
+      "› 1. Yes, proceed (y)",
+      "  2. Yes, and don't ask again for commands that start with `touch ink23.txt` (p)",
+      "  3. No, and tell Codex what to do differently (esc)",
+      "",
+      "  Press enter to confirm or esc to cancel"
+    ]
+  },
+  "edit": {
+    "cols": 120,
+    "rows": 40,
+    "ansi": [
+      "• Edited ink22.md (+1 -1)",
+      "    1 -Mercury",
+      "    1 +Jupiter",
+      "    + Show details",
+      "",
+      "",
+      "  Would you like to make the following edits?",
+      "",
+      "  Description: Apply proposed file edits",
+      "  Destination: /Users/dem/Documents/herdr-link/.lab/proj/ink22.md",
+      "",
+      "",
+      "› 1. Yes, proceed (y)",
+      "  2. Yes, and don't ask again for these files (a)",
+      "  3. No, and tell Codex what to do differently (esc)",
+      "",
+      "  Press enter to confirm or esc to cancel"
+    ]
+  },
+  "collapsed": {
+    "cols": 120,
+    "rows": 40,
+    "ansi": [
+      "? Which output format should Codex use?",
+      "",
+      "  • JSON — structured data",
+      "  • CSV — comma-separated values",
+      "  • TSV — tab-separated values",
+      "",
+      "• Working (8s • esc to interrupt)",
+      "",
+      "• Queued follow-up inputs",
+      "  ? 1 question",
+      "    ⇧← to answer",
+      "───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────",
+      "› Ask Codex to do anything",
+      "───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────",
+      "  GPT-6.3 Astra medium fast · ~/Documents/herdr-link/.lab/proj · Run specified command",
+      "  ← for agents · ? for shortcuts                                                 Plan mode · ⚠ 3 warnings · f2 to view"
+    ]
+  },
+  "queued": {
+    "cols": 120,
+    "rows": 40,
+    "ansi": [
+      "? Which output format should Codex use?",
+      "",
+      "  • JSON — structured data",
+      "  • CSV — comma-separated values",
+      "  • TSV — tab-separated values",
+      "",
+      "• Working (13s • esc to interrupt)",
+      "",
+      "• Queued follow-up inputs",
+      "",
+      "",
+      "  Which output format should Codex use?",
+      "",
+      "  › 1. JSON — structured data",
+      "    2. CSV — comma-separated values",
+      "    3. TSV — tab-separated values",
+      "    4. Other",
+      "",
+      "  enter submit   ⌃] skip   ⇧→ main prompt"
+    ]
+  },
+  "queued-focus": {
+    "cols": 120,
+    "rows": 40,
+    "ansi": [
+      "? Which output format should Codex use?",
+      "",
+      "  • JSON — structured data",
+      "  • CSV — comma-separated values",
+      "  • TSV — tab-separated values",
+      "",
+      "• Working (21s • esc to interrupt)",
+      "",
+      "• Queued follow-up inputs",
+      "",
+      "",
+      "  Which output format should Codex use?",
+      "",
+      "    1. JSON — structured data",
+      "  › 2. CSV — comma-separated values",
+      "    3. TSV — tab-separated values",
+      "    4. Other",
+      "",
+      "  enter submit   ⌃] skip   ⇧→ main prompt"
+    ]
+  }
+}

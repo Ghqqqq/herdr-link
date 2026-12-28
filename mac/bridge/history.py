@@ -1,0 +1,829 @@
+"""On-demand, read-only index of resumable conversations. No transcript on disk."""
+import asyncio
+from collections import OrderedDict, defaultdict
+from compression import zstd
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
+from dataclasses import dataclass, replace
+from datetime import datetime
+from io import BytesIO
+import json
+import os
+from pathlib import Path
+import re
+import secrets
+import sqlite3
+import stat
+import threading
+import time
+from urllib.parse import unquote, urlsplit
+
+from feed import FeedUnavailable, agy, claude, codex
+from feed._files import valid_id
+from feed._shared import Display, human, obj, string
+import herdr
+from readers import roots
+from wire import AGENTS, integer, nonce, require, token
+
+WINDOW = 256 * 1024
+TEMPORARY = ("/tmp", "/private/tmp", "/var/folders", "/private/var/folders")
+# Recoverable errors in one record must not invalidate the other two stores.
+BAD = (OSError, ValueError, TypeError, KeyError, OverflowError, RecursionError, EOFError,
+       FeedUnavailable, sqlite3.Error, zstd.ZstdError)
+
+
+def safe(name):
+    name = name.casefold()
+    return "token" not in name and "oauth" not in name and name != "auth.json"
+
+
+def identifier(s):
+    # This value may ultimately become a CLI operand, never another switch.
+    return valid_id(s) and not s.startswith("-")
+
+
+def absolute(value):
+    if (isinstance(value, str) and value.startswith("/") and ".." not in value.split("/")
+            and not re.search(r"[\x00-\x1f\ud800-\udfff]", value)):
+        path = os.path.normpath(value)
+        if "/.config/herdr/" not in path + "/":
+            return path
+    return ""
+
+
+def search_only(cwd):
+    # A home that itself lies in a hidden folder hides nothing.
+    return ("/." in cwd.removeprefix(str(herdr.HOME)) or any(cwd == root or cwd.startswith(root + "/") for root in TEMPORARY))
+
+
+def stamp(path):
+    try:
+        st = path.lstat()
+        if stat.S_ISREG(st.st_mode):
+            return st.st_mtime_ns, st.st_size, st.st_ino, st.st_ctime_ns
+    except OSError:
+        pass
+
+
+def files(directory, depth, suffix):
+    """Only descend the fixed layouts used by feed. Never follow a store entry."""
+    try:
+        if directory.is_symlink():
+            return
+        with os.scandir(directory) as entries:
+            for e in entries:
+                if not safe(e.name):
+                    continue
+                if depth and e.is_dir(follow_symlinks=False):
+                    yield from files(Path(e.path), depth - 1, suffix)
+                elif not depth and e.name.endswith(suffix) and e.is_file(follow_symlinks=False):
+                    yield Path(e.path)
+    except OSError:
+        return
+
+
+def windows(path, size, limit=WINDOW):
+    """Offsets refer to uncompressed bytes. Drop torn lines at both boundaries."""
+    with open(path, "rb", opener=lambda p, f: os.open(p, f | os.O_NOFOLLOW)) as f:
+        if path.suffix == ".zst":
+            # A single zstd frame cannot seek to its tail. In particular, never
+            # ask ZstdFile to seek from EOF (it replays the entire archive).
+            with zstd.ZstdFile(BytesIO(f.read(2 * limit))) as stream:
+                # Most archives are automatic runs. Stop decompressing as soon
+                # as their session_meta identifies them.
+                header = stream.readline(2 * limit)
+                yield 0, header, False
+                body = stream.read(2 * limit - len(header))
+                full = size <= 2 * limit and len(header) + len(body) < 2 * limit and body.endswith(b"\n")
+                yield len(header), body, full
+            return
+        data = f.read(size if size <= 2 * limit else limit)
+        yield 0, data, len(data) == size and data.endswith(b"\n")
+        if size > 2 * limit:
+            start = size - limit - 1
+            f.seek(start)
+            data = f.read(limit + 1)
+            skip = data.find(b"\n") + 1
+            if skip:
+                yield start + skip, data[skip:], False
+
+
+def lines(path, size, limit=WINDOW):
+    for start, data, full in windows(path, size, limit):
+        first = int(bool(start) and path.suffix == ".zst")
+        for ordinal, line in enumerate(data.split(b"\n")[:-1], first):
+            yield start, ordinal, line, full
+            start += len(line) + 1
+
+
+def title_index(path, size, display):
+    # Same last-update rule as feed.codex.index_title, once for all sessions.
+    titles = {}
+    for _, _, line, _ in lines(path, size, 1024 * 1024):
+        row = codex._object(line)
+        sid, when = row.get("id"), row.get("updated_at")
+        if not identifier(sid):
+            continue
+        try:
+            when = datetime.fromisoformat(when).timestamp() if isinstance(when, str) else float(when)
+        except BAD:
+            when = 0
+        if sid not in titles or when >= titles[sid][0]:
+            titles[sid] = when, display.title(row.get("thread_name"))
+    return {key: value for key, (_, value) in titles.items()}
+
+
+def plugin_workers(path, size, host):
+    # Only consume the bound provider and stable handle from a matching job.
+    # Searching raw text here could mistake a prompt example for a real session.
+    if size > 8 * 1024 * 1024:
+        return
+    with open(path, "rb", opener=lambda p, f: os.open(p, f | os.O_NOFOLLOW)) as f:
+        row = codex._object(f.read(size))
+    if row.get("id") != path.stem or row.get("host", "antigravity") != host:
+        return
+    provider = {"codex": "codex", "claude": "claude", "antigravity": "agy"}.get(
+        string(row.get("backend", "codex")))
+    if provider and identifier(row.get("threadId")):
+        return provider, row["threadId"]
+
+
+def worker_ids(path, size):
+    # crew.py v1 crew/<session>/jobs/<id>.json and the older state/<ws>/jobs/
+    # records. Never open results, activity logs or paths supplied by a job.
+    with open(path, "rb", opener=lambda p, f: os.open(p, f | os.O_NOFOLLOW)) as f:
+        if size <= 65536:
+            row = codex._object(f.read(size))
+            return {sid for sid in (row.get("threadId"), obj(row.get("request")).get("threadId"))
+                    if identifier(sid)}
+        # Jobs can be large, single-line JSON records. Keep both fragments.
+        chunks = [f.read(32768)]
+        f.seek(size - 32768)
+        chunks.append(f.read(32768))
+    return {sid.decode() for data in chunks for sid in
+            re.findall(rb'"threadId"\s*:\s*"([a-zA-Z0-9_-]{1,160})"', data)}
+
+
+def automated(row):
+    source = row.get("source")
+    return (source in ("exec", "print", "sdk", "workflow", "subagent", "workflow_agent")
+            or any(k in obj(source) for k in ("subagent", "workflow"))
+            or row.get("sessionKind") in ("workflow", "workflow-agent", "subagent", "print", "sdk")
+            or any(row.get(k) for k in ("agent_path", "agent_nickname", "agent_role", "agentId",
+                                         "parent_thread_id", "workflowId", "workflow_id", "isPrintMode",
+                                         "isWorkflowAgent", "isSubagent"))
+            or string(row.get("entrypoint")).startswith(("sdk", "print", "workflow"))
+            or string(row.get("agentType")).startswith(("workflow", "fugato:")))
+
+
+@dataclass(frozen=True, slots=True)
+class Segment:
+    sid: str
+    cwd: str
+    title: str | None
+    messages: tuple
+    thread: str = ""
+    base: dict | None = None
+    complete: bool = True
+    links: tuple = ()
+    fork: str = ""
+
+    def fork_of(self, parent):
+        return self.sid != parent.sid and bool(self.fork) and self.fork in (parent.sid, parent.thread)
+
+
+def claude_log(path, size, display):
+    sid = path.stem
+    if not identifier(sid) or sid.startswith("agent-"):
+        return
+    titles = claude.Titles(sid, display)
+    cwd = ""
+    messages = []
+    bound = False
+    links, fork = set(), ""
+    for off, ordinal, line, full in lines(path, size):
+        if not any(tag in line for tag in (b'"user"', b'"assistant"', b'-title"', b'continued-in',
+                                           b'FromSessionId"', b'continuedInSessionId"')) and (
+                bound or b'"sessionId"' not in line):
+            continue
+        row = codex._object(line)
+        if row.get("isSidechain") or row.get("sessionId", sid) != sid:
+            continue
+        if row.get("sessionId") == sid:
+            bound = True
+            cwd = cwd or absolute(row.get("cwd"))
+        # A continuation marker can omit sessionId. It never establishes
+        # ownership of a log on its own, only a human turn can do that.
+        if row.get("sessionId") == sid or row.get("type") == "continued-in":
+            for key in ("continuedInSessionId", "continuedFromSessionId", "resumedFromSessionId", "session_id"):
+                if identifier(other := row.get(key)) and other != sid:
+                    links.add(other)
+            if identifier(other := row.get("forkedFromSessionId")):
+                fork = other
+        if automated(row):
+            return
+        if row.get("type") in ("custom-title", "ai-title"):
+            titles.observe(row, off)
+            continue
+        kind = row.get("type")
+        if kind not in ("user", "assistant") or not bound:
+            continue
+        cwd = cwd or absolute(row.get("cwd"))
+        if (row.get("toolUseResult") is not None or obj(row.get("origin")).get("kind") == "task-notification"
+                or obj(row.get("message")).get("role", kind) != kind):
+            continue
+        # Project only text. Exclude mixed tool results before decoding so
+        # indexing cannot fan out to worker records, tool arguments or diffs.
+        msg = obj(row.get("message"))
+        content = msg.get("content")
+        if isinstance(content, list):
+            if any(obj(b).get("type") == "tool_result" for b in content):
+                continue
+            msg["content"] = [b for b in content if obj(b).get("type") == "text"]
+        event = claude.decode(row, (0, off), display, sid, workers=None)
+        text = "\n".join(p.data["text"] for p in event.parts if p.data["kind"] == kind)
+        if text.strip():
+            messages.append((off, ordinal, kind, text))
+    if messages:
+        return Segment(sid, cwd, titles.value, tuple(messages), complete=full, links=tuple(links), fork=fork)
+
+
+def codex_log(path, size, display):
+    sid = cwd = ""
+    base = None
+    links, fork = (), ""
+    messages, fallback = [], []
+    for off, ordinal, line, full in lines(path, size):
+        if not any(tag in line for tag in (b'"session_meta"', b'"history_base"', b'"UserMessage"',
+                                           b'"AgentMessage"', b'"message"', b'"user_message"',
+                                           b'"agent_message"', b'"turn_context"')):
+            continue
+        row = codex._object(line)
+        payload = obj(row.get("payload"))
+        kind, subtype = row.get("type"), payload.get("type")
+        if kind == "session_meta":
+            sid = payload.get("id")
+            if (not identifier(sid) or sid not in path.name or automated(payload)
+                    or automated(obj(payload.get("source")))):
+                return
+            cwd = absolute(payload.get("cwd"))
+            base = payload.get("history_base") or row.get("history_base")
+            links = tuple(value for k in ("session_id", "resumed_from_id", "continued_from_id")
+                          if identifier(value := payload.get(k)) and value != sid)
+            if identifier(value := payload.get("forked_from_id")):
+                fork = value
+        elif kind == "history_base":
+            base = payload
+        elif kind == "turn_context":
+            cwd = cwd or absolute(payload.get("cwd"))
+        elif (kind == "event_msg" and subtype == "item_completed"
+              and obj(payload.get("item")).get("type") in ("UserMessage", "AgentMessage")):
+            part = codex._item(payload["item"], display, False, False)
+            if part:
+                messages.append((off, ordinal, part.data["kind"], part.data["text"]))
+        elif kind == "response_item" and subtype == "message":
+            if "origin" in payload and obj(payload["origin"]).get("kind") != "human":
+                continue
+            part = codex._fallback(payload, display, False)
+            if part:
+                fallback.append((off, ordinal, part.data["kind"], part.data["text"]))
+        elif kind == "event_msg" and subtype in ("user_message", "agent_message"):
+            # Pre-item rollouts. Never inspect task_complete summaries or reasoning.
+            role = "user" if subtype == "user_message" else "assistant"
+            text = string(payload.get("message"))
+            if (human(text) and ("origin" not in payload or obj(payload["origin"]).get("kind") == "human")
+                    and payload.get("phase") in (None, "commentary", "final_answer")):
+                messages.append((off, ordinal, role, display.text(text, user=role == "user")))
+    if not sid:
+        return
+    suffix = path.name.removesuffix(".zst").removesuffix(".jsonl").partition("-" + sid + "_")[2]
+    thread = suffix if identifier(suffix) else sid
+    # The authoritative and compatibility streams usually duplicate each other.
+    roles = {m[2] for m in messages}
+    messages.extend(m for m in fallback if m[2] not in roles)
+    return Segment(sid, cwd, None, tuple(sorted(messages)), thread, base, full, links, fork)
+
+
+def database(path):
+    # Closed WAL stores often have no -shm. Immutable prevents SQLite creating
+    # sidecars. Only attach a live WAL when both sidecars already exist.
+    wal, shm = (Path(str(path) + suffix) for suffix in ("-wal", "-shm"))
+    if path.is_symlink() or wal.is_symlink() or shm.is_symlink():
+        raise ValueError
+    flags = "?mode=ro" if stamp(wal) and stamp(shm) else "?mode=ro&immutable=1"
+    db = sqlite3.connect(path.as_uri() + flags, uri=True, timeout=0, autocommit=True)
+    db.execute("pragma query_only=on")
+    db.execute("pragma trusted_schema=off")
+    return db
+
+
+def summaries(path, size):
+    result = {}
+    with closing(database(path)) as db:
+        columns = {r[1] for r in db.execute("pragma table_info(conversation_summaries)")}
+        fields = [k for k in ("parent_conversation_id", "non_top_level", "nesting_depth",
+                              "spawner_conversation_id", "agent_name", "source", "is_print_mode",
+                              "non_interactive_mode", "last_modified_time") if k in columns]
+        names = ", ".join(["conversation_id", "substr(workspace_uris,1,8192)", "substr(title,1,1024)"] + fields)
+        for sid, raw, title, *values in db.execute("select " + names + " from conversation_summaries"):
+            attrs = dict(zip(fields, values))
+            source = string(attrs.pop("source", "")).lower()
+            modified = attrs.pop("last_modified_time", None)
+            if not identifier(sid) or any(attrs.values()) or source in (
+                    "workflow", "subagent", "print", "sdk", "non_interactive",
+                    "cortex_trajectory_source_subagent", "cortex_trajectory_source_sdk"):
+                continue
+            try:
+                at = int(datetime.fromisoformat(modified).timestamp() * 1000)
+            except BAD:
+                at = 0
+            try:
+                uris = json.loads(raw) if string(raw).startswith("[") else [raw]
+                uri = urlsplit(uris[0])
+                if uri.scheme == "file" and uri.netloc in ("", "localhost"):
+                    if cwd := absolute(unquote(uri.path)):
+                        result[sid] = cwd, title, at
+            except (IndexError, *BAD):
+                continue
+    return result
+
+
+def trajectory(path, size, display):
+    with closing(database(path)) as db:
+        if db.execute("pragma user_version").fetchone() != (1,):
+            return
+        if db.execute("select cascade_id from trajectory_meta limit 2").fetchall() != [(path.stem,)]:
+            return
+        # Read a bounded number of rowids from either end, then just the
+        # person, planner and checkpoint blobs. No scan across tool output.
+        rows = {}
+        for order in ("asc", "desc"):
+            rows.update((row[0], row[1:]) for row in db.execute(
+                "select idx, step_type, status, step_format, length(step_payload) "
+                f"from steps order by idx {order} limit 49"))
+        # A lookahead row at each end detects a missing middle even if
+        # the database uses non-contiguous step indices.
+        complete = len(rows) <= 96
+        messages = []
+        title = None
+        for idx, (kind, status, fmt, length) in sorted(rows.items()):
+            if kind not in (agy.USER, agy.PLANNER, agy.CHECKPOINT) or fmt != 0 or not 0 < length <= WINDOW:
+                if kind == agy.USER:
+                    complete = False
+                continue
+            with db.blobopen("steps", "step_payload", idx, readonly=True) as blob:
+                step, _ = agy._decode(display, idx, kind, status, blob.read(WINDOW), 0)
+            title = step.title or title
+            for item in step.items:
+                if item["kind"] in ("user", "assistant"):
+                    messages.append((idx, idx, item["kind"], item["text"]))
+        return Segment(path.stem, "", title, tuple(messages), complete=complete)
+
+
+@dataclass(frozen=True, slots=True)
+class Conversation:
+    agent: str
+    sid: str
+    paths: tuple
+    ids: tuple
+    cwd: str
+    title: str
+    at: int
+    turns: int | None
+    first: str
+    last: str
+    gone: bool = False
+    aliases: tuple = ()
+    dependencies: tuple = ()
+
+    def opened(self, panes):
+        for tid, pane in panes.items():
+            if pane["kind"] == self.agent and self.matches(pane, include_aliases=True):
+                return tid
+
+    def active(self, by_ref):
+        for value in self.ids + self.paths + self.aliases:
+            if tid := by_ref.get((self.agent, value)):
+                return tid
+
+    def matches(self, pane, *, include_aliases=False):
+        # An older copy already open in Herdr prevents a second launch.
+        # It must not authorize a first paste into a different recipient.
+        ref = herdr.session_ref(pane)
+        if not ref:
+            return False
+        value = ref["value"] if ref["kind"] == "id" else Path(ref["value"]).expanduser()
+        return value in self.ids + self.paths or (include_aliases and value in self.aliases)
+
+    def launch_folder(self):
+        require(all(stamp(p) and not p.is_symlink() and p.resolve() == p
+                    for p in self.paths + self.dependencies), "gone")
+        require(os.path.isdir(self.cwd), "folder_gone")
+        return self.cwd
+
+
+def conversation(agent, path, seg, at, display, *, chain=(), title=None, cwd=None):
+    messages = []
+    ordinal = 0
+    for _, parent, cut in chain:
+        offset = cut.get("end_byte_offset")
+        end = cut.get("end_ordinal_exclusive")
+        if type(offset) is int:
+            messages.extend(m for m in parent.messages if m[0] < offset)
+        elif type(end) is int:
+            messages.extend(m for m in parent.messages if ordinal + m[1] < end)
+        else:
+            return
+        if type(end) is int:
+            ordinal = end
+    messages.extend(seg.messages)
+    people = [m[3] for m in messages if m[2] == "user" and m[3].strip()]
+    cwd = cwd or seg.cwd or next((p.cwd for _, p, _ in chain if p.cwd), "")
+    if not people or not cwd or people[0].lstrip().startswith(("[Fugato ", "[Fugato]", "Delegated worker contract:")):
+        return
+    title = display.title(title) or seg.title or display.title(people[0]) or AGENTS[agent]
+    ids, paths = {seg.sid, seg.thread}, [path]
+    # A fork may borrow its first messages from the source via history_base.
+    # Keep those files for validation, without treating the source as a pane
+    # belonging to the fork. Equal endpoints are handled in continuations().
+    dependencies, child = [], seg
+    for p, parent, _ in reversed(chain):
+        if dependencies or child.fork_of(parent):
+            dependencies.append(p)
+        else:
+            paths.append(p)
+            ids.update((parent.sid, parent.thread))
+        child = parent
+    complete = seg.complete and all(s.complete for _, s, _ in chain)
+    return Conversation(agent, seg.sid, tuple(paths), tuple(ids - {""}), cwd, title, at,
+                        len(people) if complete else None, people[0], messages[-1][3],
+                        dependencies=tuple(dependencies))
+
+
+class Cancelled(Exception):
+    pass
+
+
+class Index:
+    """One writer. Only immutable tuples of conversation projections are published."""
+
+    def __init__(self, dirs):
+        self.roots = dirs
+        self.display = Display(dirs.home)
+        self.cache = {}
+        self.rows = ()
+        self.complete = False
+        self.demand = 0
+
+    def pace(self):
+        # Sleep on this thread alone. Measure actual CPU, not I/O or wall time.
+        if self.stop.is_set() or time.monotonic() > self.demand:
+            raise Cancelled
+        cpu = time.thread_time() - self.cpu
+        if cpu >= .003:
+            delay = cpu / .26 - (time.monotonic() - self.wall)
+            if delay > 0 and self.stop.wait(delay):
+                raise Cancelled
+            self.cpu, self.wall = time.thread_time(), time.monotonic()
+
+    def read(self, path, reader, *args, version=None):
+        self.pace()
+        self.seen.add(path)
+        version = version or stamp(path)
+        if not version:
+            return
+        if path.suffix == ".db":
+            version += (stamp(Path(str(path) + "-wal")),)
+        cached = self.cache.get(path)
+        if cached and cached[0] == version:
+            return cached[1]
+        try:
+            value = reader(path, version[1], *args)
+        except BAD:
+            return  # retry a busy database or a concurrently replaced file
+        self.cache[path] = version, value
+        return value
+
+    def exclusions(self):
+        override = os.getenv("HERDR_LINK_FUGATO")
+        stores = ([Path(s).expanduser() for s in override.split(os.pathsep) if s] if override
+                  else [self.roots.home / ".claude/codex-isolated/duet"])
+        workers = set()
+        for store in stores:
+            for base in (store / "crew", store / "state"):
+                for path in files(base, 2, ".json"):
+                    if path.parent.name == "jobs" and identifier(path.stem):
+                        workers.update(self.read(path, worker_ids) or ())
+        per_agent = {agent: set(workers) for agent in ("claude", "codex", "agy")}
+        for host, roots, plugin in (("antigravity", self.roots.agy, "anti-fugato"),
+                                    ("codex", self.roots.codex, "codex-fugato")):
+            for root in roots:
+                data = root / "plugin_data"
+                if data.is_symlink() or (data / plugin).is_symlink():
+                    continue
+                for path in files(data / plugin / "jobs", 0, ".json"):
+                    if identifier(path.stem) and (pair := self.read(path, plugin_workers, host)):
+                        per_agent[pair[0]].add(pair[1])
+        return per_agent
+
+    def scan(self, stop):
+        self.stop, self.seen = stop, set()
+        self.missing = {}
+        self.cpu, self.wall = time.thread_time(), time.monotonic()
+        try:
+            self.build()
+        except Cancelled:
+            return
+        self.cache = {path: value for path, value in self.cache.items() if path in self.seen}
+        self.complete = True
+
+    def checked(self, row):
+        # A directory can disappear or return without changing any transcript.
+        # Stat once per directory on this scan, never on the message loop.
+        if row.cwd not in self.missing:
+            self.missing[row.cwd] = not os.path.isdir(row.cwd)
+        return replace(row, gone=True) if self.missing[row.cwd] else row
+
+    def build(self):
+        excluded = self.exclusions()
+        todo, names, workspaces = [], {}, {}
+        rollouts = defaultdict(list)
+        stores = (("claude", "projects", 1, ".jsonl"), ("codex", "sessions", 3, (".jsonl", ".jsonl.zst")),
+                  ("agy", "conversations", 0, ".db"))
+        for agent, directory, depth, ext in stores:
+            for root in {p.resolve() for p in getattr(self.roots, agent)}:
+                if agent == "codex":
+                    if root == self.roots.home / ".claude/codex-isolated":
+                        continue
+                    names[root] = self.read(root / "session_index.jsonl", title_index, self.display) or {}
+                if agent == "agy":
+                    workspaces[root] = self.read(root / "conversation_summaries.db", summaries) or {}
+                for path in files(root / directory, depth, ext):
+                    self.pace()
+                    if agent == "codex" and not path.name.startswith("rollout-"):
+                        continue
+                    if agent == "agy" and (path.stem in excluded[agent] or path.stem not in workspaces[root]):
+                        continue
+                    if version := stamp(path):
+                        at = version[0] // 1_000_000
+                        if agent == "agy":
+                            at = workspaces[root][path.stem][2] or at
+                        if agent == "codex" and not self.complete:
+                            rollouts[root].append((path, version))
+                        todo.append((at, agent, path, root, version))
+        todo.sort(reverse=True)
+        rows, parts = [], defaultdict(list)
+        added = set()
+        publish = time.monotonic() + .10
+        for i, (at, agent, path, root, version) in enumerate(todo):
+            if path in added:
+                continue
+            reader = {"agy": trajectory, "claude": claude_log, "codex": codex_log}[agent]
+            seg = self.read(path, reader, self.display, version=version)
+            workers = excluded[agent]
+            if not seg or seg.sid in workers or seg.thread in workers:
+                continue
+            if agent == "codex":
+                self.rollout(parts[root], rollouts[root], added, workers, path, seg, at)
+            else:
+                cwd, title = workspaces[root][seg.sid][:2] if agent == "agy" else (None, None)
+                row = conversation(agent, path, seg, at, self.display, cwd=cwd, title=title)
+                if row:
+                    rows.append(self.checked(row))
+            # Never split a millisecond tie across two partial publications.
+            if not self.complete and time.monotonic() >= publish and i + 1 < len(todo) and todo[i + 1][0] != at:
+                self.publish(rows, parts, names, at)
+                publish = time.monotonic() + .12
+        self.publish(rows, parts, names)
+
+    def rollout(self, logs, candidates, added, workers, path, seg, at):
+        # Before publishing a cold page, load the actual chain of a newly
+        # discovered child. Otherwise an older page might advance the cursor
+        # past that child while its first human message is still unscanned.
+        pending = [(path, seg, at)]
+        while pending:
+            path, seg, at = pending.pop()
+            if path in added:
+                continue
+            added.add(path)
+            logs.append((path, seg, at))
+            parent = obj(seg.base).get("thread_id")
+            if not identifier(parent):
+                continue
+            for file, version in candidates:
+                if file in added or parent not in file.name:
+                    continue
+                prior = self.read(file, codex_log, self.display, version=version)
+                if prior and prior.thread == parent and prior.sid not in workers and parent not in workers:
+                    pending.append((file, prior, version[0] // 1_000_000))
+
+    def publish(self, rows, parts, names, cutoff=None):
+        all_rows = rows.copy()
+        for root, logs in parts.items():
+            by_thread = defaultdict(list)
+            for path, seg, _ in logs:
+                by_thread[seg.thread].append((path, seg))
+            superseded = set()
+            for _, seg, _ in logs:
+                parent = obj(seg.base).get("thread_id")
+                if identifier(parent) and seg.thread != parent:
+                    if any(not seg.fork_of(prior) for _, prior in by_thread.get(parent, ())):
+                        superseded.add(parent)
+            for path, seg, at in logs:
+                if seg.thread in superseded:
+                    continue
+                chain, seen, base = [], {path}, seg.base
+                while base:
+                    ident = obj(base).get("thread_id")
+                    if not identifier(ident):
+                        break
+                    parents = [(p, s) for p, s in by_thread.get(ident, ()) if p not in seen]
+                    if len(parents) != 1:
+                        break
+                    parent, prior = parents[0]
+                    seen.add(parent)
+                    chain.append((parent, prior, base))
+                    base = prior.base
+                else:
+                    title = names[root].get(seg.sid) or names[root].get(seg.thread)
+                    row = conversation("codex", path, seg, at, self.display, chain=chain[::-1], title=title)
+                    if row:
+                        all_rows.append(self.checked(row))
+        # A duplicate id in two roots or branching rollouts is not a unique
+        # launch target. A parent linked by the same session id is superseded.
+        unique = {}
+        for row in all_rows:
+            key = row.agent, row.sid
+            if key in unique:
+                old = unique[key]
+                if old is None or row.paths[0] in old.paths:
+                    continue
+                if old.paths[0] not in row.paths:
+                    unique[key] = None
+                    continue
+            unique[key] = row
+        ordered = sorted(filter(None, unique.values()), key=lambda r: (-r.at, r.agent, r.sid))
+        # A prefetched fork source may be a distinct, much older conversation.
+        # Do not let it advance a cold cursor beyond the scanned prefix.
+        self.rows = tuple(r for r in self.continuations(ordered) if cutoff is None or r.at >= cutoff)
+
+    def continuations(self, ordered):
+        """Collapse linked copies before paging, retaining all valid pane references.
+
+        Explicit forks can evolve independently. Tie them back to their source
+        only while both visible endpoints match. Text alone never identifies a
+        conversation (a person can make the same request more than once).
+        """
+        owners, neighbours = {}, defaultdict(set)
+        for i, row in enumerate(ordered):
+            if row.agent == "agy":
+                continue
+            segments = [self.cache[p][1] for p in row.paths]
+            root = row.paths[0].parents[2 if row.agent == "claude" else 4]
+            fork = next((s.fork for s in segments if s.fork), "")
+            ids = row.ids if fork else row.ids + tuple(v for s in segments for v in s.links)
+            keys = [(sid,) for sid in ids]
+            keys.extend((sid, row.first, row.last) for sid in (*row.ids, fork) if sid)
+            for key in keys:
+                other = owners.setdefault((root, row.agent, key), i)
+                if other != i:
+                    neighbours[i].add(other)
+                    neighbours[other].add(i)
+
+        seen = set()
+        for i, row in enumerate(ordered):
+            if i in seen:
+                continue
+            if i not in neighbours:
+                yield row
+                continue
+            seen.add(i)
+            pending, aliases = [i], set()
+            turns = row.turns
+            while pending:
+                for j in neighbours[pending.pop()] - seen:
+                    seen.add(j)
+                    pending.append(j)
+                    old = ordered[j]
+                    aliases.update(old.ids)
+                    aliases.update(old.paths)
+                    if (old.first, old.last, old.turns) != (row.first, row.last, turns):
+                        turns = None
+            yield replace(row, aliases=tuple(aliases), turns=turns)
+
+
+class History:
+    """Pages are fixed snapshots. A cold cursor may also await an unscanned suffix."""
+
+    def __init__(self, worker, dirs=None):
+        self.worker = worker
+        self.index = Index(dirs or roots())
+        self.pool = ThreadPoolExecutor(1, "history")
+        self.task = None
+        self.stop = threading.Event()
+        self.refs, self.keys = {}, {}
+        self.pages = OrderedDict()
+
+    def disconnect(self):
+        self.stop.set()
+
+    def close(self):
+        self.disconnect()
+        self.pool.shutdown(wait=False, cancel_futures=True)
+
+    def lookup(self, ref, agent):
+        row = self.refs.get(ref)
+        require(row and row.agent == agent, "gone")
+        # A cold page may have preceded the discovery of an older alias.
+        # Refresh those pane matches without changing the selected target.
+        return next((r for r in self.index.rows if r.agent == agent and r.sid == row.sid
+                     and r.cwd == row.cwd and r.paths[0] == row.paths[0]), row)
+
+    def reference(self, row):
+        key = row.agent, row.sid, row.cwd
+        if key not in self.keys:
+            self.keys[key] = "h_" + secrets.token_urlsafe(18)
+        ref = self.keys[key]
+        self.refs[ref] = row
+        return ref
+
+    def select(self, criteria, panes, by_ref, floor):
+        agent, folder, words = criteria
+        for row in self.index.rows:
+            if floor and (-row.at, row.agent, row.sid) <= floor:
+                continue
+            if agent and row.agent != agent:
+                continue
+            if not words and (row.gone or search_only(row.cwd)):
+                continue
+            if folder and folder != row.cwd and folder not in herdr.project_labels({"project": row.cwd}).values():
+                continue
+            if words:
+                tid = row.active(by_ref)
+                title = panes[tid].get("user_title") if tid else None
+                text = "\n".join((title or row.title, self.index.display.path(row.cwd), row.first, row.last)).casefold()
+                if not all(word in text for word in words):
+                    continue
+            yield row
+
+    async def page(self, message, serial):
+        key = nonce(message.get("nonce"))
+        agent, folder = message.get("agent"), message.get("folder")
+        require(agent in (None, "claude", "codex", "agy"))
+        if folder is not None:
+            token(folder, 4096)
+        limit = integer(message.get("limit", 40), 1, 200)
+        query = message.get("query", "")
+        require(isinstance(query, str) and len(query) <= 512)
+        criteria = agent, folder, tuple(query.casefold().split())
+        after = message.get("after")
+        rest, floor, partial = (), None, False
+        if after is not None:
+            cursor = self.pages.get(token(after))
+            require(cursor and cursor[0] == criteria, "gone")
+            _, rest, floor, partial = cursor
+        if self.worker.serial != serial:
+            return
+        self.index.demand = time.monotonic() + 12
+        if not after or partial:
+            if not self.task or self.task.done() or self.stop.is_set():
+                self.stop = threading.Event()
+                self.task = asyncio.get_running_loop().run_in_executor(self.pool, self.index.scan, self.stop)
+            budget = .06 if self.index.complete else (.18 if self.index.rows or after else 1.65)
+            await asyncio.wait([self.task], timeout=budget)
+            if self.task.done():
+                self.task.result()
+        if self.worker.serial != serial:
+            return
+        panes = self.worker.inbox.panes if self.worker.inbox.online else {}
+        by_ref = {}
+        for tid, pane in panes.items():
+            if ref := herdr.session_ref(pane):
+                value = ref["value"] if ref["kind"] == "id" else Path(ref["value"]).expanduser()
+                by_ref.setdefault((pane["kind"], value), tid)
+        if not after or partial:
+            partial = not self.index.complete
+            rows = tuple(self.select(criteria, panes, by_ref, floor))
+        else:
+            rows = rest
+        items = []
+        for row in rows[:limit]:
+            tid = row.active(by_ref)
+            title = panes[tid].get("user_title") if tid else None
+            item = dict(ref=self.reference(row), agent=row.agent, at=row.at, open=tid,
+                        title=herdr.display(title)[:96] if title else row.title,
+                        last=next(iter(row.last.splitlines()), "")[:200],
+                        **herdr.project_labels({"project": row.cwd}))
+            if row.turns is not None:
+                item["turns"] = row.turns
+            if row.gone:
+                item["gone"] = True
+            items.append(item)
+            floor = -row.at, row.agent, row.sid
+        cursor = None
+        if partial or len(rows) > limit:
+            cursor = secrets.token_urlsafe(16)
+            self.pages[cursor] = criteria, (() if partial else rows[limit:]), floor, partial
+            if len(self.pages) > 96:
+                self.pages.popitem(last=False)
+        return dict(type="history", nonce=key, items=items, after=cursor)

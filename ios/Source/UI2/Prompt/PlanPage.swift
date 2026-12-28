@@ -1,0 +1,120 @@
+import Foundation
+
+/// Whether a plan may be decided on as it is laid out. The layout may leave out
+/// the signs of Markdown and nothing else. When a single letter is missing, or
+/// in doubt, the card shows the text as it was written. Pure, tested.
+enum PlanPage {
+    static func isExact(_ source: String) -> Bool {
+        let page = MarkdownPages.page(source, exact: true)
+        return !page.isCut && lines(words(page.blocks)) == lines(bare(source))
+    }
+
+    /// Without blanks, but line by line: a break can end a command.
+    private static func lines(_ text: String) -> [String] {
+        text.split(whereSeparator: \.isNewline).map { line in String(String.UnicodeScalarView(line.unicodeScalars.filter { !$0.properties.isWhitespace })) }.filter { !$0.isEmpty }
+    }
+
+    /// Everything that a reader can see of these blocks.
+    private static func words(_ blocks: [MarkdownPages.Block]) -> String {
+        blocks.map { block in
+            switch block.kind {
+            case .paragraph(let text), .heading(_, let text): return String(text.characters)
+            case .list(let items): return items.map { ($0.number.map(String.init) ?? "") + String($0.text.characters) }.joined(separator: "\n")
+            case .quote(let inside): return words(inside)
+            case .code(let code): return code.source
+            case .table(let table):
+                return table.source ?? ([table.header] + table.rows).map { $0.map { String($0.characters) }.joined(separator: " ") }.joined(separator: "\n")
+            case .rule: return ""
+            }
+        }.joined(separator: "\n")
+    }
+
+    /// The source without the signs that were certainly meant as Markdown. It
+    /// takes away too little rather than too much: what stays makes a difference.
+    static func bare(_ source: String) -> String {
+        let lines = source.replacingOccurrences(of: "\r\n", with: "\n").split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
+        var result: [String] = []
+        var fence: (mark: Character, width: Int)?
+        var isTable = false
+        /// Where the text of the open list items begins.
+        var lists: [Int] = []
+        for (index, line) in lines.enumerated() {
+            let body = line.trimmingCharacters(in: .whitespaces)
+            if let open = fence {
+                if body.count >= open.width, body.allSatisfy({ $0 == open.mark }) { fence = nil } else { result.append(line) }
+                continue
+            }
+            if let mark = body.first, mark == "`" || mark == "~" {
+                let width = body.prefix { $0 == mark }.count, info = body.dropFirst(width).trimmingCharacters(in: .whitespaces)
+                if width >= 3, mark == "~" || !info.contains("`") {
+                    fence = (mark, width)
+                    if info.wholeMatch(of: #/[A-Za-z0-9+#._-]{0,24}/#) == nil { result.append(info) }
+                    continue
+                }
+            }
+            // Set in by four from where the text around it begins, or carrying on a
+            // command: that can be code, so every sign counts.
+            let indent = width(of: line)
+            if !body.isEmpty { while let last = lists.last, indent < last { lists.removeLast() } }
+            let isCode = indent >= (lists.last ?? 0) + 4 || index > 0 && lines[index - 1].hasSuffix("\\")
+            if !isCode, let sign = body.prefixMatch(of: #/(?:[-*+]|\d{1,9}[.)])\s+/#) { lists.append(indent + sign.output.count) }
+            // Only the simplest quotes. In others the signs belong to what is quoted.
+            let isOdd = body.first == ">" && body.wholeMatch(of: #/>(?: ?[^\s>].*)?/#) == nil
+            if isCode || isOdd { result.append(body); continue }
+            if isTable, !body.contains("|") { isTable = false }
+            let isHeader = !isTable && body.contains("|") && index + 1 < lines.count && isDivider(lines[index + 1])
+            if isTable && isDivider(body) { continue }
+            if isHeader { isTable = true }
+            if isTable { result.append(inline(body.replacingOccurrences(of: "|", with: " "))); continue }
+            result.append(plain(body))
+        }
+        return result.joined(separator: "\n")
+    }
+
+    private static func width(of line: String) -> Int {
+        line.prefix { $0 == " " || $0 == "\t" }.reduce(0) { $0 + ($1 == "\t" ? 4 - $0 % 4 : 1) }
+    }
+
+    private static func isDivider(_ line: String) -> Bool {
+        line.contains("|") && line.contains("-") && line.wholeMatch(of: #/\s*\|?\s*:?-+:?\s*(\|\s*:?-+:?\s*)*\|?\s*/#) != nil
+    }
+
+    private static func plain(_ line: String) -> String {
+        var line = Substring(line)
+        while line.first == ">" { line = line.dropFirst().drop { $0 == " " } }
+        if line.wholeMatch(of: #/([-*_=])[ ]*(\1[ ]*){2,}/#) != nil { return "" }
+        if let head = line.prefixMatch(of: #/\#{1,6}\s+/#) {
+            line = line[head.range.upperBound...]
+            if let tail = line.firstMatch(of: #/\s+\#+$/#) { line = line[..<tail.range.lowerBound] }
+        } else if let item = line.prefixMatch(of: #/([-*+]|(\d{1,9})[.)])\s+(\[[ xX]\]\s+)?/#) {
+            return (item.output.2.map { String(Int($0) ?? 0) } ?? "") + " " + inline(String(line[item.range.upperBound...]), isItem: true)
+        }
+        return inline(String(line))
+    }
+
+    /// Bold words and code. Signs inside of code stay. A single star is never
+    /// taken for Markdown, because it can be a file pattern: “*.db*”.
+    private static func inline(_ text: String, isItem: Bool = false) -> String {
+        var result = "", codes: [String] = [], rest = Substring(text)
+        while let open = rest.firstIndex(of: "`") {
+            let after = rest[open...].drop { $0 == "`" }, mark = rest[open..<after.startIndex]
+            guard let close = after.firstRange(of: mark), after[close.upperBound...].first != "`" else { break }
+            result += rest[..<open] + "\u{E000}"
+            codes.append(String(after[..<close.lowerBound]))
+            rest = after[close.upperBound...]
+        }
+        // Words between words. A lone “**prod**” in a line can be a file pattern. A
+        // phrase, a word with a colon and the beginning of a list item can not.
+        let bold = #/(^|[\s\p{Script=Han}：，。；、（(])\*\*([\p{L}\p{N}\x{E000}“「（(](?:[^*\/\\$=|;&<>"']*[^\s*\/\\$=|;&<>"'])?)\*\*(?=$|[\s\p{Script=Han}：，。；、）]|[):,.;!?！？](?:$|[\s\p{Script=Han}]))/#
+        let source = result + rest
+        let plain = source.replacing(bold) { match in
+            let words = match.output.2
+            let isPhrase = isItem && match.range.lowerBound == source.startIndex || words.last == ":" || source[match.range.upperBound...].first == ":" || words.contains(where: \.isWhitespace) || words.contains { !$0.isASCII && $0.isLetter }
+            return isPhrase ? "\(match.output.1)\(words)" : String(match.output.0)
+        }
+        var parts = plain.split(separator: "\u{E000}", omittingEmptySubsequences: false).map(String.init)[...]
+        var whole = parts.popFirst() ?? ""
+        for (code, part) in zip(codes, parts) { whole += code + part }
+        return whole
+    }
+}

@@ -1,0 +1,4901 @@
+[
+ {
+  "agent": "agy",
+  "name": "agy-command",
+  "prompt": {
+   "kind": "approval",
+   "title": "Run this command?",
+   "options": [
+    {
+     "id": "1",
+     "label": "Yes, run command",
+     "role": "accept"
+    },
+    {
+     "id": "2",
+     "label": "Yes, and always allow in this conversation for commands that start with 'mkdir -p agy_b && date > agy_b/stamp.txt'",
+     "role": "accept_more"
+    },
+    {
+     "id": "3",
+     "label": "Yes, and always allow for commands that start with 'mkdir -p agy_b && date > agy_b/stamp.txt' (Persist to settings.json)",
+     "role": "accept_more"
+    },
+    {
+     "id": "4",
+     "label": "No, cancel",
+     "role": "reject"
+    }
+   ],
+   "freeText": false,
+   "assurance": "checked",
+   "detail": "mkdir -p agy_b && date > agy_b/stamp.txt",
+   "fp": "f61e4eaf65e847327a6ef117928499ed3b73f8223247ef96582998d4b4fdd45a",
+   "id": "cap-0"
+  }
+ },
+ {
+  "agent": "agy",
+  "name": "agy-command-deny",
+  "prompt": {
+   "kind": "approval",
+   "title": "Run this command?",
+   "options": [
+    {
+     "id": "1",
+     "label": "Yes, run command",
+     "role": "accept"
+    },
+    {
+     "id": "2",
+     "label": "Yes, and always allow in this conversation for commands that start with 'mkdir -p agy_c && date > agy_c/stamp.txt'",
+     "role": "accept_more"
+    },
+    {
+     "id": "3",
+     "label": "Yes, and always allow for commands that start with 'mkdir -p agy_c && date > agy_c/stamp.txt' (Persist to settings.json)",
+     "role": "accept_more"
+    },
+    {
+     "id": "4",
+     "label": "No, cancel",
+     "role": "reject"
+    },
+    {
+     "id": "5",
+     "label": "No, and always deny for commands that start with 'mkdir -p agy_c && date > agy_c/stamp.txt' in this conversation",
+     "role": "neutral"
+    },
+    {
+     "id": "6",
+     "label": "No, and always deny for commands that start with 'mkdir -p agy_c && date > agy_c/stamp.txt' (Persist to settings.json)",
+     "role": "neutral"
+    }
+   ],
+   "freeText": false,
+   "assurance": "checked",
+   "detail": "mkdir -p agy_c && date > agy_c/stamp.txt",
+   "fp": "4b7b12cc82f21e7fca0eb39e6930138cab7ad4a13ceebd270b76d0a1aa860e41",
+   "id": "cap-1"
+  }
+ },
+ {
+  "agent": "agy",
+  "name": "agy-create",
+  "prompt": {
+   "kind": "approval",
+   "title": "Allow creation of this file?",
+   "options": [
+    {
+     "id": "1",
+     "label": "Yes, allow creation",
+     "role": "accept"
+    },
+    {
+     "id": "2",
+     "label": "No, deny creation",
+     "role": "reject"
+    }
+   ],
+   "freeText": false,
+   "assurance": "checked",
+   "detail": "/Users/dem/Documents/herdr-link/.lab/proj/agy_todo.md",
+   "diff": "--- /dev/null\n+++ /Users/dem/Documents/herdr-link/.lab/proj/agy_todo.md\n@@ -0,0 +1,2 @@\n+- Review `calc.py` docstrings for consistency.\n+- Clean up temporary demo files when finished.",
+   "fp": "0895547bbf22134ed3366656ea5d0fabdd1e583e4176786bd769e544daa19fdc",
+   "id": "cap-2"
+  }
+ },
+ {
+  "agent": "agy",
+  "name": "agy-edit",
+  "prompt": {
+   "kind": "approval",
+   "title": "Accept this file edit?",
+   "options": [
+    {
+     "id": "1",
+     "label": "Yes, accept this change",
+     "role": "accept"
+    },
+    {
+     "id": "2",
+     "label": "No, reject this change",
+     "role": "reject"
+    }
+   ],
+   "freeText": false,
+   "assurance": "checked",
+   "detail": "/Users/dem/Documents/herdr-link/.lab/proj/calc.py",
+   "diff": "--- /Users/dem/Documents/herdr-link/.lab/proj/calc.py\n+++ /Users/dem/Documents/herdr-link/.lab/proj/calc.py\n@@ -1,3 +1,3 @@\n def add(a, b):\n-    \"\"\"Return the sum of ``a`` and ``b``.\"\"\"\n+    \"\"\"Return a plus b.\"\"\"\n     return a + b",
+   "fp": "dcb284351fad99847dec5f69f7e453f7411a7519553436a07513bea0fb7f765c",
+   "id": "cap-3"
+  }
+ },
+ {
+  "agent": "agy",
+  "name": "agy-question",
+  "prompt": {
+   "kind": "choice",
+   "title": "Which output format would you like to use?",
+   "options": [
+    {
+     "id": "1",
+     "label": "(Recommended) JSON",
+     "role": "neutral",
+     "hint": "Structured key-value format ideal for APIs and nested data."
+    },
+    {
+     "id": "2",
+     "label": "CSV",
+     "role": "neutral",
+     "hint": "Flat, comma-separated tabular format ideal for spreadsheets."
+    },
+    {
+     "id": "3",
+     "label": "Markdown",
+     "role": "neutral",
+     "hint": "Human-readable formatted text ideal for docs and reports."
+    }
+   ],
+   "freeText": false,
+   "assurance": "checked",
+   "step": "1/1",
+   "fp": "acc29bfde8b4095bb831a240b33c725ddd97b6f040e1fdb57302f1c186aa44fd",
+   "id": "cap-4"
+  }
+ },
+ {
+  "agent": "agy",
+  "name": "choice",
+  "prompt": {
+   "kind": "choice",
+   "title": "Which environment should the smoke test use?",
+   "options": [
+    {
+     "id": "1",
+     "label": "Local",
+     "role": "neutral",
+     "hint": "No network"
+    },
+    {
+     "id": "2",
+     "label": "Staging",
+     "role": "neutral",
+     "hint": "Shared resources"
+    }
+   ],
+   "freeText": false,
+   "assurance": "checked",
+   "step": "1/3",
+   "fp": "220d0a4ca0d056d303bcdc199aa735e22515cc3c5ecdd5d77c986d21908125d8",
+   "id": "cap-5"
+  }
+ },
+ {
+  "agent": "agy",
+  "name": "choice46",
+  "prompt": {
+   "kind": "choice",
+   "title": "Which report should we add to the automatic checks?",
+   "options": [
+    {
+     "id": "1",
+     "label": "Coverage",
+     "role": "neutral"
+    },
+    {
+     "id": "2",
+     "label": "Memory",
+     "role": "neutral"
+    }
+   ],
+   "freeText": false,
+   "assurance": "checked",
+   "step": "2/3",
+   "fp": "32d6a59d7906cf033326bf3a7b87101f7f8924c643a685061c50316ad0be59fc",
+   "id": "cap-6"
+  }
+ },
+ {
+  "agent": "agy",
+  "name": "command",
+  "prompt": {
+   "kind": "approval",
+   "title": "Run this command?",
+   "options": [
+    {
+     "id": "1",
+     "label": "Yes, run command",
+     "role": "accept"
+    },
+    {
+     "id": "2",
+     "label": "Yes, and always allow for commands that start with 'python' (Persist to user)",
+     "role": "accept_more"
+    },
+    {
+     "id": "3",
+     "label": "No, decline",
+     "role": "reject"
+    }
+   ],
+   "freeText": false,
+   "assurance": "checked",
+   "detail": "python -m unittest tests.test_calendar",
+   "fp": "7e617e62d550140a0c53dc93acc29ff7184ca688884a280f5ab7cda00e4d3f70",
+   "id": "cap-7"
+  }
+ },
+ {
+  "agent": "agy",
+  "name": "command46",
+  "prompt": {
+   "kind": "approval",
+   "title": "Run this command?",
+   "options": [
+    {
+     "id": "1",
+     "label": "Yes, run command",
+     "role": "accept"
+    },
+    {
+     "id": "2",
+     "label": "No, cancel",
+     "role": "reject"
+    }
+   ],
+   "freeText": false,
+   "assurance": "checked",
+   "detail": "python tools/render_changes.py\n--dry-run",
+   "fp": "a4090f9417b4a1880cfc67c62452bf3ffd3482eca82e2277b7e5e6d0514da01a",
+   "id": "cap-8"
+  }
+ },
+ {
+  "agent": "agy",
+  "name": "edits",
+  "prompt": {
+   "kind": "approval",
+   "title": "Accept this file edit?",
+   "options": [
+    {
+     "id": "1",
+     "label": "Yes, accept this change",
+     "role": "accept"
+    },
+    {
+     "id": "2",
+     "label": "No, reject this change",
+     "role": "reject"
+    }
+   ],
+   "freeText": false,
+   "assurance": "checked",
+   "detail": "src/main.py",
+   "diff": "--- a/src/main.py\n+++ b/src/main.py\n@@ -3 +3 @@\n-print(4)\n+print(5)",
+   "fp": "9a34881d36ded8099a789128d4a019da8ca7b674220cca4cc3b5809370ff1c01",
+   "id": "cap-9"
+  }
+ },
+ {
+  "agent": "agy",
+  "name": "edits46",
+  "prompt": {
+   "kind": "approval",
+   "title": "Allow creation of this file?",
+   "options": [
+    {
+     "id": "1",
+     "label": "Yes, allow creation",
+     "role": "accept"
+    },
+    {
+     "id": "2",
+     "label": "Yes, and always allow non-workspace access",
+     "role": "accept_more"
+    },
+    {
+     "id": "3",
+     "label": "No, deny creation",
+     "role": "reject"
+    }
+   ],
+   "freeText": false,
+   "assurance": "checked",
+   "detail": "~/exports/april.txt",
+   "diff": "--- /dev/null\n+++ b/~/exports/april.txt\n@@ -0,0 +1,1 @@\n+April results",
+   "fp": "18d31feafe52dd10296f783dd2b0ef1db1abb647275641dd4fdd0d5fcd1edf6a",
+   "id": "cap-10"
+  }
+ },
+ {
+  "agent": "agy",
+  "name": "multi",
+  "prompt": {
+   "kind": "choice",
+   "title": "Which locales should be bundled?",
+   "options": [
+    {
+     "id": "1",
+     "label": "[ ] French",
+     "role": "neutral",
+     "checked": false
+    },
+    {
+     "id": "2",
+     "label": "[x] German",
+     "role": "neutral",
+     "checked": true
+    },
+    {
+     "id": "continue",
+     "label": "Select",
+     "role": "neutral"
+    }
+   ],
+   "freeText": false,
+   "assurance": "checked",
+   "multi": true,
+   "step": "1/1",
+   "fp": "ff08cc030953632bbaf8266b64e7a27eb3062bd34cba5ae84a4a46dbf035e749",
+   "id": "cap-11"
+  }
+ },
+ {
+  "agent": "agy",
+  "name": "multi46",
+  "prompt": {
+   "kind": "choice",
+   "title": "Which languages should we include in the preview?",
+   "options": [
+    {
+     "id": "1",
+     "label": "[x] German",
+     "role": "neutral",
+     "checked": true
+    },
+    {
+     "id": "2",
+     "label": "[ ] Polish",
+     "role": "neutral",
+     "checked": false
+    },
+    {
+     "id": "continue",
+     "label": "Select",
+     "role": "neutral"
+    }
+   ],
+   "freeText": false,
+   "assurance": "checked",
+   "multi": true,
+   "step": "1/1",
+   "fp": "c9d7d3a9aa45b0a874a9207fb6bd2885e6c0f506ab9cd0e22e6556aa5f177fe6",
+   "id": "cap-12"
+  }
+ },
+ {
+  "agent": "agy",
+  "name": "pending",
+  "prompt": {
+   "kind": "approval",
+   "title": "Accept this file edit?",
+   "options": [
+    {
+     "id": "1",
+     "label": "Yes, accept this change",
+     "role": "accept"
+    },
+    {
+     "id": "2",
+     "label": "No, reject this change",
+     "role": "reject"
+    }
+   ],
+   "freeText": false,
+   "assurance": "checked",
+   "detail": "~/sample/greeting.py  +1 -1\n  4 -   return \"Good morning\"\n  4 +   return \"Welcome\"",
+   "fp": "7ef53e85c02a0c6bcf6458c733040354f3f3f40e76c8f1fd0ebcc2590aac3cad",
+   "id": "cap-13"
+  }
+ },
+ {
+  "agent": "agy",
+  "name": "pending46",
+  "prompt": {
+   "kind": "approval",
+   "title": "Allow creation of this file?",
+   "options": [
+    {
+     "id": "1",
+     "label": "Yes, allow creation",
+     "role": "accept"
+    },
+    {
+     "id": "2",
+     "label": "Yes, and always allow non-workspace access",
+     "role": "accept_more"
+    },
+    {
+     "id": "3",
+     "label": "No, deny creation",
+     "role": "reject"
+    }
+   ],
+   "freeText": false,
+   "assurance": "checked",
+   "detail": "~/exports/records.py",
+   "note": "outside workspace",
+   "diff": "--- /dev/null\n+++ b/~/exports/records.py\n@@ -0,0 +1,2 @@\n+def clean(row):\n+    return row.strip()",
+   "fp": "fee767d5366f205722a583f62d0473a4e7444998548e2a2e956bb3b6e2ae7bfa",
+   "id": "cap-14"
+  }
+ },
+ {
+  "agent": "agy",
+  "name": "plan",
+  "prompt": {
+   "kind": "plan",
+   "title": "implementation_plan.md",
+   "options": [
+    {
+     "id": "1",
+     "label": "Approve",
+     "role": "accept",
+     "hint": "y"
+    },
+    {
+     "id": "2",
+     "label": "Reject",
+     "role": "reject",
+     "hint": "n"
+    }
+   ],
+   "freeText": false,
+   "assurance": "checked",
+   "detail": "# Batch imports\n\nKeep the old import route available until integration tests pass.",
+   "fp": "a212db1e2dbd7ead22964280099da64a211cb388f07bf72c4f07fc5f7b26ea6c",
+   "id": "cap-15"
+  }
+ },
+ {
+  "agent": "agy",
+  "name": "plan46",
+  "prompt": {
+   "kind": "plan",
+   "title": "implementation_plan.md",
+   "options": [
+    {
+     "id": "1",
+     "label": "Approve",
+     "role": "accept",
+     "hint": "y"
+    },
+    {
+     "id": "2",
+     "label": "Reject",
+     "role": "reject",
+     "hint": "n"
+    }
+   ],
+   "freeText": false,
+   "assurance": "checked",
+   "detail": "# Batch imports\nKeep the old route until the import integration tests pass.",
+   "fp": "f8af7c31c33596c9a4444b0d4808c1219e0715e8010b5a4026a7e846ec15296a",
+   "id": "cap-16"
+  }
+ },
+ {
+  "agent": "agy",
+  "name": "text",
+  "prompt": {
+   "kind": "text",
+   "title": "What is the name of the local test folder?",
+   "options": [],
+   "freeText": true,
+   "assurance": "checked",
+   "step": "1/1",
+   "fp": "4a5038ad1654be560156a15d76014cb4edfff772e7a139e146d46a411a6104c7",
+   "id": "cap-17"
+  }
+ },
+ {
+  "agent": "agy",
+  "name": "text46",
+  "prompt": {
+   "kind": "text",
+   "title": "Which heading should we use for the next section?",
+   "options": [],
+   "freeText": true,
+   "assurance": "checked",
+   "step": "1/2",
+   "fp": "3618eaa4ae42c8cbab8bce073f1988e12fbbe105ca6cb371476c5c774c37f4ce",
+   "id": "cap-18"
+  }
+ },
+ {
+  "agent": "claude",
+  "name": "choice",
+  "prompt": {
+   "kind": "choice",
+   "title": "Which palette works better for print?",
+   "options": [
+    {
+     "id": "1",
+     "label": "Warm gray",
+     "role": "neutral",
+     "hint": "Reduced ink usage"
+    },
+    {
+     "id": "2",
+     "label": "Deep blue",
+     "role": "neutral",
+     "hint": "Higher contrast"
+    }
+   ],
+   "freeText": true,
+   "assurance": "checked",
+   "step": "2/2",
+   "fp": "5a8cced449c6cf347d5f3eba980c5c986cb150b2a36a8d0c48c94e0d80b4e818",
+   "id": "cap-19"
+  }
+ },
+ {
+  "agent": "claude",
+  "name": "choice46",
+  "prompt": {
+   "kind": "choice",
+   "title": "Which destination should we use for the nightly build?",
+   "options": [
+    {
+     "id": "1",
+     "label": "Staging",
+     "role": "neutral",
+     "hint": "Test distribution only"
+    },
+    {
+     "id": "2",
+     "label": "Sandbox",
+     "role": "neutral",
+     "hint": "Local users only"
+    }
+   ],
+   "freeText": true,
+   "assurance": "checked",
+   "step": "1/1",
+   "fp": "6185c1b4f661c48f9e9398a03ce4baf7681b9b3d02f1306702bbdf76bec50b2c",
+   "id": "cap-20"
+  }
+ },
+ {
+  "agent": "claude",
+  "name": "claude-bash",
+  "prompt": {
+   "kind": "approval",
+   "title": "Bash command",
+   "options": [
+    {
+     "id": "1",
+     "label": "Yes",
+     "role": "accept"
+    },
+    {
+     "id": "2",
+     "label": "Yes, and don’t ask again for: curl -s \"https://example.com/api/users?token=abc\" -o /tmp/out.json",
+     "role": "accept_more"
+    },
+    {
+     "id": "3",
+     "label": "Yes, and switch to auto mode · auto mode handles these prompts for you",
+     "role": "accept_more"
+    },
+    {
+     "id": "4",
+     "label": "No",
+     "role": "reject"
+    }
+   ],
+   "freeText": false,
+   "assurance": "checked",
+   "detail": "curl -s \"https://example.com/api/users?token=abc\" -o /tmp/out.json && git diff main...HEAD -- calc.py",
+   "note": "Fetch users JSON to /tmp/out.json and show calc.py diff vs main",
+   "fp": "61fe6693166ba29ef5b507b43d086dab45a73a572c16d94e1c423e78c18c1fe1",
+   "id": "cap-21"
+  }
+ },
+ {
+  "agent": "claude",
+  "name": "claude-create",
+  "prompt": {
+   "kind": "approval",
+   "title": "Do you want to create notes.md?",
+   "options": [
+    {
+     "id": "1",
+     "label": "Yes",
+     "role": "accept"
+    },
+    {
+     "id": "2",
+     "label": "Yes, and switch to accept edits (auto-approve file edits and common file commands) for this session (shift+tab)",
+     "role": "accept_more"
+    },
+    {
+     "id": "3",
+     "label": "No",
+     "role": "reject"
+    }
+   ],
+   "freeText": false,
+   "assurance": "checked",
+   "detail": "notes.md",
+   "diff": "--- /dev/null\n+++ b/notes.md\n@@ -0,0 +1,3 @@\n+- `calc.py`: `add` now returns `a + b`; it previously returned `a - b`.\n+- `calc.py`: `total` gained a docstring describing its sum behavior.\n+- A curl-and-diff command was rejected by the user, so it was not run and no output was produced.",
+   "fp": "0edaa2dd82f1b46fb2deee5e574434970e98aae569f7ab6b5ee6ce1573c2b707",
+   "id": "cap-22"
+  }
+ },
+ {
+  "agent": "claude",
+  "name": "claude-edit",
+  "prompt": {
+   "kind": "approval",
+   "title": "Do you want to make this edit to calc.py?",
+   "options": [
+    {
+     "id": "1",
+     "label": "Yes",
+     "role": "accept"
+    },
+    {
+     "id": "2",
+     "label": "Yes, and switch to accept edits (auto-approve file edits and common file commands) for this session (shift+tab)",
+     "role": "accept_more"
+    },
+    {
+     "id": "3",
+     "label": "No",
+     "role": "reject"
+    }
+   ],
+   "freeText": false,
+   "assurance": "checked",
+   "detail": "calc.py",
+   "diff": "--- a/calc.py\n+++ b/calc.py\n@@ -1,6 +1,7 @@\n def add(a, b):\n-    return a - b\n+    return a + b\n \n \n def total(items):\n+    \"\"\"Return the sum of all numbers in ``items``.\"\"\"\n     return sum(items)",
+   "fp": "2a7d20f81774125c7559b190fb45d22b1274212278c0e21562594918cad264bf",
+   "id": "cap-23"
+  }
+ },
+ {
+  "agent": "claude",
+  "name": "claude-hook-bash",
+  "prompt": {
+   "kind": "approval",
+   "title": "Bash command",
+   "options": [
+    {
+     "id": "1",
+     "label": "Yes",
+     "role": "accept"
+    },
+    {
+     "id": "2",
+     "label": "Yes, and don't ask again for mkdir -p out_a and date commands in /Users/dem/Documents/herdr-link/.lab/proj",
+     "role": "accept_more"
+    },
+    {
+     "id": "3",
+     "label": "Yes, and switch to auto mode · auto mode handles these prompts for you",
+     "role": "accept_more"
+    },
+    {
+     "id": "4",
+     "label": "No",
+     "role": "reject"
+    }
+   ],
+   "freeText": false,
+   "assurance": "checked",
+   "detail": "mkdir -p out_a && date > out_a/stamp.txt",
+   "note": "Create out_a directory and write date stamp file",
+   "fp": "d2b030c79f49e2043557a5128f1557cd43c0aa37f0dd77c71284ec791544440b",
+   "id": "cap-24"
+  }
+ },
+ {
+  "agent": "claude",
+  "name": "claude-long",
+  "prompt": {
+   "kind": "approval",
+   "title": "Bash command",
+   "options": [
+    {
+     "id": "1",
+     "label": "Yes",
+     "role": "accept"
+    },
+    {
+     "id": "2",
+     "label": "Yes, and always allow access to /tmp from this project",
+     "role": "accept_more"
+    },
+    {
+     "id": "3",
+     "label": "Yes, and switch to auto mode · auto mode handles these prompts for you",
+     "role": "accept_more"
+    },
+    {
+     "id": "4",
+     "label": "No",
+     "role": "reject"
+    }
+   ],
+   "freeText": false,
+   "assurance": "checked",
+   "detail": "python3 -c \"import json,sys; print(json.dumps({'path':'/usr/local/share/demo/config.json','items':[1,2,3],'note':'a fairly long argument so that this command wraps over several rows in the dialog'}))\" > /tmp/lab-long.json",
+   "note": "Write a JSON sample to /tmp/lab-long.json via python3",
+   "fp": "afd89f19763de8fabb9e15054fe74a390e2d821e80affa2e2aa19ebc7e50da4e",
+   "id": "cap-25"
+  }
+ },
+ {
+  "agent": "claude",
+  "name": "claude-m0",
+  "prompt": {
+   "kind": "choice",
+   "title": "Which checks should be run?",
+   "options": [
+    {
+     "id": "1",
+     "label": "[ ] Lint",
+     "role": "neutral",
+     "checked": false,
+     "hint": "Static style and error checks for code quality issues, without running the code."
+    },
+    {
+     "id": "2",
+     "label": "[ ] Tests",
+     "role": "neutral",
+     "checked": false,
+     "hint": "Run the test suite to confirm behavior matches expectations."
+    },
+    {
+     "id": "3",
+     "label": "[ ] Types",
+     "role": "neutral",
+     "checked": false,
+     "hint": "Static type checking to catch type mismatches before runtime."
+    },
+    {
+     "id": "continue",
+     "label": "Submit",
+     "role": "neutral"
+    }
+   ],
+   "freeText": true,
+   "assurance": "checked",
+   "multi": true,
+   "step": "1/1",
+   "fp": "17c7c13f0a647c807e7d41831eef906a72ea423c82538017af704a70ce82ecd0",
+   "id": "cap-26"
+  }
+ },
+ {
+  "agent": "claude",
+  "name": "claude-multi",
+  "prompt": {
+   "kind": "choice",
+   "title": "Which checks should be run?",
+   "options": [
+    {
+     "id": "1",
+     "label": "[ ] Lint",
+     "role": "neutral",
+     "checked": false,
+     "hint": "Static style and error checks for code quality issues, without running the code."
+    },
+    {
+     "id": "2",
+     "label": "[ ] Tests",
+     "role": "neutral",
+     "checked": false,
+     "hint": "Run the test suite to confirm behavior matches expectations."
+    },
+    {
+     "id": "3",
+     "label": "[ ] Types",
+     "role": "neutral",
+     "checked": false,
+     "hint": "Static type checking to catch type mismatches before runtime."
+    },
+    {
+     "id": "continue",
+     "label": "Next",
+     "role": "neutral"
+    }
+   ],
+   "freeText": true,
+   "assurance": "checked",
+   "multi": true,
+   "step": "2/2",
+   "fp": "16ae5606c6df7ad5c287431d832399214b94e79547c7d0a40f967ef8e6ab65ca",
+   "id": "cap-27"
+  }
+ },
+ {
+  "agent": "claude",
+  "name": "claude-multi-checked",
+  "prompt": {
+   "kind": "choice",
+   "title": "Which checks should be run?",
+   "options": [
+    {
+     "id": "1",
+     "label": "[✔] Lint",
+     "role": "neutral",
+     "checked": true,
+     "hint": "Static style and error checks for code quality issues, without running the code."
+    },
+    {
+     "id": "2",
+     "label": "[ ] Tests",
+     "role": "neutral",
+     "checked": false,
+     "hint": "Run the test suite to confirm behavior matches expectations."
+    },
+    {
+     "id": "3",
+     "label": "[ ] Types",
+     "role": "neutral",
+     "checked": false,
+     "hint": "Static type checking to catch type mismatches before runtime."
+    },
+    {
+     "id": "continue",
+     "label": "Next",
+     "role": "neutral"
+    }
+   ],
+   "freeText": true,
+   "assurance": "checked",
+   "multi": true,
+   "step": "2/2",
+   "fp": "413a8e67191d087935a68603c5d8fdf227dae8750755b82a45a3ba956bb60b0b",
+   "id": "cap-28"
+  }
+ },
+ {
+  "agent": "claude",
+  "name": "claude-multi-next-focus",
+  "prompt": {
+   "kind": "choice",
+   "title": "Which checks should be run?",
+   "options": [
+    {
+     "id": "1",
+     "label": "[✔] Lint",
+     "role": "neutral",
+     "checked": true,
+     "hint": "Static style and error checks for code quality issues, without running the code."
+    },
+    {
+     "id": "2",
+     "label": "[ ] Tests",
+     "role": "neutral",
+     "checked": false,
+     "hint": "Run the test suite to confirm behavior matches expectations."
+    },
+    {
+     "id": "3",
+     "label": "[ ] Types",
+     "role": "neutral",
+     "checked": false,
+     "hint": "Static type checking to catch type mismatches before runtime."
+    },
+    {
+     "id": "continue",
+     "label": "Submit",
+     "role": "neutral"
+    }
+   ],
+   "freeText": false,
+   "assurance": "checked",
+   "multi": true,
+   "detail": "format check",
+   "step": "1/1",
+   "fp": "4b0e34e004e45af39f8805d208a4067da292093b8b880a008a17890963c8d3c5",
+   "id": "cap-29"
+  }
+ },
+ {
+  "agent": "claude",
+  "name": "claude-multi-other-focus",
+  "prompt": {
+   "kind": "choice",
+   "title": "Which checks should be run?",
+   "options": [
+    {
+     "id": "1",
+     "label": "[✔] Lint",
+     "role": "neutral",
+     "checked": true,
+     "hint": "Static style and error checks for code quality issues, without running the code."
+    },
+    {
+     "id": "2",
+     "label": "[ ] Tests",
+     "role": "neutral",
+     "checked": false,
+     "hint": "Run the test suite to confirm behavior matches expectations."
+    },
+    {
+     "id": "3",
+     "label": "[ ] Types",
+     "role": "neutral",
+     "checked": false,
+     "hint": "Static type checking to catch type mismatches before runtime."
+    },
+    {
+     "id": "continue",
+     "label": "Submit",
+     "role": "neutral"
+    }
+   ],
+   "freeText": true,
+   "assurance": "checked",
+   "multi": true,
+   "step": "1/1",
+   "fp": "45f810f938f96ae9eab6e4d305a18bd135f9320d01ef81c70a195c1bcf57e4a9",
+   "id": "cap-30"
+  }
+ },
+ {
+  "agent": "claude",
+  "name": "claude-other",
+  "prompt": {
+   "kind": "choice",
+   "title": "Which Python version should the subtract function in calc.py target?",
+   "options": [
+    {
+     "id": "1",
+     "label": "3.12",
+     "role": "neutral",
+     "hint": "Older, widely deployed release."
+    },
+    {
+     "id": "2",
+     "label": "3.13",
+     "role": "neutral",
+     "hint": "Newer release with a broad support window."
+    },
+    {
+     "id": "3",
+     "label": "3.14",
+     "role": "neutral",
+     "hint": "The most recent of these three."
+    }
+   ],
+   "freeText": true,
+   "assurance": "checked",
+   "step": "1/1",
+   "fp": "36d44b963414f4639e740b22fc48593ad873728b4230d605a51aa84bb73d2073",
+   "id": "cap-31"
+  }
+ },
+ {
+  "agent": "claude",
+  "name": "claude-other-60",
+  "prompt": {
+   "kind": "choice",
+   "title": "Which Python version should the subtract function in calc.py target?",
+   "options": [
+    {
+     "id": "1",
+     "label": "3.12",
+     "role": "neutral",
+     "hint": "Older, widely deployed release."
+    },
+    {
+     "id": "2",
+     "label": "3.13",
+     "role": "neutral",
+     "hint": "Newer release with a broad support window."
+    },
+    {
+     "id": "3",
+     "label": "3.14",
+     "role": "neutral",
+     "hint": "The most recent of these three."
+    }
+   ],
+   "freeText": false,
+   "assurance": "checked",
+   "detail": "3.11 please",
+   "step": "1/1",
+   "fp": "271d07456cbe7cf112ac9ac28056207a58527a34b5022100ef4366fb68741f2e",
+   "id": "cap-32"
+  }
+ },
+ {
+  "agent": "claude",
+  "name": "claude-plan",
+  "prompt": {
+   "kind": "plan",
+   "title": "Would you like to proceed?",
+   "options": [
+    {
+     "id": "1",
+     "label": "Yes, and use auto mode",
+     "role": "accept_more"
+    },
+    {
+     "id": "2",
+     "label": "Yes, manually approve edits",
+     "role": "accept"
+    }
+   ],
+   "freeText": true,
+   "assurance": "checked",
+   "detail": "Context: calc.py needs a subtraction function.\n1. In calc.py, add def subtract(a, b): return a - b right after add, in the same style.\n2. Verify: python3 -B -c \"from calc import subtract; assert subtract(5, 3) == 2\"",
+   "fp": "caafab74c4ac0a547295a14e01e3e8b86b9897a592cb9e8a70cf96a7a436ad08",
+   "id": "cap-33"
+  }
+ },
+ {
+  "agent": "claude",
+  "name": "claude-plan-feedback",
+  "prompt": {
+   "kind": "plan",
+   "title": "Would you like to proceed?",
+   "options": [
+    {
+     "id": "1",
+     "label": "Yes, and use auto mode",
+     "role": "accept_more"
+    },
+    {
+     "id": "2",
+     "label": "Yes, manually approve edits",
+     "role": "accept"
+    }
+   ],
+   "freeText": true,
+   "assurance": "checked",
+   "detail": "Context: Rename add to plus in calc.py (target Python 3.11); no other references found.\n1. In calc.py, change def add(a, b): to def plus(a, b):.\n2. Verify: python3 -B -c \"import calc; assert calc.plus(2,\n   3) == 5 and not hasattr(calc, 'add')\"",
+   "fp": "d1cbb4742a6a00aef8d5a60a4e8adebb95a5ca32b91d395ec2ea175cfa710bd8",
+   "id": "cap-34"
+  }
+ },
+ {
+  "agent": "claude",
+  "name": "claude-plan-feedback-draft",
+  "prompt": {
+   "kind": "plan",
+   "title": "Would you like to proceed?",
+   "options": [
+    {
+     "id": "1",
+     "label": "Yes, and use auto mode",
+     "role": "accept_more"
+    },
+    {
+     "id": "2",
+     "label": "Yes, manually approve edits",
+     "role": "accept"
+    }
+   ],
+   "freeText": false,
+   "assurance": "checked",
+   "detail": "Context: Rename add to plus in calc.py (target Python 3.11); no other references found.\n1. In calc.py, change def add(a, b): to def plus(a, b):.\n2. Verify: python3 -B -c \"import calc; assert calc.plus(2,\n   3) == 5 and not hasattr(calc, 'add')\"",
+   "note": "Draft: keep the old name as an alias",
+   "fp": "35892bde451675a4e25cde583921f935fb9dbb655428eda53ba2d0633d6d5a86",
+   "id": "cap-35"
+  }
+ },
+ {
+  "agent": "claude",
+  "name": "claude-question",
+  "prompt": {
+   "kind": "choice",
+   "title": "Which output format should be used?",
+   "options": [
+    {
+     "id": "1",
+     "label": "JSON",
+     "role": "neutral",
+     "hint": "Machine-readable structured output, easy to parse in scripts and other tools."
+    },
+    {
+     "id": "2",
+     "label": "CSV",
+     "role": "neutral",
+     "hint": "Flat comma-separated rows, good for spreadsheets and simple tabular data."
+    },
+    {
+     "id": "3",
+     "label": "Markdown",
+     "role": "neutral",
+     "hint": "Human-readable formatted text with headings and tables, good for reports and docs."
+    }
+   ],
+   "freeText": true,
+   "assurance": "checked",
+   "step": "1/2",
+   "fp": "b5db7eb9294c6213ef4b63318dc7960129389ed86a7f5ad5b119634a5589fd51",
+   "id": "cap-36"
+  }
+ },
+ {
+  "agent": "claude",
+  "name": "claude-review",
+  "prompt": {
+   "kind": "choice",
+   "title": "Submit answers",
+   "options": [
+    {
+     "id": "1",
+     "label": "Submit answers",
+     "role": "neutral"
+    },
+    {
+     "id": "2",
+     "label": "Cancel",
+     "role": "reject"
+    }
+   ],
+   "freeText": false,
+   "assurance": "checked",
+   "detail": "Output format:  CSV\nChecks:         Lint",
+   "fp": "fe574537376755d57d3261b0fa014e6537e64f4cc258d62eb49f992bd44dc203",
+   "id": "cap-37"
+  }
+ },
+ {
+  "agent": "claude",
+  "name": "command",
+  "prompt": {
+   "kind": "approval",
+   "title": "Bash command",
+   "options": [
+    {
+     "id": "1",
+     "label": "Yes",
+     "role": "accept"
+    },
+    {
+     "id": "2",
+     "label": "Yes, and don’t ask again for: make index *",
+     "role": "accept_more"
+    },
+    {
+     "id": "3",
+     "label": "Yes, and switch to auto mode · auto mode handles these prompts for you",
+     "role": "accept_more"
+    },
+    {
+     "id": "4",
+     "label": "No",
+     "role": "reject"
+    }
+   ],
+   "freeText": false,
+   "assurance": "checked",
+   "detail": "make index",
+   "note": "Refresh the sample index",
+   "fp": "3258c5ba1b52ed20a0951d8bb831403ccc514f0c89b4cb8fd6bb0c9aa7832eea",
+   "id": "cap-38"
+  }
+ },
+ {
+  "agent": "claude",
+  "name": "command46",
+  "prompt": {
+   "kind": "approval",
+   "title": "Bash command",
+   "options": [
+    {
+     "id": "1",
+     "label": "Yes",
+     "role": "accept"
+    },
+    {
+     "id": "2",
+     "label": "Yes, and always allow access to /tmp from this project",
+     "role": "accept_more"
+    },
+    {
+     "id": "3",
+     "label": "No",
+     "role": "reject"
+    }
+   ],
+   "freeText": false,
+   "assurance": "checked",
+   "detail": "python scripts/publish_report.py --format markdown --check",
+   "note": "Check a report",
+   "fp": "8df8a6a12afd5ef3888ce2196196ee6a7fb0e7040ab2ca489229feb7358df8a8",
+   "id": "cap-39"
+  }
+ },
+ {
+  "agent": "claude",
+  "name": "edits",
+  "prompt": {
+   "kind": "approval",
+   "title": "Do you want to make this edit to src/theme.css?",
+   "options": [
+    {
+     "id": "1",
+     "label": "Yes",
+     "role": "accept"
+    },
+    {
+     "id": "2",
+     "label": "Yes, and switch to accept edits (auto-approve file edits and common file commands) for this session (shift+tab)",
+     "role": "accept_more"
+    },
+    {
+     "id": "3",
+     "label": "No",
+     "role": "reject"
+    }
+   ],
+   "freeText": false,
+   "assurance": "checked",
+   "detail": "src/theme.css",
+   "diff": "--- a/src/theme.css\n+++ b/src/theme.css\n@@ -1,1 +1,1 @@\n-body { color: gray }\n+body { color: white }",
+   "fp": "424dc44e88589631ae065cd574433b09e429657e11f30626bb44a2b0353594ed",
+   "id": "cap-40"
+  }
+ },
+ {
+  "agent": "claude",
+  "name": "edits46",
+  "prompt": {
+   "kind": "approval",
+   "title": "Do you want to create docs/new-handbook.md?",
+   "options": [
+    {
+     "id": "1",
+     "label": "Yes",
+     "role": "accept"
+    },
+    {
+     "id": "2",
+     "label": "No",
+     "role": "reject"
+    }
+   ],
+   "freeText": false,
+   "assurance": "checked",
+   "detail": "docs/new-handbook.md",
+   "diff": "--- /dev/null\n+++ b/docs/new-handbook.md\n@@ -0,0 +1,1 @@\n+Guide to making a release",
+   "fp": "1e7024c6e9d980f562aba82d14e1f1eaee1f06c4d62c06b853a5bf176f4c8b91",
+   "id": "cap-41"
+  }
+ },
+ {
+  "agent": "claude",
+  "name": "multi",
+  "prompt": {
+   "kind": "choice",
+   "title": "Which tests should run?",
+   "options": [
+    {
+     "id": "1",
+     "label": "[✔] Lint",
+     "role": "neutral",
+     "checked": true,
+     "hint": "Check formatting"
+    },
+    {
+     "id": "2",
+     "label": "[ ] Unit",
+     "role": "neutral",
+     "checked": false,
+     "hint": "Check the API"
+    },
+    {
+     "id": "continue",
+     "label": "Submit",
+     "role": "neutral"
+    }
+   ],
+   "freeText": true,
+   "assurance": "checked",
+   "multi": true,
+   "step": "1/1",
+   "fp": "00a04dc1eb5944c79173f965f5ed9d375b4433c1c2406c8201f12381c0706165",
+   "id": "cap-42"
+  }
+ },
+ {
+  "agent": "claude",
+  "name": "multi46",
+  "prompt": {
+   "kind": "choice",
+   "title": "Which checks should we include in the release build?",
+   "options": [
+    {
+     "id": "1",
+     "label": "[✔] Lint",
+     "role": "neutral",
+     "checked": true,
+     "hint": "Check formatting"
+    },
+    {
+     "id": "2",
+     "label": "[ ] Unit",
+     "role": "neutral",
+     "checked": false,
+     "hint": "Check the API"
+    },
+    {
+     "id": "continue",
+     "label": "Submit",
+     "role": "neutral"
+    }
+   ],
+   "freeText": true,
+   "assurance": "checked",
+   "multi": true,
+   "step": "1/1",
+   "fp": "eba733f103c1537f844adcb7bd16307c904a0598aff5c9bb48597857fae90c92",
+   "id": "cap-43"
+  }
+ },
+ {
+  "agent": "claude",
+  "name": "plan",
+  "prompt": {
+   "kind": "plan",
+   "title": "Would you like to proceed?",
+   "options": [
+    {
+     "id": "1",
+     "label": "Yes, auto-accept edits",
+     "role": "accept_more"
+    },
+    {
+     "id": "2",
+     "label": "Yes, manually approve edits",
+     "role": "accept"
+    }
+   ],
+   "freeText": true,
+   "assurance": "checked",
+   "detail": "Add a retry button.\nTest the error state.",
+   "fp": "cbe2299bb9bb24fdbe0e3c5461c36f1f4f8c7299f237ec4f10cff5876722b28e",
+   "id": "cap-44"
+  }
+ },
+ {
+  "agent": "claude",
+  "name": "plan46",
+  "prompt": {
+   "kind": "plan",
+   "title": "Would you like to proceed?",
+   "options": [
+    {
+     "id": "1",
+     "label": "Yes, and use auto mode",
+     "role": "accept_more"
+    },
+    {
+     "id": "2",
+     "label": "Yes, manually approve edits",
+     "role": "accept"
+    }
+   ],
+   "freeText": true,
+   "assurance": "checked",
+   "detail": "Save pending changes when the user\nswitches tabs.",
+   "fp": "e94b77561169cbec0c1946211b05f9edcf1a4e0802ea98ae2e4d3980c797c48b",
+   "id": "cap-45"
+  }
+ },
+ {
+  "agent": "claude",
+  "name": "review",
+  "prompt": {
+   "kind": "choice",
+   "title": "Submit answers",
+   "options": [
+    {
+     "id": "1",
+     "label": "Submit answers",
+     "role": "neutral"
+    },
+    {
+     "id": "2",
+     "label": "Cancel",
+     "role": "reject"
+    }
+   ],
+   "freeText": false,
+   "assurance": "checked",
+   "detail": "Output:  CSV\nChecks:  Lint, Unit",
+   "fp": "2e496e317da9181a9a7d99c81ee402f6e695cef8aa9e201288ad6d11e43085f4",
+   "id": "cap-46"
+  }
+ },
+ {
+  "agent": "claude",
+  "name": "text",
+  "prompt": {
+   "kind": "choice",
+   "title": "What short label should we use?",
+   "options": [
+    {
+     "id": "1",
+     "label": "Title",
+     "role": "neutral",
+     "hint": "Primary"
+    },
+    {
+     "id": "2",
+     "label": "Name",
+     "role": "neutral",
+     "hint": "Secondary"
+    }
+   ],
+   "freeText": true,
+   "assurance": "checked",
+   "step": "1/1",
+   "fp": "ccb95e1863c745e3a7a25665d6e5b69877a985ff9b97261aeebe3a14a7660543",
+   "id": "cap-47"
+  }
+ },
+ {
+  "agent": "claude",
+  "name": "text46",
+  "prompt": {
+   "kind": "choice",
+   "title": "What short label should we use for the detail header?",
+   "options": [
+    {
+     "id": "1",
+     "label": "Title",
+     "role": "neutral",
+     "hint": "Primary"
+    },
+    {
+     "id": "2",
+     "label": "Name",
+     "role": "neutral",
+     "hint": "Secondary"
+    }
+   ],
+   "freeText": true,
+   "assurance": "checked",
+   "step": "1/1",
+   "fp": "48ac708d4c814f3fe7f15f0cfced2b42b44beb840769c2aca3629f48a7441c7b",
+   "id": "cap-48"
+  }
+ },
+ {
+  "agent": "codex",
+  "name": "choice",
+  "prompt": {
+   "kind": "choice",
+   "title": "Which renderer should we use?",
+   "options": [
+    {
+     "id": "1",
+     "label": "Canvas",
+     "role": "neutral",
+     "hint": "Draw on demand"
+    },
+    {
+     "id": "2",
+     "label": "SVG",
+     "role": "neutral",
+     "hint": "Save each path separately"
+    }
+   ],
+   "freeText": true,
+   "assurance": "checked",
+   "detail": "Notes for: Canvas",
+   "step": "1/2",
+   "fp": "cbfd6f76f2550c8fb5fbebf6e1fce1c40e24d446c6dcb352af010f3a26aa8310",
+   "id": "cap-49"
+  }
+ },
+ {
+  "agent": "codex",
+  "name": "choice46",
+  "prompt": {
+   "kind": "choice",
+   "title": "Which export format should the script use for the April report?",
+   "options": [
+    {
+     "id": "1",
+     "label": "CSV",
+     "role": "neutral",
+     "hint": "Smaller, easy to inspect"
+    },
+    {
+     "id": "2",
+     "label": "JSON",
+     "role": "neutral",
+     "hint": "Retain the original value types"
+    }
+   ],
+   "freeText": true,
+   "assurance": "checked",
+   "detail": "Notes for: JSON",
+   "step": "1/1",
+   "fp": "92d73ac2ccdabe730997aafbfd88840ff3f5496cad07518362c91062298bbae3",
+   "id": "cap-50"
+  }
+ },
+ {
+  "agent": "codex",
+  "name": "codex-cmd",
+  "prompt": {
+   "kind": "approval",
+   "title": "Would you like to run the following command?",
+   "options": [
+    {
+     "id": "1",
+     "label": "Yes, proceed",
+     "role": "accept",
+     "hint": "y"
+    },
+    {
+     "id": "2",
+     "label": "Yes, and don't ask again for commands that start with `touch notes_a.txt && printf 'token=%s\\n' abc >> /tmp/demo-lab.txt`",
+     "role": "accept_more",
+     "hint": "p"
+    },
+    {
+     "id": "3",
+     "label": "No, and tell Codex what to do differently",
+     "role": "reject",
+     "hint": "esc"
+    }
+   ],
+   "freeText": false,
+   "assurance": "checked",
+   "detail": "touch notes_a.txt && printf 'token=%s\\n' abc >> /tmp/demo-lab.txt",
+   "note": "Environment: local\n\nThe sandbox blocked writing notes_a.txt. Allow Codex to run the exact command outside the sandbox?",
+   "fp": "5502398f8f0d94a5bd01206e07ffb3947db1886a7bed8efb9e2032f7835fe52b",
+   "id": "cap-51"
+  }
+ },
+ {
+  "agent": "codex",
+  "name": "codex-edit",
+  "prompt": {
+   "kind": "approval",
+   "title": "Would you like to make the following edits?",
+   "options": [
+    {
+     "id": "1",
+     "label": "Yes, proceed",
+     "role": "accept",
+     "hint": "y"
+    },
+    {
+     "id": "2",
+     "label": "Yes, and don't ask again for these files",
+     "role": "accept_more",
+     "hint": "a"
+    },
+    {
+     "id": "3",
+     "label": "No, and tell Codex what to do differently",
+     "role": "reject",
+     "hint": "esc"
+    }
+   ],
+   "freeText": false,
+   "assurance": "checked",
+   "detail": "/Users/dem/Documents/herdr-link/.lab/proj/calc.py",
+   "note": "Apply proposed file edits",
+   "fp": "c1a9dc7cd762f692e94f5e7747211221441bd27def78ae37ede16f8fb02bb039",
+   "id": "cap-52"
+  }
+ },
+ {
+  "agent": "codex",
+  "name": "command",
+  "prompt": {
+   "kind": "approval",
+   "title": "Would you like to run the following command?",
+   "options": [
+    {
+     "id": "1",
+     "label": "Yes, proceed",
+     "role": "accept",
+     "hint": "y"
+    },
+    {
+     "id": "2",
+     "label": "Yes, and don't ask again for this command in this session",
+     "role": "accept_more",
+     "hint": "a"
+    },
+    {
+     "id": "3",
+     "label": "Yes, and don't ask again for commands that start with `make test`",
+     "role": "accept_more",
+     "hint": "p"
+    },
+    {
+     "id": "4",
+     "label": "No, continue without running it",
+     "role": "reject",
+     "hint": "d"
+    },
+    {
+     "id": "5",
+     "label": "No, and tell Codex what to do differently",
+     "role": "reject",
+     "hint": "esc"
+    }
+   ],
+   "freeText": false,
+   "assurance": "checked",
+   "detail": "make test UNIT=cart",
+   "note": "Verify the local build",
+   "fp": "7a570047b62c7bc60195dccae681524399542a94d5ee5a2f56d2d4b222917237",
+   "id": "cap-53"
+  }
+ },
+ {
+  "agent": "codex",
+  "name": "command46",
+  "prompt": {
+   "kind": "approval",
+   "title": "Would you like to run the following command?",
+   "options": [
+    {
+     "id": "1",
+     "label": "Yes, proceed",
+     "role": "accept",
+     "hint": "y"
+    },
+    {
+     "id": "2",
+     "label": "Yes, and don't ask again for commands that start with `python tools`",
+     "role": "accept_more",
+     "hint": "p"
+    },
+    {
+     "id": "3",
+     "label": "No, and tell Codex what to do differently",
+     "role": "reject",
+     "hint": "esc"
+    }
+   ],
+   "freeText": false,
+   "assurance": "checked",
+   "detail": "python tools/render_notes.py --locale\nfr --check",
+   "fp": "fcb5f130781a1ffd721089b2fede2fc737e6ab8b8a111c71ccb76e51513850f1",
+   "id": "cap-54"
+  }
+ },
+ {
+  "agent": "codex",
+  "name": "edits",
+  "prompt": {
+   "kind": "approval",
+   "title": "Would you like to make the following edits?",
+   "options": [
+    {
+     "id": "1",
+     "label": "Yes, proceed",
+     "role": "accept",
+     "hint": "y"
+    },
+    {
+     "id": "2",
+     "label": "Yes, and don't ask again for these files",
+     "role": "accept_more",
+     "hint": "a"
+    },
+    {
+     "id": "3",
+     "label": "No, and tell Codex what to do differently",
+     "role": "reject",
+     "hint": "esc"
+    }
+   ],
+   "freeText": false,
+   "assurance": "checked",
+   "detail": "~/demo/guide.md",
+   "note": "Update the example snippets",
+   "fp": "6283209a9d18ac516c95fc3009164483d4d01a157c33fe6e549a9d862c726158",
+   "id": "cap-55"
+  }
+ },
+ {
+  "agent": "codex",
+  "name": "edits46",
+  "prompt": {
+   "kind": "approval",
+   "title": "Would you like to make the following edits?",
+   "options": [
+    {
+     "id": "1",
+     "label": "Yes, proceed",
+     "role": "accept",
+     "hint": "y"
+    },
+    {
+     "id": "2",
+     "label": "Yes, and don't ask again for these files",
+     "role": "accept_more",
+     "hint": "a"
+    },
+    {
+     "id": "3",
+     "label": "No, and tell Codex what to do differently",
+     "role": "reject",
+     "hint": "n"
+    }
+   ],
+   "freeText": false,
+   "assurance": "checked",
+   "detail": "~/demo/docs/handbook.md",
+   "note": "Apply proposed file edits",
+   "fp": "a8184467e30aedb4d0045dbadb0a597eae318aef89768516ff2effb82103942c",
+   "id": "cap-56"
+  }
+ },
+ {
+  "agent": "codex",
+  "name": "network",
+  "prompt": {
+   "kind": "approval",
+   "title": "Do you want to approve network access to \"updates.example.org\"?",
+   "options": [
+    {
+     "id": "1",
+     "label": "Yes, just this once",
+     "role": "accept",
+     "hint": "y"
+    },
+    {
+     "id": "2",
+     "label": "Yes, and allow this host for this conversation",
+     "role": "accept_more",
+     "hint": "a"
+    },
+    {
+     "id": "3",
+     "label": "Yes, and allow this host in the future",
+     "role": "accept_more",
+     "hint": "p"
+    },
+    {
+     "id": "4",
+     "label": "No, and tell Codex what to do differently",
+     "role": "reject",
+     "hint": "esc"
+    }
+   ],
+   "freeText": false,
+   "assurance": "checked",
+   "note": "Check the release channel",
+   "fp": "0ee67f494f923035e0abae705c6e9a83ca70fb315b64ac29a37c499a161038b6",
+   "id": "cap-57"
+  }
+ },
+ {
+  "agent": "codex",
+  "name": "network46",
+  "prompt": {
+   "kind": "approval",
+   "title": "Do you want to approve network access to \"api.example.org\"?",
+   "options": [
+    {
+     "id": "1",
+     "label": "Yes, just this once",
+     "role": "accept",
+     "hint": "y"
+    },
+    {
+     "id": "2",
+     "label": "Yes, and allow this host for this conversation",
+     "role": "accept_more",
+     "hint": "a"
+    },
+    {
+     "id": "3",
+     "label": "No, and tell Codex what to do differently",
+     "role": "reject",
+     "hint": "esc"
+    }
+   ],
+   "freeText": false,
+   "assurance": "checked",
+   "fp": "de35c6c04e3eef1d33b01d830c6591513806d707b500e367aa8d0617b1fc01b5",
+   "id": "cap-58"
+  }
+ },
+ {
+  "agent": "codex",
+  "name": "plan",
+  "prompt": {
+   "kind": "plan",
+   "title": "Implement this plan?",
+   "options": [
+    {
+     "id": "1",
+     "label": "Yes, implement this plan",
+     "role": "accept",
+     "hint": "Switch to Default and start coding"
+    },
+    {
+     "id": "2",
+     "label": "Yes, clear context and implement",
+     "role": "accept",
+     "hint": "Start a fresh thread"
+    },
+    {
+     "id": "3",
+     "label": "No, stay in Plan mode",
+     "role": "reject",
+     "hint": "Continue planning with the model"
+    }
+   ],
+   "freeText": false,
+   "assurance": "checked",
+   "fp": "fbf520c058f4b2aceb1cce8cfd6b3daa71960f5f83cda2ffcba74939d087103c",
+   "id": "cap-59"
+  }
+ },
+ {
+  "agent": "codex",
+  "name": "plan46",
+  "prompt": {
+   "kind": "plan",
+   "title": "Implement this plan?",
+   "options": [
+    {
+     "id": "1",
+     "label": "Yes, implement this plan",
+     "role": "accept",
+     "hint": "Switch to Default and start coding"
+    },
+    {
+     "id": "2",
+     "label": "Yes, clear context and implement",
+     "role": "accept",
+     "hint": "Fresh thread with this plan"
+    },
+    {
+     "id": "3",
+     "label": "No, stay in Plan mode",
+     "role": "reject",
+     "hint": "Continue planning with the model"
+    }
+   ],
+   "freeText": false,
+   "assurance": "checked",
+   "detail": "Split the renderer and add a smoke test.",
+   "fp": "39e9007cd70fafa585163d1fce8605df5278fe4aeadc1fe9a31a8d3af7707947",
+   "id": "cap-60"
+  }
+ },
+ {
+  "agent": "codex",
+  "name": "text",
+  "prompt": {
+   "kind": "text",
+   "title": "Which folder contains the report?",
+   "options": [],
+   "freeText": true,
+   "assurance": "checked",
+   "step": "2/2",
+   "fp": "5b92361f7e753aaa348909044267df217b323a74c4bb2d76d681a6fec958ccb6",
+   "id": "cap-61"
+  }
+ },
+ {
+  "agent": "codex",
+  "name": "text46",
+  "prompt": {
+   "kind": "text",
+   "title": "What name should the weekly summary use in the subject line?",
+   "options": [],
+   "freeText": true,
+   "assurance": "checked",
+   "step": "1/1",
+   "fp": "a0a0f1d3d5648d4f0fdcf5a163b59f0632abae2cc4a4e011e072986763a1a8a9",
+   "id": "cap-62"
+  }
+ },
+ {
+  "agent": "agy",
+  "name": "agy-start",
+  "prompt": null
+ },
+ {
+  "agent": "claude",
+  "name": "claude-trust",
+  "prompt": null
+ },
+ {
+  "agent": "codex",
+  "name": "codex-start",
+  "prompt": null
+ },
+ {
+  "agent": "agy",
+  "name": "lab-animals",
+  "prompt": {
+   "kind": "choice",
+   "title": "Choose an animal:",
+   "options": [
+    {
+     "id": "1",
+     "label": "(Recommended) fox",
+     "role": "neutral"
+    },
+    {
+     "id": "2",
+     "label": "cat",
+     "role": "neutral"
+    },
+    {
+     "id": "3",
+     "label": "dog",
+     "role": "neutral"
+    }
+   ],
+   "freeText": false,
+   "assurance": "checked",
+   "step": "1/1",
+   "fp": "153ed044abdab797e3e005b5c77aafa766c0f95a283a11b3787ec221ed02b737",
+   "id": "cap-66"
+  }
+ },
+ {
+  "agent": "agy",
+  "name": "lab-city",
+  "prompt": {
+   "kind": "choice",
+   "title": "Which city do you prefer?",
+   "options": [
+    {
+     "id": "1",
+     "label": "(Recommended) Paris",
+     "role": "neutral",
+     "hint": "Iconic museums, cafes, and riverside boulevards."
+    },
+    {
+     "id": "2",
+     "label": "Rome",
+     "role": "neutral",
+     "hint": "Ancient ruins, historic piazzas, and classic Italian cuisine."
+    }
+   ],
+   "freeText": false,
+   "assurance": "checked",
+   "step": "1/2",
+   "fp": "549672d9166a626ccd21a42072034a8940fe2f3dd37fea27f0bb52fce6a5c4b9",
+   "id": "cap-67"
+  }
+ },
+ {
+  "agent": "agy",
+  "name": "lab-clipped-footer",
+  "prompt": null
+ },
+ {
+  "agent": "agy",
+  "name": "lab-colors",
+  "prompt": {
+   "kind": "choice",
+   "title": "Pick two colors:",
+   "options": [
+    {
+     "id": "1",
+     "label": "[ ] (Recommended) Blue",
+     "role": "neutral",
+     "checked": false,
+     "hint": "Calm and versatile primary shade."
+    },
+    {
+     "id": "2",
+     "label": "[ ] Red",
+     "role": "neutral",
+     "checked": false,
+     "hint": "Bold and energetic warm tone."
+    },
+    {
+     "id": "3",
+     "label": "[ ] Green",
+     "role": "neutral",
+     "checked": false,
+     "hint": "Fresh and balanced natural hue."
+    }
+   ],
+   "freeText": false,
+   "assurance": "checked",
+   "multi": true,
+   "step": "1/1",
+   "fp": "0e7c099433dfbca56cdfa0fb6ed8e0b04a301d3a5b277677e308c12436751650",
+   "id": "cap-69"
+  }
+ },
+ {
+  "agent": "agy",
+  "name": "lab-colors-both",
+  "prompt": {
+   "kind": "choice",
+   "title": "Pick two colors:",
+   "options": [
+    {
+     "id": "1",
+     "label": "[x] (Recommended) Blue",
+     "role": "neutral",
+     "checked": true,
+     "hint": "Calm and versatile primary shade."
+    },
+    {
+     "id": "2",
+     "label": "[ ] Red",
+     "role": "neutral",
+     "checked": false,
+     "hint": "Bold and energetic warm tone."
+    },
+    {
+     "id": "3",
+     "label": "[x] Green",
+     "role": "neutral",
+     "checked": true,
+     "hint": "Fresh and balanced natural hue."
+    },
+    {
+     "id": "continue",
+     "label": "Submit",
+     "role": "neutral"
+    }
+   ],
+   "freeText": false,
+   "assurance": "checked",
+   "multi": true,
+   "step": "1/1",
+   "fp": "1fe2607c059d4e33ba0220e674514abf94ed736a219108579188d7c85c08a436",
+   "id": "cap-70"
+  }
+ },
+ {
+  "agent": "agy",
+  "name": "lab-colors-green",
+  "prompt": {
+   "kind": "choice",
+   "title": "Pick two colors:",
+   "options": [
+    {
+     "id": "1",
+     "label": "[ ] (Recommended) Blue",
+     "role": "neutral",
+     "checked": false,
+     "hint": "Calm and versatile primary shade."
+    },
+    {
+     "id": "2",
+     "label": "[ ] Red",
+     "role": "neutral",
+     "checked": false,
+     "hint": "Bold and energetic warm tone."
+    },
+    {
+     "id": "3",
+     "label": "[x] Green",
+     "role": "neutral",
+     "checked": true,
+     "hint": "Fresh and balanced natural hue."
+    },
+    {
+     "id": "continue",
+     "label": "Submit",
+     "role": "neutral"
+    }
+   ],
+   "freeText": false,
+   "assurance": "checked",
+   "multi": true,
+   "step": "1/1",
+   "fp": "e622c0345317fe738efd8077b60f314d19d984ec166fd19059045a61e38f8b0d",
+   "id": "cap-71"
+  }
+ },
+ {
+  "agent": "agy",
+  "name": "lab-command",
+  "prompt": {
+   "kind": "approval",
+   "title": "Run this command?",
+   "options": [
+    {
+     "id": "1",
+     "label": "Yes, run command",
+     "role": "accept"
+    },
+    {
+     "id": "2",
+     "label": "Yes, and always allow in this conversation for commands that start with 'touch'",
+     "role": "accept_more"
+    },
+    {
+     "id": "3",
+     "label": "Yes, and always allow for commands that start with 'touch' (Persist to settings.json)",
+     "role": "accept_more"
+    },
+    {
+     "id": "4",
+     "label": "No, cancel",
+     "role": "reject"
+    }
+   ],
+   "freeText": false,
+   "assurance": "checked",
+   "detail": "touch ink42.txt",
+   "fp": "3e01728642895e42054e536d5a1e492f43dece69b23c9a816819da874c2ef94f",
+   "id": "cap-72"
+  }
+ },
+ {
+  "agent": "agy",
+  "name": "lab-compound",
+  "prompt": {
+   "kind": "approval",
+   "title": "Run this command?",
+   "options": [
+    {
+     "id": "1",
+     "label": "Yes, run command",
+     "role": "accept"
+    },
+    {
+     "id": "2",
+     "label": "Yes, and always allow in this conversation for commands that start with 'echo'",
+     "role": "accept_more"
+    },
+    {
+     "id": "3",
+     "label": "Yes, and always allow for commands that start with 'echo' (Persist to settings.json)",
+     "role": "accept_more"
+    },
+    {
+     "id": "4",
+     "label": "No, cancel",
+     "role": "reject"
+    }
+   ],
+   "freeText": false,
+   "assurance": "checked",
+   "detail": "echo north && touch ink49.txt",
+   "fp": "2083df53d552badc60db872acd589a3696fa4bd1b0eb80038f77bd3c4910ca2a",
+   "id": "cap-73"
+  }
+ },
+ {
+  "agent": "agy",
+  "name": "lab-create",
+  "prompt": {
+   "kind": "approval",
+   "title": "Allow creation of this file?",
+   "options": [
+    {
+     "id": "1",
+     "label": "Yes, allow creation",
+     "role": "accept"
+    },
+    {
+     "id": "2",
+     "label": "No, deny creation",
+     "role": "reject"
+    }
+   ],
+   "freeText": false,
+   "assurance": "checked",
+   "detail": "/Users/dem/Documents/herdr-link/.lab/proj/ink43.md",
+   "diff": "--- /dev/null\n+++ /Users/dem/Documents/herdr-link/.lab/proj/ink43.md\n@@ -0,0 +1,1 @@\n+violet",
+   "fp": "80daae7467ef99b373c4160cc29cf9c000d0e028eb2d4f09c3f839f527a983cb",
+   "id": "cap-74"
+  }
+ },
+ {
+  "agent": "agy",
+  "name": "lab-create-accepted",
+  "prompt": {
+   "kind": "approval",
+   "title": "Allow creation of this file?",
+   "options": [
+    {
+     "id": "1",
+     "label": "Yes, allow creation",
+     "role": "accept"
+    },
+    {
+     "id": "2",
+     "label": "No, deny creation",
+     "role": "reject"
+    }
+   ],
+   "freeText": false,
+   "assurance": "checked",
+   "detail": "/Users/dem/Documents/herdr-link/.lab/proj/ink410.md",
+   "diff": "--- /dev/null\n+++ /Users/dem/Documents/herdr-link/.lab/proj/ink410.md\n@@ -0,0 +1,1 @@\n+north",
+   "fp": "5099c683fe37a424f84c4f3f7bd4b73f20c3c6f84efda554878ca675e0cd9f04",
+   "id": "cap-75"
+  }
+ },
+ {
+  "agent": "agy",
+  "name": "lab-create-lines",
+  "prompt": {
+   "kind": "approval",
+   "title": "Allow creation of this file?",
+   "options": [
+    {
+     "id": "1",
+     "label": "Yes, allow creation",
+     "role": "accept"
+    },
+    {
+     "id": "2",
+     "label": "No, deny creation",
+     "role": "reject"
+    }
+   ],
+   "freeText": false,
+   "assurance": "checked",
+   "detail": "/Users/dem/Documents/herdr-link/.lab/proj/ink48.md",
+   "diff": "--- /dev/null\n+++ /Users/dem/Documents/herdr-link/.lab/proj/ink48.md\n@@ -0,0 +1,2 @@\n+Sun\n+Moon",
+   "fp": "989640805b6b87de3f2b17b6d334cf36419b1c8bb1e1e3d6a559425e3130a7d7",
+   "id": "cap-76"
+  }
+ },
+ {
+  "agent": "agy",
+  "name": "lab-drink",
+  "prompt": {
+   "kind": "choice",
+   "title": "Which drink do you prefer?",
+   "options": [
+    {
+     "id": "1",
+     "label": "(Recommended) Tea",
+     "role": "neutral",
+     "hint": "Light, aromatic, and soothing steeped beverage."
+    },
+    {
+     "id": "2",
+     "label": "Coffee",
+     "role": "neutral",
+     "hint": "Rich, bold, and energizing roasted brew."
+    }
+   ],
+   "freeText": false,
+   "assurance": "checked",
+   "detail": "Submit All",
+   "step": "2/2",
+   "fp": "5fc061317826cd78dc10b8cc53388eaaa852ffeec49d06488caeb647d0920b5d",
+   "id": "cap-77"
+  }
+ },
+ {
+  "agent": "agy",
+  "name": "lab-edit",
+  "prompt": {
+   "kind": "approval",
+   "title": "Accept this file edit?",
+   "options": [
+    {
+     "id": "1",
+     "label": "Yes, accept this change",
+     "role": "accept"
+    },
+    {
+     "id": "2",
+     "label": "No, reject this change",
+     "role": "reject"
+    }
+   ],
+   "freeText": false,
+   "assurance": "checked",
+   "detail": "/Users/dem/Documents/herdr-link/.lab/proj/ink410.md",
+   "diff": "--- /Users/dem/Documents/herdr-link/.lab/proj/ink410.md\n+++ /Users/dem/Documents/herdr-link/.lab/proj/ink410.md\n@@ -1,1 +1,1 @@\n-north\n+south",
+   "fp": "9dffb43ef06510592d24e378e45a8584c18c6ea36e92a1502052b462022c9ca1",
+   "id": "cap-78"
+  }
+ },
+ {
+  "agent": "agy",
+  "name": "lab-edit-refused",
+  "prompt": {
+   "kind": "approval",
+   "title": "Accept this file edit?",
+   "options": [
+    {
+     "id": "1",
+     "label": "Yes, accept this change",
+     "role": "accept"
+    },
+    {
+     "id": "2",
+     "label": "No, reject this change",
+     "role": "reject"
+    }
+   ],
+   "freeText": false,
+   "assurance": "checked",
+   "detail": "/Users/dem/Documents/herdr-link/.lab/proj/ink410.md",
+   "diff": "--- /Users/dem/Documents/herdr-link/.lab/proj/ink410.md\n+++ /Users/dem/Documents/herdr-link/.lab/proj/ink410.md\n@@ -1,1 +1,1 @@\n-south\n+east",
+   "fp": "729b919d3e74c491cd4d59710e5bc2ab8d5afba253f84eddf7693ab82ae7f092",
+   "id": "cap-79"
+  }
+ },
+ {
+  "agent": "agy",
+  "name": "lab-fruits",
+  "prompt": {
+   "kind": "choice",
+   "title": "Choose your preferred fruits:",
+   "options": [
+    {
+     "id": "1",
+     "label": "[ ] (Recommended) apple",
+     "role": "neutral",
+     "checked": false
+    },
+    {
+     "id": "2",
+     "label": "[ ] pear",
+     "role": "neutral",
+     "checked": false
+    },
+    {
+     "id": "3",
+     "label": "[ ] melon",
+     "role": "neutral",
+     "checked": false
+    }
+   ],
+   "freeText": false,
+   "assurance": "checked",
+   "multi": true,
+   "step": "1/1",
+   "fp": "18de34a09610a491e316852076a1b96d197b345657cfe0f611f88be4758e9a32",
+   "id": "cap-80"
+  }
+ },
+ {
+  "agent": "agy",
+  "name": "lab-fruits-checked",
+  "prompt": {
+   "kind": "choice",
+   "title": "Choose your preferred fruits:",
+   "options": [
+    {
+     "id": "1",
+     "label": "[ ] (Recommended) apple",
+     "role": "neutral",
+     "checked": false
+    },
+    {
+     "id": "2",
+     "label": "[x] pear",
+     "role": "neutral",
+     "checked": true
+    },
+    {
+     "id": "3",
+     "label": "[ ] melon",
+     "role": "neutral",
+     "checked": false
+    },
+    {
+     "id": "continue",
+     "label": "Submit",
+     "role": "neutral"
+    }
+   ],
+   "freeText": false,
+   "assurance": "checked",
+   "multi": true,
+   "step": "1/1",
+   "fp": "854e53a5c2aa145d1ce57b8f46723c30473444d4a62230e7e188f1baed2dfd20",
+   "id": "cap-81"
+  }
+ },
+ {
+  "agent": "agy",
+  "name": "lab-lake-160",
+  "prompt": {
+   "kind": "choice",
+   "title": "Which types of trees should we select to plant beside the small lake and picnic area in the northern half of the park?",
+   "options": [
+    {
+     "id": "1",
+     "label": "[ ] (Recommended) Oak",
+     "role": "neutral",
+     "checked": false,
+     "hint": "Broad canopy provides deep summer shade and lasting structure near picnic tables."
+    },
+    {
+     "id": "2",
+     "label": "[ ] Pine",
+     "role": "neutral",
+     "checked": false,
+     "hint": "Evergreen needles offer year-round color and windbreak shelter along the water."
+    },
+    {
+     "id": "3",
+     "label": "[ ] Elm",
+     "role": "neutral",
+     "checked": false,
+     "hint": "Graceful arching branches create an inviting, airy canopy over park paths."
+    },
+    {
+     "id": "4",
+     "label": "[ ] Birch",
+     "role": "neutral",
+     "checked": false,
+     "hint": "Slender white bark and delicate foliage thrive naturally near lakeside soil."
+    }
+   ],
+   "freeText": false,
+   "assurance": "checked",
+   "multi": true,
+   "step": "1/1",
+   "fp": "84040a44ceed3bfbb9461d49ce7c73c2893d0c7308107a41e9d4fe2631ad9a32",
+   "id": "cap-82"
+  }
+ },
+ {
+  "agent": "agy",
+  "name": "lab-landscape",
+  "prompt": {
+   "kind": "choice",
+   "title": "Which peaceful outdoor landscape would you rather explore during a quiet, unhurried weekend trip?",
+   "options": [
+    {
+     "id": "1",
+     "label": "(Recommended) River",
+     "role": "neutral",
+     "hint": "Follow winding banks beside clear flowing water, skipping smooth stones, listening to steady currents, and watching sunlight shimmer across the surface."
+    },
+    {
+     "id": "2",
+     "label": "Forest",
+     "role": "neutral",
+     "hint": "Wander beneath towering evergreen canopies along mossy trails, breathing cool pine-scented air while birdsong echoes softly through the dappled shade."
+    }
+   ],
+   "freeText": false,
+   "assurance": "checked",
+   "step": "1/1",
+   "fp": "c82132f3296ec0482ff4c67d373e8d318b2c31afbc7f6e53cf7fe249ec3f8243",
+   "id": "cap-83"
+  }
+ },
+ {
+  "agent": "agy",
+  "name": "lab-letter",
+  "prompt": {
+   "kind": "choice",
+   "title": "Pick a letter",
+   "options": [
+    {
+     "id": "1",
+     "label": "(Recommended) A",
+     "role": "neutral"
+    },
+    {
+     "id": "2",
+     "label": "B",
+     "role": "neutral"
+    }
+   ],
+   "freeText": false,
+   "assurance": "checked",
+   "step": "2/3",
+   "fp": "ba17f7759ae7aa97131a91b5dfe5b7bf2b4d92e4c4a29bb08543ec2b24bd2b09",
+   "id": "cap-84"
+  }
+ },
+ {
+  "agent": "agy",
+  "name": "lab-level",
+  "prompt": {
+   "kind": "choice",
+   "title": "Pick high or low",
+   "options": [
+    {
+     "id": "1",
+     "label": "(Recommended) high",
+     "role": "neutral"
+    },
+    {
+     "id": "2",
+     "label": "low",
+     "role": "neutral"
+    }
+   ],
+   "freeText": false,
+   "assurance": "checked",
+   "detail": "Submit All",
+   "step": "3/3",
+   "fp": "827ce467caa7b7c02272b97064c1c865f69b8520ba943c590aa9f479a0db5abe",
+   "id": "cap-85"
+  }
+ },
+ {
+  "agent": "agy",
+  "name": "lab-no-model",
+  "prompt": {
+   "kind": "choice",
+   "title": "Red or Blue?",
+   "options": [
+    {
+     "id": "1",
+     "label": "(Recommended) Red",
+     "role": "neutral"
+    },
+    {
+     "id": "2",
+     "label": "Blue",
+     "role": "neutral"
+    }
+   ],
+   "freeText": false,
+   "assurance": "checked",
+   "step": "1/1",
+   "fp": "cde5a9aca5f024b247e5538e041292739c3b1af7c28bb8a19a00db743cc652b8",
+   "id": "cap-86"
+  }
+ },
+ {
+  "agent": "agy",
+  "name": "lab-number",
+  "prompt": {
+   "kind": "choice",
+   "title": "Pick a number",
+   "options": [
+    {
+     "id": "1",
+     "label": "(Recommended) 1",
+     "role": "neutral"
+    },
+    {
+     "id": "2",
+     "label": "2",
+     "role": "neutral"
+    }
+   ],
+   "freeText": false,
+   "assurance": "checked",
+   "step": "1/3",
+   "fp": "1aa07b2cdba4dc4eb775f8ef0599b3914e0c21b7914058ab5ef68aae9d7a9f6b",
+   "id": "cap-87"
+  }
+ },
+ {
+  "agent": "agy",
+  "name": "lab-pipe",
+  "prompt": {
+   "kind": "approval",
+   "title": "Run this command?",
+   "options": [
+    {
+     "id": "1",
+     "label": "Yes, run command",
+     "role": "accept"
+    },
+    {
+     "id": "2",
+     "label": "Yes, and always allow in this conversation for commands that start with 'echo first | sort > ink47.txt'",
+     "role": "accept_more"
+    },
+    {
+     "id": "3",
+     "label": "Yes, and always allow for commands that start with 'echo first | sort > ink47.txt' (Persist to settings.json)",
+     "role": "accept_more"
+    },
+    {
+     "id": "4",
+     "label": "No, cancel",
+     "role": "reject"
+    }
+   ],
+   "freeText": false,
+   "assurance": "checked",
+   "detail": "echo first | sort > ink47.txt",
+   "fp": "e5c0976ca2cdbe62563fdc5a4ae9dd95d9eb71ac278169e1d5e53985054430f7",
+   "id": "cap-88"
+  }
+ },
+ {
+  "agent": "agy",
+  "name": "lab-printf",
+  "prompt": {
+   "kind": "approval",
+   "title": "Run this command?",
+   "options": [
+    {
+     "id": "1",
+     "label": "Yes, run command",
+     "role": "accept"
+    },
+    {
+     "id": "2",
+     "label": "Yes, and always allow in this conversation for commands that start with 'printf blue > ink44.txt'",
+     "role": "accept_more"
+    },
+    {
+     "id": "3",
+     "label": "Yes, and always allow for commands that start with 'printf blue > ink44.txt' (Persist to settings.json)",
+     "role": "accept_more"
+    },
+    {
+     "id": "4",
+     "label": "No, cancel",
+     "role": "reject"
+    }
+   ],
+   "freeText": false,
+   "assurance": "checked",
+   "detail": "printf blue > ink44.txt",
+   "fp": "87b040da3c1ea9ca07c87008b197a301d23b6ee02d8d308ce8cf18766cb51c05",
+   "id": "cap-89"
+  }
+ },
+ {
+  "agent": "agy",
+  "name": "lab-question-plain",
+  "prompt": {
+   "kind": "choice",
+   "title": "Which colour would you like?",
+   "options": [
+    {
+     "id": "1",
+     "label": "(Recommended) red",
+     "role": "neutral"
+    },
+    {
+     "id": "2",
+     "label": "green",
+     "role": "neutral"
+    },
+    {
+     "id": "3",
+     "label": "blue",
+     "role": "neutral"
+    }
+   ],
+   "freeText": false,
+   "assurance": "checked",
+   "step": "1/1",
+   "fp": "c63b3fe409e6bdeed25f8de972938423090c7d10f3cc4e3798c223278bab78ef",
+   "id": "cap-90"
+  }
+ },
+ {
+  "agent": "agy",
+  "name": "lab-scrolled",
+  "prompt": null
+ },
+ {
+  "agent": "agy",
+  "name": "lab-seasons",
+  "prompt": {
+   "kind": "choice",
+   "title": "Pick a season",
+   "options": [
+    {
+     "id": "1",
+     "label": "(Recommended) Summer",
+     "role": "neutral",
+     "hint": "Warm days, long sunshine, and outdoor weather."
+    },
+    {
+     "id": "2",
+     "label": "Winter",
+     "role": "neutral",
+     "hint": "Cold weather, crisp air, and cozy indoor season."
+    }
+   ],
+   "freeText": false,
+   "assurance": "checked",
+   "step": "1/1",
+   "fp": "c9dfb0280abc7454da2b6e67e034e9ec1c5b9891b5667b30fe24a5b451d40401",
+   "id": "cap-92"
+  }
+ },
+ {
+  "agent": "agy",
+  "name": "lab-size-checked",
+  "prompt": {
+   "kind": "choice",
+   "title": "Pick sizes:",
+   "options": [
+    {
+     "id": "1",
+     "label": "[ ] (Recommended) M",
+     "role": "neutral",
+     "checked": false
+    },
+    {
+     "id": "2",
+     "label": "[ ] XS",
+     "role": "neutral",
+     "checked": false
+    },
+    {
+     "id": "3",
+     "label": "[x] S",
+     "role": "neutral",
+     "checked": true
+    },
+    {
+     "id": "4",
+     "label": "[ ] L",
+     "role": "neutral",
+     "checked": false
+    },
+    {
+     "id": "continue",
+     "label": "Submit All",
+     "role": "neutral"
+    }
+   ],
+   "freeText": false,
+   "assurance": "checked",
+   "multi": true,
+   "detail": "Submit All",
+   "step": "2/2",
+   "fp": "051dade3dcaa4756ac54d4f3b7e734136e0f01558a5d1ef6429d83cae1151263",
+   "id": "cap-93"
+  }
+ },
+ {
+  "agent": "agy",
+  "name": "lab-size-question",
+  "prompt": {
+   "kind": "choice",
+   "title": "Pick sizes:",
+   "options": [
+    {
+     "id": "1",
+     "label": "[ ] (Recommended) M",
+     "role": "neutral",
+     "checked": false
+    },
+    {
+     "id": "2",
+     "label": "[ ] XS",
+     "role": "neutral",
+     "checked": false
+    },
+    {
+     "id": "3",
+     "label": "[ ] S",
+     "role": "neutral",
+     "checked": false
+    },
+    {
+     "id": "4",
+     "label": "[ ] L",
+     "role": "neutral",
+     "checked": false
+    }
+   ],
+   "freeText": false,
+   "assurance": "checked",
+   "multi": true,
+   "detail": "Submit All",
+   "step": "2/2",
+   "fp": "0be499d2975947903363d260a6ff60aa5292538accb3879d25603683a87de575",
+   "id": "cap-94"
+  }
+ },
+ {
+  "agent": "agy",
+  "name": "lab-touch",
+  "prompt": {
+   "kind": "approval",
+   "title": "Run this command?",
+   "options": [
+    {
+     "id": "1",
+     "label": "Yes, run command",
+     "role": "accept"
+    },
+    {
+     "id": "2",
+     "label": "Yes, and always allow in this conversation for commands that start with 'touch'",
+     "role": "accept_more"
+    },
+    {
+     "id": "3",
+     "label": "Yes, and always allow for commands that start with 'touch' (Persist to settings.json)",
+     "role": "accept_more"
+    },
+    {
+     "id": "4",
+     "label": "No, cancel",
+     "role": "reject"
+    }
+   ],
+   "freeText": false,
+   "assurance": "checked",
+   "detail": "touch ink41.txt",
+   "fp": "8076811899b09cdca2bb0d22b1322e435fe078520a3453c767e07dc33bd84443",
+   "id": "cap-95"
+  }
+ },
+ {
+  "agent": "agy",
+  "name": "lab-tree-checked",
+  "prompt": {
+   "kind": "choice",
+   "title": "Pick trees:",
+   "options": [
+    {
+     "id": "1",
+     "label": "[ ] (Recommended) Oak",
+     "role": "neutral",
+     "checked": false
+    },
+    {
+     "id": "2",
+     "label": "[x] Pine",
+     "role": "neutral",
+     "checked": true
+    },
+    {
+     "id": "3",
+     "label": "[ ] Elm",
+     "role": "neutral",
+     "checked": false
+    },
+    {
+     "id": "4",
+     "label": "[ ] Birch",
+     "role": "neutral",
+     "checked": false
+    },
+    {
+     "id": "continue",
+     "label": "Submit",
+     "role": "neutral"
+    }
+   ],
+   "freeText": false,
+   "assurance": "checked",
+   "multi": true,
+   "step": "1/2",
+   "fp": "e28462b6e5160749d0b652ffee81bd68ed9e2c88153e7d3a07af5741c6089da8",
+   "id": "cap-96"
+  }
+ },
+ {
+  "agent": "agy",
+  "name": "lab-tree-question",
+  "prompt": {
+   "kind": "choice",
+   "title": "Pick trees:",
+   "options": [
+    {
+     "id": "1",
+     "label": "[ ] (Recommended) Oak",
+     "role": "neutral",
+     "checked": false
+    },
+    {
+     "id": "2",
+     "label": "[ ] Pine",
+     "role": "neutral",
+     "checked": false
+    },
+    {
+     "id": "3",
+     "label": "[ ] Elm",
+     "role": "neutral",
+     "checked": false
+    },
+    {
+     "id": "4",
+     "label": "[ ] Birch",
+     "role": "neutral",
+     "checked": false
+    }
+   ],
+   "freeText": false,
+   "assurance": "checked",
+   "multi": true,
+   "step": "1/2",
+   "fp": "d573ca009144a1bdc9de1a18917a13f04bd2f461f757344e834bf2599723a0e1",
+   "id": "cap-97"
+  }
+ },
+ {
+  "agent": "agy",
+  "name": "lab-wider",
+  "prompt": {
+   "kind": "approval",
+   "title": "Run this command?",
+   "options": [
+    {
+     "id": "1",
+     "label": "Yes, run command",
+     "role": "accept"
+    },
+    {
+     "id": "2",
+     "label": "Yes, and always allow in this conversation for commands that start with 'touch'",
+     "role": "accept_more"
+    },
+    {
+     "id": "3",
+     "label": "Yes, and always allow for commands that start with 'touch' (Persist to settings.json)",
+     "role": "accept_more"
+    },
+    {
+     "id": "4",
+     "label": "No, cancel",
+     "role": "reject"
+    }
+   ],
+   "freeText": false,
+   "assurance": "checked",
+   "detail": "touch ink415.txt",
+   "fp": "8d7c4ecb8c21a55b5e6467bd2a8179424712e371fadd14fdf81e2d5958cf8c98",
+   "id": "cap-98"
+  }
+ },
+ {
+  "agent": "claude",
+  "name": "lab-after-plan",
+  "prompt": {
+   "kind": "approval",
+   "title": "Do you want to make this edit to ink61.md?",
+   "options": [
+    {
+     "id": "1",
+     "label": "Yes",
+     "role": "accept"
+    },
+    {
+     "id": "2",
+     "label": "Yes, and switch to accept edits (auto-approve file edits and common file commands) for this session (shift+tab)",
+     "role": "accept_more"
+    },
+    {
+     "id": "3",
+     "label": "No",
+     "role": "reject"
+    }
+   ],
+   "freeText": false,
+   "assurance": "checked",
+   "detail": "ink61.md",
+   "diff": "--- a/ink61.md\n+++ b/ink61.md\n@@ -1,1 +1,2 @@\n+Hello!\n cardboard",
+   "fp": "43c06766349e9e34bd15b678d76d3abfdaa00bef5de315e50f444f1db34841a5",
+   "id": "cap-99"
+  }
+ },
+ {
+  "agent": "claude",
+  "name": "lab-append-120",
+  "prompt": {
+   "kind": "approval",
+   "title": "Do you want to make this edit to calc.py?",
+   "options": [
+    {
+     "id": "1",
+     "label": "Yes",
+     "role": "accept"
+    },
+    {
+     "id": "2",
+     "label": "Yes, and switch to accept edits (auto-approve file edits and common file commands) for this session (shift+tab)",
+     "role": "accept_more"
+    },
+    {
+     "id": "3",
+     "label": "No",
+     "role": "reject"
+    }
+   ],
+   "freeText": false,
+   "assurance": "checked",
+   "detail": "calc.py",
+   "diff": "--- a/calc.py\n+++ b/calc.py\n@@ -7,3 +7,4 @@\n     \"\"\"Return the sum of all numbers in ``items``.\"\"\"\n     return sum(items)\n # mark 45045\n+# end 846",
+   "fp": "fb4fc9c405d0fd37f0f73b08b38d2c3addeae57c836aa357773c597d2f08ab09",
+   "id": "cap-100"
+  }
+ },
+ {
+  "agent": "claude",
+  "name": "lab-ascii",
+  "prompt": {
+   "kind": "choice",
+   "title": "Which icon do you pick?",
+   "options": [
+    {
+     "id": "1",
+     "label": "Circle",
+     "role": "neutral",
+     "hint": "***� *     *�*       *� *     *�   ***"
+    },
+    {
+     "id": "2",
+     "label": "Square",
+     "role": "neutral",
+     "hint": "+-------+�|       |�|       |�|       |�+-------+"
+    }
+   ],
+   "freeText": true,
+   "assurance": "checked",
+   "step": "1/1",
+   "fp": "b455d68078d6eb566b6fe756e577e31d04433b3b083d3276268d6b23391a3fd4",
+   "id": "cap-101"
+  }
+ },
+ {
+  "agent": "claude",
+  "name": "lab-bash-multiline",
+  "prompt": {
+   "kind": "approval",
+   "title": "Bash command",
+   "options": [
+    {
+     "id": "1",
+     "label": "Yes",
+     "role": "accept"
+    },
+    {
+     "id": "2",
+     "label": "Yes, and don't ask again for echo road * and touch ink31-end.txt commands in /Users/dem/Documents/herdr-link/.lab/proj",
+     "role": "accept_more"
+    },
+    {
+     "id": "3",
+     "label": "Yes, and switch to auto mode · auto mode handles these prompts for you",
+     "role": "accept_more"
+    },
+    {
+     "id": "4",
+     "label": "No",
+     "role": "reject"
+    }
+   ],
+   "freeText": false,
+   "assurance": "checked",
+   "detail": "echo road > ink31.txt\ntouch ink31-end.txt",
+   "note": "Write ink31.txt and create ink31-end.txt",
+   "fp": "cb9e7747539bcb871dd65f5a8b6daf3fe5a446a887f942892aaae68928cdb6ea",
+   "id": "cap-102"
+  }
+ },
+ {
+  "agent": "claude",
+  "name": "lab-color",
+  "prompt": {
+   "kind": "choice",
+   "title": "Which color do you pick?",
+   "options": [
+    {
+     "id": "1",
+     "label": "Red",
+     "role": "neutral",
+     "hint": "A warm, bold red."
+    },
+    {
+     "id": "2",
+     "label": "Blue",
+     "role": "neutral",
+     "hint": "A cool, calm blue."
+    }
+   ],
+   "freeText": true,
+   "assurance": "checked",
+   "step": "1/4",
+   "fp": "0c0e7feb12e0b2264002a0ece4b056c800703d91d0d072b9089428dfab0969f3",
+   "id": "cap-103"
+  }
+ },
+ {
+  "agent": "claude",
+  "name": "lab-color-review",
+  "prompt": {
+   "kind": "choice",
+   "title": "Submit answers",
+   "options": [
+    {
+     "id": "1",
+     "label": "Submit answers",
+     "role": "neutral"
+    },
+    {
+     "id": "2",
+     "label": "Cancel",
+     "role": "reject"
+    }
+   ],
+   "freeText": false,
+   "assurance": "checked",
+   "detail": "Color:  Blue\nShape:  Circle\nCount:  Three\nFruit:  Apple",
+   "fp": "b14a5057694a3b5f32b16833df8fb57f957d4e09bcbaaafddb1896bc497cb9ea",
+   "id": "cap-104"
+  }
+ },
+ {
+  "agent": "claude",
+  "name": "lab-compound",
+  "prompt": {
+   "kind": "approval",
+   "title": "Bash command",
+   "options": [
+    {
+     "id": "1",
+     "label": "Yes",
+     "role": "accept"
+    },
+    {
+     "id": "2",
+     "label": "Yes, and don't ask again for touch ink59.txt and echo hi * commands in /Users/dem/Documents/herdr-link/.lab/proj",
+     "role": "accept_more"
+    },
+    {
+     "id": "3",
+     "label": "Yes, and switch to auto mode · auto mode handles these prompts for you",
+     "role": "accept_more"
+    },
+    {
+     "id": "4",
+     "label": "No",
+     "role": "reject"
+    }
+   ],
+   "freeText": false,
+   "assurance": "checked",
+   "detail": "touch ink59.txt; echo hi >> ink59.txt",
+   "note": "Create ink59.txt and append hi to it",
+   "fp": "bf26cf4189022f42b232589464ee9b491102f630c65006994a2a296fae8c0888",
+   "id": "cap-105"
+  }
+ },
+ {
+  "agent": "claude",
+  "name": "lab-compound-long",
+  "prompt": {
+   "kind": "approval",
+   "title": "Bash command",
+   "options": [
+    {
+     "id": "1",
+     "label": "Yes",
+     "role": "accept"
+    },
+    {
+     "id": "2",
+     "label": "Yes, and don't ask again for touch ink54.txt and echo alpha-beta-gamma-delta-epsilon-zeta-eta-theta-iota-kappa-lambda-mu * commands in /Users/dem/Documents/herdr-link/.lab/proj",
+     "role": "accept_more"
+    },
+    {
+     "id": "3",
+     "label": "Yes, and switch to auto mode · auto mode handles these prompts for you",
+     "role": "accept_more"
+    },
+    {
+     "id": "4",
+     "label": "No",
+     "role": "reject"
+    }
+   ],
+   "freeText": false,
+   "assurance": "checked",
+   "detail": "touch ink54.txt && echo alpha-beta-gamma-delta-epsilon-zeta-eta-theta-iota-kappa-lambda-mu > ink54.txt",
+   "note": "Create ink54.txt and write alpha-to-mu string into it",
+   "fp": "e1a99100b1574e64e809ff4fca2630b9ca05074331d80157491780f5fd35db32",
+   "id": "cap-106"
+  }
+ },
+ {
+  "agent": "claude",
+  "name": "lab-count",
+  "prompt": {
+   "kind": "choice",
+   "title": "Which count do you pick?",
+   "options": [
+    {
+     "id": "1",
+     "label": "One",
+     "role": "neutral",
+     "hint": "A single item."
+    },
+    {
+     "id": "2",
+     "label": "Three",
+     "role": "neutral",
+     "hint": "A small group of three."
+    }
+   ],
+   "freeText": true,
+   "assurance": "checked",
+   "step": "3/4",
+   "fp": "2a65d2d9179214b8426e10926017be5096da23bdf7270d5aac9a3b4ed911a6fe",
+   "id": "cap-107"
+  }
+ },
+ {
+  "agent": "claude",
+  "name": "lab-create",
+  "prompt": {
+   "kind": "approval",
+   "title": "Do you want to create ink61.md?",
+   "options": [
+    {
+     "id": "1",
+     "label": "Yes",
+     "role": "accept"
+    },
+    {
+     "id": "2",
+     "label": "Yes, and switch to accept edits (auto-approve file edits and common file commands) for this session (shift+tab)",
+     "role": "accept_more"
+    },
+    {
+     "id": "3",
+     "label": "No",
+     "role": "reject"
+    }
+   ],
+   "freeText": false,
+   "assurance": "checked",
+   "detail": "ink61.md",
+   "diff": "--- /dev/null\n+++ b/ink61.md\n@@ -0,0 +1,1 @@\n+paper",
+   "fp": "f6973d5ad01436571f421323184707ea1839f6ab4c63ef561092e75f14a9687b",
+   "id": "cap-108"
+  }
+ },
+ {
+  "agent": "claude",
+  "name": "lab-create-long",
+  "prompt": {
+   "kind": "approval",
+   "title": "Do you want to create ink516-summer-plan-long-title-for-narrow-terminal.md?",
+   "options": [
+    {
+     "id": "1",
+     "label": "Yes",
+     "role": "accept"
+    },
+    {
+     "id": "2",
+     "label": "Yes, and switch to accept edits (auto-approve file edits and common file commands) for this session (shift+tab)",
+     "role": "accept_more"
+    },
+    {
+     "id": "3",
+     "label": "No",
+     "role": "reject"
+    }
+   ],
+   "freeText": false,
+   "assurance": "checked",
+   "detail": "ink516-summer-plan-long-title-for-narrow-terminal.md",
+   "diff": "--- /dev/null\n+++ b/ink516-summer-plan-long-title-for-narrow-terminal.md\n@@ -0,0 +1,1 @@\n+summer",
+   "fp": "bba3a50f963cad932d52406f78ab9d62d9e35dd47f9b6270fdd55788e975143f",
+   "id": "cap-109"
+  }
+ },
+ {
+  "agent": "claude",
+  "name": "lab-create-short",
+  "prompt": {
+   "kind": "approval",
+   "title": "Do you want to create ink57.md?",
+   "options": [
+    {
+     "id": "1",
+     "label": "Yes",
+     "role": "accept"
+    },
+    {
+     "id": "2",
+     "label": "Yes, and switch to accept edits (auto-approve file edits and common file commands) for this session (shift+tab)",
+     "role": "accept_more"
+    },
+    {
+     "id": "3",
+     "label": "No",
+     "role": "reject"
+    }
+   ],
+   "freeText": false,
+   "assurance": "checked",
+   "detail": "ink57.md",
+   "diff": "--- /dev/null\n+++ b/ink57.md\n@@ -0,0 +1,1 @@\n+rain",
+   "fp": "b7e9479d2dbf0786725a398256a512e606706e251b2f44c5c21701c01a865da2",
+   "id": "cap-110"
+  }
+ },
+ {
+  "agent": "claude",
+  "name": "lab-description",
+  "prompt": {
+   "kind": "approval",
+   "title": "Bash command",
+   "options": [
+    {
+     "id": "1",
+     "label": "Yes",
+     "role": "accept"
+    },
+    {
+     "id": "2",
+     "label": "Yes, and always allow access to /Users/dem/Documents/herdr-link/.lab/proj from this project",
+     "role": "accept_more"
+    },
+    {
+     "id": "3",
+     "label": "Yes, and switch to auto mode · auto mode handles these prompts for you",
+     "role": "accept_more"
+    },
+    {
+     "id": "4",
+     "label": "No",
+     "role": "reject"
+    }
+   ],
+   "freeText": false,
+   "assurance": "checked",
+   "detail": "pwd >> ink613.txt",
+   "note": "Lab check: append current folder path to ink613.txt",
+   "fp": "bf0f0af7dde7dae2382accaa1cf0627048543b5d1e0dbabac0dd3bac7de127c4",
+   "id": "cap-111"
+  }
+ },
+ {
+  "agent": "claude",
+  "name": "lab-descriptions",
+  "prompt": {
+   "kind": "choice",
+   "title": "Which option do you pick?",
+   "options": [
+    {
+     "id": "1",
+     "label": "Alpha",
+     "role": "neutral",
+     "hint": "Alpha is the steady, conservative path. It favors careful planning, predictable results and low risk, with gradual progress rather than quick wins over time."
+    },
+    {
+     "id": "2",
+     "label": "Beta",
+     "role": "neutral",
+     "hint": "Beta is the fast, experimental path. It accepts more risk for quick feedback, bold changes and rapid iteration, learning from early results as work advances."
+    }
+   ],
+   "freeText": true,
+   "assurance": "checked",
+   "step": "1/1",
+   "fp": "ba70f1039eab5c7544ebcf1ba64e849e6ea6072de2f3d4e070b16f817d0ad732",
+   "id": "cap-112"
+  }
+ },
+ {
+  "agent": "claude",
+  "name": "lab-edit",
+  "prompt": {
+   "kind": "approval",
+   "title": "Do you want to make this edit to ink61.md?",
+   "options": [
+    {
+     "id": "1",
+     "label": "Yes",
+     "role": "accept"
+    },
+    {
+     "id": "2",
+     "label": "Yes, and switch to accept edits (auto-approve file edits and common file commands) for this session (shift+tab)",
+     "role": "accept_more"
+    },
+    {
+     "id": "3",
+     "label": "No",
+     "role": "reject"
+    }
+   ],
+   "freeText": false,
+   "assurance": "checked",
+   "detail": "ink61.md",
+   "diff": "--- a/ink61.md\n+++ b/ink61.md\n@@ -1,1 +1,1 @@\n-paper\n+cardboard",
+   "fp": "46f9385bc6ee43e51a82fb5872e42f4fe070f0949961cfa5f634ee0f7d777e9a",
+   "id": "cap-113"
+  }
+ },
+ {
+  "agent": "claude",
+  "name": "lab-edit-lines",
+  "prompt": {
+   "kind": "approval",
+   "title": "Do you want to make this edit to ink61.md?",
+   "options": [
+    {
+     "id": "1",
+     "label": "Yes",
+     "role": "accept"
+    },
+    {
+     "id": "2",
+     "label": "Yes, and switch to accept edits (auto-approve file edits and common file commands) for this session (shift+tab)",
+     "role": "accept_more"
+    },
+    {
+     "id": "3",
+     "label": "No",
+     "role": "reject"
+    }
+   ],
+   "freeText": false,
+   "assurance": "checked",
+   "detail": "ink61.md",
+   "diff": "--- a/ink61.md\n+++ b/ink61.md\n@@ -1,1 +1,2 @@\n-cardboard\n+stone\n+ice",
+   "fp": "3806dc50e1e50a7567b0408a2f00bc49ec26574e677d41834979a400ab4856ff",
+   "id": "cap-114"
+  }
+ },
+ {
+  "agent": "claude",
+  "name": "lab-edit-named",
+  "prompt": {
+   "kind": "approval",
+   "title": "Do you want to make this edit to calc.py?",
+   "options": [
+    {
+     "id": "1",
+     "label": "Yes",
+     "role": "accept"
+    },
+    {
+     "id": "2",
+     "label": "Yes, and switch to accept edits (auto-approve file edits and common file commands) for this session (shift+tab)",
+     "role": "accept_more"
+    },
+    {
+     "id": "3",
+     "label": "No",
+     "role": "reject"
+    }
+   ],
+   "freeText": false,
+   "assurance": "checked",
+   "detail": "calc.py",
+   "diff": "--- a/calc.py\n+++ b/calc.py\n@@ -1,4 +1,4 @@\n-def add(a, b):\n+def plus(a, b):\n     \"\"\"Return a plus b.\"\"\"\n     return a + b\n ",
+   "fp": "20a7ef0b7613483e42bfd87a3dbc512f3cc3f6ab79658ba6fb5da8d4b08eeaed",
+   "id": "cap-115"
+  }
+ },
+ {
+  "agent": "claude",
+  "name": "lab-edit-refused",
+  "prompt": {
+   "kind": "approval",
+   "title": "Do you want to make this edit to ink61.md?",
+   "options": [
+    {
+     "id": "1",
+     "label": "Yes",
+     "role": "accept"
+    },
+    {
+     "id": "2",
+     "label": "Yes, and switch to accept edits (auto-approve file edits and common file commands) for this session (shift+tab)",
+     "role": "accept_more"
+    },
+    {
+     "id": "3",
+     "label": "No",
+     "role": "reject"
+    }
+   ],
+   "freeText": false,
+   "assurance": "checked",
+   "detail": "ink61.md",
+   "diff": "--- a/ink61.md\n+++ b/ink61.md\n@@ -1,1 +1,1 @@\n-cardboard\n+wood",
+   "fp": "ea95d98c1cf14f6fed4a6604137a6512bd2ac8ada25e3d445194f3cf6986e671",
+   "id": "cap-116"
+  }
+ },
+ {
+  "agent": "claude",
+  "name": "lab-fetch",
+  "prompt": {
+   "kind": "approval",
+   "title": "Fetch",
+   "options": [
+    {
+     "id": "1",
+     "label": "Yes",
+     "role": "accept"
+    },
+    {
+     "id": "2",
+     "label": "Yes, and don't ask again for example.invalid",
+     "role": "accept_more"
+    },
+    {
+     "id": "3",
+     "label": "No, and tell Claude what to do differently",
+     "role": "reject"
+    }
+   ],
+   "freeText": false,
+   "assurance": "checked",
+   "detail": "url: https://example.invalid/\nprompt: What is the title of this page? Reply with only the title.",
+   "note": "Claude wants to fetch content from example.invalid",
+   "fp": "0478cf2318fd2359c2514180ec0e7a17c146db8d4ed8e954cdfc123cd53ab4c8",
+   "id": "cap-117"
+  }
+ },
+ {
+  "agent": "claude",
+  "name": "lab-form",
+  "prompt": {
+   "kind": "choice",
+   "title": "Which shape do you pick?",
+   "options": [
+    {
+     "id": "1",
+     "label": "Circle",
+     "role": "neutral",
+     "hint": "A round shape with no corners."
+    },
+    {
+     "id": "2",
+     "label": "Square",
+     "role": "neutral",
+     "hint": "A shape with four equal sides."
+    }
+   ],
+   "freeText": true,
+   "assurance": "checked",
+   "step": "2/4",
+   "fp": "7f5c0b55f9227083a2c41bf60cc92b511e670ac6fe66cfab03929355f0196a48",
+   "id": "cap-118"
+  }
+ },
+ {
+  "agent": "claude",
+  "name": "lab-formats",
+  "prompt": {
+   "kind": "choice",
+   "title": "Which formats do you prefer?",
+   "options": [
+    {
+     "id": "1",
+     "label": "[ ] JSON",
+     "role": "neutral",
+     "checked": false,
+     "hint": "Structured key-value data, widely supported by tools and APIs."
+    },
+    {
+     "id": "2",
+     "label": "[ ] CSV",
+     "role": "neutral",
+     "checked": false,
+     "hint": "Plain comma-separated rows, easy to open in spreadsheets."
+    },
+    {
+     "id": "3",
+     "label": "[ ] YAML",
+     "role": "neutral",
+     "checked": false,
+     "hint": "Human-readable structured data, often used for config files."
+    },
+    {
+     "id": "continue",
+     "label": "Submit",
+     "role": "neutral"
+    }
+   ],
+   "freeText": true,
+   "assurance": "checked",
+   "multi": true,
+   "step": "1/1",
+   "fp": "f58b5c2481662a3e56d4cc620faf48e4768892e620680660917243335b3e73cb",
+   "id": "cap-119"
+  }
+ },
+ {
+  "agent": "claude",
+  "name": "lab-formats-checked",
+  "prompt": {
+   "kind": "choice",
+   "title": "Which formats do you prefer?",
+   "options": [
+    {
+     "id": "1",
+     "label": "[ ] JSON",
+     "role": "neutral",
+     "checked": false,
+     "hint": "Structured key-value data, widely supported by tools and APIs."
+    },
+    {
+     "id": "2",
+     "label": "[ ] CSV",
+     "role": "neutral",
+     "checked": false,
+     "hint": "Plain comma-separated rows, easy to open in spreadsheets."
+    },
+    {
+     "id": "3",
+     "label": "[✔] YAML",
+     "role": "neutral",
+     "checked": true,
+     "hint": "Human-readable structured data, often used for config files."
+    },
+    {
+     "id": "continue",
+     "label": "Submit",
+     "role": "neutral"
+    }
+   ],
+   "freeText": true,
+   "assurance": "checked",
+   "multi": true,
+   "step": "1/1",
+   "fp": "e655bd557e703d85f74f456e4a875fa34640e781df5fad953d58e673ccb28bcb",
+   "id": "cap-120"
+  }
+ },
+ {
+  "agent": "claude",
+  "name": "lab-fruit",
+  "prompt": {
+   "kind": "choice",
+   "title": "Which fruit do you pick?",
+   "options": [
+    {
+     "id": "1",
+     "label": "Apple",
+     "role": "neutral",
+     "hint": "A crisp, round fruit."
+    },
+    {
+     "id": "2",
+     "label": "Banana",
+     "role": "neutral",
+     "hint": "A long, yellow fruit."
+    }
+   ],
+   "freeText": true,
+   "assurance": "checked",
+   "step": "4/4",
+   "fp": "44462cfe928bd68e44516eda15e6273e59aae8fda938a41e60b49cbfd953030d",
+   "id": "cap-121"
+  }
+ },
+ {
+  "agent": "claude",
+  "name": "lab-fruits",
+  "prompt": {
+   "kind": "choice",
+   "title": "Which fruits do you choose?",
+   "options": [
+    {
+     "id": "1",
+     "label": "[ ] apple",
+     "role": "neutral",
+     "checked": false,
+     "hint": "A crisp, common fruit."
+    },
+    {
+     "id": "2",
+     "label": "[ ] pear",
+     "role": "neutral",
+     "checked": false,
+     "hint": "A soft, sweet fruit."
+    },
+    {
+     "id": "3",
+     "label": "[ ] fig",
+     "role": "neutral",
+     "checked": false,
+     "hint": "A small, sweet fruit."
+    },
+    {
+     "id": "continue",
+     "label": "Next",
+     "role": "neutral"
+    }
+   ],
+   "freeText": true,
+   "assurance": "checked",
+   "multi": true,
+   "step": "1/3",
+   "fp": "c241eef2757c3c32a686b240572e2501a09c92451cd5aa5f4c7bf2f8d306d295",
+   "id": "cap-122"
+  }
+ },
+ {
+  "agent": "claude",
+  "name": "lab-fruits-checked",
+  "prompt": {
+   "kind": "choice",
+   "title": "Which fruits do you choose?",
+   "options": [
+    {
+     "id": "1",
+     "label": "[✔] apple",
+     "role": "neutral",
+     "checked": true,
+     "hint": "A crisp, common fruit."
+    },
+    {
+     "id": "2",
+     "label": "[ ] pear",
+     "role": "neutral",
+     "checked": false,
+     "hint": "A soft, sweet fruit."
+    },
+    {
+     "id": "3",
+     "label": "[ ] fig",
+     "role": "neutral",
+     "checked": false,
+     "hint": "A small, sweet fruit."
+    },
+    {
+     "id": "continue",
+     "label": "Next",
+     "role": "neutral"
+    }
+   ],
+   "freeText": true,
+   "assurance": "checked",
+   "multi": true,
+   "step": "1/3",
+   "fp": "12424521f15b7ca1c1bdf39238dfcb000c95d2735a44ab9efe542778b989e6ab",
+   "id": "cap-123"
+  }
+ },
+ {
+  "agent": "claude",
+  "name": "lab-fruits-review",
+  "prompt": {
+   "kind": "choice",
+   "title": "Submit answers",
+   "options": [
+    {
+     "id": "1",
+     "label": "Submit answers",
+     "role": "neutral"
+    },
+    {
+     "id": "2",
+     "label": "Cancel",
+     "role": "reject"
+    }
+   ],
+   "freeText": false,
+   "assurance": "checked",
+   "detail": "Fruits:      apple\nSky or sea:  sea\nDog or cat:  dog",
+   "fp": "448d7839a9bac95ae307cc34edd1f0940fa66395ab3102480e8bc67d9d095259",
+   "id": "cap-124"
+  }
+ },
+ {
+  "agent": "claude",
+  "name": "lab-hats",
+  "prompt": {
+   "kind": "choice",
+   "title": "Which hats?",
+   "options": [
+    {
+     "id": "1",
+     "label": "[ ] Red",
+     "role": "neutral",
+     "checked": false,
+     "hint": "Bold."
+    },
+    {
+     "id": "2",
+     "label": "[ ] Green",
+     "role": "neutral",
+     "checked": false,
+     "hint": "Fresh."
+    },
+    {
+     "id": "3",
+     "label": "[ ] Blue",
+     "role": "neutral",
+     "checked": false,
+     "hint": "Calm."
+    },
+    {
+     "id": "continue",
+     "label": "Submit",
+     "role": "neutral"
+    }
+   ],
+   "freeText": true,
+   "assurance": "checked",
+   "multi": true,
+   "step": "1/1",
+   "fp": "2f93a118c1127db6ddbb62e2582730ec4f4ca0adb0fdb8fe2fd25830623aea6f",
+   "id": "cap-125"
+  }
+ },
+ {
+  "agent": "claude",
+  "name": "lab-hats-checked",
+  "prompt": {
+   "kind": "choice",
+   "title": "Which hats?",
+   "options": [
+    {
+     "id": "1",
+     "label": "[ ] Red",
+     "role": "neutral",
+     "checked": false,
+     "hint": "Bold."
+    },
+    {
+     "id": "2",
+     "label": "[✔] Green",
+     "role": "neutral",
+     "checked": true,
+     "hint": "Fresh."
+    },
+    {
+     "id": "3",
+     "label": "[ ] Blue",
+     "role": "neutral",
+     "checked": false,
+     "hint": "Calm."
+    },
+    {
+     "id": "continue",
+     "label": "Submit",
+     "role": "neutral"
+    }
+   ],
+   "freeText": true,
+   "assurance": "checked",
+   "multi": true,
+   "step": "1/1",
+   "fp": "5f9480f055369d69b6d1fc9c6d25868be05480a9f101be4e47b263e15691ec66",
+   "id": "cap-126"
+  }
+ },
+ {
+  "agent": "claude",
+  "name": "lab-heredoc",
+  "prompt": {
+   "kind": "approval",
+   "title": "Bash command",
+   "options": [
+    {
+     "id": "1",
+     "label": "Yes",
+     "role": "accept"
+    },
+    {
+     "id": "2",
+     "label": "Yes, and always allow access to /Users/dem/Documents/herdr-link/.lab/proj from this project",
+     "role": "accept_more"
+    },
+    {
+     "id": "3",
+     "label": "Yes, and switch to auto mode · auto mode handles these prompts for you",
+     "role": "accept_more"
+    },
+    {
+     "id": "4",
+     "label": "No",
+     "role": "reject"
+    }
+   ],
+   "freeText": false,
+   "assurance": "checked",
+   "detail": "cat > ink53.txt <<'EOF'\nhello\nEOF",
+   "note": "Write hello to ink53.txt via literal heredoc",
+   "fp": "e8e16c4f43557f8fb3f41bcceeaf49f6d9b58c7cbd7b6d045849985590c3f5d8",
+   "id": "cap-127"
+  }
+ },
+ {
+  "agent": "claude",
+  "name": "lab-hue",
+  "prompt": {
+   "kind": "choice",
+   "title": "Red or Blue?",
+   "options": [
+    {
+     "id": "1",
+     "label": "Red",
+     "role": "neutral",
+     "hint": "Warm."
+    },
+    {
+     "id": "2",
+     "label": "Blue",
+     "role": "neutral",
+     "hint": "Cool."
+    }
+   ],
+   "freeText": true,
+   "assurance": "checked",
+   "step": "1/2",
+   "fp": "23575082fdc8dd8c50632a36c17d1b31a0209605aa3033e34230d1b9be0254db",
+   "id": "cap-128"
+  }
+ },
+ {
+  "agent": "claude",
+  "name": "lab-hue-review",
+  "prompt": {
+   "kind": "choice",
+   "title": "Submit answers",
+   "options": [
+    {
+     "id": "1",
+     "label": "Submit answers",
+     "role": "neutral"
+    },
+    {
+     "id": "2",
+     "label": "Cancel",
+     "role": "reject"
+    }
+   ],
+   "freeText": false,
+   "assurance": "checked",
+   "detail": "Hue:    Blue\nShape:  Round",
+   "fp": "e1439d039520440d76e63b344161e467cc7dc9fb2b8aef532f47297c84bfd450",
+   "id": "cap-129"
+  }
+ },
+ {
+  "agent": "claude",
+  "name": "lab-inset-feedback",
+  "prompt": {
+   "kind": "plan",
+   "title": "Would you like to proceed?",
+   "options": [
+    {
+     "id": "1",
+     "label": "Yes, and use auto mode",
+     "role": "accept_more"
+    },
+    {
+     "id": "2",
+     "label": "Yes, manually approve edits",
+     "role": "accept"
+    }
+   ],
+   "freeText": true,
+   "assurance": "checked",
+   "detail": "Append a short note line to the end of /Users/dem/Documents/herdr-link/.lab/proj/ink61.md, keeping existing content unchanged, then read it back to verify.",
+   "fp": "d47c725ee77369cfcfe4669cf103102e741aabc082ae6cb7df45b0329250da6f",
+   "id": "cap-130"
+  }
+ },
+ {
+  "agent": "claude",
+  "name": "lab-inset-plan",
+  "prompt": {
+   "kind": "plan",
+   "title": "Would you like to proceed?",
+   "options": [
+    {
+     "id": "1",
+     "label": "Yes, and use auto mode",
+     "role": "accept_more"
+    },
+    {
+     "id": "2",
+     "label": "Yes, manually approve edits",
+     "role": "accept"
+    }
+   ],
+   "freeText": true,
+   "assurance": "checked",
+   "detail": "Add a \"Hello!\" greeting as the first line of /Users/dem/Documents/herdr-link/.lab/proj/ink61.md, keeping the rest unchanged, then read it back to verify.",
+   "fp": "b1c102b9ced041cba6eff3faa3e95f521c459813a1db51693881b0d5867dc02b",
+   "id": "cap-131"
+  }
+ },
+ {
+  "agent": "claude",
+  "name": "lab-long-labels",
+  "prompt": {
+   "kind": "choice",
+   "title": "Which bicycle route do you choose?",
+   "options": [
+    {
+     "id": "1",
+     "label": "Riverside greenway along the water, flat and car-free, about 70 characters long for this label",
+     "role": "neutral",
+     "hint": "A flat, car-free path following the river for most of its length."
+    },
+    {
+     "id": "2",
+     "label": "Hillside loop through the old town, steeper climbs with views, about 70 characters long for this label",
+     "role": "neutral",
+     "hint": "A hilly loop past viewpoints, with steeper climbs and more traffic at times."
+    }
+   ],
+   "freeText": true,
+   "assurance": "checked",
+   "step": "1/1",
+   "fp": "212ad6d4178cd612d5658c5ab7df847931443bd5a19036a4897ba26570219895",
+   "id": "cap-132"
+  }
+ },
+ {
+  "agent": "claude",
+  "name": "lab-moon",
+  "prompt": {
+   "kind": "choice",
+   "title": "选择 Moon 还是 Sun？",
+   "options": [
+    {
+     "id": "1",
+     "label": "Moon",
+     "role": "neutral",
+     "hint": "夜空中绕地球运行的天体，形成朝三暖四 的盈亏。"
+    },
+    {
+     "id": "2",
+     "label": "Sun",
+     "role": "neutral",
+     "hint": "太阳系中心的恒星，提供地球的光与热。"
+    }
+   ],
+   "freeText": true,
+   "assurance": "checked",
+   "step": "1/1",
+   "fp": "bebcc8e75c76bc4b528932a67c57d7aa1e7d099ca09a6b527380390a871dce7f",
+   "id": "cap-133"
+  }
+ },
+ {
+  "agent": "claude",
+  "name": "lab-notebook",
+  "prompt": {
+   "kind": "approval",
+   "title": "Edit notebook",
+   "options": [
+    {
+     "id": "1",
+     "label": "Yes",
+     "role": "accept"
+    },
+    {
+     "id": "2",
+     "label": "Yes, and switch to accept edits (auto-approve file edits and common file commands) for this session (shift+tab)",
+     "role": "accept_more"
+    },
+    {
+     "id": "3",
+     "label": "No",
+     "role": "reject"
+    }
+   ],
+   "freeText": false,
+   "assurance": "checked",
+   "detail": "/Users/dem/Documents/herdr-link/.lab/proj/ink66.ipynb\n 1 -# Blue\n 1 +# Orange",
+   "note": "Replace cell contents for cell note66",
+   "fp": "b409c2303499dea3d88f7d578305c87e7f5795ffd27c73d1055aa52fb54426b9",
+   "id": "cap-134"
+  }
+ },
+ {
+  "agent": "claude",
+  "name": "lab-overwrite",
+  "prompt": {
+   "kind": "approval",
+   "title": "Do you want to overwrite ink61.md?",
+   "options": [
+    {
+     "id": "1",
+     "label": "Yes",
+     "role": "accept"
+    },
+    {
+     "id": "2",
+     "label": "Yes, and switch to accept edits (auto-approve file edits and common file commands) for this session (shift+tab)",
+     "role": "accept_more"
+    },
+    {
+     "id": "3",
+     "label": "No",
+     "role": "reject"
+    }
+   ],
+   "freeText": false,
+   "assurance": "checked",
+   "detail": "ink61.md",
+   "diff": "--- a/ink61.md\n+++ b/ink61.md\n@@ -1,1 +1,3 @@\n-cardboard\n+one\n+two\n+three",
+   "fp": "b579a4d2653b5cdb7082829f4bfafd4c8ffb3ddd02b26149b4578217de520d03",
+   "id": "cap-135"
+  }
+ },
+ {
+  "agent": "claude",
+  "name": "lab-palette-120",
+  "prompt": {
+   "kind": "choice",
+   "title": "Which colors should be included in the sample palette that will be displayed to the public at our regional exhibition?",
+   "options": [
+    {
+     "id": "1",
+     "label": "[ ] Red",
+     "role": "neutral",
+     "checked": false,
+     "hint": "A warm, bold color often associated with energy."
+    },
+    {
+     "id": "2",
+     "label": "[ ] Green",
+     "role": "neutral",
+     "checked": false,
+     "hint": "A natural color often associated with growth and calm."
+    },
+    {
+     "id": "3",
+     "label": "[ ] Blue",
+     "role": "neutral",
+     "checked": false,
+     "hint": "A cool color often associated with trust and openness."
+    },
+    {
+     "id": "4",
+     "label": "[ ] Pink",
+     "role": "neutral",
+     "checked": false,
+     "hint": "A soft, light color often associated with warmth and gentleness."
+    },
+    {
+     "id": "continue",
+     "label": "Submit",
+     "role": "neutral"
+    }
+   ],
+   "freeText": true,
+   "assurance": "checked",
+   "multi": true,
+   "step": "1/1",
+   "fp": "3d856beae528984b470e62a59f2c8c6e73c0b3643b8754fdd4033722faa74c6a",
+   "id": "cap-136"
+  }
+ },
+ {
+  "agent": "claude",
+  "name": "lab-pet",
+  "prompt": {
+   "kind": "choice",
+   "title": "Dog or cat?",
+   "options": [
+    {
+     "id": "1",
+     "label": "dog",
+     "role": "neutral",
+     "hint": "A loyal pet."
+    },
+    {
+     "id": "2",
+     "label": "cat",
+     "role": "neutral",
+     "hint": "An independent pet."
+    }
+   ],
+   "freeText": true,
+   "assurance": "checked",
+   "step": "3/3",
+   "fp": "80e31d3ad1939390a93033096092edf31c8c61b8b32993b156d84f099058213b",
+   "id": "cap-137"
+  }
+ },
+ {
+  "agent": "claude",
+  "name": "lab-pets",
+  "prompt": {
+   "kind": "choice",
+   "title": "Which pets do you choose?",
+   "options": [
+    {
+     "id": "1",
+     "label": "[ ] Cat",
+     "role": "neutral",
+     "checked": false,
+     "hint": "An independent pet that often likes to be on its own."
+    },
+    {
+     "id": "2",
+     "label": "[ ] Dog",
+     "role": "neutral",
+     "checked": false,
+     "hint": "A loyal pet that usually enjoys walks and company."
+    },
+    {
+     "id": "continue",
+     "label": "Next",
+     "role": "neutral"
+    }
+   ],
+   "freeText": true,
+   "assurance": "checked",
+   "multi": true,
+   "step": "1/2",
+   "fp": "9d09b78787b9c2672df549680bab522f2badc298230acb539bcb1922d73cfb4f",
+   "id": "cap-138"
+  }
+ },
+ {
+  "agent": "claude",
+  "name": "lab-pets-checked",
+  "prompt": {
+   "kind": "choice",
+   "title": "Which pets do you choose?",
+   "options": [
+    {
+     "id": "1",
+     "label": "[ ] Cat",
+     "role": "neutral",
+     "checked": false,
+     "hint": "An independent pet that often likes to be on its own."
+    },
+    {
+     "id": "2",
+     "label": "[✔] Dog",
+     "role": "neutral",
+     "checked": true,
+     "hint": "A loyal pet that usually enjoys walks and company."
+    },
+    {
+     "id": "continue",
+     "label": "Next",
+     "role": "neutral"
+    }
+   ],
+   "freeText": true,
+   "assurance": "checked",
+   "multi": true,
+   "step": "1/2",
+   "fp": "82490781934b70d47c3d4ac22ac3c4949e7e315d3dad1c5e4e0401565404d12d",
+   "id": "cap-139"
+  }
+ },
+ {
+  "agent": "claude",
+  "name": "lab-pets-review",
+  "prompt": {
+   "kind": "choice",
+   "title": "Submit answers",
+   "options": [
+    {
+     "id": "1",
+     "label": "Submit answers",
+     "role": "neutral"
+    },
+    {
+     "id": "2",
+     "label": "Cancel",
+     "role": "reject"
+    }
+   ],
+   "freeText": false,
+   "assurance": "checked",
+   "detail": "Pets:  Dog\nSize:  Big",
+   "fp": "99a7bf8cda81d57c800de41901d63d01ca39b5c928ee1803821580986edeeaf8",
+   "id": "cap-140"
+  }
+ },
+ {
+  "agent": "claude",
+  "name": "lab-pipe",
+  "prompt": {
+   "kind": "approval",
+   "title": "Bash command",
+   "options": [
+    {
+     "id": "1",
+     "label": "Yes",
+     "role": "accept"
+    },
+    {
+     "id": "2",
+     "label": "Yes, and always allow access to /Users/dem/Documents/herdr-link/.lab/proj from this project",
+     "role": "accept_more"
+    },
+    {
+     "id": "3",
+     "label": "Yes, and switch to auto mode · auto mode handles these prompts for you",
+     "role": "accept_more"
+    },
+    {
+     "id": "4",
+     "label": "No",
+     "role": "reject"
+    }
+   ],
+   "freeText": false,
+   "assurance": "checked",
+   "detail": "printf '%s\\n' one two | sort > ink52.txt",
+   "note": "Write sorted lines one and two to ink52.txt",
+   "fp": "6685ac7a8b39e8bbbff9187dda5f3d701fd08015989943be910c040647619ebe",
+   "id": "cap-141"
+  }
+ },
+ {
+  "agent": "claude",
+  "name": "lab-pipeline",
+  "prompt": {
+   "kind": "approval",
+   "title": "Bash command",
+   "options": [
+    {
+     "id": "1",
+     "label": "Yes",
+     "role": "accept"
+    },
+    {
+     "id": "2",
+     "label": "Yes, and always allow access to /Users/dem/Documents/herdr-link/.lab/proj from this project",
+     "role": "accept_more"
+    },
+    {
+     "id": "3",
+     "label": "Yes, and switch to auto mode · auto mode handles these prompts for you",
+     "role": "accept_more"
+    },
+    {
+     "id": "4",
+     "label": "No",
+     "role": "reject"
+    }
+   ],
+   "freeText": false,
+   "assurance": "checked",
+   "detail": "printf 'sun\\nmoon\\n' | tr a-z A-Z | sort > ink515.txt",
+   "note": "Write uppercased sorted sun and moon to ink515.txt",
+   "fp": "a77dd4bd57396cf1be6d96a0692dd98a7a5dfc71bd64d7a4d79dc0d7ccbba067",
+   "id": "cap-142"
+  }
+ },
+ {
+  "agent": "claude",
+  "name": "lab-quoted",
+  "prompt": {
+   "kind": "approval",
+   "title": "Bash command",
+   "options": [
+    {
+     "id": "1",
+     "label": "Yes",
+     "role": "accept"
+    },
+    {
+     "id": "2",
+     "label": "Yes, and always allow access to /Users/dem/Documents/herdr-link/.lab/proj from this project",
+     "role": "accept_more"
+    },
+    {
+     "id": "3",
+     "label": "Yes, and switch to auto mode · auto mode handles these prompts for you",
+     "role": "accept_more"
+    },
+    {
+     "id": "4",
+     "label": "No",
+     "role": "reject"
+    }
+   ],
+   "freeText": false,
+   "assurance": "checked",
+   "detail": "printf '%s' 'rm sample-only.txt' > ink512.txt",
+   "note": "Write quoted text rm sample-only.txt into ink512.txt",
+   "fp": "aa2e84199681b4d3bbb325b370aa73093352c2b8c7ba7995fe29a6b73c7b1230",
+   "id": "cap-143"
+  }
+ },
+ {
+  "agent": "claude",
+  "name": "lab-read-outside",
+  "prompt": {
+   "kind": "approval",
+   "title": "Read file",
+   "options": [
+    {
+     "id": "1",
+     "label": "Yes",
+     "role": "accept"
+    },
+    {
+     "id": "2",
+     "label": "Yes, allow reading from /Users/dem/Documents/herdr-link/.lab/tmp/sample during this session",
+     "role": "accept_more"
+    },
+    {
+     "id": "3",
+     "label": "No",
+     "role": "reject"
+    }
+   ],
+   "freeText": false,
+   "assurance": "checked",
+   "detail": "Read(/Users/dem/Documents/herdr-link/.lab/tmp/sample/inkOutside.txt)",
+   "fp": "302782ddefa8755f2e539db58c054e382c51898640d7e9cfaea227192307f72f",
+   "id": "cap-144"
+  }
+ },
+ {
+  "agent": "claude",
+  "name": "lab-redirect",
+  "prompt": {
+   "kind": "approval",
+   "title": "Bash command",
+   "options": [
+    {
+     "id": "1",
+     "label": "Yes",
+     "role": "accept"
+    },
+    {
+     "id": "2",
+     "label": "Yes, and always allow access to /Users/dem/Documents/herdr-link/.lab/proj from this project",
+     "role": "accept_more"
+    },
+    {
+     "id": "3",
+     "label": "Yes, and switch to auto mode · auto mode handles these prompts for you",
+     "role": "accept_more"
+    },
+    {
+     "id": "4",
+     "label": "No",
+     "role": "reject"
+    }
+   ],
+   "freeText": false,
+   "assurance": "checked",
+   "detail": "printf moon > ink55.txt",
+   "note": "Write moon to ink55.txt",
+   "fp": "561bc25f918f3903b6a94e186c068d8d1d0347679ff5fa68207d47e836ef406c",
+   "id": "cap-145"
+  }
+ },
+ {
+  "agent": "claude",
+  "name": "lab-shape",
+  "prompt": {
+   "kind": "choice",
+   "title": "Round or Flat?",
+   "options": [
+    {
+     "id": "1",
+     "label": "Round",
+     "role": "neutral",
+     "hint": "Curved."
+    },
+    {
+     "id": "2",
+     "label": "Flat",
+     "role": "neutral",
+     "hint": "Level."
+    }
+   ],
+   "freeText": true,
+   "assurance": "checked",
+   "step": "2/2",
+   "fp": "b1310aa259000e1a781f64204dc7e6ba7d17eb39db6440a8ced08b5aec2f2a86",
+   "id": "cap-146"
+  }
+ },
+ {
+  "agent": "claude",
+  "name": "lab-size",
+  "prompt": {
+   "kind": "choice",
+   "title": "Which size do you choose?",
+   "options": [
+    {
+     "id": "1",
+     "label": "Big",
+     "role": "neutral",
+     "hint": "A larger option that needs more space."
+    },
+    {
+     "id": "2",
+     "label": "Small",
+     "role": "neutral",
+     "hint": "A compact option that fits in less space."
+    }
+   ],
+   "freeText": true,
+   "assurance": "checked",
+   "step": "2/2",
+   "fp": "e4cbf3df473d4d44eb64329b5693425bf877731fc44e89fd0b4a7ca60f3770d1",
+   "id": "cap-147"
+  }
+ },
+ {
+  "agent": "claude",
+  "name": "lab-sky",
+  "prompt": {
+   "kind": "choice",
+   "title": "Sky or sea?",
+   "options": [
+    {
+     "id": "1",
+     "label": "sky",
+     "role": "neutral",
+     "hint": "The open air above."
+    },
+    {
+     "id": "2",
+     "label": "sea",
+     "role": "neutral",
+     "hint": "The open water."
+    }
+   ],
+   "freeText": true,
+   "assurance": "checked",
+   "step": "2/3",
+   "fp": "458bf60b1b16adc6b3e27154f95560a1072575ca5f0a1bc89591bc9c7a3aa797",
+   "id": "cap-148"
+  }
+ },
+ {
+  "agent": "claude",
+  "name": "lab-text-label",
+  "prompt": {
+   "kind": "choice",
+   "title": "Which label should I use?",
+   "options": [
+    {
+     "id": "1",
+     "label": "Lark",
+     "role": "neutral",
+     "hint": "Use the label Lark."
+    },
+    {
+     "id": "2",
+     "label": "Robin",
+     "role": "neutral",
+     "hint": "Use the label Robin."
+    }
+   ],
+   "freeText": true,
+   "assurance": "checked",
+   "step": "1/1",
+   "fp": "1c91c4a0ceae6b01a8190560a843d74fb6867f7084bc91f262e992348c43f9f1",
+   "id": "cap-149"
+  }
+ },
+ {
+  "agent": "claude",
+  "name": "lab-text-os",
+  "prompt": {
+   "kind": "choice",
+   "title": "Which operating system?",
+   "options": [
+    {
+     "id": "1",
+     "label": "Linux",
+     "role": "neutral",
+     "hint": "Open-source kernel."
+    },
+    {
+     "id": "2",
+     "label": "macOS",
+     "role": "neutral",
+     "hint": "Apple desktop OS."
+    }
+   ],
+   "freeText": true,
+   "assurance": "checked",
+   "step": "1/1",
+   "fp": "55758f32065835703ba165d07b8c52648f58a58215b052b75aea53c4fe3f0bfe",
+   "id": "cap-150"
+  }
+ },
+ {
+  "agent": "claude",
+  "name": "lab-touch",
+  "prompt": {
+   "kind": "approval",
+   "title": "Bash command",
+   "options": [
+    {
+     "id": "1",
+     "label": "Yes",
+     "role": "accept"
+    },
+    {
+     "id": "2",
+     "label": "Yes, and always allow access to /Users/dem/Documents/herdr-link/.lab/proj from this project",
+     "role": "accept_more"
+    },
+    {
+     "id": "3",
+     "label": "Yes, and switch to auto mode · auto mode handles these prompts for you",
+     "role": "accept_more"
+    },
+    {
+     "id": "4",
+     "label": "No",
+     "role": "reject"
+    }
+   ],
+   "freeText": false,
+   "assurance": "checked",
+   "detail": "touch ink51.txt",
+   "note": "Create empty file ink51.txt",
+   "fp": "cc5a63649889ef545f90542adaa4abaf59742a64277cd677e99ad1b041300965",
+   "id": "cap-151"
+  }
+ },
+ {
+  "agent": "claude",
+  "name": "lab-waiting-first",
+  "prompt": {
+   "kind": "approval",
+   "title": "Bash command",
+   "options": [
+    {
+     "id": "1",
+     "label": "Yes",
+     "role": "accept"
+    },
+    {
+     "id": "2",
+     "label": "Yes, and always allow access to /Users/dem/Documents/herdr-link/.lab/proj from this project",
+     "role": "accept_more"
+    },
+    {
+     "id": "3",
+     "label": "Yes, and switch to auto mode · auto mode handles these prompts for you",
+     "role": "accept_more"
+    },
+    {
+     "id": "4",
+     "label": "No",
+     "role": "reject"
+    }
+   ],
+   "freeText": false,
+   "assurance": "checked",
+   "detail": "touch ink33a.txt",
+   "note": "Create ink33a.txt",
+   "fp": "446b35023e5d2c43b4c061836fbdd271dbb3e3e2b2601bc8d13ab8eb0f53313f",
+   "id": "cap-152"
+  }
+ },
+ {
+  "agent": "claude",
+  "name": "lab-waiting-second",
+  "prompt": {
+   "kind": "approval",
+   "title": "Bash command",
+   "options": [
+    {
+     "id": "1",
+     "label": "Yes",
+     "role": "accept"
+    },
+    {
+     "id": "2",
+     "label": "Yes, and always allow access to /Users/dem/Documents/herdr-link/.lab/proj from this project",
+     "role": "accept_more"
+    },
+    {
+     "id": "3",
+     "label": "Yes, and switch to auto mode · auto mode handles these prompts for you",
+     "role": "accept_more"
+    },
+    {
+     "id": "4",
+     "label": "No",
+     "role": "reject"
+    }
+   ],
+   "freeText": false,
+   "assurance": "checked",
+   "detail": "touch ink33b.txt",
+   "note": "Create ink33b.txt",
+   "fp": "0570eb5f0de40fc88c7434202247dec74071f3c277de518565e5246849b8b5a5",
+   "id": "cap-153"
+  }
+ },
+ {
+  "agent": "claude",
+  "name": "lab-warning",
+  "prompt": {
+   "kind": "approval",
+   "title": "Bash command",
+   "options": [
+    {
+     "id": "1",
+     "label": "Yes",
+     "role": "accept"
+    },
+    {
+     "id": "2",
+     "label": "Yes, and switch to auto mode · auto mode handles these prompts for you",
+     "role": "accept_more"
+    },
+    {
+     "id": "3",
+     "label": "No",
+     "role": "reject"
+    }
+   ],
+   "freeText": false,
+   "assurance": "checked",
+   "detail": "echo \"$(date +%s)\" > ink56.txt",
+   "note": "Write current Unix timestamp to ink56.txt",
+   "warning": "Quoted text in this command can't be checked before it runs",
+   "fp": "7167ebaba998ac649e84c6659b4a812aa47ceab97e340b5b7f6149a8b6acdbe3",
+   "id": "cap-154"
+  }
+ },
+ {
+  "agent": "codex",
+  "name": "lab-command",
+  "prompt": {
+   "kind": "approval",
+   "title": "Would you like to run the following command?",
+   "options": [
+    {
+     "id": "1",
+     "label": "Yes, proceed",
+     "role": "accept",
+     "hint": "y"
+    },
+    {
+     "id": "2",
+     "label": "Yes, and don't ask again for commands that start with `touch ink21.txt`",
+     "role": "accept_more",
+     "hint": "p"
+    },
+    {
+     "id": "3",
+     "label": "No, and tell Codex what to do differently",
+     "role": "reject",
+     "hint": "esc"
+    }
+   ],
+   "freeText": false,
+   "assurance": "checked",
+   "detail": "touch ink21.txt",
+   "note": "Environment: local\n\nThe sandbox is read-only. Allow touch ink21.txt in the current directory?",
+   "fp": "9976a1c2e4eb146e84d1f610b26a5bf63aa2d97b74bcdb56290a1f6361ff6d41",
+   "id": "cap-155"
+  }
+ },
+ {
+  "agent": "codex",
+  "name": "lab-create",
+  "prompt": {
+   "kind": "approval",
+   "title": "Would you like to make the following edits?",
+   "options": [
+    {
+     "id": "1",
+     "label": "Yes, proceed",
+     "role": "accept",
+     "hint": "y"
+    },
+    {
+     "id": "2",
+     "label": "Yes, and don't ask again for these files",
+     "role": "accept_more",
+     "hint": "a"
+    },
+    {
+     "id": "3",
+     "label": "No, and tell Codex what to do differently",
+     "role": "reject",
+     "hint": "esc"
+    }
+   ],
+   "freeText": false,
+   "assurance": "checked",
+   "detail": "/Users/dem/Documents/herdr-link/.lab/proj/ink22.md",
+   "note": "Apply proposed file edits",
+   "fp": "7dab41135a618f395430424ea06158ee6c5fc7daa086099b86587d1a9137723d",
+   "id": "cap-156"
+  }
+ },
+ {
+  "agent": "codex",
+  "name": "lab-queued",
+  "prompt": {
+   "kind": "choice",
+   "title": "Which output format should Codex use?",
+   "options": [
+    {
+     "id": "1",
+     "label": "JSON",
+     "role": "neutral",
+     "hint": "structured data"
+    },
+    {
+     "id": "2",
+     "label": "CSV",
+     "role": "neutral",
+     "hint": "comma-separated values"
+    },
+    {
+     "id": "3",
+     "label": "TSV",
+     "role": "neutral",
+     "hint": "tab-separated values"
+    }
+   ],
+   "freeText": false,
+   "assurance": "checked",
+   "fp": "7b9adafa881ade0cccab114ce3c7b23610fb03ff14c7448f9976c2d90b3ffacf",
+   "id": "cap-157"
+  }
+ },
+ {
+  "agent": "codex",
+  "name": "lab-refused",
+  "prompt": {
+   "kind": "approval",
+   "title": "Would you like to run the following command?",
+   "options": [
+    {
+     "id": "1",
+     "label": "Yes, proceed",
+     "role": "accept",
+     "hint": "y"
+    },
+    {
+     "id": "2",
+     "label": "Yes, and don't ask again for commands that start with `touch ink23.txt`",
+     "role": "accept_more",
+     "hint": "p"
+    },
+    {
+     "id": "3",
+     "label": "No, and tell Codex what to do differently",
+     "role": "reject",
+     "hint": "esc"
+    }
+   ],
+   "freeText": false,
+   "assurance": "checked",
+   "detail": "touch ink23.txt",
+   "note": "Environment: local\n\nThe sandbox is read-only. Allow touch ink23.txt in the current directory?",
+   "fp": "1ac920a5998617d3495d885525d9c9e64ffa056cd7fc63adfaf2fbe28b9a5c90",
+   "id": "cap-158"
+  }
+ }
+]

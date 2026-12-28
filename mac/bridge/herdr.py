@@ -1,0 +1,670 @@
+"""Herdr 0.9.5, one request per socket except the dedicated subscription."""
+import asyncio
+from contextlib import ExitStack, nullcontext
+from functools import lru_cache
+import json
+import os
+from pathlib import Path
+import re
+import socket
+import stat
+import subprocess
+import termios
+import time
+
+import ansi_text
+import arbiter
+import prompts
+from wire import AGENTS, TERMINAL, Reject, encode, require
+
+HOME = Path.home()
+SOCKET = os.getenv("HERDR_SOCKET_PATH") or str(HOME / ".config/herdr/herdr.sock")
+BINARY = os.getenv("HERDR_BIN") or "/opt/homebrew/bin/herdr"
+CODEX = os.getenv("HERDR_LINK_CODEX") or "/opt/homebrew/bin/codex"
+HOME_PANE = os.getenv("HERDR_LINK_HOME_PANE")
+LIMIT = 8 * 1024 * 1024
+ALIASES = {"antigravity-cli": "agy", "antigravity_cli": "agy",
+           "antigravity": "agy", "claude-code": "claude"}
+CONTROL = re.compile(r"\x1b(?:\][^\x07\x1b]*(?:\x07|\x1b\\)|\[[0-?]*[ -/]*[@-~]|[ -/]*[@-~])"
+                     r"|[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]")
+SUBSCRIPTIONS = [
+    "pane.created", "pane.closed", "pane.updated", "pane.moved", "pane.exited",
+    "pane.agent_detected", "tab.created", "tab.closed", "tab.renamed", "tab.moved",
+    "workspace.created", "workspace.updated", "workspace.metadata_updated", "workspace.renamed",
+    "workspace.moved", "workspace.reordered", "workspace.closed",
+]
+
+
+class ApiError(Exception):
+    pass
+
+
+def request(method, params):
+    return encode(dict(id="link", method=method, params=params)) + b"\n"
+
+
+def unpack(raw):
+    if not raw.endswith(b"\n"):
+        raise OSError()
+    message = json.loads(raw)
+    if message.get("error"):
+        raise ApiError(message["error"].get("code"))
+    if not isinstance(message.get("result"), dict):
+        raise OSError()
+    return message["result"]
+
+
+def api(method, *, before_send=None, guard=None, timeout=2.5, **params):
+    raw = request(method, params)
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
+        sock.settimeout(10 if method == "agent.start" else timeout)
+        sock.connect(SOCKET)
+        with guard() if guard else nullcontext():
+            if before_send:
+                before_send()
+            sock.sendall(raw)
+        with sock.makefile("rb") as stream:
+            return unpack(stream.readline(LIMIT))
+
+
+async def subscribe(ids):
+    subs = [dict(type=name) for name in SUBSCRIPTIONS]
+    subs.extend(dict(type="pane.agent_status_changed", pane_id=pid) for pid in sorted(ids))
+    reader, writer = await asyncio.wait_for(asyncio.open_unix_connection(SOCKET, limit=LIMIT), 2)
+    try:
+        writer.write(request("events.subscribe", dict(subscriptions=subs)))
+        await writer.drain()
+        response = unpack(await asyncio.wait_for(reader.readline(), 2))
+        if response.get("type") != "subscription_started":
+            raise OSError()
+        return reader, writer
+    except BaseException:
+        writer.close()
+        raise
+
+
+def snapshot(timeout=2.5):
+    obj = api("session.snapshot", timeout=timeout)["snapshot"]
+    panes = _panes(obj)
+    for p in panes.values():
+        if p["kind"] in _RESUME and not p["agent_session"]:
+            p["agent_session"] = _resumed(p)
+    return panes
+
+
+# Codex and Antigravity name their conversation with the first message. One that goes on
+# with an old conversation has it in its own arguments from the start.
+_RESUME = {"codex": ("resume", "herdr:codex"), "agy": ("--conversation", "herdr:antigravity_cli")}
+_seen = {}
+
+
+def _resumed(p):
+    key = p["terminal_id"], p["pane_id"], p["kind"], p["agent_name"]
+    at, ref = _seen.get(key, (0, None))
+    if at and time.monotonic() - at < 2:
+        return ref
+    try:
+        info = process(p)
+    except (OSError, ValueError, KeyError, ApiError, Reject):
+        return ref
+    ref = None
+    word, source = _RESUME[p["kind"]]
+    for proc in info.get("foreground_processes") or ():
+        argv = proc.get("argv") or []
+        if not all(isinstance(a, str) for a in argv):
+            continue
+        at = 1 if len(argv) > 1 and Path(argv[0]).name in ("node", "bun") else 0
+        if not argv or Path(argv[at]).name.removesuffix(".js") != p["kind"]:
+            continue
+        rest = [part for a in argv[at+1:] for part in (a.split("=", 1) if a.startswith(word + "=") else [a])]
+        value = rest[rest.index(word) + 1] if word in rest[:-1] else ""
+        if re.fullmatch(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", value):
+            ref = dict(source=source, agent=p["kind"], kind="id", value=value)
+        break
+    if len(_seen) > 500:
+        _seen.clear()
+    _seen[key] = time.monotonic(), ref
+    return ref
+
+
+def _panes(obj):
+    agents = {a["pane_id"]: a for a in obj.get("agents", [])}
+    tabs = {t["tab_id"]: t.get("label") for t in obj.get("tabs", [])}
+    rects = {p["pane_id"]: p["rect"] for layout in obj.get("layouts", [])
+             for p in layout.get("panes", [])}
+    panes = {}
+    for p in obj["panes"]:
+        tid = p.get("terminal_id")
+        if not TERMINAL.fullmatch(tid or "") or (p.get("tokens") or {}).get("hd_home") == "1":
+            continue
+        if p.get("label") == "Herdr · 首页" or (HOME_PANE and p["pane_id"] == HOME_PANE):
+            continue
+        pid = p["pane_id"]
+        agent = agents.get(pid, {})
+        if agent.get("terminal_id", tid) != tid:
+            raise OSError()
+        raw = (p.get("agent") or agent.get("agent") or "").lower()
+        name = ALIASES.get(raw, raw)
+        p["kind"] = name if name in AGENTS else "shell"
+        p["unsupported"] = bool(raw and name not in AGENTS)
+        p["agent_status"] = agent.get("agent_status", p.get("agent_status", "unknown"))
+        p["launch_pending"] = agent.get("launch_pending", p.get("launch_pending", False))
+        p["agent_session"] = agent.get("agent_session") or p.get("agent_session")
+        p["sequence"] = agent.get("state_change_seq", p.get("state_change_seq"))
+        p["agent_name"] = agent.get("name")
+        p["completion_seq"] = agent.get("completion_seq", p.get("completion_seq"))
+        p["rect"] = rects.get(pid, {})
+        tab = tabs.get(p.get("tab_id")) or ""
+        if tab.isdigit() or tab in AGENTS.values():
+            tab = ""
+        p["user_title"] = p.get("label") or tab
+        cwd = p.get("foreground_cwd") or p.get("cwd") or str(HOME)
+        p["project"] = os.path.normpath(cwd) if cwd.startswith("/") else str(HOME)
+        if tid in panes:
+            raise OSError()
+        panes[tid] = p
+    return panes
+
+
+def resolve(tid):
+    p = snapshot().get(tid)
+    if p is None:
+        raise Reject("gone")
+    return p
+
+
+def launch_location(ref, *, desktop=False):
+    obj = api("session.snapshot")["snapshot"]
+    previous = {p.get(k) for p in obj["panes"] for k in ("terminal_id", "pane_id")}
+    if desktop:
+        return None, previous
+    if ref is None:
+        workspace = obj.get("focused_workspace_id")
+        require(isinstance(workspace, str) and workspace, "gone")
+        return dict(workspace_id=workspace, project=str(HOME)), previous
+    p = _panes(obj).get(ref)
+    require(p, "gone")
+    return p, previous
+
+
+def identity(p):
+    return (p["pane_id"], p["kind"], p.get("agent_session"), p["unsupported"])
+
+
+def recipient(p):
+    ref = p.get("agent_session") or {}
+    if not isinstance(ref, dict):
+        ref = {}
+    return arbiter.digest((p["terminal_id"], p["pane_id"], p["kind"], p["unsupported"],
+                           ref.get("kind"), ref.get("value")))
+
+
+def session_ref(p):
+    """Check the reference shape only. The feed owns file resolution and trust."""
+    agent = p["kind"]
+    ref = p.get("agent_session")
+    if (agent == "shell" or not isinstance(ref, dict) or ref.get("agent", agent) != agent
+            or ALIASES.get(name := str(ref.get("source", "herdr:" + agent)).removeprefix("herdr:"), name) != agent):
+        return None
+    value = ref.get("value")
+    if not isinstance(value, str):
+        return None
+    if ref.get("kind") == "id" and re.fullmatch(r"[a-zA-Z0-9_-]{1,160}", value):
+        return ref
+    if (ref.get("kind") == "path" and value.startswith(("/", "~/")) and Path(value).name
+            and ".." not in Path(value).parts and "\0" not in value):
+        return ref
+    return None
+
+
+def state(p):
+    if p["launch_pending"]:
+        return "working"
+    if p["kind"] == "shell":
+        return "shell"
+    value = p["agent_status"]
+    if value == "blocked":
+        return "needs_you"
+    if value == "done" and p.get("newborn"):
+        return "idle"
+    if value in ("working", "done", "stopped"):
+        return value
+    if value == "idle" and p["completion_seq"] is not None and not p.get("newborn"):
+        return "done"
+    return "idle"
+
+
+def read(p, source, lines):
+    # ANSI is passive even for alternate-screen programs. Derive plain text from
+    # the same frame so the parser never compares two different screens.
+    obj = api("pane.read", pane_id=p["pane_id"], source=source,
+              format="ansi", lines=lines)["read"]
+    require(obj.get("pane_id", p["pane_id"]) == p["pane_id"] and
+            obj.get("source", source) == source and obj.get("format") == "ansi", "unavailable")
+    return obj
+
+
+def parser_text(s):
+    # The dialog recognizer compares this reading with the original ANSI.
+    return CONTROL.sub("", s.replace("\r\n", "\n").replace("\r", "\n"))
+
+
+def plain(s):
+    return ansi_text.plain(s.replace("\r\n", "\n").replace("\r", "\n"))
+
+
+SECRET = re.compile(
+    r"\b(?:sk-[\w-]{16,}|ghp_\w{20,}|github_pat_\w{20,}|AKIA[0-9A-Z]{16}"
+    r"|xox[a-z]-[\w-]+)", re.ASCII
+)
+PRIVATE = re.compile(r"-----BEGIN [^-\n]*PRIVATE KEY-----.*?(?:-----END [^-\n]*PRIVATE KEY-----|\Z)", re.S)
+
+
+def display(s, *, path=False):
+    s = plain(s)
+    if path and (s == str(HOME) or s.startswith(str(HOME) + "/")):
+        s = "~" + s[len(str(HOME)):]
+    return SECRET.sub("[已隐藏]", PRIVATE.sub("[已隐藏]", s))
+
+
+def screen_lines(view):
+    """A short, passive drawer preview. Clean *before* taking the tail
+    so cutting through a private key cannot undo the redaction."""
+    text = display(getattr(view, "panel", "") or view.ansi or view.text)
+    lines = []
+    for raw in text.splitlines():
+        row = raw.strip(" │┃║\t")
+        if not row or re.fullmatch(r"[─━╌┄┈═▔-]{6,}", row):
+            continue
+        if re.match(r'^\{\s*"(?:type|role)"\s*:\s*"(?:system|developer|reasoning|response_item)"', row):
+            return []
+        if re.search(r"(?:password|passphrase|密码|验证码)\s*[:：]", row, re.I):
+            row = "[已隐藏]"
+        lines.append(row[:512])
+    return lines[-14:]
+
+
+def project_labels(p):
+    folder = display(p["project"], path=True)
+    return dict(folder=Path(folder).name[:58], path=folder if len(folder) <= 200 else "…" + folder[-199:])
+
+
+def codex_switches():
+    """Codex 0.180 leaves its work to one server for all terminals. Then its hook
+    runs there, doesn't know the pane, and Herdr never learns which conversation
+    it is. Older versions have no such server and no such switch."""
+    try:
+        path = Path(CODEX).resolve(strict=True)
+        st = path.stat()
+        return _codex_switches(str(path), st.st_mtime_ns, st.st_size)
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return []
+
+
+@lru_cache(maxsize=4)
+def _codex_switches(path, modified, size):
+    text = subprocess.run([path, "--help"], stdin=subprocess.DEVNULL, capture_output=True, timeout=3,
+                          env=dict(PATH=os.defpath + ":/opt/homebrew/bin", HOME=str(HOME))).stdout.decode()
+    return ["--no-daemon"] if re.search(r"^ +--no-daemon$", text, re.M) else []
+
+
+def real_folder(value):
+    """No best-effort resolution of missing, relative or elided paths."""
+    if not isinstance(value, str) or "…" in value or "..." in value:
+        return None
+    if value == "~" or value.startswith("~/"):
+        value = str(HOME) + value[1:]
+    if not value.startswith("/") or ".." in Path(value).parts:
+        return None
+    try:
+        folder = Path(value).resolve(strict=True)
+        return folder if folder.is_dir() else None
+    except (OSError, ValueError, RuntimeError):
+        return None
+
+
+def repository(folder):
+    # The nearest boundary wins, including a worktree's .git file. Never
+    # run a command or interpret configuration from an untrusted project.
+    for path in (folder, *folder.parents):
+        try:
+            mode = (path / ".git").lstat().st_mode
+        except FileNotFoundError:
+            continue
+        except OSError:
+            return None
+        return path if stat.S_ISDIR(mode) or stat.S_ISREG(mode) else None
+
+
+def startup_scope(cwd):
+    folder = real_folder(cwd)
+    return (folder, repository(folder)) if folder else None
+
+
+def matches_folder(scope, cwd, p, trust):
+    """Check the launch location again after possible symlink or cwd changes."""
+    if not scope or not trust:
+        return False
+    folder, root = scope
+    if (real_folder(cwd) != folder or real_folder(p.get("foreground_cwd") or p.get("cwd")) != folder
+            or (trust.home and real_folder("~") != folder)):
+        return False
+    shown = real_folder(trust.folder)
+    if not shown:
+        return False
+    if trust.inside:
+        if real_folder(trust.inside) != folder or shown == folder:
+            return False
+    return shown == folder or (shown == root and repository(folder) == root)
+
+
+def arm_startup(tid, name):
+    # creation_gate followed by active + hold fences every Link writer
+    # (other workers, the desk and raw terminal keys) from creation through
+    # the last startup key. All observers can still revoke this window.
+    with arbiter.record(tid) as record:
+        if record.data.get("changes") != 0 or record.data.get("key") or record.stamp()[2]:
+            return False
+        record.data["startup"] = dict(name=arbiter.digest(name)[:24])
+        record.save()
+        return True
+
+
+def startup_open(record, name):
+    window = record.data.get("startup")
+    return isinstance(window, dict) and window.get("name") == arbiter.digest(name)[:24]
+
+
+def startup_status(p):
+    # Herdr keeps launch_pending set throughout the dialog. The status
+    # normally changes from unknown to blocked several seconds into it.
+    return p.get("agent_status") in ("unknown", "blocked") and not p.get("completion_seq")
+
+
+def startup_splash(p, view):
+    return (p["kind"] == "codex" and (p.get("launch_pending") or startup_status(p))
+            and prompts.codex_splash(view))
+
+
+def _still_starting(record, p, parsed, pending, clear, view):
+    # Revoke on a different agent, a turn or idle state, an editor, another
+    # question, or a cursor move we didn't issue. Unknown/blank frames break
+    # the stable appearance (Record.observe) but aren't evidence of activity.
+    if not startup_open(record, p.get("agent_name")) or not startup_status(p):
+        return False
+    if parsed:
+        window = record.data["startup"]
+        if not getattr(parsed, "trust", None) or (parsed.state.focus != "1" and not window.get("moving")):
+            return False
+        # Keep the first question pinned even across an unreadable frame.
+        base = arbiter.digest(parsed.base)[:24]
+        return window.setdefault("base", base) == base
+    if not view.text.strip() or prompts.startup_echo(p["kind"], view.text.splitlines()):
+        return True
+    # A bare question can have no controls that looks_open recognizes.
+    # It still ends this privilege, as does a command-mode input row.
+    if re.search(r"(?im)[?？][ \t]*(?:\[y/n\]|\(y/n\))?[ \t]*$|^(?:[›❯>]\s[!/@]|!\s)", view.text):
+        return False
+    if p.get("launch_pending") and prompts.composer(p["kind"], view) == "":
+        # An opening screen may paint an empty editor before the assistant
+        # takes input. Until Herdr calls it ready, that is no sign of use.
+        clear = False
+    return not (pending or clear or prompts.framed(p["kind"], view))
+
+
+def screen(p, *, bottom=False):
+    scroll = p.get("scroll") or {}
+    rows = min(1000, max(1, scroll.get("viewport_rows") or p["rect"].get("height") or 40))
+    scrolled = bool(scroll.get("offset_from_bottom"))
+    data = read(p, "detection" if bottom and scrolled else "visible", rows)
+    if bottom and data.get("truncated") and not scrolled:
+        data = read(p, "detection", rows)
+    ansi, width, codex_side = data["text"], None, False
+    panel = []
+    if "✕" in ansi and (p.get("kind") in ("claude", "codex", "agy") or
+                        "Folder access" in ansi or "Accessing workspace:" in ansi):
+        ansi, width = prompts.undock(ansi)
+    if p.get("kind") == "codex":
+        if width is None:
+            ansi, width = prompts.undock(ansi, "codex", panel=panel)
+            codex_side = width is not None
+        ansi = prompts.unfill(ansi)
+    text = parser_text(ansi)
+    cols = width or p["rect"].get("width") or max((len(s) for s in text.splitlines()), default=0)
+    return prompts.Screen(text=text, ansi=ansi, cols=cols, rows=rows,
+                          scrolled=bool((scrolled and not bottom) or data.get("truncated")),
+                          focused=p.get("focused"), codex_side=codex_side,
+                          panel="\n".join(panel) if codex_side else "")
+
+
+@lru_cache(maxsize=64)
+def _plan_cache(recipient_key):
+    # Only used under the terminal's record lock. Keep plan text in memory
+    # in this worker, never in the shared appearance record.
+    return {}
+
+
+def _plan_folder(stack, root):
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_DIRECTORY
+    config = os.open(root, flags)
+    stack.callback(os.close, config)
+    folder = os.open("plans", flags, dir_fd=config)
+    stack.callback(os.close, folder)
+    return folder
+
+
+def _plan_location(path, elided=False):
+    override = os.getenv("HERDR_LINK_CLAUDE_ROOTS")
+    roots = override.split(os.pathsep) if override else [os.getenv("CLAUDE_CONFIG_DIR") or HOME / ".claude"]
+    if elided:
+        # Match both visible ends. Never break a tie by date or contents.
+        if not re.fullmatch(r"[\w.-]*…[\w.-]+\.md", path):
+            return None
+        head, tail = path.split("…")
+        found = None
+        for raw in roots:
+            root = Path(raw).expanduser()
+            if not root.is_absolute() or ".." in root.parts:
+                return None
+            with ExitStack() as stack:
+                try:
+                    folder = _plan_folder(stack, root)
+                except FileNotFoundError:
+                    continue
+                with os.scandir(folder) as files:
+                    for entry in files:
+                        name = entry.name
+                        if (name.startswith(head) and name.endswith(tail) and len(name) >= len(head) + len(tail)
+                                and re.fullmatch(r"[\w-][\w.-]*\.md", name)):
+                            if found:
+                                return None
+                            found = root, name
+        return found
+    if path.startswith("~/"):
+        path = str(HOME) + path[1:]
+    folder, _, name = path.rpartition("/")
+    if not re.fullmatch(r"[\w-][\w.-]*\.md", name):
+        return None
+    for raw in roots:
+        root = Path(raw).expanduser()
+        if root.is_absolute() and ".." not in root.parts and folder == str(root / "plans"):
+            return root, name
+    return None
+
+
+def _plan_version(st):
+    if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid() or st.st_size > prompts.PLAN_LIMIT:
+        raise ValueError()
+    return st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns
+
+
+def _read_plan(path, cache, appearance, refresh, *, elided=False):
+    """No link traversal or blocking special files, even during replacement."""
+    try:
+        location = _plan_location(path, elided)
+        if not location:
+            return None
+        root, name = location
+        flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+        with ExitStack() as stack:
+            folder = _plan_folder(stack, root)
+            version = _plan_version(os.stat(name, dir_fd=folder, follow_symlinks=False))
+            source = location, version
+            if not refresh and cache.get("appearance") == appearance and cache.get("source") == source:
+                return cache["text"]
+            fd = os.open(name, flags | os.O_NOCTTY, dir_fd=folder)
+            stack.callback(os.close, fd)
+            if _plan_version(os.fstat(fd)) != version:
+                return None
+            raw = os.read(fd, prompts.PLAN_LIMIT + 1)
+            if (len(raw) != version[2] or _plan_version(os.fstat(fd)) != version
+                    or _plan_version(os.stat(name, dir_fd=folder, follow_symlinks=False)) != version):
+                return None
+            text = raw.decode("utf-8")
+            cache.update(source=source, text=text)
+            return text
+    except (ValueError, OSError, RuntimeError):
+        return None
+
+
+def inspect_dialog(p, *, record=None, background=False, command=False):
+    if record is None:
+        with arbiter.record(p["terminal_id"], background=background) as locked:
+            return _inspect_dialog(p, locked, refresh=False, command=command)
+    # The caller holding the observation lock through sendall is making the
+    # final check. Never rely on cached bytes for that decision.
+    return _inspect_dialog(p, record, refresh=not background, command=command)
+
+
+def _inspect_dialog(p, record, refresh, command):
+    key = recipient(p)
+    cache = None
+    try:
+        view = screen(p, bottom=True)
+        require(not view.scrolled, "bottom")
+        # A screen-only parser implements parse(). The extended recognizer
+        # can also return a plan awaiting evidence from its named file.
+        if p["kind"] == "claude" and hasattr(prompts, "recognize"):
+            parsed = prompts.recognize("claude", view)
+            if isinstance(parsed, prompts.ClaudePlan):
+                cache = _plan_cache(key)
+                markdown = _read_plan(parsed.path, cache, record.stamp()[0], refresh, elided=parsed.elided)
+                if markdown is None:
+                    cache.clear()
+                plan = parsed
+                parsed = plan.complete(markdown)
+                if not parsed and plan.elided:
+                    parsed = plan.decline()
+        else:
+            parsed = prompts.parse(p["kind"], view)
+        pending = parsed is not None or (prompts.looks_open(p["kind"], view) and
+                                         (p.get("agent_status") == "blocked" or not prompts.framed(p["kind"], view)))
+        clear = (not pending and bool(view.text.strip()) and prompts.clear(p["kind"], view)
+                 and not startup_splash(p, view))
+        if "startup" in record.data and not _still_starting(record, p, parsed, pending, clear, view):
+            record.data.pop("startup")
+    except Exception:
+        if not startup_status(p) or not startup_open(record, p.get("agent_name")):
+            record.data.pop("startup", None)
+        record.observe(key, None)
+        raise Reject("bottom")
+    page = None
+    if not parsed and (pending or command):
+        page = prompts.navigation(p["kind"], None, view, command=command)
+        pending |= bool(page)
+    # A passive worker may recognize the same panel by different rules.
+    # Preserve an existing command appearance without granting it Esc.
+    if not (parsed or command) and record.data.get("base"):
+        same = prompts.navigation(p["kind"], None, view, command=True)
+        if same and arbiter.digest(same) == record.data["base"]:
+            page = same
+    # A manual opening also counts. Remember it across a return to the
+    # main prompt and across unreadable repaints, independently of answers.
+    if record.data.get("key") != key or (clear and p.get("agent_status") != "working"):
+        record.data.pop("held", None)
+    if p["kind"] == "codex" and getattr(parsed, "question", False):
+        if parsed.state.mode == "queued" and "⇧→ main prompt" in view.text.rstrip().splitlines()[-1]:
+            record.data["held"] = parsed.base[:24]
+        elif record.data.get("held") == parsed.base[:24]:
+            parsed.queue_frame = ""
+    stamp = record.observe(key, parsed, clear and not page, page)
+    if cache is not None:
+        cache["appearance"] = stamp[0]
+    return parsed, pending or (stamp[2] and p["kind"] != "shell"), stamp, view
+
+
+def process(p):
+    info = api("pane.process_info", pane_id=p["pane_id"])["process_info"]
+    require(info.get("pane_id", p["pane_id"]) == p["pane_id"], "unavailable")
+    return info
+
+
+def shell_foreground(info):
+    pid = info.get("shell_pid")
+    return type(pid) is int and pid > 1 and info.get("foreground_process_group_id") == pid
+
+
+def foreground(p, info=None):
+    if info is None:
+        info = process(p)
+    group = info.get("foreground_process_group_id")
+    require(type(group) is int and group > 1, "changed")
+    if p["kind"] == "shell":
+        require(shell_foreground(info) and not p["unsupported"], "changed")
+        return group
+    require(not shell_foreground(info), "changed")
+    for proc in info.get("foreground_processes") or ():
+        names = [proc.get("name"), proc.get("argv0")]
+        argv = proc.get("argv") or []
+        if len(argv) > 1 and Path(argv[0]).name in ("node", "bun"):
+            names.append(argv[1])
+        for name in names:
+            name = Path(name or "").name.lower().removesuffix(".exe")
+            if ALIASES.get(name, name) == p["kind"]:
+                return group
+    raise Reject("changed")
+
+
+def echo_on(p):
+    """Fail closed. Foreground alone is insufficient, e.g. a shell reading a password."""
+    if p["kind"] != "shell" or p["unsupported"] or p["launch_pending"]:
+        return False
+    info = process(p)
+    tty = info.get("tty") or ""
+    if not shell_foreground(info) or not re.fullmatch(r"/dev/ttys?[0-9a-zA-Z]+", tty):
+        return False
+    fd = os.open(tty, os.O_RDONLY | os.O_NONBLOCK | os.O_NOCTTY | os.O_NOFOLLOW)
+    try:
+        if not (termios.tcgetattr(fd)[3] & termios.ECHO):
+            return False
+    finally:
+        os.close(fd)
+    with arbiter.record(p["terminal_id"], background=True):
+        view = screen(p)
+    return not view.scrolled and view.text.rstrip().endswith(("$", "%", "#", "❯", "➜"))
+
+
+def stopped(p):
+    """Slow diagnostic, never on the event reader or on the input path."""
+    info = process(p)
+    if not shell_foreground(info):
+        return False
+    sh = str(info["shell_pid"])
+    dev = (info.get("tty") or "").split("/")[-1]
+    if not dev:
+        dev = subprocess.check_output(["/bin/ps", "-p", sh, "-o", "tty="], text=True,
+                                      timeout=.35, stderr=subprocess.DEVNULL).strip().split("/")[-1]
+    if re.fullmatch("s[0-9]+", dev):
+        dev = "tty" + dev
+    if re.fullmatch("ttys?[0-9A-Za-z]+", dev):
+        ps = subprocess.run(["/bin/ps", "-t", dev, "-o", "ppid=,stat=,comm="],
+                            capture_output=True, timeout=.4, text=True)
+        for line in ps.stdout.splitlines():
+            parts = line.split(None, 2)
+            if len(parts) != 3 or parts[0] != sh:
+                continue
+            name = Path(parts[2]).name.lower()
+            if name in (p["kind"], p["kind"] + ".exe") or (p["kind"] == "codex" and name == "node"):
+                return parts[1].startswith("T")
+    return False
+

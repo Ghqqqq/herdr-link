@@ -1,0 +1,513 @@
+# Protocol v2 contract
+
+Status: frozen for the first implementation round. Change it only through the coordinator.
+Product behaviour is in `interaction.md`. This file fixes names, shapes and ownership.
+
+## 1. Pieces
+
+```
+iPhone app ──ws /v2/live──▶ Go host (mac/phone/source) ──stdio JSON lines──▶ bridge worker (mac/bridge)
+                                                                              ├─ feed readers   mac/bridge/feed/
+                                                                              ├─ prompts        mac/bridge/prompts.py
+                                                                              └─ Herdr socket, ledger, terminal control
+```
+
+- `/v1/live`, `mac/desk/` and the Safari page stay as they are. The installed 1.2 app keeps working.
+- The worker is **one long-lived process per authorized device**. It outlives the socket by 15 minutes. The Go host kills it at once on revoke, pause, device change or app exit.
+- Python: `/opt/homebrew/bin/python3 -I -B`, 3.14 or later, standard library only (`compression.zstd` is available). The bridge must not import from `mac/desk`; copy the few helpers it needs.
+- In the installed app the bridge lives in `Contents/Resources/Bridge/`.
+
+## 2. Rules for every message
+
+- UTF-8 JSON, one object per WebSocket text message and per stdio line. Maximum 2 MiB from the Mac, 100 KiB from the phone. The phone limit applies to the WebSocket message and is enforced by the Go host. The worker accepts stdio lines up to 128 KiB, which leaves room for the fields the host adds. The host must not grow a message by escaping characters again.
+- Unknown `type` values and unknown fields are ignored. Missing required fields: the message is rejected with `result` or `error`.
+- Times are integer milliseconds since 1970 in fields that end in `At`.
+- `id` is the Herdr `terminal_id` (`term_…`). It is resolved again on every action.
+- `nonce` matches `[A-Za-z0-9_-]{8,64}`.
+- Never put raw session records, hidden reasoning, system instructions or the content of credential files into a message.
+- **Text is shown as it was recorded.** Commands, code, Markdown, output, diffs, terminal lines and prompt details reach the phone character for character, apart from removed control sequences and length limits. No path or assignment inside text is shortened or masked. The only exceptions are private key blocks and values in well-known secret formats (`sk-…`, `ghp_…`, `github_pat_…`, `AKIA…`, `xox?-…`), which become `[已隐藏]`.
+- Only fields that name a file or folder (`folder`, `files[].path`, `sub` of a read) shorten the home directory to `~/`. `label` carries only the last path component.
+
+## 3. Connection
+
+The Go host sends to the worker, on stdin, before any phone traffic of a connection:
+
+```json
+{"type":"conn.open","conn":7,"resumed":true,"route":"direct","rtt":38}
+{"type":"conn.route","conn":7,"route":"relay","rtt":520}
+{"type":"conn.close","conn":7}
+```
+
+Phone messages are forwarded unchanged with `"conn"` added. Worker lines carry `"conn"`; the host drops lines for a connection that is no longer current, and removes the field.
+
+On `conn.open` the worker sends `welcome` and `inbox` **without waiting for the phone**. The phone sends `hello` as soon as the socket opens.
+
+```json
+→ {"type":"hello","client":"ios-2","open":{"id":"term_a","gen":"g1","cursor":"c42"}}
+← {"type":"welcome","epoch":"e1","features":["feed","prompt","live","term","preview"],"serverAt":1790000000000}
+← {"type":"inbox","rev":12,"sessions":[SessionCard],"usage":[Usage],"route":"direct","rtt":38}
+```
+
+`epoch` changes when the worker process changes. `open` in `hello` is optional and equals sending `feed.open`.
+
+Heartbeat: the phone sends `{"type":"ping","t":123}` and the **worker** answers `{"type":"pong","t":123}`, so a hung worker is noticed. The host also keeps its WebSocket ping and its periodic authorization check.
+
+Priority in the Go host: messages of type `term.frame`, `term.history`, `feed.page`, `feed.peek`, `feed.detail` and `crew.detail` are bulk. Everything else is sent before queued bulk messages. Order is kept inside each class. If more than 4 MiB of bulk is queued, the host closes the connection.
+
+## 4. Inbox
+
+```ts
+SessionCard {
+  id: string            // terminal_id
+  agent: "codex"|"claude"|"agy"|"shell"
+  title: string         // ≤ 96: a name the user gave the pane or tab; else the title from the session record; else its first user message; else the agent name
+  folder: string        // ≤ 58, display name
+  path?: string         // ≤ 200, the whole folder with the home folder as ~; tells folders of the same name apart
+  state: "needs_you"|"working"|"done"|"idle"|"stopped"|"shell"
+  stateAt: int          // when this state began
+  activity?: string     // one line, ≤ 120: running tool label or last assistant line
+  preview?: string      // ≤ 160: first line of the last assistant message, plain text
+  lastItem?: string     // id of the newest feed item, for unread marks
+  lastAt?: int
+  feed: "ready"|"none"  // none: open the terminal instead
+  key: string           // opaque, names the agent and its conversation; changes when either changes
+  was?: string          // the provisional key of this same conversation before the agent had reported it; text written for it is meant for this one
+  turn?: "working"|"idle"   // the main turn itself; "idle" while only its workers are running. Only a working turn can be stopped. Left out for shells
+  prompt?: Prompt       // only when state is needs_you and it was parsed safely
+  crew?: {running: int, waiting: int, done: int, failed: int}   // section 11, left out when all are 0
+}
+Usage { label: string, active: bool, week?: number, fiveHour?: number, stale: bool }  // percent left
+```
+
+`needs_you` without `prompt` means that something waits but could not be described safely. The phone then offers “在终端里查看”.
+`inbox` is always complete and replaces the previous one. It is sent only when it changed, at most every 250 ms.
+
+**An empty list means that there is no session, never that the worker does not know.** The first `inbox` after `conn.open` waits for the first successful snapshot of Herdr. When Herdr cannot be reached (no snapshot within 1 s after `conn.open`, or a lost subscription that is not back within 1 s), the worker sends one `inbox` with `"stale":true`: the sessions are the last known ones without any `prompt`, or an empty list when it has never seen any. As soon as Herdr answers again a normal `inbox` without the field follows.
+
+A client that receives `stale` keeps the sessions it already shows, offers no prompt for answering, treats stop, launch and answer as offline, and says that Herdr on the Mac does not answer. It never leaves an open session and never says that all work is done because of it. A short loss under 1 s is not visible at all; answers are refused with `prompt_changed` during that time.
+
+## 5. Feed
+
+```ts
+Item {
+  id: string            // stable across reconnects inside one gen
+  kind: "user"|"assistant"|"tool"|"edit"|"question"|"plan"|"notice"|"worker"
+  at?: int
+  turn?: string
+  state?: "running"|"ok"|"failed"|"cancelled"
+  text?: string         // user and assistant: Markdown, ≤ 64 KiB; notice: plain text
+  label?: string        // tool: “运行 pytest”, “读取 app.py”, or the purpose the agent gave for a command, ≤ 80; edit: file name
+  sub?: string          // tool: command or argument, ≤ 200
+  tool?: "run"|"read"|"search"|"edit"|"web"|"agent"|"other"
+  files?: [{path: string, add: int, del: int, op: "create"|"update"|"delete"|"move"}]
+  questions?: [{title: string, options: string[], multi: bool, answer?: string}]
+  notice?: "error"|"interrupted"|"compacted"
+  more?: bool           // feed.detail has a body (output or diff)
+  nonce?: string        // user item that came from this phone
+  worker?: {id: string, name: string, event: "started"|"message"|"finished"}   // kind worker, section 11
+}
+```
+
+```json
+→ {"type":"feed.open","id":"term_a","gen":"g1","cursor":"c42","limit":60}
+← {"type":"feed.snapshot","id":"term_a","gen":"g2","cursor":"c50","items":[…],"hasMore":true,"turn":"working"}
+← {"type":"feed.delta","id":"term_a","gen":"g2","cursor":"c51","items":[…],"turn":"idle"}
+→ {"type":"feed.before","id":"term_a","gen":"g2","before":"<item id>","limit":60,"nonce":"…"}
+← {"type":"feed.page","id":"term_a","gen":"g2","nonce":"…","items":[…],"hasMore":false}
+→ {"type":"feed.detail","id":"term_a","gen":"g2","item":"<item id>","nonce":"…"}
+← {"type":"feed.detail","id":"term_a","gen":"g2","item":"…","nonce":"…","body":"…","diff":true,"truncated":false}
+→ {"type":"feed.close","id":"term_a"}
+← {"type":"feed.none","id":"term_a","reason":"no_record"|"ambiguous"|"unsupported"}
+```
+
+- If `gen` and `cursor` are still valid, the worker answers with `feed.delta` from that cursor, even when it is empty. Otherwise it sends `feed.snapshot` with a new `gen`.
+- `items` in a delta are upserts by `id`, in order. New items go to the end; an existing item keeps its place.
+- **Peek.** So that a session opens with content on the very first tap, the phone may ask for the latest items of sessions that are not open. The answer never opens a feed, and it is bulk traffic. The returned `gen` and `cursor` are valid in a later `feed.open`.
+
+```json
+→ {"type":"feed.peek","ids":["term_b","term_c"],"limit":30,"nonce":"…"}
+← {"type":"feed.peek","id":"term_b","nonce":"…","gen":"g7","cursor":"c9","items":[…],"hasMore":true,"turn":"idle"}
+```
+
+  At most 8 ids and 40 items each. One answer per id with a usable record; sessions without one are left out.
+- One feed is open per connection. Opening another closes the first.
+- `turn` is `working` or `idle`.
+- **Old conversations that go on.** Codex and Antigravity tell Herdr their conversation only with the next message. Until then the worker reads it from the assistant's own arguments (`codex resume <id>`, `agy --conversation <id>`), so its content, its workers and its key are there from the start and stay the same afterwards.
+- **An assistant that has just started** and has no conversation yet stays `idle`, also after it was asked about a folder or a hook and had a moment of work for its own start.
+- **New sessions.** An agent writes its record only with the first message. When Herdr gives a valid session reference, no record exists yet and the agent has not finished a turn since the worker first saw it, the feed is not missing but empty: the card has `feed: "ready"`, `feed.open` returns a `feed.snapshot` with no items, and the worker keeps looking for the record at least once a second and then sends a new `feed.snapshot`. Once a turn has ended and 10 seconds later there is still no record, it becomes `feed.none`, `no_record`.
+- **What Claude reads in the middle of a turn** has no user row in its record, only an attachment `queued_command`: a message of the person (`commandMode` `prompt`, origin `human`) becomes a `user` item with the time at which it was sent, a `task-notification` becomes the same `worker` item or command state as after a turn. Everything else in attachments stays out.
+- **Calls of one message.** Claude records all of them first and then starts one after the other. A start record behind its full call is no item of its own.
+- **Messages the record never names.** The phone keeps a delivered message below everything while it may still be waiting to be read. Once the turn is over, or a later message has been read, and the conversation has gone on for a minute, it stands at the time when it was sent. An older page can still settle it.
+- Bodies in `feed.detail` are at most 256 KiB. A diff body is unified diff text.
+
+Live strip, sent only while a feed is open and `turn` is `working`, at most every 700 ms and only when it changed:
+
+```json
+← {"type":"live","id":"term_a","lines":["…","…"],"at":1790000000000}
+```
+
+`lines` holds 0 to 3 lines of plain text from the visible screen, with borders, spinners and the input box removed. It is read passively.
+
+## 6. Prompt
+
+```ts
+Prompt {
+  id: string            // new for every appearance on screen
+  fp: string            // fingerprint, opaque
+  kind: "approval"|"choice"|"plan"|"text"
+  title: string         // ≤ 160
+  detail?: string       // command or path alone, ≤ 4 KiB. For kind "plan", up to 24 KiB of Markdown
+  note?: string         // what the agent says about it, for example its description of a command or a reason, ≤ 1 KiB
+  warning?: string      // a warning of the agent about this request, ≤ 1 KiB. Always shown, never folded
+  diff?: string         // unified diff, ≤ 32 KiB, when it is known
+  step?: string         // “2/3”
+  options: [{id: string, label: string, hint?: string, role: "accept"|"accept_more"|"reject"|"neutral"}]
+  freeText: bool
+  assurance: "bound"|"checked"
+}
+```
+
+`accept_more` marks an option that grants more than this one request, such as “always allow”. The phone never shows it as the main button.
+
+For Claude Code plans the Mac uses the Markdown file named in the dialog footer when it can verify the visible passage against that file. The fingerprint covers the full file, which the Mac reads again before answering. If verification fails, a complete preview uses its screen text. A partial preview stays in `needs_you` without a prompt.
+
+`checked` means: the Mac reads the screen again and compares the fingerprint immediately before it presses a key. This leaves a window of a few milliseconds. `bound` means that the answer travels on the request's own reply channel. The first round only implements `checked`.
+
+```json
+→ {"type":"answer","id":"term_a","nonce":"…","prompt":"p9","fp":"…","option":"yes"}
+→ {"type":"answer","id":"term_a","nonce":"…","prompt":"p9","fp":"…","text":"…"}
+→ {"type":"answer","id":"term_a","nonce":"…","prompt":"p9","fp":"…","options":["1","3"]}
+```
+
+**Several choices.** A question that allows several answers has `"multi":true`, and each of its options that can be ticked has `checked`. `options` in an answer means: tick exactly these, untick the others, then submit (or go on to the next question). The worker does it as one action under one nonce, and looks at the screen again after every key; if the screen is not what it must be at some point, it stops there and says so. Every id must belong to an option with `checked`. An empty list is only valid when the agent accepts an empty answer. A single `option` still toggles or submits one step, for clients that work step by step.
+
+## 7. Actions and results
+
+```json
+→ {"type":"send","id":"term_a","nonce":"…","agent":"claude","key":"…","text":"…","mode":"submit","madeAt":1790000000000}
+→ {"type":"stop","id":"term_a","nonce":"…","turnAt":1790000000000}
+→ {"type":"launch","kind":"codex","ref":"term_a","path":"~/work/api","access":"full","text":"…","nonce":"…"}
+→ {"type":"rename","id":"term_a","title":"…","nonce":"…"}
+→ {"type":"close","id":"term_a","nonce":"…","agent":"claude","key":"…","working":true}
+← {"type":"result","nonce":"…","status":"delivered","code":"","message":"","id":"term_a"}
+```
+
+| status | Meaning |
+|---|---|
+| `delivered` | Written to the terminal, or for `answer`, `stop` and `close`, also seen to take effect |
+| `rejected` | Nothing was written. `code` says why |
+| `unknown` | It may have been written. Never retried automatically |
+| `pending` | Accepted and still being carried out. Not final: the phone keeps the entry and asks again with `outcome` |
+
+Codes: `gone`, `changed`, `draft`, `busy`, `prompt_pending`, `prompt_changed`, `expired`, `invalid`, `too_long`, `offline`, `mismatch`, `not_running`, `unavailable`. `message` is a short Chinese sentence for the user.
+
+**At most once.** Before any effect the worker reserves the nonce in a ledger that survives restarts:
+
+- SQLite at `~/.config/herdr/iphone-net/ledger.db`, mode 0600, WAL off, `synchronous=FULL`.
+- Row: nonce, terminal id, action type, HMAC-SHA256 of the normalized action with a random key stored in the same 0600 directory, status, times. No text is stored.
+- A repeated nonce with the same HMAC returns the recorded result and has no effect. With another HMAC: `rejected`, `mismatch`.
+- A row that is still reserved when a new worker starts becomes `unknown`.
+- Rows are kept for at least 48 hours, and the newest 5000 rows are kept regardless of the clock. A `send` whose `madeAt` is older than 12 hours, or more than 5 minutes in the future, is `rejected`, `expired`.
+
+The phone may resend `send` with the same nonce after a reconnect. It never resends `answer`, `stop`, `close`, `launch` or terminal keys by itself; it may ask for their outcome with `{"type":"outcome","nonces":["…"]}`, which returns one `result` for each known nonce and `rejected`/`gone` for an unknown one.
+
+**The right recipient.** `send` names the agent the user was writing to, and the `key` of the card. When the terminal now runs something else (above all a plain shell after the agent has ended), the worker rejects with `changed` and writes nothing. A different `key` is accepted in one case only: the message was written while this same agent had not reported a conversation yet, and it has one now. After `/clear` or a new conversation the result is `changed`, and the user decides whether to send it again. A message for a shell is accepted only with `"agent":"shell"`. A `send` without `agent` is `rejected`, `invalid`.
+
+**Not final.** An `error` with code `busy` and a nonce is not a result: the phone keeps the entry and sends it again later with the same nonce. A nonce that the ledger knows is always answered from the ledger, before any limit is checked.
+
+**Paste, look, then Enter.** Before the paste the agent's input field must be on the screen and empty; suggestions in grey do not count as text. Something in it (the user began to type on the Mac, or an earlier message was left there): `rejected`, `draft`, nothing is written. An input field that cannot be recognised for 2 seconds: `rejected`, `unavailable`. After the paste and the agent's usual 300 ms the worker reads the screen again and presses Enter only when it is still the same agent, no dialog is open and the field holds this text (or the agent's placeholder for a long paste). Otherwise the result is `unknown` with a message that the text may be in the input field; the next `send` then finds the field not empty and is refused with `draft`, so two texts are never joined.
+
+**One arbiter for all clients.** The phone and the Mac home run separate workers. Every write to a terminal happens under a lock file shared by all workers of one Herdr, and answered prompts are noted there, so that an answer to a prompt that another client has just handled is `rejected`, `prompt_changed`, even when an identical prompt follows. Screens are read one after the other under this lock. For an answer the last look at the screen, the check of the foreground program, the note and the key press happen under one lock without a pause; when more than 250 ms lie between the look and the key press (measured with a clock that goes on during sleep), nothing is pressed.
+
+**An answered prompt stays answered.** It can only be answered again after the worker has clearly seen something else: the agent's input field, the agent at work, or a different prompt. An unreadable, cut or unknown screen is no evidence. When a prompt stays on the screen after its answer, the card has `needs_you` without `prompt`, and the phone offers the terminal.
+
+**Only known questions become buttons.** A prompt is offered when its question is one of the agent's known ones, or the neutral “Do you want to proceed?” under a heading that is shown to the user. The question whether a folder is trusted is one of them. Everything else (sign-in, payment, unknown wording) is `needs_you` without `prompt`.
+
+**A closed connection does not cancel a `send`.** People tap send and lock the phone. Once a `send` or `rename` has reached the worker it is carried out, whether or not the phone is still connected, and the recorded result is returned when the phone asks again. `answer`, `stop` and `launch` are dropped with `offline` (for `answer`: `prompt_changed`) when the connection ended before their first effect.
+
+**launch with a first message.** `launch` may carry `text`, with the rules of `send`. The worker creates the session, starts the agent, waits until it is ready, and submits the text once, all under the one nonce. When the session was created but the text could not be submitted (a dialog that the launch does not answer, or not ready within 20 seconds), the result is `delivered` with code `not_sent`: the phone then puts the text into the new session's draft. As soon as the session exists, a `result` with status `pending`, `"created":true` and `id` is sent, so that the phone can open it; the final `delivered` follows when the text was submitted, or `delivered` with `not_sent`. Without `text` there is only the final result. Other writes to this session wait or are `busy` until then. A session created this way marks its first user item with the nonce.
+
+**launch.** While Herdr says that the new shell is not at its prompt yet, the agent start is retried for up to 10 seconds; no other error is retried. When only the shell could be created, the result is `delivered` with code `busy` and a message that says so. `ref` is optional. Without it the new session opens in the focused workspace, in the home directory. With an unknown `ref`: `rejected`, `gone`. `path` is optional and is the `path` of the card the user chose: when the folder of `ref` is another one now, the result is `rejected`, `changed`, and nothing is created.
+
+**access.** `launch` may carry `access`. It has no meaning for a shell.
+
+| access | Meaning |
+|---|---|
+| `full` | The default, also when the field is missing. The assistant never asks before it acts: `claude --dangerously-skip-permissions`, `codex --dangerously-bypass-approvals-and-sandbox`, `agy --dangerously-skip-permissions`. The choice of this mode for this folder also answers the assistant's one question at its start, whether the folder is trusted: the worker answers it with yes, once, and only when the question is the known one, names the folder of this launch or the repository around it, and appears in the terminal that this launch has just created, before anything else happened there |
+| `ask` | The assistant starts without these switches, as the user has set it up on the Mac. The question about the folder is shown to the user like any other known question |
+
+The user makes this choice in the panel that starts the session, on the phone and on the Mac. The panel says what `full` means, and it remembers the last choice on that device.
+
+**The question about the folder.** “Trust this folder?” of the three assistants is a known question, `kind` `approval`, with the folder in `detail` and the answers yes (role `accept`) and no (role `reject`). Its buttons follow the rules of every other prompt. A sign-in, a payment or any other question at the start is still `needs_you` without `prompt`.
+
+**send.** `mode` is `submit` or `fill`. Maximum 16 KiB, no control characters except line feed. For agents: `agent.prompt` when no prompt is pending; `rejected`/`prompt_pending` otherwise. For shells: bracketed paste, then Enter. The delay before Enter must not block other work. The phone asks the user to confirm shell commands as it does today.
+
+**stop.** The optional `turnAt` is the `stateAt` of the card the user saw. If the running turn began later, the worker returns `rejected` with `not_running` without pressing a key. Only when the main turn is running and no prompt is on screen: one Esc. `delivered` only when the turn has really ended (Herdr's state, or the agent's own line about the interruption), `unknown` after 5 seconds. A turn that ended by itself before the key press: `rejected`, `not_running`.
+
+**close.** Ends the program in the terminal and takes the terminal away; Herdr takes an emptied tab and an emptied workspace away with it. The agent's own record of the conversation stays on the Mac and can be resumed there. `agent` and `key` name the recipient, as for `send`; when they differ nothing is closed: `rejected`, `changed`. `working` is `true` when the user was told that running work ends with it. A session that is at work or waits for an answer is closed only then, otherwise `rejected`, `busy`, so that a confirmation given for a resting session never ends a turn that began meanwhile. For a shell the phone always says so and sends `true`. `delivered` means that the terminal has really gone from Herdr's list. A terminal that is already gone: `rejected`, `gone`. The home pane of Herdr Link is never in the list and cannot be closed. Like `stop`, it is dropped with `offline` when the connection ended before its effect, and the phone never resends it by itself.
+
+**nonce in the feed** is a hint for the display only. It joins the local bubble with the recorded message; it never changes the outcome of an action.
+
+## 8. Terminal
+
+Used only while the terminal view is visible.
+
+```json
+→ {"type":"term.open","id":"term_a","cols":48,"rows":30}
+← {"type":"term.ready","id":"term_a"}
+← {"type":"term.frame","id":"term_a","cols":48,"rows":30,"full":true,"bytes":"<base64>"}
+→ {"type":"term.size","id":"term_a","cols":48,"rows":40}
+→ {"type":"term.key","id":"term_a","n":5,"key":"up"}
+→ {"type":"term.text","id":"term_a","n":6,"text":"l"}
+→ {"type":"term.scroll","id":"term_a","direction":"up","lines":6}
+→ {"type":"term.history","id":"term_a","lines":384}
+← {"type":"term.history","id":"term_a","lines":["…"],"hasMore":true}
+← {"type":"term.echo","id":"term_a","n":6,"echo":true}
+→ {"type":"term.close","id":"term_a"}
+← {"type":"term.closed","id":"term_a","code":"closed"}
+```
+
+Keys: `enter`, `esc`, `tab`, `shift-tab`, `space`, `backspace`, `delete`, `up`, `down`, `left`, `right`, `home`, `end`, `pageup`, `pagedown`, and `ctrl-a` to `ctrl-z`. Anything else is refused.
+
+- The terminal controller is released as soon as the phone closes the view or the connection ends, so the Mac window returns to its own size.
+- `view` is a number the phone chooses for each `term.open` and adds to every `term.*` message; the worker returns it in every `term.*` message, and both sides ignore messages of another view.
+- `n` counts up inside one `term.open`. Keys are never resent. While an action such as `send` or `answer` is being carried out on the same terminal, keys are dropped, not queued, and `term.echo` for them carries `"dropped":true`.
+- `term.text` and `term.key` may carry `agent` and `to`, the recipient `key` of the card: a paste says for whom it is. The worker compares both with who is in the terminal immediately before the write. When they differ nothing is written, and `term.echo` carries `"dropped":true`.
+- Text that a program hides (SGR 8) never leaves the Mac as readable text: in `term.history` it comes as blanks.
+- The terminal view is manual control: what the user presses there goes to whatever is on the screen.
+- `term.echo.echo` is `true` only when the foreground program is a plain shell prompt with echo on. The phone shows predicted characters only while it is `true`, or in a shell after the first typed character of the current line has really appeared at the cursor in a frame (zsh switches echo off while it edits a line, so the flag alone is never `true` there). A password never appears, so it is never shown.
+
+## 9. Preview
+
+`preview.open`, `preview.close`, `preview.ready` and `preview.error` keep their v1 shape and stay in the Go host.
+Detected local links arrive as `{"type":"links","id":"term_a","urls":["http://localhost:5173"]}`.
+
+## 10. Python interfaces inside the bridge
+
+```python
+# mac/bridge/feed/__init__.py
+class FeedUnavailable(Exception): reason: str      # no_record | ambiguous | unsupported
+
+def open_feed(agent: str, ref: dict | None, cwd: str, roots: Roots) -> Feed
+#   ref is Herdr's agent_session object or None
+
+class Feed:                                        # used from one thread, never blocks on the network
+    gen: str
+    def snapshot(self, limit: int) -> Batch
+    def poll(self) -> Batch | None                 # None: nothing new. Batch.reset: gen changed
+    def since(self, gen: str, cursor: str) -> Batch | None   # None: cursor is not valid any more
+    def before(self, item_id: str, limit: int) -> Batch
+    def detail(self, item_id: str) -> Detail
+    def title(self) -> str | None                  # from the record, one line, ≤ 96; cheap to call after poll()
+    def close(self) -> None
+
+@dataclass
+class Batch:  gen: str; cursor: str; items: list[dict]; has_more: bool; turn: str; reset: bool = False
+@dataclass
+class Detail: body: str; diff: bool; truncated: bool
+@dataclass
+class Roots:  claude: list[Path]; codex: list[Path]; agy: list[Path]; home: Path
+```
+
+`Roots` lists agent home directories, not the folders inside them: Claude config directories that contain `projects/` (default `~/.claude`), CODEX_HOME directories that contain `sessions/` (default `~/.codex`), Antigravity directories that contain `conversations/` (default `~/.gemini/antigravity-cli` and `~/.gemini/antigravity`).
+
+```python
+# mac/bridge/prompts.py
+@dataclass
+class Screen: text: str; ansi: str; cols: int; rows: int; scrolled: bool
+@dataclass(frozen=True)
+class State:  focus: str | None = None; checked: tuple[str, ...] = (); draft: str = ""; mode: str = ""
+@dataclass
+class Parsed: prompt: dict; actions: dict[str, list[Step]]; base: str; state: State
+#   prompt without id; option id → steps; base: fingerprint without focus, checked marks and draft
+@dataclass
+class Step:   keys: list[str] | None = None; text: str | None = None; recheck: bool = False
+              before: State | None = None                      # exact state required before this step
+              commits: bool = True                             # False only for keys that cannot decide anything
+
+def parse(agent: str, screen: Screen) -> Parsed | None         # None: no prompt that is safe to show
+def ready(first: Parsed, now: Parsed | None, step: Step, text: str | None) -> bool      # pure
+def live_lines(agent: str, screen: Screen) -> list[str]
+def looks_open(agent: str, screen: Screen) -> bool             # some dialog or picker seems to hold the input
+```
+
+The worker owns `prompt.id`, the comparison before each step, and all input. `parse` is a pure function.
+
+Free text: `Parsed.actions` has the reserved key `"text"` when `freeText` is true, and no option may use that id. Its steps contain exactly one `Step(text="$text")`. The worker replaces the whole value `$text` with the validated user text and inserts it as a paste, never as single keys. Any other literal in `Step.text` is typed as it is. Without the key `"text"`, a text answer is `rejected`, `invalid`.
+
+**Multi-step answers.** `prompt.fp` covers everything, including focus, checked marks and draft. `base` covers the same content without those three, so it stays equal while the worker moves the focus or types.
+
+- Before the first step the worker reads the screen again and requires the full `fp` to be equal.
+- Before every later step it reads again, for at most 800 ms while the screen repaints, until `ready(first, now, step, text)` is true. `ready` requires `now.base == first.base`, and `now.state == step.before` when `before` is set, with `$text` in `before.draft` replaced by the user text. A later step with `commits=True` must have `before` set; otherwise `ready` is false.
+- When it does not become ready: if no step with `commits=True` was sent, the result is `rejected`, `prompt_changed`; otherwise `unknown`. The worker sends no clean-up keys.
+
+**A dialog that was not recognized.** Herdr reports `idle` or `done` for some open dialogs, for example a multi-select question or a field that is being typed into. `looks_open` is broad where `parse` is strict: it is true when the bottom of the screen has the marks of any dialog, picker or menu, such as a cancel or select footer or a caret in a numbered list. When it is true and `parse` gives nothing, the card is `needs_you` without `prompt`, and `send`, `fill` and `stop` are `rejected`, `prompt_pending`. Text must never be pasted into an open dialog.
+
+## 11. Crew: workers behind a session
+
+A session of any of the three assistants can direct many workers. The main conversation then looks idle while the work goes on. The phone shows the crew as part of the session.
+
+| Host | Workers | Read from | Reader |
+|---|---|---|---|
+| Claude Code | Codex and Gemini through Fugato, Claude's own subagents | below | `crew.py` |
+| Antigravity | Codex and Claude through Anti-Fugato, its own subagents | `<agy root>/plugin_data/anti-fugato` (`index.json`, `jobs/`, `instances/`, `journal.json`), the conversation database | `crew_agy.AgyCrew` |
+| Codex | Claude and Gemini through Codex Fugato, its own sub-agents | `<CODEX_HOME>/plugin_data/codex-fugato`, the same format; the rollouts of the host and its children | `crew_agy.CodexCrew`, `crew_codex.Native` |
+
+`crews.Reader` picks one by the assistant and the id of its conversation, never by a folder. A job counts only when its own `host`, conversation root and backend fit. The conversations of Codex and Antigravity show the same `worker` items as Claude's (`feed/_fugato.py`, `feed/_rollout.py`), also from the records alone. The rest of this section describes Claude Code.
+
+The bridge reads Claude's `<session>/subagents/agent-*.{meta.json,jsonl}` and Fugato's files for the same Claude session. All sources are read-only.
+
+- With a v1 `<fugato data>/crew/<sessionId>/session.json` marked `complete: true`, only `jobs/<jobId>.json` entries in that index identify workers. The bridge reads the journals named by those entries and the active run pointer in `state/run-sessions/<sessionId>.json`. Removing an entry removes that job from the session.
+- If the manifest is missing, unreadable, incomplete or unsupported, the bridge also scans `state/*/jobs/` and `state/*/runs/` for this session. A marker in `sessions/<sessionId>/` for an existing job without an index entry also enables this fallback after a downgrade. Valid v1 entries take precedence over scanned jobs.
+- An entry supplies identity, state, times and round even when the private job record is unavailable. Private records and result files add activity, question text, tools, tokens and report details. The bridge checks ownership and only follows references to the matching job or run under `state/<workspace>/`, without following symlinks.
+- A dead process or an expired lease stops an active indexed worker. After wake, Fugato has five seconds to renew leases. Older Fugato versions can finish or renew a job without updating the index. In that case the bridge uses the private record if it shows a finished turn or a live process with a valid lease. An expired pending question returns the worker to running. A turn that ended needing input stays waiting.
+
+```ts
+Worker {
+  id: string            // the Claude agentId; “job-<first job id>” for a Fugato job without one. Same value as Item.worker.id
+  name: string          // “Goudsmit”; for an unnamed subagent its description
+  backend: "codex"|"gemini"|"claude"
+  task: string          // ≤ 120, the short description given at dispatch
+  model?: string        // display name, for example “gpt-6.3-astra”
+  effort?: string
+  speed?: "fast"|"normal"|"ultrafast"
+  state: "running"|"waiting"|"done"|"failed"|"stopped"
+  startedAt: int        // first dispatch
+  roundAt: int          // start of the current or last round
+  endedAt?: int
+  round: int            // 1 for the first assignment, +1 for each follow-up job
+  activity?: string     // one line, ≤ 160: what it is doing now
+  activityAt?: int
+  question?: string     // ≤ 500, only while waiting
+  summary?: string      // ≤ 300, first lines of its latest report
+  verdict?: "accepted"|"rework"|"reassigned"   // latest journal verdict for its latest finished round
+  tools?: int; tokens?: int
+}
+Run { goal: string, startedAt: int, criteria: int, closed?: "passed"|"blocked"|"abandoned", mode?: "ultra"|"pair"|"duel"|"roundtable" }
+```
+
+```json
+← {"type":"crew","id":"term_a","run":Run|null,"workers":[Worker]}
+→ {"type":"crew.detail","id":"term_a","worker":"<id>","nonce":"…"}
+← {"type":"crew.detail","id":"term_a","worker":"<id>","nonce":"…","log":[{"at":int,"kind":"message"|"command"|"edit"|"tool"|"report"|"question"|"answer","text":"…"}],"report":{"summary":"…","files":["…"],"checks":int,"failedChecks":int}|null}
+```
+
+- `crew` is sent after `feed.open` and then whenever it changed, at most every 500 ms, while that feed is open. It is always complete: at most 60 workers, running and waiting ones first, then the latest. `crew.detail` is bulk: at most 120 log entries of 600 characters each.
+- **State of the card.** While at least one worker is running or waiting and the main conversation is idle, the card's `state` is `working` and `activity` is, for example, “5 个 worker 在跑”. A dialog of the main session still wins: `needs_you`.
+- A waiting worker asks the main session, not the user. The phone shows the question and never answers it.
+- **Feed items.** Dispatching an agent, sending it a message and its completion are `kind: "worker"` items, not tools with raw arguments: `label` is the name, `sub` the task or the first line of the message, `text` the readable summary of a report, never its raw JSON. Automatic notifications never appear as messages from a person.
+- The reader ignores unknown index versions and unsupported private records. It never writes, never runs `fugato`, and never shows full prompts, developer instructions or environment values.
+
+```python
+# mac/bridge/crew.py
+class Crew:                                        # one per Claude session, used from one thread
+    def __init__(self, session_id: str, roots: Roots, fugato: list[Path])
+    def poll(self) -> dict | None                  # the crew message without type and id; None: unchanged
+    def counts(self) -> dict                       # for the card
+    def detail(self, worker_id: str) -> dict       # log and report
+    def close(self) -> None
+```
+
+## 12. Daily use: old conversations, commands, files, sending in every case
+
+`welcome.features` names what the Mac can do: `history`, `commands`, `files`, `send2`, `menu`. Without a name the phone does not show the part. Everything below follows the rules of sections 2, 3 and 7 (nonces, ledger, recipient, one arbiter).
+
+### Old conversations
+
+```json
+→ {"type":"history.list","nonce":"…","query":"","agent":null,"folder":null,"after":null,"limit":40}
+← {"type":"history","nonce":"…","items":[{"ref":"h_…","agent":"claude","title":"…","at":1790000000000,"folder":"herdr-link","path":"~/Documents/herdr-link","turns":12,"last":"…","open":"term_a"|null}],"after":"…"|null}
+→ {"type":"launch","kind":"claude","resume":"h_…","access":"full","nonce":"…","text":"…"}
+```
+
+- Sources: the conversations that the three assistants keep on this Mac themselves. Sub-agents, workers of Fugato, runs without a person (print, exec and SDK mode, where the record says so) and empty ones are left out. Newest first. `query` looks in title, folder and the first and last message, without case; several words all have to occur.
+- By default only what can be continued: conversations whose folder is missing, temporary or hidden (a part that begins with a dot) appear only while searching, with `gone: true` when the folder is missing. Continuations and equal forks of one conversation are one entry. `turns` is left out when it isn't known for certain.
+- `title` as in the inbox. `last` is the first line of the last message, at most 200 characters. `at` is the last change.
+- `ref` is made by the worker, opaque and only valid for this worker's life; an unknown one is `rejected`, `gone`. The phone never sends a path or an id of its own.
+- `open` names the session when the conversation is open in Herdr now. A `launch` with such a `ref` starts nothing: `delivered`, `id` of that session, code `open`.
+- `launch` with `resume` starts in the folder of the conversation (`folder_gone` when it no longer exists), with `claude --resume <id>`, `codex resume <id>`, `agy --conversation <id>` and the switches of `access`. `ref`/`path` of a normal launch are not allowed together with it. A warning of the assistant that the conversation is open elsewhere is shown to the user like any other text; the worker does not answer it.
+- The list is an index in memory, built in the background at the first `history.list` and kept current. The first page comes within 300 ms when the index is there, and within 2 s the first time, with what is known until then and `after` set. It never delays a message of a session.
+
+### Commands
+
+```json
+→ {"type":"commands.list","nonce":"…","id":"term_a"}
+← {"type":"commands","nonce":"…","id":"term_a","rev":"…","items":[{"name":"/compact","hint":"[要点]","about":"把前面的对话压缩成摘要","source":"builtin"|"project"|"user"|"plugin"|"skill","asks":false,"careful":false}]}
+```
+
+- Built-in commands come from a table in the bridge, checked against the installed versions, with a short Chinese line. The user's own commands, skills and prompts are read from the places where the assistant itself looks, with their own description. Skills of a plugin that is switched on carry its name: `/fugato:pair`, `$codex-fugato:fugato-pair`, `/anti-fugato:codex-pair`. Only names that the assistant would offer. `name` is exactly what has to be sent: skills of Codex begin with `$`, everything else with `/`. The phone lists all of them after `/` (for Codex also after `$`) and searches without the first character.
+- `hint`: arguments, empty when there are none. `asks`: it opens a list or a page on the Mac's screen. `careful`: it throws something away or ends the session (`/clear`, `/exit`, `/logout`): the phone asks once.
+- Order: the usual ones first, then the user's own, then the rest by name.
+- A command is sent with `send`. The completion list of the assistant may be open while Return is pressed only when its chosen line is exactly this command.
+
+### Lists on the Mac's screen
+
+A `prompt` may have `kind` `menu`: a list with a cursor that the assistant shows after a command or by itself (models, permissions, sessions, themes). `options` are its rows, at most 40, with `label`, `note` and `current`, which is true only for the row that the screen itself marks as the value in force; `keys` is a list of what else the screen offers (`←/→`, `s`, `tab`). The card of a list or page that the user's own command opened has `menu: true` and keeps its state; one that came by itself, or where this is uncertain, is `needs_you`. When it cannot be shown as a list the card may carry `screen`, the last 14 cleaned lines. An `answer` moves the cursor to the row and presses Return, by the same guarded steps as every other answer; `{"option":"esc"}` closes it. Rows that are not on the screen are not invented: `more` is `true`, and the phone offers the drawer.
+A page without rows (`/status`, `/usage`) that Esc closes carries `page`, an id for exactly this page, beside `screen`. `{"type":"answer",…,"prompt":"<page>","fp":"<page>","option":"esc"}` closes it by the same guarded steps: Esc only while this page is still there, `delivered` when the empty editor or the text that was in it is seen again. Without `page` the phone offers only the terminal.
+It is recognised by its form (one cursor, rows of one shape, a last line that names Return and Esc), not by a list of known titles, and never when the same screen could be a question for permission, a sign-in, a payment or a trust question.
+
+### Sending in every case
+
+```json
+→ {"type":"send",…,"sure":true}
+→ {"type":"send",…,"mac":{"text":"…","do":"join"|"aside"}}
+← {"type":"result",…,"status":"rejected","code":"unavailable","screen":["…","…"]}
+← {"type":"result",…,"status":"rejected","code":"draft","draft":"…"}
+```
+
+- A refusal because the editor was not recognised carries `screen`: the last 14 lines of what is there, cleaned like `live`. A refusal because something is written there carries `draft`, the text as far as it can be read.
+- `sure`: the user has seen that screen and wants to send. The worker still checks recipient, foreground program and that no known request, trust question or password line is open. It does not demand to recognise the editor. It pastes, waits, and presses Return when the paste can be seen anywhere in the lower half of the screen or the screen has changed at the cursor; otherwise it presses nothing and says `unknown`.
+- `close`: a page or list that the user's command has opened is still there. The worker presses Esc until the empty editor is seen, at most four times, and then sends. A refusal with `prompt_pending` carries `screen`, and `canClose: true` where this helps. A question that the assistant asked by itself is never closed this way.
+- `mac`: only valid when `text` is what is still in the editor. `join`: the message is put behind it with a line break and all is sent. `aside`: the editor is emptied first, seen to be empty, then the message is sent; the phone keeps the old text as a draft of this session, so it is not lost.
+- A long or wrapped text is compared by its characters. The place of a line break is only a hint.
+
+### Files
+
+```json
+→ {"type":"file.put","nonce":"…","name":"IMG_1.jpg","size":834211,"kind":"image/jpeg"}
+← {"type":"file.ready","nonce":"…","token":"f_…"}        then the bytes over the tunnel of web.md: HL1 <ticket> put:<token>\n<bytes>
+← {"type":"file.done","token":"f_…"}   |   {"type":"file.error","nonce":"…","code":"too_large"|"full"|"failed"}
+→ {"type":"send",…,"files":["f_…"]}
+```
+
+- At most 25 MiB each, 10 for a message, 200 MiB together. Kept in `~/.config/herdr/link-files/<day>/`, mode 0600, names made safe and unique, removed after 14 days by the worker.
+- `send` with `files` pastes each path on its own, in the way that makes the assistant take it as an attachment, then the text, then one Return. `text` may be empty when there are files. For a shell: not allowed.
+- A token belongs to this phone, is good for 24 hours and for one message.
+
+
+## 13. Model and effort
+
+`welcome.features` has `engine` when the Mac can do this. The phone shows model and effort at the session and changes them there, without a command and without the screen of the Mac.
+
+```json
+session row and head:  "engine":{"model":"opus","label":"Opus 5.6","effort":"high"}
+→ {"type":"engine.list","nonce":"…","id":"term_a"}            or  "kind":"claude" for a new session
+← {"type":"engine","nonce":"…","rev":"…","current":{"model":"opus","effort":"high"},"models":[{"model":"opus","label":"Opus 5.6","note":"…","efforts":["low","medium","high"],"effort":"high"}]}
+→ {"type":"engine.set","nonce":"…","id":"term_a","agent":"claude","key":"…","model":"opus","effort":"xhigh"}
+← {"type":"result","nonce":"…","status":"delivered"|"queued"|"rejected"|"unknown","code":"…","engine":{…}}
+→ {"type":"launch",…,"model":"opus","effort":"high"}
+```
+
+- `engine` of a session is what the assistant itself says is in force: its own record or the line on its screen, never what was asked for last. Unknown parts are left out. It follows a change made on the Mac.
+- `models` is what this assistant offers on this Mac to this account now, in its order, with its names. `efforts` are the levels of that model in rising order, empty when it has none; `effort` is its default. Nothing is offered that the assistant would refuse, as far as this can be known.
+- `engine.set` needs the recipient, `agent` and `key`, as every write of section 7. `kind` is only for `engine.list`: a choice for a new session goes with its `launch` and changes nothing on the Mac.
+- `engine.set` may name one of the two or both. It is `delivered` only after the assistant shows or records the new value; the answer carries `engine` as it is then. The same guarded steps, recipient checks and arbiter as for `send` and `answer`. A text in the editor stays there.
+- While the assistant works: when it takes the change at once, do so; otherwise `queued`: it is applied when the turn ends, before the next queued message, and dropped when the user sets another one or the session ends. One waiting change for a session. A waiting change is seen in the row as `engine.next`.
+- A change is for this session. When the assistant can only store it as the default for new ones too, `engine.list` says so with `shared: true`, and the phone shows it.
+- `launch`: `model` and `effort` are optional and go to the switches of the assistant. Without them the assistant decides, as today. An unknown one is `rejected`, `engine`.
+
+## 14. Settings of the Mac
+
+`welcome.features` has `look` when the phone can see and change the settings of the page 设置 on the home (`docs/design/settings.md`).
+
+```json
+→ {"type":"look.get","nonce":"…"}
+← {"type":"look","nonce":"…","items":[{"key":"wallpaper","label":"壁纸","value":"dusk","choices":[{"id":"night","label":"牧场 夜"}]}],"defaults":{"claude":{"model":"opus","effort":"high","access":"full"},"codex":{},"agy":{}}}
+→ {"type":"look.set","nonce":"…","key":"wallpaper","value":"dawn"}
+← {"type":"result","nonce":"…","status":"delivered"|"rejected"|"unknown","code":"…","look":{"items":[…],"defaults":{…}},"reload":true}
+```
+
+- `items` are exactly wallpaper, strength, sky and icon, in this order, with the choices that `look.py list` gives at that moment. Paths of the user's own pictures are never sent: a choice that `look.py` knows only by its path gets a stable opaque `id`, also as `value`; its `label` is the name of the file without its ending.
+- `key` is one of these four or `<kind>.model`, `<kind>.effort`, `<kind>.access`; an empty value means 跟随助手. Everything else is `rejected`, `invalid`. A repeated nonce changes nothing twice.
+- Everything goes through `look.py` of the installed home, so that `Z` on the home takes it back. Ghostty 1.2 or later is told with SIGUSR2, which needs no permission; an older one with a script, which macOS may refuse. `reload` is true when it is saved but Ghostty has not taken it by itself: 按 ⌘⇧, 生效. The phone’s own sky can follow `wallpaper`: `night`, `dusk` and `dawn` are its three lights.
+- A `launch` without `model`, `effort` or `access` uses `defaults`. What the phone names wins.

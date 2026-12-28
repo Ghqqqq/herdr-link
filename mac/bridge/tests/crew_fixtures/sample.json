@@ -1,0 +1,68 @@
+{
+  "jobs": {
+    "east": [
+      {"id":"red","agentName":"Iris","status":"running","createdAt":1001,"startedAt":1002,"updatedAt":1003,"request":{"model":"iris-mini","effort":"high","serviceTier":"priority","prompt":"PRIVATE_BRIEF","developerInstructions":"PRIVATE_DEV","env":{"PATH":"PRIVATE_PATH"}},"activityTotals":{"toolUses":4},"usage":{"totalTokens":123},"activity":[{"type":"commandExecution","command":"pytest -q","lifecycle":"started","at":1003,"body":"PRIVATE_STDOUT"}]},
+      {"id":"blue1","agentName":"Fern","threadId":"forest","createdAt":100,"status":"completed","completedAt":130,"activityTotals":{"toolUses":1},"usage":{"totalTokens":30},"result":{"structured":{"summary":"初稿。"}}},
+      {"id":"blue2","agentName":"Fern","threadId":"forest","followUpOf":"blue1","createdAt":200,"status":"completed","completedAt":240,"activityTotals":{"toolUses":3},"usage":{"totalTokens":40}},
+      {"id":"gray","agentName":"Stone","createdAt":400,"status":"cancelled","completedAt":410},
+      {"id":"white","agentName":"Mist","createdAt":500,"status":"failed","completedAt":520},
+      {"id":"gold","agentName":"Sage","createdAt":650,"status":"completed","completedAt":690},
+      {"id":"foreign","agentName":"PRIVATE_OTHER","createdAt":1300,"status":"running","sessionId":"elsewhere"}
+    ],
+    "west": [
+      {"id":"blue3","agentName":"Fern","threadId":"forest","followUpOf":"blue2","createdAt":700,"startedAt":701,"status":"completed","completedAt":800,"activityTotals":{"toolUses":2},"activity":[{"type":"fileChange","path":"leaf.py","at":740},{"type":"agentMessage","text":"{\"status\":\"completed\",\"rawOutput\":\"PRIVATE_REPORT\"}","at":780}]},
+      {"id":"pink","agentName":"Rose","createdAt":810,"status":"completed","completedAt":910,"title":"整理花期"},
+      {"id":"green","agentName":"Oak","createdAt":1150,"updatedAt":1151,"request":{"backend":"antigravity","model":"gemini-field","serviceTier":"ultrafast"},"status":"running","phase":"needs_answer","pendingQuestion":{"askedAt":1151,"text":"用哪种土壤？","options":["沙土","黏土"]}}
+    ]
+  },
+  "result": {
+    "jobId":"blue3","sessionId":"orchard","structured":{"summary":"修复了叶片计数。\n覆盖了空树。","verification":["三条说明不应叠加到命令数上"],"keyFindings":["PRIVATE_NOTE"]},
+    "commandExecutions":[{"status":"failed","exitCode":2,"command":"PRIVATE_COMMAND","aggregatedOutput":"PRIVATE_STDOUT"},{"status":"completed","exitCode":0}],
+    "touchedFiles":["leaf.py","test_leaf.py"],"usage":{"totalTokens":50},"rawOutput":"PRIVATE_RAW","reasoningSummary":["PRIVATE_REASONING"]
+  },
+  "journal": [
+    {"type":"run_started","recordedAt":"1970-01-01T00:00:00.050Z","sessionId":"orchard","runId":"spring","goal":"检查果园记录","criteria":["能读取","能保存"]},
+    {"type":"job_started","jobId":"blue1","brief":"PRIVATE_BRIEF"},
+    {"type":"job_finished","jobId":"blue1","report":"PRIVATE_REPORT"},
+    {"type":"verdict","jobId":"blue1","verdict":"REWORK"},
+    {"type":"verdict","jobId":"blue2","verdict":"REWORK"},
+    {"type":"verdict","jobId":"blue3","verdict":"ACCEPT"},
+    {"type":"criteria","criteria":["能恢复","能保存"]},
+    {"type":"criteria_withdrawn","criteria":["能读取"]},
+    {"type":"verdict","jobId":"gold","verdict":"REASSIGN"},
+    {"type":"verdict","jobId":"pink","verdict":"ACCEPT_WITH_GLUE","resolves":["gold"]},
+    {"type":"decision","summary":"PRIVATE_DECISION"}
+  ],
+  "meta": {
+    "petal":{"agentType":"fugato:codex-native","name":"Iris","description":"验证花瓣"},
+    "tree":{"agentType":"fugato:gemini-native","name":"Oak","description":"设计土壤试验"},
+    "frond":{"agentType":"fugato:codex-native","name":"Fern","description":"修复计数"},
+    "mound":{"agentType":"general-purpose","description":"检查土堆","toolUseId":"mound-call","model":"sonnet"},
+    "water":{"agentType":"Explore","name":"Rain","description":"观察水量"}
+  },
+  "records": {
+    "mound":[
+      {"type":"user","timestamp":1100,"message":{"content":"PRIVATE_CLAUDE_PROMPT"}},
+      {"type":"assistant","timestamp":1110,"message":{"content":[{"type":"thinking","thinking":"PRIVATE_THOUGHT"},{"type":"tool_use","name":"Read","input":{"file_path":"patch/soil.txt","extra":"PRIVATE_ARGUMENT"}}],"stop_reason":"tool_use"}},
+      {"type":"user","timestamp":1120,"message":{"content":[{"type":"tool_result","content":"PRIVATE_OUTPUT"}]}}
+    ],
+    "water":[
+      {"type":"user","timestamp":900,"message":{"content":"PRIVATE_CLAUDE_PROMPT"}},
+      {"type":"assistant","timestamp":960,"message":{"content":[{"type":"text","text":"水量充足。"}],"stop_reason":"end_turn"}}
+    ]
+  },
+  "expected": {
+    "run":{"goal":"检查果园记录","startedAt":50,"criteria":2,"mode":"ultra"},
+    "workers":[
+      {"id":"tree","name":"Oak","task":"设计土壤试验","backend":"gemini","model":"gemini-field","speed":"ultrafast","state":"waiting","question":"用哪种土壤？","round":1,"startedAt":1150,"roundAt":1150},
+      {"id":"mound","name":"检查土堆","task":"检查土堆","backend":"claude","model":"sonnet","state":"running","activity":"读取 soil.txt","activityAt":1110,"round":1,"startedAt":1100,"roundAt":1100},
+      {"id":"petal","name":"Iris","task":"验证花瓣","backend":"codex","model":"iris-mini","effort":"high","speed":"fast","state":"running","activity":"运行 pytest","activityAt":1003,"tools":4,"tokens":123,"round":1,"startedAt":1001,"roundAt":1002},
+      {"id":"water","name":"Rain","task":"观察水量","backend":"claude","state":"done","summary":"水量充足。","startedAt":900,"roundAt":900,"endedAt":960,"round":1},
+      {"id":"job-pink","name":"Rose","task":"整理花期","backend":"codex","speed":"normal","state":"done","startedAt":810,"roundAt":810,"endedAt":910,"round":1,"verdict":"accepted"},
+      {"id":"frond","name":"Fern","task":"修复计数","backend":"codex","speed":"normal","state":"done","summary":"修复了叶片计数。\n覆盖了空树。","tools":6,"tokens":120,"round":3,"startedAt":100,"roundAt":701,"endedAt":800,"verdict":"accepted"},
+      {"id":"job-gold","name":"Sage","task":"","backend":"codex","speed":"normal","state":"done","startedAt":650,"roundAt":650,"endedAt":690,"round":1,"verdict":"reassigned"},
+      {"id":"job-white","name":"Mist","task":"","backend":"codex","speed":"normal","state":"failed","startedAt":500,"roundAt":500,"endedAt":520,"round":1},
+      {"id":"job-gray","name":"Stone","task":"","backend":"codex","speed":"normal","state":"stopped","startedAt":400,"roundAt":400,"endedAt":410,"round":1}
+    ]
+  }
+}

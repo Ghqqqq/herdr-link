@@ -1,0 +1,144 @@
+# command 120
+  Would you like to run the following command?
+
+  Reason: Verify the local build
+
+  $ make test UNIT=cart
+
+
+› 1. Yes, proceed (y)
+  2. Yes, and don't ask again for this command in this session (a)
+  3. Yes, and don't ask again for commands that start with `make test` (p)
+  4. No, continue without running it (d)
+  5. No, and tell Codex what to do differently (esc)
+
+  Press enter to confirm or esc to cancel
+# command46 46
+  Would you like to run the following
+  command?
+
+  $ python tools/render_notes.py --locale
+  fr --check
+
+
+  1. Yes, proceed (y)
+› 2. Yes, and don't ask again for commands
+     that start with `python tools` (p)
+  3. No, and tell Codex what to do
+     differently (esc)
+
+  Press enter to confirm or esc to cancel
+# network 100
+  Do you want to approve network access to "updates.example.org"?
+
+  Reason: Check the release channel
+
+
+› 1. Yes, just this once (y)
+  2. Yes, and allow this host for this conversation (a)
+  3. Yes, and allow this host in the future (p)
+  4. No, and tell Codex what to do differently (esc)
+
+  Press enter to confirm or esc to cancel
+# network46 46
+  Do you want to approve network access to
+  "api.example.org"?
+
+  1. Yes, just this once (y)
+› 2. Yes, and allow this host for this
+     conversation (a)
+  3. No, and tell Codex what to do
+     differently (esc)
+
+  Press enter to confirm or esc to cancel
+# edits 100
+  Would you like to make the following edits?
+
+  Description: Update the example snippets
+  Destination: ~/demo/guide.md
+
+
+› 1. Yes, proceed (y)
+  2. Yes, and don't ask again for these files (a)
+  3. No, and tell Codex what to do differently (esc)
+
+  Press enter to confirm or esc to cancel
+# edits46 46
+  Would you like to make the following
+  edits?
+
+  Description: Apply proposed file edits
+  Destination: ~/demo/docs/handbook.md
+
+
+  1. Yes, proceed (y)
+  2. Yes, and don't ask again for these
+     files (a)
+› 3. No, and tell Codex what to do
+     differently (n)
+
+  Press enter to confirm or esc to cancel
+# choice 120
+  Question 1/2 (2 unanswered)
+  Which renderer should we use?
+
+  › 1. Canvas  Draw on demand
+    2. SVG     Save each path separately
+
+  tab to add notes | enter to submit answer | ←/→ to navigate questions | esc to interrupt
+# choice46 46
+  Question 1/1 (1 unanswered)
+  Which export format should the script use
+  for the April report?
+
+    1. CSV   Smaller, easy to inspect
+  › 2. JSON  Retain the original value
+             types
+
+  tab to add notes | enter to submit answer
+  esc to interrupt
+# text 100
+  Question 2/2 (1 unanswered)
+  Which folder contains the report?
+
+  › Type your answer (optional)
+
+
+  enter to submit all | ⌃p / ⌃n change question | esc to interrupt
+# text46 46
+  Question 1/1 (1 unanswered)
+  What name should the weekly summary use
+  in the subject line?
+
+  › Type your answer (optional)
+
+  enter to submit answer | esc to interrupt
+# plan 114
+  Implement this plan?
+
+
+› 1. Yes, implement this plan          Switch to Default and start coding
+  2. Yes, clear context and implement  Start a fresh thread (current context: 71% used)
+  3. No, stay in Plan mode             Continue planning with the model
+
+  enter select · esc back
+# plan46 46
+  Proposed Plan
+  Split the renderer and add a smoke test.
+
+  Implement this plan?
+
+
+  1. Yes, implement this plan  Switch to
+                               Default and
+                               start coding
+› 2. Yes, clear context and implement  Fresh
+                                       thread
+                                       with
+                                       this
+                                       plan
+  3. No, stay in Plan mode     Continue
+                               planning with
+                               the model
+
+  enter select · esc back

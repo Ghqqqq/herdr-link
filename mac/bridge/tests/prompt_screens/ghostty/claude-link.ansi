@@ -1,0 +1,7 @@
+[0m[38;2;80;83;111m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────[0m
+❯ 看一下 https://example.com/a/very/long/path/that/does/not/break/anywhere/because/it/is/one/word?with=parameters&and=more&and=evenmorethanthat
+  这个页面为什么在 Safari 里是空白的，谢谢。看一下                                                                    
+  https://example.com/a/very/long/path/that/does/not/break/anywhere/because/it/is/one/word?with=parameters&and=more&and=evenmorethanthat
+  这个页面为什么在 Safari 里是空白的，谢谢。[0m[7m [0m
+[0m[38;2;80;83;111m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────[0m
+  [0m[38;2;255;154;146m⏵⏵ bypass permissions on[0m[38;2;165;169;194m (shift+tab to cycle)[0m

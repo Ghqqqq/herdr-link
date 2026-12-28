@@ -1,0 +1,141 @@
+import SwiftUI
+
+/// Chooses between pairing and the workspace, measures the window and forwards
+/// what the system says to the store.
+struct RootView: View {
+    let app: AppModel
+    @Environment(\.scenePhase) private var phase
+    /// Set while something with a colour of its own lies below the clock.
+    @State private var clock: ColorScheme?
+
+    var body: some View {
+        ZStack {
+            Tone.ground.ignoresSafeArea()
+            if app.options.screen == .gallery {
+                #if DEBUG
+                SceneGallery()
+                #endif
+            } else if app.options.screen == .pairing, !app.store.isDemo {
+                PairingScreen()
+            } else if app.store.pairedAddress != nil || app.store.isDemo, !app.isFirstContact {
+                workspace.transition(.opacity)
+            } else if !app.store.isRestoring, app.earlierMac == nil {
+                PairingScreen().transition(.opacity)
+            }
+        }
+        .motion(.panel, value: app.isFirstContact)
+        .onAppear { PrivacyCover.shared.watch() }
+        .environment(app)
+        .tint(Tone.tint)
+        // The status bar stands on the terminal then, which is always dark, or on a web page.
+        .preferredColorScheme(clock ?? app.scheme)
+        // It costs a rebuild of the whole window. The column starts to move first,
+        // and the render server moves it on meanwhile.
+        .task(id: app.schemeUnderTheClock) {
+            let next = app.schemeUnderTheClock
+            guard next != clock else { return }
+            try? await Task.sleep(for: .milliseconds(60))
+            if !Task.isCancelled { clock = next }
+        }
+        .onChange(of: phase) { _, value in app.sceneChanged(value) }
+        .onChange(of: app.store.pairing) { app.pairingChanged() }
+        .onChange(of: app.store.isRestoring, initial: true) { _, restoring in 
+            guard !restoring else { return }
+            app.takeOverEarlierMac()
+            app.router.restore(ReturnPoint.load())
+        }
+        .onChange(of: app.store.steadyLink) { old, new in linkChanged(old, new) }
+        .task(id: notice) { await app.link.follow(notice) }
+        .onChange(of: app.store.sessions) { old, new in sessionsChanged(old, new) }
+    }
+
+    private var notice: LinkNotice? {
+        LinkNotice(link: app.store.steadyLink, inboxAt: app.store.inboxAt, storageIssue: app.store.storageIssue, reason: app.store.waitingReason)
+    }
+
+    private var workspace: some View {
+        // The keyboard is handled inside of the columns.
+        GeometryReader { proxy in
+            ShellHost(app: app, screen: Self.screen(proxy), route: app.router.route, scheme: app.scheme).ignoresSafeArea()
+        }
+        .ignoresSafeArea(.keyboard)
+    }
+
+    private static func screen(_ proxy: GeometryProxy) -> Screenful {
+        let insets = proxy.safeAreaInsets
+        let size = CGSize(width: proxy.size.width + insets.leading + insets.trailing,
+                          height: proxy.size.height + insets.top + insets.bottom)
+        return Screenful(size: size, insets: insets, division: division(proxy)?.offsetBy(dx: insets.leading, dy: insets.top))
+    }
+
+    /// The hinge of an unfolded Duo, when it runs from top to bottom.
+    static func division(_ proxy: GeometryProxy) -> CGRect? {
+        #if compiler(>=6.4)
+        if #available(iOS 27.1, *) {
+            return proxy.reservedRegions(kind: .division).first { $0.isActive && $0.frame.height > $0.frame.width }?.frame
+        }
+        #endif
+        return nil
+    }
+
+    private func linkChanged(_ old: AppStore.Link, _ new: AppStore.Link) {
+        guard case .online = new, case .waiting = old, phase == .active else { return }
+        Haptic.success.play()
+    }
+
+    private func sessionsChanged(_ old: [SessionCard], _ new: [SessionCard]) {
+        app.decisions.follow(new)
+        app.actions.follow(new)
+        app.openTarget()
+        if old.isEmpty, !new.isEmpty {
+            Task { try? await Task.sleep(for: .milliseconds(900)); app.router.prepare() }
+        }
+        // The first list after a start is not news.
+        guard app.store.inboxAt != nil, case .online = app.store.steadyLink else { return }
+        let open = app.router.route.session
+        if app.router.leaveIfGone(since: old) { app.toaster.show(app.actions.wasClosedHere(open) ? "已关闭" : "这个会话已经在 Mac 上关闭", in: .inbox) }
+        if phase == .active { app.router.markVisible() }
+        let working = Set(old.filter { $0.state == .working }.map(\.id))
+        if phase == .active, new.contains(where: { $0.state == .done && working.contains($0.id) }) { Haptic.success.play() }
+        if !new.isEmpty, app.router.route.session == nil { app.router.adapt(to: app.pane(.inbox).mode) }
+    }
+}
+
+/// The second column: a conversation, or a resting place when nothing is open.
+struct SessionColumn: View {
+    @Environment(AppModel.self) private var app
+    @Environment(Pane.self) private var pane
+    var body: some View {
+        if let id = app.router.shownSession, pane.isSingle || app.router.route.session != nil {
+            ConversationScreen(id: id).id(id).showsHistory().showsEngine(of: id)
+        } else {
+            VStack(spacing: Space.m) {
+                AnimalView(kind: .claude, pose: .rest)
+                Text(app.store.sessions.isEmpty ? "还没有会话" : "从左边选一个会话").role(.live).foregroundStyle(Tone.dim)
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
+    }
+}
+
+struct TerminalColumn: View {
+    @Environment(AppModel.self) private var app
+    var body: some View {
+        ZStack {
+            if let id = app.router.shownTerminal { TerminalScreen(id: id).id(id) }
+        }
+        // Built while nothing happens, so that opening it only has to move it.
+        // Nothing is sent to the Mac before it is open.
+        .task(id: app.router.route.session) {
+            try? await Task.sleep(for: .milliseconds(700))
+            if !Task.isCancelled, app.router.route.session != nil, !app.router.route.showsTerminal { app.router.prepareTerminal() }
+        }
+    }
+}
+
+struct PageColumn: View {
+    @Environment(AppModel.self) private var app
+    var body: some View {
+        ZStack { if let page = app.router.pages.current { PageScreen(page: page).id(page.id) } }
+    }
+}

@@ -1,0 +1,230 @@
+import SwiftUI
+
+/// Moves between inbox, session and terminal, and opens and closes the feeds
+/// and terminals that belong to them. Screens call it from button actions. It
+/// never waits for the network.
+@MainActor @Observable final class Router {
+    private(set) var route = Route()
+    /// Content of the session column. Stays while the column slides away.
+    private(set) var shownSession: SessionID?
+    private(set) var shownTerminal: SessionID?
+    /// Set by “写回答”. The composer of that session takes the focus and clears it.
+    var wantsKeyboard: SessionID?
+    /// Chosen by the app to fill the second column, not by the user. Until the
+    /// user touches it, it does not count as read and is not remembered.
+    private(set) var isAutomatic = false
+    /// How high the terminal was left over each conversation.
+    @ObservationIgnored private var shares: [SessionID: CGFloat] = [:]
+    @ObservationIgnored private let store: AppStore
+    @ObservationIgnored let pages: WebPages
+
+    init(store: AppStore, pages: WebPages? = nil) {
+        self.store = store
+        self.pages = pages ?? WebPages(store: store)
+    }
+
+    /// `isShell` is for a session that has just been started. The inbox does not list it yet,
+    /// or still as the terminal that it was for a moment before its assistant came.
+    func open(_ id: SessionID, terminal: Bool = false, isShell: Bool? = nil) { show(id, terminal: terminal, automatic: false, isShell: isShell) }
+
+    private func show(_ id: SessionID, terminal: Bool, automatic: Bool, isShell known: Bool? = nil) {
+        let isShell = known ?? store.sessions.first { $0.id == id }.map { $0.agent == .shell } ?? false
+        pages.close()
+        if let previous = route.session {
+            if previous != id {
+                leave(previous)
+            } else {
+                // An agent may have started in the pane that was a shell, or ended in
+                // it. The session is the same, but one of its two views goes away.
+                if route.showsTerminal, !isShell, !terminal { closeTerminal(id) }
+                if !route.isShell, isShell { store.conversation(id).close() }
+            }
+        }
+        if isAutomatic != automatic { isAutomatic = automatic }
+        if isShell {
+            shownTerminal = id
+            store.focus = id
+        } else {
+            shownSession = id
+            store.conversation(id).open()
+            if automatic { store.focus = nil }
+            if terminal { shownTerminal = id }
+        }
+        route = Route(session: id, isShell: isShell, terminal: terminal && !isShell, share: shares[id] ?? Drawer.half)
+        if !automatic { store.markRead(id) }
+        pages.warm()
+    }
+
+    /// The user touched the second column: now it is their session.
+    func engage() {
+        guard isAutomatic, let id = route.session else { return }
+        isAutomatic = false
+        store.focus = id
+        store.markRead(id)
+    }
+
+    /// Whatever arrives in the session in front of the user counts as read.
+    /// Not in the background, and not in a session nobody asked for.
+    func markVisible() {
+        guard !isAutomatic, let id = route.session else { return }
+        store.markRead(id)
+    }
+
+    func openTerminal() {
+        guard let id = route.session else { return }
+        engage()
+        shownTerminal = id
+        closePage()
+        route.terminal = true
+    }
+
+    /// The terminal takes this much of the height from its conversation, now and next time.
+    func pull(to share: CGFloat) {
+        guard let id = route.session else { return }
+        shares[id] = share
+        route.share = share
+    }
+
+    /// A tapped link: the page comes over this column, or stands beside it.
+    /// Returns false for addresses that belong to other apps, like mail.
+    @discardableResult
+    func openPage(_ url: URL, from session: SessionID?, over column: Column) -> Bool {
+        guard let link = pages.link(url, session: session) else { return false }
+        if column == .session { engage() }
+        // A terminal that goes out of sight rests, and comes back when the page has gone.
+        if column != .terminal, route.showsTerminal, let id = route.session { closeTerminal(id) }
+        pages.open(link, from: session)
+        if route.page != column { route.page = column }
+        return true
+    }
+
+    /// Nothing below it has moved.
+    func closePage() {
+        guard route.page != nil else { return }
+        pages.close()
+        route.page = nil
+    }
+
+    /// The terminal column gets its content before it comes in under a finger.
+    func prepareTerminal() { shownTerminal = route.session }
+
+    /// One step back: page, terminal, session, inbox. `whole`: from the conversation
+    /// to the inbox, and its drawer goes along.
+    func back(whole: Bool = false) {
+        if route.page != nil { return closePage() }
+        guard let id = route.session else { return }
+        if route.terminal, !route.isShell, !whole {
+            closeTerminal(id)
+            route.terminal = false
+            return
+        }
+        leave(id)
+        store.focus = nil
+        isAutomatic = false
+        // A drawer leaves as high as it is.
+        route = Route(share: route.share)
+    }
+
+    /// The session of the terminal rests before anything else can happen to it.
+    @ObservationIgnored var terminalLeft: ((SessionID) -> Void)?
+
+    private func closeTerminal(_ id: SessionID) {
+        terminalLeft?(id)
+        store.terminal(id).close()
+    }
+
+    private func leave(_ id: SessionID) {
+        closeTerminal(id)
+        store.conversation(id).close()
+    }
+
+    /// After pairing, forgetting or switching to the demo nothing old may stay.
+    func reset() {
+        pages.close()
+        route = Route()
+        shownSession = nil
+        shownTerminal = nil
+        wantsKeyboard = nil
+        isAutomatic = false
+        shares = [:]
+    }
+
+    /// Builds the session column while nothing happens, for the session that is
+    /// most likely next. The first tap then only has to move it. Nothing is
+    /// opened on the Mac and nothing counts as read.
+    func prepare() {
+        guard route.session == nil, shownSession == nil, let id = Self.suggestion(store.sessions) else { return }
+        shownSession = id
+    }
+
+    // MARK: Following the store and the window
+
+    /// Goes back to where the user was before the app was closed. Runs before the
+    /// first picture, with what is on the phone.
+    func restore(_ point: ReturnPoint?, now: Date = Date()) {
+        guard route.session == nil, let id = store.focus else { return }
+        guard let point, point.session == id, point.isFresh(now), store.sessions.contains(where: { $0.id == id }) else {
+            // The core has already prepared that conversation. Nobody will look at it.
+            store.conversation(id).close()
+            store.focus = nil
+            return
+        }
+        shares[id] = point.share
+        open(id, terminal: point.terminal)
+    }
+
+    /// The same rule for an app that was only in the background. Runs before the
+    /// connection is taken up again, so that nothing old is opened on the Mac and
+    /// nothing counts as read that nobody has seen.
+    func wake(_ left: ReturnPoint, now: Date = Date()) {
+        guard !left.isRecent(now) else { return }
+        closePage()
+        guard let id = route.session else { return }
+        leave(id)
+        store.focus = nil
+        isAutomatic = false
+        wantsKeyboard = nil
+        route = Route()
+    }
+
+    /// What `restore` needs. Nil in the inbox and for a session nobody chose.
+    var returnPoint: ReturnPoint {
+        ReturnPoint(session: isAutomatic ? nil : route.session, terminal: route.terminal, at: Date(), share: route.share)
+    }
+
+    /// Two columns are never half empty. Folding again takes the choice back.
+    func adapt(to mode: Arrangement.Mode) {
+        if mode == .single {
+            guard isAutomatic, let id = route.session else { return }
+            // A page that was opened from the inbox stays above it.
+            leave(id)
+            store.focus = nil
+            isAutomatic = false
+            let page = route.page == .inbox ? Column.inbox : nil
+            if page == nil { closePage() }
+            route = Route(page: page)
+        } else if route.session == nil, let id = Self.suggestion(store.sessions) {
+            // A page from the inbox has the second column already.
+            if route.page == nil { show(id, terminal: false, automatic: true) }
+        }
+    }
+
+    static func suggestion(_ sessions: [SessionCard]) -> SessionID? {
+        let agents = sessions.filter { $0.agent != .shell }
+        return (agents.first { $0.state == .needsYou } ?? agents.first { $0.state == .working }
+            ?? agents.max { ($0.lastAt ?? $0.stateAt) < ($1.lastAt ?? $1.stateAt) })?.id
+    }
+
+    /// Returns true when the open session has disappeared on the Mac. A session
+    /// that was just created may not be listed yet, so it must have been in `old`.
+    func leaveIfGone(since old: [SessionCard]) -> Bool {
+        guard let id = route.session, old.contains(where: { $0.id == id }), !store.sessions.contains(where: { $0.id == id }) else { return false }
+        // What somebody is reading stays. It does not need the session.
+        let page = route.page == nil ? nil : Column.inbox
+        leave(id)
+        store.focus = nil
+        isAutomatic = false
+        route = Route(page: page, share: route.share)
+        return true
+    }
+}

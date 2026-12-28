@@ -1,0 +1,82 @@
+<!doctype html>
+<html lang="zh-Hans">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover,interactive-widget=resizes-content">
+  <meta name="theme-color" content="#111426">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-title" content="Herdr">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <meta name="format-detection" content="telephone=no,email=no,address=no">
+  <link rel="manifest" href="/manifest.webmanifest">
+  <link rel="apple-touch-icon" href="/icon.png">
+  <link rel="icon" href="/icon.png">
+  <link rel="stylesheet" href="/style.css">
+  <link rel="stylesheet" href="/xterm.css">
+  <title>Herdr Link</title>
+  <script defer src="/app.js"></script>
+  <script defer src="/xterm.js"></script>
+</head>
+<body>
+  <div id="root">
+    <section id="overview">
+      <main id="content">
+        <header class="hero">
+          <div class="identity">
+            <span class="brand"><span data-icon="peak"></span>Herdr</span>
+            <button id="route" data-action="connection"><i></i><span>正在连接</span></button>
+          </div>
+          <div class="headline">
+            <h1 id="heading">会话</h1>
+            <button class="round" id="search" data-action="search" aria-label="查找会话" data-icon="search"></button>
+          </div>
+        </header>
+        <div id="offline" class="notice" hidden></div>
+        <section id="sessions" class="view">
+          <div class="searchrow" hidden>
+            <div class="field"><span data-icon="search"></span><input type="search" name="find" id="query" placeholder="搜索会话、助手或项目" autocorrect="off" autocomplete="off" autocapitalize="off" aria-label="搜索会话"></div>
+            <button data-action="cancel-search">取消</button>
+          </div>
+          <div class="tabs" id="filters" aria-label="按状态筛选"></div>
+          <div id="rows" aria-live="polite" aria-busy="true"></div>
+        </section>
+        <section id="usage" class="view" hidden></section>
+        <section id="network" class="view" hidden></section>
+      </main>
+      <nav id="dock" aria-label="导航">
+        <div class="navgroup">
+          <button data-action="sessions" class="selected"><span data-icon="stack"></span>会话</button>
+          <button data-action="usage"><span data-icon="gauge"></span>用量</button>
+          <button data-action="connection"><span data-icon="link"></span>连接</button>
+        </div>
+        <button id="new" data-action="new" aria-label="新建会话"><span data-icon="plus"></span>新建</button>
+      </nav>
+    </section>
+    <section id="workspace" hidden>
+      <header class="terminalhead">
+        <button data-action="home" aria-label="返回会话" data-icon="left"></button>
+        <div class="term-title">
+          <strong id="title"></strong>
+          <span id="termroute"></span>
+        </div>
+        <button data-action="tools" aria-label="终端选项" data-icon="dots"></button>
+      </header>
+      <div id="display">
+        <div id="terminal" aria-label="终端画面"></div>
+        <div id="veil" hidden></div>
+        <button id="tail" data-action="tail" hidden>↓ 回到底部</button>
+      </div>
+      <div id="composer">
+        <div id="keys" aria-label="终端按键"></div>
+        <div class="compose-row">
+          <textarea id="draft" rows="1" placeholder="输入内容…" autocorrect="off" autocapitalize="off" autocomplete="off" spellcheck="false" aria-label="本地草稿"></textarea>
+          <button id="send" data-action="send" aria-label="发送并回车" disabled data-icon="send"></button>
+        </div>
+        <div id="receipt" role="status"></div>
+      </div>
+    </section>
+    <div id="toast" role="status" hidden></div>
+    <dialog id="sheet"><div class="grab"></div><header><h2></h2><button class="close" aria-label="关闭" data-action="dismiss" data-icon="close"></button></header><div id="sheetbody"></div></dialog>
+  </div>
+</body>
+</html>

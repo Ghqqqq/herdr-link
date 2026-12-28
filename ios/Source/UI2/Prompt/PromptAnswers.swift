@@ -1,0 +1,440 @@
+import SwiftUI
+
+/// The buttons, and what stands in their place once one was pressed. Both have
+/// the same height, so nothing below moves.
+struct PromptAnswers: View {
+    let card: SessionCard
+    let prompt: Prompt
+    let ask: Ask
+    let phase: Decisions.Phase
+    let spot: AnswerGate.Spot
+    let fold: Fold
+    /// All of what this is about is on the card.
+    let isKnown: Bool
+    let watch: CardWatch
+    let mark: CardWatch.Mark
+    @Binding var confirming: Prompt.Option?
+    @Environment(AppModel.self) private var app
+    @Environment(\.promptFloor) private var floor
+    @State private var opened: Prompt.ID?
+    /// Where the main buttons stand inside of the card.
+    @State private var shelf: CGFloat = 0
+
+    private var choices: PromptChoices { PromptChoices(prompt) }
+    private var isInbox: Bool { spot.place == .inbox }
+
+    var body: some View {
+        Group {
+            if case .uncertain = phase { terminal("在终端里核对") }
+            else if isAnswered { buttons }
+            else if case .cut(let lines) = fold { rest(lines) }
+            else if !isKnown { elsewhere }
+            else { buttons }
+        }
+        .opacity(status == nil ? 1 : 0)
+        .disabled(status != nil)
+        .accessibilityHidden(status != nil)
+        .overlay {
+            if let status {
+                Label { Text(status.text).multilineTextAlignment(.leading) } icon: { Image(systemName: status.symbol) }
+                    .role(.liveStrong).foregroundStyle(Tone.ink)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .accessibilityElement(children: .ignore).accessibilityLabel(status.text)
+                    .accessibilityIdentifier("answered-\(card.id)")
+            }
+        }
+        .padding(.top, 13)
+    }
+
+    private var isAnswered: Bool { status != nil }
+
+    /// A list lets the text of a row slide in from the side of its middle while the
+    /// row grows. There it opens at once, in a session it unfolds.
+    private func open(_ change: () -> Void) {
+        if isInbox { change() } else { Motion.expand.run(change) }
+    }
+
+    private var status: (text: String, symbol: String)? {
+        switch phase {
+        case .sending(let choice): return (choice.sending, "arrow.up")
+        case .delivered(let choice): return (choice.delivered, "checkmark")
+        case .elsewhere: return ("不用回答了，它已经往下做了", "checkmark")
+        case .open, .uncertain: return nil
+        }
+    }
+
+    // MARK: Not here
+
+    /// The text is longer than the card. One tap shows the rest in place.
+    private func rest(_ lines: Int) -> some View {
+        VStack(spacing: Space.s) {
+            Button { open { app.decisions.unfold(prompt) } } label: {
+                HStack(spacing: Space.s) {
+                    Image(systemName: "chevron.down").font(.system(.subheadline, weight: .semibold))
+                    Text(verbatim: "显示剩下的 \(lines) 行").fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            .buttonStyle(.pill(.lit)).accessibilityIdentifier("unfold-\(card.id)")
+            hint(prompt.kind == .approval || prompt.kind == .plan ? "看完才能批准" : "看完才能回答")
+        }
+    }
+
+    /// The Mac did not get the text that this is about.
+    private var elsewhere: some View {
+        VStack(spacing: Space.s) {
+            if prompt.kind == .plan, isInbox {
+                Button("打开会话看计划") { app.router.open(card.id) }.buttonStyle(.pill(.lit)).accessibilityIdentifier("openPlan-\(card.id)")
+                hint("看过计划再回答")
+            } else {
+                terminal("在终端里查看")
+                hint(prompt.kind == .plan ? "手机上没有完整的计划" : "手机没有收到具体内容")
+            }
+        }
+    }
+
+    private func terminal(_ title: String) -> some View {
+        Button(title) { app.router.open(card.id, terminal: true) }.buttonStyle(.pill(.lit)).accessibilityIdentifier("terminal-\(card.id)")
+    }
+
+    private func hint(_ text: String) -> some View {
+        Text(text).role(.note).foregroundStyle(Tone.dim).multilineTextAlignment(.center).frame(maxWidth: .infinity)
+    }
+
+    // MARK: Buttons
+
+    private var buttons: some View {
+        VStack(spacing: Space.s) {
+            let choices = choices
+            if !choices.picks.isEmpty || choices.submit != nil {
+                questions(choices)
+            } else if choices.accept != nil || choices.reject != nil || confirming != nil {
+                main(choices)
+            }
+            if confirming == nil {
+                if !choices.picks.isEmpty || prompt.options.isEmpty, prompt.freeText, isInbox { write }
+                extras(choices)
+            }
+        }
+        .frame(minHeight: 1)
+        .background { if !hasButtons { CardProbe(watch: watch, part: .buttons, mark: mark, decisions: app.decisions) } }
+    }
+
+    /// A question in words is answered in the composer. Its card has nothing to tap.
+    private var hasButtons: Bool { !prompt.options.isEmpty }
+
+    private func answer(_ answer: Answer, asking: Prompt.Option? = nil) {
+        app.decisions.answer(prompt, on: card, with: answer, asking: asking, at: spot.place)
+    }
+
+    private var blocked: String? {
+        // While the link is only being checked the words stay. They would flash.
+        if !app.canAct { return app.store.waitingReason != nil ? "Herdr 恢复后才能" : app.isOffline ? "连上后才能" : "" }
+        // A long change is still being laid out, or lines of it were not in view yet.
+        let isGrowing = fold == .unknown && (!isInbox || app.decisions.isUnfolded(prompt))
+        return isGrowing || watch.hasMore(prompt) ? "看完才能" : nil
+    }
+
+    private var why: String? { blocked?.isEmpty == true ? nil : blocked }
+
+    // MARK: Yes and no
+
+    /// Reject and approve keep their places, approve is wider. On a request that
+    /// is longer than the screen they stay at its lower edge.
+    private func main(_ choices: PromptChoices) -> some View {
+        VStack(alignment: .leading, spacing: Space.m) {
+            if let option = confirming {
+                Confirmation(option: option, prompt: prompt)
+                confirm(option)
+            } else { decide(choices) }
+        }
+        .background { CardProbe(watch: watch, part: .buttons, mark: mark, decisions: app.decisions) }
+        .modifier(Sticky(shelf: shelf, floor: floor))
+        .background { Shelf(shelf: shelf, floor: floor) }
+        .onGeometryChange(for: CGFloat.self) { $0.frame(in: .named(PromptCard.space)).minY } action: { shelf = $0 }
+        .zIndex(1)
+    }
+
+    private func decide(_ choices: PromptChoices) -> some View {
+        Proportional(ratio: 1.7) {
+            if let reject = choices.reject {
+                Button(choices.label(reject, in: prompt)) { answer(.option(reject.id)) }.buttonStyle(.pill(.lit))
+                    .disabled(blocked != nil)
+                    .accessibilityHint(OptionWords.meaning(reject) ?? "")
+                    .accessibilityIdentifier("reject-\(card.id)")
+            } else if prompt.kind == .plan, prompt.freeText {
+                Button("说说怎么改", action: startWriting).buttonStyle(.pill(.lit)).accessibilityIdentifier("write-\(card.id)")
+                    .disabled(!app.canAct)
+            }
+            if let accept = choices.accept {
+                let word = prompt.kind == .choice ? "提交" : "批准"
+                Button(why.map { $0 + word } ?? choices.label(accept, in: prompt)) { answer(.option(accept.id)) }
+                    .buttonStyle(.pill(.lamp)).disabled(blocked != nil)
+                    .accessibilityHint(OptionWords.meaning(accept) ?? "")
+                    .accessibilityIdentifier("approve-\(card.id)")
+            }
+        }
+    }
+
+    private func confirm(_ option: Prompt.Option) -> some View {
+        HStack(spacing: Space.s) {
+            Button("返回") { open { confirming = nil } }.buttonStyle(.pill(.lit)).accessibilityIdentifier("widerBack")
+            Button(why.map { $0 + "确认" } ?? (option.role == .acceptMore ? "确认允许" : "确认")) { answer(.option(option.id), asking: option) }
+                .buttonStyle(.pill(.lit)).disabled(blocked != nil)
+                .accessibilityIdentifier("widerConfirm")
+        }
+    }
+
+    // MARK: Below the main buttons
+
+    @ViewBuilder private func extras(_ choices: PromptChoices) -> some View {
+        let remarks = choices.remarks(in: prompt)
+        if !remarks.isEmpty {
+            VStack(alignment: .leading, spacing: 2) {
+                ForEach(remarks, id: \.self) { Text($0).role(.note).foregroundStyle(Tone.dim).fixedSize(horizontal: false, vertical: true) }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading).padding(.top, Space.xs).padding(.horizontal, Space.xs)
+        }
+        if prompt.freeText, prompt.kind == .plan || prompt.kind == .approval, choices.reject != nil {
+            Button(action: startWriting) { quiet("说说怎么改") }.buttonStyle(.link).accessibilityIdentifier("write-\(card.id)")
+        }
+        if choices.wider.count > 1, isInbox, opened != prompt.id {
+            Button { open { opened = prompt.id } } label: { quiet("更多选择") }
+                .buttonStyle(.link).padding(.bottom, -Space.s).accessibilityIdentifier("more-\(card.id)")
+        } else if !choices.wider.isEmpty {
+            VStack(spacing: 0) {
+                ForEach(choices.wider) { option in
+                    Button { open { confirming = option } } label: { WiderLabel(option: option, single: choices.wider.count == 1) }
+                        .buttonStyle(.link)
+                        .disabled(!app.canAct).opacity(app.canAct ? 1 : 0.5)
+                        .accessibilityHint("会再确认一次")
+                        .accessibilityIdentifier("wider-\(card.id)-\(option.id)")
+                }
+            }
+            .padding(.bottom, -Space.s)
+        }
+    }
+
+    private func quiet(_ text: String) -> some View {
+        Text(text).role(.live).fontWeight(.medium).foregroundStyle(Tone.dim).frame(maxWidth: .infinity, minHeight: Size.touch)
+    }
+
+    // MARK: Questions
+
+    @ViewBuilder private func questions(_ choices: PromptChoices) -> some View {
+        VStack(spacing: Space.s) {
+            let layout = choices.isPair && prompt.multi != true ? AnyLayout(HStackLayout(spacing: Space.s)) : AnyLayout(VStackLayout(spacing: Space.s))
+            let ticks = prompt.multi == true ? app.decisions.ticked(prompt, in: card.id) : nil
+            // With a text that was begun on the Mac only that state can be handed in.
+            let fixed = prompt.multi == true && ask.draft != nil
+            layout {
+                ForEach(choices.picks) { option in
+                    let isTick = option.checked != nil && ticks != nil
+                    Button {
+                        if isTick { app.decisions.toggle(option, of: prompt, in: card.id) } else { answer(.option(option.id)) }
+                    } label: {
+                        OptionTile(option: option, prompt: prompt, ticked: isTick ? ticks?.chosen.contains(option.id) : nil,
+                                   tall: choices.picks.contains { $0.hint != nil })
+                    }
+                    .buttonStyle(FadeStyle(pressed: 0.7))
+                    .disabled(fixed || (isTick ? !app.canAct : blocked != nil))
+                    .accessibilityIdentifier("option-\(card.id)-\(option.id)")
+                }
+            }
+            if let ticks { submit(ticks, choices, fixed: fixed) }
+        }
+        .background { CardProbe(watch: watch, part: .buttons, mark: mark, decisions: app.decisions) }
+        // Outside of what is measured: it leaves when all of that was seen.
+        if prompt.multi != true, let why { hint(why + "回答") }
+    }
+
+    private func submit(_ ticks: Ticks, _ choices: PromptChoices, fixed: Bool) -> some View {
+        let ids = ticks.ids(prompt)
+        let word = choices.submit.map { OptionWords.label($0) } ?? "提交"
+        let title = why.map { $0 + "提交" } ?? (fixed ? word : ids.isEmpty ? "至少选一项" : word == "下一题" ? "选好 \(ids.count) 项，下一题" : "提交 \(ids.count) 项")
+        let isReady = blocked == nil && (fixed ? choices.submit != nil : !ids.isEmpty)
+        return Button(title) {
+            if fixed, let submit = choices.submit { answer(.option(submit.id)) } else { answer(.options(ids)) }
+        }
+        .buttonStyle(.pill(isReady ? .ink : .lit))
+        .disabled(!isReady)
+        .accessibilityIdentifier("submit-\(card.id)")
+    }
+
+    // MARK: Words
+
+    private var write: some View {
+        Button(prompt.options.isEmpty ? "写回答" : "写别的", action: startWriting)
+            .buttonStyle(.pill(.lit)).accessibilityIdentifier("write-\(card.id)")
+    }
+
+    private func startWriting() {
+        app.router.wantsKeyboard = card.id
+        if isInbox { app.router.open(card.id) }
+    }
+}
+
+/// One answer to a question, with a box when several can be chosen.
+private struct OptionTile: View {
+    let option: Prompt.Option
+    let prompt: Prompt
+    let ticked: Bool?
+    let tall: Bool
+    @Environment(\.isEnabled) private var enabled
+
+    var body: some View {
+        let label = OptionWords.recommended(OptionWords.label(option))
+        HStack(alignment: .firstTextBaseline, spacing: 10) {
+            if let ticked {
+                Image(systemName: ticked ? "checkmark.square.fill" : "square").font(.system(.body, weight: .medium))
+                    .foregroundStyle(ticked ? Tone.ink : Tone.dim)
+                    .contentTransition(.identity)
+            }
+            VStack(alignment: .leading, spacing: 0) {
+                HStack(alignment: .firstTextBaseline, spacing: Space.s) {
+                    Text(label.text).role(.name).foregroundStyle(enabled ? Tone.ink : Tone.dim)
+                    if label.isRecommended { Text("推荐").role(.note).foregroundStyle(Tone.dim) }
+                }
+                if let hint = OptionWords.hint(option, in: prompt) {
+                    // Several lines are a picture made of letters.
+                    Text(hint).role(hint.contains("\n") ? .diff : .note).foregroundStyle(Tone.dim)
+                }
+            }
+            .fixedSize(horizontal: false, vertical: true)
+            Spacer(minLength: 0)
+        }
+        .multilineTextAlignment(.leading)
+        .padding(.horizontal, 14).padding(.vertical, Space.s)
+        .frame(maxWidth: .infinity, minHeight: tall ? 56 : 48, alignment: .leading)
+        .background(Tone.litFill, in: RoundedRectangle.soft(Radius.option))
+        .accessibilityElement(children: .combine)
+        .accessibilityAddTraits(ticked == true ? .isSelected : [])
+    }
+}
+
+/// An option that grants more, in the words of the agent and with their meaning.
+private struct WiderLabel: View {
+    let option: Prompt.Option
+    let single: Bool
+    var body: some View {
+        let meaning = OptionWords.meaning(option)
+        VStack(alignment: single && meaning == nil ? .center : .leading, spacing: 1) {
+            Text(option.label).role(.live).fontWeight(.medium).foregroundStyle(Tone.dim)
+                .lines(3)
+            if let meaning { Text(meaning).role(.note).foregroundStyle(Tone.dim) }
+        }
+        .multilineTextAlignment(single && meaning == nil ? .center : .leading)
+        .padding(.vertical, Space.s).padding(.horizontal, Space.xs)
+        .frame(maxWidth: .infinity, minHeight: Size.touch, alignment: single && meaning == nil ? .center : .leading)
+        .accessibilityElement(children: .combine)
+    }
+}
+
+/// What the second tap would allow, in full.
+private struct Confirmation: View {
+    let option: Prompt.Option
+    let prompt: Prompt
+    var body: some View {
+        VStack(alignment: .leading, spacing: Space.xs) {
+            Text(option.label).role(.live).fontWeight(.semibold).foregroundStyle(Tone.ink)
+            Text(OptionWords.meaning(option) ?? OptionWords.hint(option, in: prompt)
+                 ?? (option.role == .acceptMore ? "范围比这一次更大。" : "它会按这个选项往下做。"))
+                .role(.live).foregroundStyle(Tone.dim)
+        }
+        .fixedSize(horizontal: false, vertical: true)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .accessibilityElement(children: .combine)
+    }
+}
+
+// MARK: Long requests in a session
+
+extension EnvironmentValues {
+    /// Lower edge of the part of the window in which the conversation can be seen.
+    @Entry var promptFloor: CGFloat = .infinity
+}
+
+/// Lifts the buttons of a request to the lower edge of the conversation while
+/// their own place is still below it. They never rise above the first lines.
+private struct Sticky: ViewModifier {
+    let shelf: CGFloat
+    let floor: CGFloat
+
+    nonisolated static func lift(_ frame: CGRect, shelf: CGFloat, floor: CGFloat) -> CGFloat {
+        guard floor.isFinite else { return 0 }
+        return -max(0, min(frame.maxY + Space.m - floor, shelf - 150))
+    }
+
+    func body(content: Content) -> some View {
+        content.visualEffect { [shelf, floor] content, proxy in
+            content.offset(y: Self.lift(proxy.frame(in: .global), shelf: shelf, floor: floor))
+        }
+    }
+}
+
+/// Covers the text below lifted buttons.
+private struct Shelf: View {
+    let shelf: CGFloat
+    let floor: CGFloat
+    var body: some View {
+        Color.clear
+            .overlay {
+                VStack(spacing: 0) {
+                    LinearGradient(colors: [Tone.lit.opacity(0), Tone.lit], startPoint: .top, endPoint: .bottom).frame(height: 22)
+                    Tone.lit
+                }
+                .padding(.top, -30).padding(.bottom, -Space.m - 1).padding(.horizontal, -Space.l)
+            }
+            .visualEffect { [shelf, floor] content, proxy in
+                let lift = Sticky.lift(proxy.frame(in: .global), shelf: shelf, floor: floor)
+                return content.offset(y: lift).opacity(lift < -1 ? 1 : 0)
+            }
+            .allowsHitTesting(false)
+            .accessibilityHidden(true)
+    }
+}
+
+/// Two children side by side, the second `ratio` times as wide. One child gets
+/// everything. Falls back to a column when the text does not fit.
+struct Proportional: Layout {
+    var ratio: CGFloat
+    var spacing: CGFloat = Space.s
+
+    private func widths(_ total: CGFloat, _ count: Int) -> [CGFloat] {
+        guard count == 2 else { return Array(repeating: total, count: count) }
+        let first = (total - spacing) / (1 + ratio)
+        return [first, total - spacing - first]
+    }
+
+    private func stacked(_ subviews: Subviews, _ widths: [CGFloat]) -> Bool {
+        zip(subviews, widths).contains { $0.sizeThatFits(.unspecified).width > $1 + 0.5 }
+    }
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        let total = proposal.width ?? 320
+        let widths = widths(total, subviews.count)
+        if subviews.count == 2, stacked(subviews, widths) {
+            let heights = subviews.map { $0.sizeThatFits(.init(width: total, height: nil)).height }
+            return CGSize(width: total, height: heights.reduce(spacing, +))
+        }
+        return CGSize(width: total, height: zip(subviews, widths).map { $0.sizeThatFits(.init(width: $1, height: nil)).height }.max() ?? 0)
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        let widths = widths(bounds.width, subviews.count)
+        if subviews.count == 2, stacked(subviews, widths) {
+            // The main action comes first, where the thumb expects it last on a line.
+            var y = bounds.minY
+            for view in [subviews[1], subviews[0]] {
+                let height = view.sizeThatFits(.init(width: bounds.width, height: nil)).height
+                view.place(at: CGPoint(x: bounds.minX, y: y), proposal: .init(width: bounds.width, height: height))
+                y += height + spacing
+            }
+            return
+        }
+        var x = bounds.minX
+        for (view, width) in zip(subviews, widths) {
+            view.place(at: CGPoint(x: x, y: bounds.minY), proposal: .init(width: width, height: bounds.height))
+            x += width + spacing
+        }
+    }
+}

@@ -1,0 +1,24 @@
+{"type":"user","sessionId":"garden","uuid":"c1","parentUuid":null,"timestamp":"2026-01-01T00:00:00Z","origin":{"kind":"human"},"message":{"role":"user","content":"检查种子"}}
+{"type":"user","sessionId":"garden","uuid":"hidden1","parentUuid":"c1","origin":{"kind":"system"},"message":{"content":"PRIVATE"}}
+{"type":"user","sessionId":"garden","uuid":"hidden2","parentUuid":"hidden1","isMeta":true,"message":{"content":"PRIVATE"}}
+{"type":"user","sessionId":"garden","uuid":"hidden3","parentUuid":"hidden2","isVirtual":true,"message":{"content":"PRIVATE"}}
+{"type":"user","sessionId":"garden","uuid":"hidden4","parentUuid":"hidden3","isCompactSummary":true,"message":{"content":"PRIVATE"}}
+{"type":"attachment","sessionId":"garden","uuid":"hidden5","parentUuid":"hidden4","attachment":{"content":"PRIVATE"}}
+{"type":"user","sessionId":"garden","uuid":"hidden6","parentUuid":"hidden5","isSidechain":true,"message":{"content":"PRIVATE"}}
+{"type":"assistant","sessionId":"garden","uuid":"c2","parentUuid":"hidden5","message":{"content":[{"type":"thinking","thinking":"PRIVATE"},{"type":"text","text":"检查 **芽率**。"}]}}
+{"type":"call-started","sessionId":"garden","toolUseId":"call1","name":"Bash","input":{"command":"pytest beds"}}
+{"type":"assistant","sessionId":"garden","uuid":"c3","parentUuid":"c2","message":{"content":[{"type":"tool_use","id":"call1","name":"Bash","input":{"command":"pytest beds"}}]}}
+{"type":"user","sessionId":"garden","uuid":"c4","parentUuid":"c3","message":{"content":[{"type":"tool_result","tool_use_id":"call1","content":"PRIVATE"}]},"toolUseResult":{"stdout":"7 passed","stderr":"","interrupted":false}}
+{"type":"assistant","sessionId":"garden","uuid":"c5","parentUuid":"c4","message":{"content":[{"type":"tool_use","id":"call2","name":"Bash","input":{"command":"lint beds"}}]}}
+{"type":"user","sessionId":"garden","uuid":"c6","parentUuid":"c5","message":{"content":[{"type":"tool_result","tool_use_id":"call2","is_error":true,"content":"lint failed"}]}}
+{"type":"assistant","sessionId":"garden","uuid":"c7","parentUuid":"c6","message":{"content":[{"type":"tool_use","id":"call3","name":"Edit","input":{"file_path":"src/beds.py","old_string":"PRIVATE","new_string":"PRIVATE"}}]}}
+{"type":"user","sessionId":"garden","uuid":"c8","parentUuid":"c7","message":{"content":[{"type":"tool_result","tool_use_id":"call3"}]},"toolUseResult":{"filePath":"src/beds.py","structuredPatch":[{"oldStart":8,"newStart":8,"lines":[" soil","-red","+blue","+gold"]},{"oldStart":14,"newStart":15,"lines":["-dry","+wet"]}]}}
+{"type":"assistant","sessionId":"garden","uuid":"c9","parentUuid":"c8","message":{"content":[{"type":"tool_use","id":"call4","name":"Write","input":{"file_path":"notes.txt"}}]}}
+{"type":"user","sessionId":"garden","uuid":"c10","parentUuid":"c9","message":{"content":[{"type":"tool_result","tool_use_id":"call4"}]},"toolUseResult":{"type":"create","filePath":"notes.txt","content":"a\nb\n","structuredPatch":[]}}
+{"type":"assistant","sessionId":"garden","uuid":"c11","parentUuid":"c10","message":{"content":[{"type":"tool_use","id":"call5","name":"AskUserQuestion","input":{"questions":[{"question":"颜色？","options":[{"label":"蓝"},{"label":"金"}],"multiSelect":false}]}}]}}
+{"type":"user","sessionId":"garden","uuid":"c12","parentUuid":"c11","message":{"content":[{"type":"tool_result","tool_use_id":"call5"}]},"toolUseResult":{"answers":{"颜色？":"金"}}}
+{"type":"user","sessionId":"garden","uuid":"c13","parentUuid":"c12","interruptedMessageId":"x","message":{"content":"PRIVATE"}}
+{"type":"assistant","sessionId":"garden","uuid":"c14","parentUuid":"c13","isApiErrorMessage":true,"message":{"content":[{"type":"text","text":"PRIVATE"}]}}
+{"type":"system","sessionId":"garden","uuid":"c15","parentUuid":null,"logicalParentUuid":"c14","subtype":"compact_boundary","isMeta":true,"content":"PRIVATE"}
+{"type":"assistant","sessionId":"garden","uuid":"c16","parentUuid":"c15","message":{"content":[{"type":"text","text":"已完成。"}],"stop_reason":"end_turn"}}
+{"type":"system","sessionId":"garden","uuid":"c17","parentUuid":"c16","subtype":"turn_duration"}

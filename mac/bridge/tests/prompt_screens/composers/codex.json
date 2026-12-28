@@ -1,0 +1,792 @@
+{
+  "idle": {
+    "cols": 120,
+    "rows": 40,
+    "ansi": [
+      "                                                                                    \u001b[0m\u001b[38;2;196;167;103m⚠ weekly limit: 19% left · /status\u001b[0m",
+      "\u001b[0m\u001b[38;2;128;128;128m───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────\u001b[0m",
+      "\u001b[0m\u001b[1m› \u001b[0m\u001b[2mAsk Codex to do anything\u001b[0m",
+      "\u001b[0m\u001b[38;2;128;128;128m───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────\u001b[0m",
+      "  \u001b[0m\u001b[38;2;246;226;183mGPT-6.3 Astra low fast \u001b[0m· \u001b[0m\u001b[38;2;171;223;167m~/Documents/demo--repo/.lab/proj \u001b[0m· \u001b[0m\u001b[38;2;137;220;235mRun specified command\u001b[0m",
+      "  \u001b[0m\u001b[1m←\u001b[0m for agents · \u001b[0m\u001b[1m?\u001b[0m for shortcuts                                                             ⚠ \u001b[0m\u001b[38;2;196;167;103m3 warnings\u001b[0m · \u001b[0m\u001b[1mf2\u001b[0m to view"
+    ]
+  },
+  "narrow": {
+    "cols": 120,
+    "rows": 30,
+    "ansi": [
+      "                            \u001b[0m\u001b[38;2;196;167;103m⚠ weekly 19% left\u001b[0m",
+      "\u001b[0m\u001b[38;2;128;128;128m──────────────────────────────────────────────\u001b[0m",
+      "\u001b[0m\u001b[1m›\u001b[0m \u001b[0m\u001b[2mAsk Codex to do anything\u001b[0m",
+      "\u001b[0m\u001b[38;2;128;128;128m──────────────────────────────────────────────\u001b[0m",
+      "  \u001b[0m\u001b[38;2;246;226;183mGPT-6.3 Astra low fast\u001b[0m · \u001b[0m\u001b[38;2;171;223;167m~/Documents/demo--\u001b[0m",
+      "  \u001b[0m\u001b[38;2;171;223;167mrepo/.lab/proj\u001b[0m · \u001b[0m\u001b[38;2;137;220;235mRun specified command\u001b[0m",
+      "  \u001b[0m\u001b[1m←\u001b[0m for agents      ⚠ \u001b[0m\u001b[38;2;196;167;103m3 warnings\u001b[0m · \u001b[0m\u001b[1mf2\u001b[0m to view"
+    ]
+  },
+  "fresh": {
+    "cols": 120,
+    "rows": 40,
+    "ansi": [
+      "\u001b[0m\u001b[38;2;128;128;128m───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────\u001b[0m",
+      "\u001b[0m\u001b[1m› \u001b[0m\u001b[2mAsk Codex to do anything\u001b[0m",
+      "\u001b[0m\u001b[38;2;128;128;128m───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────\u001b[0m",
+      "  \u001b[0m\u001b[38;2;246;226;183mGPT-6.3 Astra low fast \u001b[0m· \u001b[0m\u001b[38;2;171;223;167m~/Documents/demo--repo/.lab/proj \u001b[0m· \u001b[0m\u001b[38;2;137;220;235mRun specified command\u001b[0m",
+      "  \u001b[0m\u001b[1m← \u001b[0mfor agents · \u001b[0m\u001b[1m? \u001b[0mfor shortcuts                                                             ⚠ \u001b[0m\u001b[38;2;196;167;103m3 warnings \u001b[0m· \u001b[0m\u001b[1mf2 \u001b[0mto view"
+    ]
+  },
+  "wide": {
+    "cols": 120,
+    "rows": 24,
+    "ansi": [
+      "                                             \u001b[0m\u001b[38;2;196;167;103m⚠ weekly limit: 19% left · /status\u001b[0m",
+      "\u001b[0m\u001b[38;2;128;128;128m────────────────────────────────────────────────────────────────────────────────\u001b[0m",
+      "\u001b[0m\u001b[1m› \u001b[0m\u001b[2mAsk Codex to do anything\u001b[0m",
+      "\u001b[0m\u001b[38;2;128;128;128m────────────────────────────────────────────────────────────────────────────────\u001b[0m",
+      "  \u001b[0m\u001b[38;2;246;226;183mGPT-6.3 Astra low fast \u001b[0m· \u001b[0m\u001b[38;2;171;223;167m~/Documents/demo--repo/.lab/proj \u001b[0m· \u001b[0m\u001b[38;2;137;220;235mRun specified\u001b[0m",
+      "  \u001b[0m\u001b[38;2;137;220;235mcommand\u001b[0m",
+      "  \u001b[0m\u001b[1m← \u001b[0mfor agents · \u001b[0m\u001b[1m? \u001b[0mfor shortcuts                      ⚠ \u001b[0m\u001b[38;2;196;167;103m3 warnings \u001b[0m· \u001b[0m\u001b[1mf2 \u001b[0mto view"
+    ]
+  },
+  "ascii": {
+    "cols": 120,
+    "rows": 40,
+    "ansi": [
+      "\u001b[0m\u001b[38;2;128;128;128m───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────\u001b[0m",
+      "\u001b[0m\u001b[1m› \u001b[0mA tiny note.",
+      "\u001b[0m\u001b[38;2;128;128;128m───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────\u001b[0m",
+      "  \u001b[0m\u001b[38;2;246;226;183mGPT-6.3 Astra low fast \u001b[0m· \u001b[0m\u001b[38;2;171;223;167m~/Documents/demo--repo/.lab/proj \u001b[0m· \u001b[0m\u001b[38;2;137;220;235mRun specified command\u001b[0m",
+      "                                                                                             ⚠ \u001b[0m\u001b[38;2;196;167;103m3 warnings\u001b[0m · \u001b[0m\u001b[1mf2\u001b[0m to view"
+    ],
+    "paste": "A tiny note."
+  },
+  "cjk": {
+    "cols": 120,
+    "rows": 40,
+    "ansi": [
+      "\u001b[0m\u001b[38;2;128;128;128m───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────\u001b[0m",
+      "\u001b[0m\u001b[1m› \u001b[0m请回复我刚才说的这句话。周末快乐🍊！",
+      "\u001b[0m\u001b[38;2;128;128;128m───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────\u001b[0m",
+      "  \u001b[0m\u001b[38;2;246;226;183mGPT-6.3 Astra low fast \u001b[0m· \u001b[0m\u001b[38;2;171;223;167m~/Documents/demo--repo/.lab/proj \u001b[0m· \u001b[0m\u001b[38;2;137;220;235mRun specified command\u001b[0m",
+      "                                                                                             ⚠ \u001b[0m\u001b[38;2;196;167;103m3 warnings\u001b[0m · \u001b[0m\u001b[1mf2\u001b[0m to view"
+    ],
+    "paste": "请回复我刚才说的这句话。周末快乐🍊！"
+  },
+  "literal": {
+    "cols": 120,
+    "rows": 40,
+    "ansi": [
+      "\u001b[0m\u001b[38;2;128;128;128m───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────\u001b[0m",
+      "\u001b[0m\u001b[1m› \u001b[0mAsk Codex to do anything",
+      "\u001b[0m\u001b[38;2;128;128;128m───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────\u001b[0m",
+      "  \u001b[0m\u001b[38;2;246;226;183mGPT-6.3 Astra low fast \u001b[0m· \u001b[0m\u001b[38;2;171;223;167m~/Documents/demo--repo/.lab/proj \u001b[0m· \u001b[0m\u001b[38;2;137;220;235mRun specified command\u001b[0m",
+      "                                                                                             ⚠ \u001b[0m\u001b[38;2;196;167;103m3 warnings\u001b[0m · \u001b[0m\u001b[1mf2\u001b[0m to view"
+    ],
+    "paste": "Ask Codex to do anything"
+  },
+  "leading": {
+    "cols": 120,
+    "rows": 40,
+    "ansi": [
+      "\u001b[0m\u001b[38;2;128;128;128m───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────\u001b[0m",
+      "\u001b[0m\u001b[1m› \u001b[0m   a word",
+      "\u001b[0m\u001b[38;2;128;128;128m───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────\u001b[0m",
+      "  \u001b[0m\u001b[38;2;246;226;183mGPT-6.3 Astra low fast \u001b[0m· \u001b[0m\u001b[38;2;171;223;167m~/Documents/demo--repo/.lab/proj \u001b[0m· \u001b[0m\u001b[38;2;137;220;235mRun specified command\u001b[0m",
+      "                                                                                             ⚠ \u001b[0m\u001b[38;2;196;167;103m3 warnings\u001b[0m · \u001b[0m\u001b[1mf2\u001b[0m to view"
+    ],
+    "paste": "   a word"
+  },
+  "trailing": {
+    "cols": 120,
+    "rows": 40,
+    "ansi": [
+      "\u001b[0m\u001b[38;2;128;128;128m───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────\u001b[0m",
+      "\u001b[0m\u001b[1m› \u001b[0mword",
+      "\u001b[0m\u001b[38;2;128;128;128m───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────\u001b[0m",
+      "  \u001b[0m\u001b[38;2;246;226;183mGPT-6.3 Astra low fast \u001b[0m· \u001b[0m\u001b[38;2;171;223;167m~/Documents/demo--repo/.lab/proj \u001b[0m· \u001b[0m\u001b[38;2;137;220;235mRun specified command\u001b[0m",
+      "                                                                                             ⚠ \u001b[0m\u001b[38;2;196;167;103m3 warnings\u001b[0m · \u001b[0m\u001b[1mf2\u001b[0m to view"
+    ],
+    "paste": "word  ",
+    "field": "word"
+  },
+  "space": {
+    "cols": 120,
+    "rows": 40,
+    "ansi": [
+      "\u001b[0m\u001b[38;2;128;128;128m───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────\u001b[0m",
+      "\u001b[0m\u001b[1m› \u001b[0m  Try something new 好的 🌟",
+      "\u001b[0m\u001b[38;2;128;128;128m───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────\u001b[0m",
+      "  \u001b[0m\u001b[38;2;246;226;183mGPT-6.3 Astra low fast \u001b[0m· \u001b[0m\u001b[38;2;171;223;167m~/Documents/demo--repo/.lab/proj \u001b[0m· \u001b[0m\u001b[38;2;137;220;235mRun specified command\u001b[0m",
+      "                                                                                             ⚠ \u001b[0m\u001b[38;2;196;167;103m3 warnings\u001b[0m · \u001b[0m\u001b[1mf2\u001b[0m to view"
+    ],
+    "paste": "  Try something new 好的 🌟  ",
+    "field": "  Try something new 好的 🌟"
+  },
+  "spaces": {
+    "cols": 120,
+    "rows": 40,
+    "ansi": [
+      "\u001b[0m\u001b[38;2;128;128;128m───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────\u001b[0m",
+      "\u001b[0m\u001b[1m› \u001b[0mleft   side   right",
+      "\u001b[0m\u001b[38;2;128;128;128m───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────\u001b[0m",
+      "  \u001b[0m\u001b[38;2;246;226;183mGPT-6.3 Astra low fast \u001b[0m· \u001b[0m\u001b[38;2;171;223;167m~/Documents/demo--repo/.lab/proj \u001b[0m· \u001b[0m\u001b[38;2;137;220;235mRun specified command\u001b[0m",
+      "                                                                                             ⚠ \u001b[0m\u001b[38;2;196;167;103m3 warnings\u001b[0m · \u001b[0m\u001b[1mf2\u001b[0m to view"
+    ],
+    "paste": "left   side   right"
+  },
+  "blank": {
+    "cols": 120,
+    "rows": 40,
+    "ansi": [
+      "\u001b[0m\u001b[38;2;128;128;128m───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────\u001b[0m",
+      "\u001b[0m\u001b[1m›\u001b[0m",
+      "\u001b[0m\u001b[38;2;128;128;128m───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────\u001b[0m",
+      "  \u001b[0m\u001b[38;2;246;226;183mGPT-6.3 Astra low fast \u001b[0m· \u001b[0m\u001b[38;2;171;223;167m~/Documents/demo--repo/.lab/proj \u001b[0m· \u001b[0m\u001b[38;2;137;220;235mRun specified command\u001b[0m",
+      "                                                                                             ⚠ \u001b[0m\u001b[38;2;196;167;103m3 warnings\u001b[0m · \u001b[0m\u001b[1mf2\u001b[0m to view"
+    ],
+    "paste": "    ",
+    "field": ""
+  },
+  "wrap": {
+    "cols": 120,
+    "rows": 40,
+    "ansi": [
+      "\u001b[0m\u001b[38;2;128;128;128m───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────\u001b[0m",
+      "\u001b[0m\u001b[1m›\u001b[0m Report the color and brightness of the sunset over the ocean, remembering all of our earlier discussions and the",
+      "  ideas we shared last week. Can you do this?",
+      "\u001b[0m\u001b[38;2;128;128;128m───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────\u001b[0m",
+      "  \u001b[0m\u001b[38;2;246;226;183mGPT-6.3 Astra low fast \u001b[0m· \u001b[0m\u001b[38;2;171;223;167m~/Documents/demo--repo/.lab/proj \u001b[0m· \u001b[0m\u001b[38;2;137;220;235mRun specified command\u001b[0m",
+      "                                                                                             ⚠ \u001b[0m\u001b[38;2;196;167;103m3 warnings\u001b[0m · \u001b[0m\u001b[1mf2\u001b[0m to view"
+    ],
+    "paste": "Report the color and brightness of the sunset over the ocean, remembering all of our earlier discussions and the ideas we shared last week. Can you do this?"
+  },
+  "lines": {
+    "cols": 120,
+    "rows": 40,
+    "ansi": [
+      "\u001b[0m\u001b[38;2;128;128;128m───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────\u001b[0m",
+      "\u001b[0m\u001b[1m›\u001b[0m first line",
+      "  second line",
+      "  third line",
+      "\u001b[0m\u001b[38;2;128;128;128m───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────\u001b[0m",
+      "  \u001b[0m\u001b[38;2;246;226;183mGPT-6.3 Astra low fast \u001b[0m· \u001b[0m\u001b[38;2;171;223;167m~/Documents/demo--repo/.lab/proj \u001b[0m· \u001b[0m\u001b[38;2;137;220;235mRun specified command\u001b[0m",
+      "                                                                                             ⚠ \u001b[0m\u001b[38;2;196;167;103m3 warnings\u001b[0m · \u001b[0m\u001b[1mf2\u001b[0m to view"
+    ],
+    "paste": "first line\nsecond line\nthird line"
+  },
+  "newline": {
+    "cols": 120,
+    "rows": 24,
+    "ansi": [
+      "\u001b[0m\u001b[38;2;128;128;128m────────────────────────────────────────────────────────────────────────────────\u001b[0m",
+      "\u001b[0m\u001b[1m›\u001b[0m first",
+      "  second",
+      "\u001b[0m\u001b[38;2;128;128;128m────────────────────────────────────────────────────────────────────────────────\u001b[0m",
+      "  \u001b[0m\u001b[38;2;246;226;183mGPT-6.3 Astra low fast \u001b[0m· \u001b[0m\u001b[38;2;171;223;167m~/Documents/demo--repo/.lab/proj \u001b[0m· \u001b[0m\u001b[38;2;137;220;235mRun specified\u001b[0m",
+      "  \u001b[0m\u001b[38;2;137;220;235mcommand\u001b[0m",
+      "                                                      ⚠ \u001b[0m\u001b[38;2;196;167;103m3 warnings \u001b[0m· \u001b[0m\u001b[1mf2 \u001b[0mto view"
+    ],
+    "paste": "first\nsecond"
+  },
+  "triple": {
+    "cols": 120,
+    "rows": 40,
+    "ansi": [
+      "\u001b[0m\u001b[38;2;128;128;128m───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────\u001b[0m",
+      "\u001b[0m\u001b[1m›\u001b[0m first line",
+      "    second line",
+      "  third line",
+      "\u001b[0m\u001b[38;2;128;128;128m───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────\u001b[0m",
+      "  \u001b[0m\u001b[38;2;246;226;183mGPT-6.3 Astra low fast \u001b[0m· \u001b[0m\u001b[38;2;171;223;167m~/Documents/demo--repo/.lab/proj \u001b[0m· \u001b[0m\u001b[38;2;137;220;235mRun specified command\u001b[0m",
+      "                                                                                             ⚠ \u001b[0m\u001b[38;2;196;167;103m3 warnings\u001b[0m · \u001b[0m\u001b[1mf2\u001b[0m to view"
+    ],
+    "paste": "first line\n  second line  \nthird line",
+    "field": "first line\n  second line\nthird line"
+  },
+  "eol": {
+    "cols": 120,
+    "rows": 40,
+    "ansi": [
+      "\u001b[0m\u001b[38;2;128;128;128m───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────\u001b[0m",
+      "\u001b[0m\u001b[1m›\u001b[0m done",
+      " ",
+      "\u001b[0m\u001b[38;2;128;128;128m───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────\u001b[0m",
+      "  \u001b[0m\u001b[38;2;246;226;183mGPT-6.3 Astra low fast \u001b[0m· \u001b[0m\u001b[38;2;171;223;167m~/Documents/demo--repo/.lab/proj \u001b[0m· \u001b[0m\u001b[38;2;137;220;235mRun specified command\u001b[0m",
+      "                                                                                             ⚠ \u001b[0m\u001b[38;2;196;167;103m3 warnings \u001b[0m· \u001b[0m\u001b[1mf2 \u001b[0mto view"
+    ],
+    "paste": "done\n"
+  },
+  "nl": {
+    "cols": 120,
+    "rows": 30,
+    "ansi": [
+      "\u001b[0m\u001b[38;2;128;128;128m──────────────────────────────────────────────\u001b[0m",
+      "\u001b[0m\u001b[1m›\u001b[0m abc",
+      " ",
+      "  def",
+      " ",
+      "\u001b[0m\u001b[38;2;128;128;128m──────────────────────────────────────────────\u001b[0m",
+      "  \u001b[0m\u001b[38;2;246;226;183mGPT-6.3 Astra low fast \u001b[0m· \u001b[0m\u001b[38;2;171;223;167m~/Documents/demo--\u001b[0m",
+      "  \u001b[0m\u001b[38;2;171;223;167mrepo/.lab/proj \u001b[0m· \u001b[0m\u001b[38;2;137;220;235mRun specified command\u001b[0m",
+      "                    ⚠ \u001b[0m\u001b[38;2;196;167;103m3 warnings\u001b[0m · \u001b[0m\u001b[1mf2\u001b[0m to view"
+    ],
+    "paste": "abc\n\ndef\n"
+  },
+  "distinct": {
+    "cols": 120,
+    "rows": 40,
+    "ansi": [
+      "\u001b[0m\u001b[38;2;128;128;128m───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────\u001b[0m",
+      "\u001b[0m\u001b[1m›\u001b[0m First  line",
+      "   second",
+      " ",
+      "     third",
+      "\u001b[0m\u001b[38;2;128;128;128m───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────\u001b[0m",
+      "  \u001b[0m\u001b[38;2;246;226;183mGPT-6.3 Astra low fast \u001b[0m· \u001b[0m\u001b[38;2;171;223;167m~/Documents/demo--repo/.lab/proj \u001b[0m· \u001b[0m\u001b[38;2;137;220;235mRun specified command\u001b[0m",
+      "                                                                                             ⚠ \u001b[0m\u001b[38;2;196;167;103m3 warnings \u001b[0m· \u001b[0m\u001b[1mf2 \u001b[0mto view"
+    ],
+    "paste": "First  line\n second\n\n   third"
+  },
+  "symbols": {
+    "cols": 120,
+    "rows": 40,
+    "ansi": [
+      "\u001b[0m\u001b[38;2;128;128;128m───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────\u001b[0m",
+      "\u001b[0m\u001b[1m› \u001b[0m👨‍👩‍👧‍👧 🎉 ❤️🇨🇳🌈 🏳️‍🌈",
+      "\u001b[0m\u001b[38;2;128;128;128m───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────\u001b[0m",
+      "  \u001b[0m\u001b[38;2;246;226;183mGPT-6.3 Astra low fast \u001b[0m· \u001b[0m\u001b[38;2;171;223;167m~/Documents/demo--repo/.lab/proj \u001b[0m· \u001b[0m\u001b[38;2;137;220;235mRun specified command\u001b[0m",
+      "                                                                                             ⚠ \u001b[0m\u001b[38;2;196;167;103m3 warnings\u001b[0m · \u001b[0m\u001b[1mf2\u001b[0m to view"
+    ],
+    "paste": "👨‍👩‍👧‍👧 🎉 ❤️🇨🇳🌈 🏳️‍🌈"
+  },
+  "combining": {
+    "cols": 120,
+    "rows": 24,
+    "ansi": [
+      "\u001b[0m\u001b[38;2;128;128;128m────────────────────────────────────────────────────────────────────────────────\u001b[0m",
+      "\u001b[0m\u001b[1m› \u001b[0mfée  🌛🌜",
+      "\u001b[0m\u001b[38;2;128;128;128m────────────────────────────────────────────────────────────────────────────────\u001b[0m",
+      "  \u001b[0m\u001b[38;2;246;226;183mGPT-6.3 Astra low fast \u001b[0m· \u001b[0m\u001b[38;2;171;223;167m~/Documents/demo--repo/.lab/proj \u001b[0m· \u001b[0m\u001b[38;2;137;220;235mRun specified\u001b[0m",
+      "  \u001b[0m\u001b[38;2;137;220;235mcommand\u001b[0m",
+      "                                                      ⚠ \u001b[0m\u001b[38;2;196;167;103m3 warnings \u001b[0m· \u001b[0m\u001b[1mf2 \u001b[0mto view"
+    ],
+    "paste": "fée  🌛🌜"
+  },
+  "zwj": {
+    "cols": 120,
+    "rows": 30,
+    "ansi": [
+      "\u001b[0m\u001b[38;2;128;128;128m──────────────────────────────────────────────\u001b[0m",
+      "\u001b[0m\u001b[1m›\u001b[0m Start 👨‍👩‍👧‍👦 and more emoji 🌈 plus some very",
+      "  long words and an extra blank.",
+      "\u001b[0m\u001b[38;2;128;128;128m──────────────────────────────────────────────\u001b[0m",
+      "  \u001b[0m\u001b[38;2;246;226;183mGPT-6.3 Astra low fast\u001b[0m · \u001b[0m\u001b[38;2;171;223;167m~/Documents/demo--\u001b[0m",
+      "  \u001b[0m\u001b[38;2;171;223;167mrepo/.lab/proj\u001b[0m · \u001b[0m\u001b[38;2;137;220;235mRun specified command\u001b[0m",
+      "                    ⚠ \u001b[0m\u001b[38;2;196;167;103m3 warnings\u001b[0m · \u001b[0m\u001b[1mf2\u001b[0m to view"
+    ],
+    "paste": "Start 👨‍👩‍👧‍👦 and more emoji 🌈 plus some very long words and an extra blank. ",
+    "field": "Start 👨‍👩‍👧‍👦 and more emoji 🌈 plus some very long words and an extra blank."
+  },
+  "multibyte": {
+    "cols": 120,
+    "rows": 30,
+    "ansi": [
+      "\u001b[0m\u001b[38;2;128;128;128m──────────────────────────────────────────────\u001b[0m",
+      "\u001b[0m\u001b[1m›\u001b[0m 下周上海有晴天吗？🌟下周上海有晴天吗？🌟下",
+      "  周上海有晴天吗？🌟下周上海有晴天吗？🌟下周",
+      "  上海有晴天吗？🌟下周上海有晴天吗？🌟下周上",
+      "  海有晴天吗？🌟下周上海有晴天吗？🌟",
+      "\u001b[0m\u001b[38;2;128;128;128m──────────────────────────────────────────────\u001b[0m",
+      "  \u001b[0m\u001b[38;2;246;226;183mGPT-6.3 Astra low fast\u001b[0m · \u001b[0m\u001b[38;2;171;223;167m~/Documents/demo--\u001b[0m",
+      "  \u001b[0m\u001b[38;2;171;223;167mrepo/.lab/proj\u001b[0m · \u001b[0m\u001b[38;2;137;220;235mRun specified command\u001b[0m",
+      "                    ⚠ \u001b[0m\u001b[38;2;196;167;103m3 warnings\u001b[0m · \u001b[0m\u001b[1mf2\u001b[0m to view"
+    ],
+    "paste": "下周上海有晴天吗？🌟下周上海有晴天吗？🌟下周上海有晴天吗？🌟下周上海有晴天吗？🌟下周上海有晴天吗？🌟下周上海有晴天吗？🌟下周上海有晴天吗？🌟下周上海有晴天吗？🌟"
+  },
+  "broken": {
+    "cols": 120,
+    "rows": 24,
+    "ansi": [
+      "\u001b[0m\u001b[38;2;128;128;128m────────────────────────────────────────────────────────────────────────────────\u001b[0m",
+      "\u001b[0m\u001b[1m›\u001b[0m 😄😄😄😄😄😄😄😄😄😄😄😄😄😄😄😄😄😄😄😄😄😄😄😄😄😄😄😄😄😄😄😄😄😄😄😄😄😄",
+      "  😄😄😄😄😄😄😄😄😄😄😄😄😄😄😄😄😄😄😄😄😄😄😄😄😄😄😄😄😄😄😄😄😄😄😄😄😄😄",
+      "  😄😄😄😄😄😄😄😄😄😄😄😄😄😄😄😄😄😄😄😄😄😄😄😄",
+      "\u001b[0m\u001b[38;2;128;128;128m────────────────────────────────────────────────────────────────────────────────\u001b[0m",
+      "  \u001b[0m\u001b[38;2;246;226;183mGPT-6.3 Astra low fast \u001b[0m· \u001b[0m\u001b[38;2;171;223;167m~/Documents/demo--repo/.lab/proj \u001b[0m· \u001b[0m\u001b[38;2;137;220;235mRun specified\u001b[0m",
+      "  \u001b[0m\u001b[38;2;137;220;235mcommand\u001b[0m",
+      "                                                      ⚠ \u001b[0m\u001b[38;2;196;167;103m3 warnings\u001b[0m · \u001b[0m\u001b[1mf2\u001b[0m to view"
+    ],
+    "paste": "😄😄😄😄😄😄😄😄😄😄😄😄😄😄😄😄😄😄😄😄😄😄😄😄😄😄😄😄😄😄😄😄😄😄😄😄😄😄😄😄😄😄😄😄😄😄😄😄😄😄😄😄😄😄😄😄😄😄😄😄😄😄😄😄😄😄😄😄😄😄😄😄😄😄😄😄😄😄😄😄😄😄😄😄😄😄😄😄😄😄😄😄😄😄😄😄😄😄😄😄"
+  },
+  "token": {
+    "cols": 120,
+    "rows": 30,
+    "ansi": [
+      "\u001b[0m\u001b[38;2;128;128;128m──────────────────────────────────────────────\u001b[0m",
+      "\u001b[0m\u001b[1m›\u001b[0m TTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTT",
+      "  TTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTT",
+      "  TTTTTTTTTTTTTTTTTTT",
+      "\u001b[0m\u001b[38;2;128;128;128m──────────────────────────────────────────────\u001b[0m",
+      "  \u001b[0m\u001b[38;2;246;226;183mGPT-6.3 Astra low fast\u001b[0m · \u001b[0m\u001b[38;2;171;223;167m~/Documents/demo--\u001b[0m",
+      "  \u001b[0m\u001b[38;2;171;223;167mrepo/.lab/proj\u001b[0m · \u001b[0m\u001b[38;2;137;220;235mRun specified command\u001b[0m",
+      "                    ⚠ \u001b[0m\u001b[38;2;196;167;103m3 warnings\u001b[0m · \u001b[0m\u001b[1mf2\u001b[0m to view"
+    ],
+    "paste": "TTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTT"
+  },
+  "boundary": {
+    "cols": 120,
+    "rows": 24,
+    "ansi": [
+      "\u001b[0m\u001b[38;2;128;128;128m────────────────────────────────────────────────────────────────────────────────\u001b[0m",
+      "\u001b[0m\u001b[1m›\u001b[0m xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+      "  y",
+      "\u001b[0m\u001b[38;2;128;128;128m────────────────────────────────────────────────────────────────────────────────\u001b[0m",
+      "  \u001b[0m\u001b[38;2;246;226;183mGPT-6.3 Astra low fast \u001b[0m· \u001b[0m\u001b[38;2;171;223;167m~/Documents/demo--repo/.lab/proj \u001b[0m· \u001b[0m\u001b[38;2;137;220;235mRun specified\u001b[0m",
+      "  \u001b[0m\u001b[38;2;137;220;235mcommand\u001b[0m",
+      "                                                      ⚠ \u001b[0m\u001b[38;2;196;167;103m3 warnings \u001b[0m· \u001b[0m\u001b[1mf2 \u001b[0mto view"
+    ],
+    "paste": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxy"
+  },
+  "oneword": {
+    "cols": 120,
+    "rows": 24,
+    "ansi": [
+      "\u001b[0m\u001b[38;2;128;128;128m────────────────────────────────────────────────────────────────────────────────\u001b[0m",
+      "\u001b[0m\u001b[1m›\u001b[0m qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq",
+      "  pppppppppppppppppppppppppppppppppppppppppppppppppppp",
+      "\u001b[0m\u001b[38;2;128;128;128m────────────────────────────────────────────────────────────────────────────────\u001b[0m",
+      "  \u001b[0m\u001b[38;2;246;226;183mGPT-6.3 Astra low fast \u001b[0m· \u001b[0m\u001b[38;2;171;223;167m~/Documents/demo--repo/.lab/proj \u001b[0m· \u001b[0m\u001b[38;2;137;220;235mRun specified\u001b[0m",
+      "  \u001b[0m\u001b[38;2;137;220;235mcommand\u001b[0m",
+      "                                                      ⚠ \u001b[0m\u001b[38;2;196;167;103m3 warnings\u001b[0m · \u001b[0m\u001b[1mf2\u001b[0m to view"
+    ],
+    "paste": "qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq pppppppppppppppppppppppppppppppppppppppppppppppppppp"
+  },
+  "half": {
+    "cols": 120,
+    "rows": 40,
+    "ansi": [
+      "\u001b[0m\u001b[38;2;128;128;128m───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────\u001b[0m",
+      "\u001b[0m\u001b[1m› \u001b[0mxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+      "  xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+      "  xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+      "  xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+      "  xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+      "\u001b[0m\u001b[38;2;128;128;128m───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────\u001b[0m",
+      "  \u001b[0m\u001b[38;2;246;226;183mGPT-6.3 Astra low fast \u001b[0m· \u001b[0m\u001b[38;2;171;223;167m~/Documents/demo--repo/.lab/proj \u001b[0m· \u001b[0m\u001b[38;2;137;220;235mRun specified command\u001b[0m",
+      "                                                                                             ⚠ \u001b[0m\u001b[38;2;196;167;103m3 warnings \u001b[0m· \u001b[0m\u001b[1mf2 \u001b[0mto view"
+    ],
+    "paste": [
+      "x",
+      500,
+      ""
+    ]
+  },
+  "thousand": {
+    "cols": 120,
+    "rows": 40,
+    "ansi": [
+      "\u001b[0m\u001b[38;2;128;128;128m───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────\u001b[0m",
+      "\u001b[0m\u001b[1m› \u001b[0myyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy",
+      "  yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy",
+      "  yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy",
+      "  yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy",
+      "  yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy",
+      "  yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy",
+      "  yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy",
+      "  yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy",
+      "  yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy",
+      "\u001b[0m\u001b[38;2;128;128;128m───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────\u001b[0m",
+      "  \u001b[0m\u001b[38;2;246;226;183mGPT-6.3 Astra low fast \u001b[0m· \u001b[0m\u001b[38;2;171;223;167m~/Documents/demo--repo/.lab/proj \u001b[0m· \u001b[0m\u001b[38;2;137;220;235mRun specified command\u001b[0m",
+      "                                                                                             ⚠ \u001b[0m\u001b[38;2;196;167;103m3 warnings \u001b[0m· \u001b[0m\u001b[1mf2 \u001b[0mto view"
+    ],
+    "paste": [
+      "y",
+      1000,
+      ""
+    ]
+  },
+  "chipthreshold": {
+    "cols": 120,
+    "rows": 24,
+    "ansi": [
+      "\u001b[0m\u001b[38;2;128;128;128m────────────────────────────────────────────────────────────────────────────────\u001b[0m",
+      "\u001b[0m\u001b[1m› \u001b[0m\u001b[38;5;6m[Pasted Content 1001 chars]\u001b[0m",
+      "\u001b[0m\u001b[38;2;128;128;128m────────────────────────────────────────────────────────────────────────────────\u001b[0m",
+      "  \u001b[0m\u001b[38;2;246;226;183mGPT-6.3 Astra low fast \u001b[0m· \u001b[0m\u001b[38;2;171;223;167m~/Documents/demo--repo/.lab/proj \u001b[0m· \u001b[0m\u001b[38;2;137;220;235mRun specified\u001b[0m",
+      "  \u001b[0m\u001b[38;2;137;220;235mcommand\u001b[0m",
+      "                                                      ⚠ \u001b[0m\u001b[38;2;196;167;103m3 warnings \u001b[0m· \u001b[0m\u001b[1mf2 \u001b[0mto view"
+    ],
+    "paste": [
+      "z",
+      1001,
+      ""
+    ],
+    "field": "[Pasted Content 1001 chars]"
+  },
+  "chipbelow": {
+    "cols": 120,
+    "rows": 24,
+    "ansi": [
+      "\u001b[0m\u001b[38;2;128;128;128m────────────────────────────────────────────────────────────────────────────────\u001b[0m",
+      "\u001b[0m\u001b[1m› \u001b[0mzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz",
+      "  zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz",
+      "  zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz",
+      "  zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz",
+      "  zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz",
+      "  zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz",
+      "  zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz",
+      "  zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz",
+      "  zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz",
+      "  zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz",
+      "  zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz",
+      "  zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz",
+      "  zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz",
+      "\u001b[0m\u001b[38;2;128;128;128m────────────────────────────────────────────────────────────────────────────────\u001b[0m",
+      "                                                      ⚠ \u001b[0m\u001b[38;2;196;167;103m3 warnings \u001b[0m· \u001b[0m\u001b[1mf2 \u001b[0mto view"
+    ],
+    "paste": [
+      "z",
+      1000,
+      ""
+    ]
+  },
+  "fifteen": {
+    "cols": 120,
+    "rows": 24,
+    "ansi": [
+      "\u001b[0m\u001b[38;2;128;128;128m────────────────────────────────────────────────────────────────────────────────\u001b[0m",
+      "\u001b[0m\u001b[1m› \u001b[0m\u001b[38;5;6m[Pasted Content 1500 chars]\u001b[0m",
+      "\u001b[0m\u001b[38;2;128;128;128m────────────────────────────────────────────────────────────────────────────────\u001b[0m",
+      "  \u001b[0m\u001b[38;2;246;226;183mGPT-6.3 Astra low fast \u001b[0m· \u001b[0m\u001b[38;2;171;223;167m~/Documents/demo--repo/.lab/proj \u001b[0m· \u001b[0m\u001b[38;2;137;220;235mRun specified\u001b[0m",
+      "  \u001b[0m\u001b[38;2;137;220;235mcommand\u001b[0m",
+      "                                                      ⚠ \u001b[0m\u001b[38;2;196;167;103m3 warnings \u001b[0m· \u001b[0m\u001b[1mf2 \u001b[0mto view"
+    ],
+    "paste": [
+      "a",
+      1500,
+      ""
+    ],
+    "field": "[Pasted Content 1500 chars]"
+  },
+  "bigutf": {
+    "cols": 120,
+    "rows": 40,
+    "ansi": [
+      "\u001b[0m\u001b[38;2;128;128;128m───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────\u001b[0m",
+      "\u001b[0m\u001b[1m› \u001b[0m\u001b[38;5;6m[Pasted Content 3950 chars]\u001b[0m",
+      "\u001b[0m\u001b[38;2;128;128;128m───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────\u001b[0m",
+      "  \u001b[0m\u001b[38;2;246;226;183mGPT-6.3 Astra low fast \u001b[0m· \u001b[0m\u001b[38;2;171;223;167m~/Documents/demo--repo/.lab/proj \u001b[0m· \u001b[0m\u001b[38;2;137;220;235mRun specified command\u001b[0m",
+      "                                                                                             ⚠ \u001b[0m\u001b[38;2;196;167;103m3 warnings \u001b[0m· \u001b[0m\u001b[1mf2 \u001b[0mto view"
+    ],
+    "paste": [
+      "💡",
+      3950,
+      ""
+    ],
+    "field": "[Pasted Content 3950 chars]"
+  },
+  "long": {
+    "cols": 120,
+    "rows": 40,
+    "ansi": [
+      "\u001b[0m\u001b[38;2;128;128;128m───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────\u001b[0m",
+      "\u001b[0m\u001b[1m› \u001b[0m\u001b[38;5;6m[Pasted Content 16384 chars]\u001b[0m",
+      "\u001b[0m\u001b[38;2;128;128;128m───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────\u001b[0m",
+      "  \u001b[0m\u001b[38;2;246;226;183mGPT-6.3 Astra low fast \u001b[0m· \u001b[0m\u001b[38;2;171;223;167m~/Documents/demo--repo/.lab/proj \u001b[0m· \u001b[0m\u001b[38;2;137;220;235mRun specified command\u001b[0m",
+      "                                                                                             ⚠ \u001b[0m\u001b[38;2;196;167;103m3 warnings\u001b[0m · \u001b[0m\u001b[1mf2\u001b[0m to view"
+    ],
+    "paste": [
+      "a",
+      16384,
+      ""
+    ],
+    "field": "[Pasted Content 16384 chars]"
+  },
+  "pastelong": {
+    "cols": 120,
+    "rows": 40,
+    "ansi": [
+      "\u001b[0m\u001b[38;2;128;128;128m───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────\u001b[0m",
+      "\u001b[0m\u001b[1m› \u001b[0m\u001b[38;5;6m[Pasted Content 3250 chars]\u001b[0m",
+      "\u001b[0m\u001b[38;2;128;128;128m───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────\u001b[0m",
+      "  \u001b[0m\u001b[38;2;246;226;183mGPT-6.3 Astra low fast \u001b[0m· \u001b[0m\u001b[38;2;171;223;167m~/Documents/demo--repo/.lab/proj \u001b[0m· \u001b[0m\u001b[38;2;137;220;235mRun specified command\u001b[0m",
+      "                                                                                             ⚠ \u001b[0m\u001b[38;2;196;167;103m3 warnings\u001b[0m · \u001b[0m\u001b[1mf2\u001b[0m to view"
+    ],
+    "paste": [
+      "雨落时分🍏",
+      650,
+      ""
+    ],
+    "field": "[Pasted Content 3250 chars]"
+  },
+  "clipped-lines": {
+    "cols": 120,
+    "rows": 30,
+    "ansi": [
+      "\u001b[0m\u001b[38;2;128;128;128m──────────────────────────────────────────────\u001b[0m",
+      "\u001b[0m\u001b[1m› \u001b[0mline #22                                   \u001b[0m\u001b[2m↑\u001b[0m",
+      "  line #23",
+      "  line #24",
+      "  line #25",
+      "  line #26",
+      "  line #27",
+      "  line #28",
+      "  line #29",
+      "  line #30",
+      "  line #31",
+      "  line #32",
+      "  line #33",
+      "  line #34",
+      "  line #35",
+      "  line #36",
+      "  line #37",
+      "  line #38",
+      "  line #39",
+      "\u001b[0m\u001b[38;2;128;128;128m──────────────────────────────────────────────\u001b[0m"
+    ],
+    "unsafe": true,
+    "paste": "line #0\nline #1\nline #2\nline #3\nline #4\nline #5\nline #6\nline #7\nline #8\nline #9\nline #10\nline #11\nline #12\nline #13\nline #14\nline #15\nline #16\nline #17\nline #18\nline #19\nline #20\nline #21\nline #22\nline #23\nline #24\nline #25\nline #26\nline #27\nline #28\nline #29\nline #30\nline #31\nline #32\nline #33\nline #34\nline #35\nline #36\nline #37\nline #38\nline #39"
+  },
+  "paragraphs": {
+    "cols": 120,
+    "rows": 40,
+    "ansi": [
+      "\u001b[0m\u001b[38;2;128;128;128m───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────\u001b[0m",
+      "\u001b[0m\u001b[1m› \u001b[0mentry 0",
+      "  entry 1",
+      "  entry 2",
+      "  entry 3",
+      "  entry 4",
+      "  entry 5",
+      "  entry 6",
+      "  entry 7",
+      "  entry 8",
+      "  entry 9",
+      "  entry 10",
+      "  entry 11",
+      "  entry 12",
+      "\u001b[0m\u001b[38;2;128;128;128m───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────\u001b[0m",
+      "  \u001b[0m\u001b[38;2;246;226;183mGPT-6.3 Astra low fast \u001b[0m· \u001b[0m\u001b[38;2;171;223;167m~/Documents/demo--repo/.lab/proj \u001b[0m· \u001b[0m\u001b[38;2;137;220;235mRun specified command\u001b[0m",
+      "                                                                                             ⚠ \u001b[0m\u001b[38;2;196;167;103m3 warnings\u001b[0m · \u001b[0m\u001b[1mf2\u001b[0m to view"
+    ],
+    "paste": "entry 0\nentry 1\nentry 2\nentry 3\nentry 4\nentry 5\nentry 6\nentry 7\nentry 8\nentry 9\nentry 10\nentry 11\nentry 12"
+  },
+  "longlines": {
+    "cols": 120,
+    "rows": 24,
+    "ansi": [
+      "\u001b[0m\u001b[38;2;128;128;128m────────────────────────────────────────────────────────────────────────────────\u001b[0m",
+      "\u001b[0m\u001b[1m› \u001b[0m\u001b[38;5;6m[Pasted Content 1908 chars]\u001b[0m",
+      "\u001b[0m\u001b[38;2;128;128;128m────────────────────────────────────────────────────────────────────────────────\u001b[0m",
+      "  \u001b[0m\u001b[38;2;246;226;183mGPT-6.3 Astra low fast \u001b[0m· \u001b[0m\u001b[38;2;171;223;167m~/Documents/demo--repo/.lab/proj \u001b[0m· \u001b[0m\u001b[38;2;137;220;235mRun specified\u001b[0m",
+      "  \u001b[0m\u001b[38;2;137;220;235mcommand\u001b[0m",
+      "                                                      ⚠ \u001b[0m\u001b[38;2;196;167;103m3 warnings \u001b[0m· \u001b[0m\u001b[1mf2 \u001b[0mto view"
+    ],
+    "paste": [
+      "normal paragraph\n",
+      112,
+      "last"
+    ],
+    "field": "[Pasted Content 1908 chars]"
+  },
+  "clipped-newlines": {
+    "cols": 120,
+    "rows": 24,
+    "ansi": [
+      "\u001b[0m\u001b[38;2;128;128;128m────────────────────────────────────────────────────────────────────────────────\u001b[0m",
+      "\u001b[0m\u001b[1m› \u001b[0m1234                                                                         \u001b[0m\u001b[2m↑\u001b[0m",
+      "  1234",
+      "  1234",
+      "  1234",
+      "  1234",
+      "  1234",
+      "  1234",
+      "  1234",
+      "  1234",
+      "  1234",
+      "  1234",
+      "  1234",
+      "  1234",
+      " ",
+      "\u001b[0m\u001b[38;2;128;128;128m────────────────────────────────────────────────────────────────────────────────\u001b[0m"
+    ],
+    "unsafe": true,
+    "paste": "1234\n1234\n1234\n1234\n1234\n1234\n1234\n1234\n1234\n1234\n1234\n1234\n1234\n1234\n1234\n"
+  },
+  "ghost": {
+    "cols": 120,
+    "rows": 24,
+    "ansi": [
+      "\u001b[0m\u001b[38;2;128;128;128m────────────────────────────────────────────────────────────────────────────────\u001b[0m",
+      "\u001b[0m\u001b[1m› \u001b[0mTry asking for help with something",
+      "\u001b[0m\u001b[38;2;128;128;128m────────────────────────────────────────────────────────────────────────────────\u001b[0m",
+      "  \u001b[0m\u001b[38;2;246;226;183mGPT-6.3 Astra low fast \u001b[0m· \u001b[0m\u001b[38;2;171;223;167m~/Documents/demo--repo/.lab/proj \u001b[0m· \u001b[0m\u001b[38;2;137;220;235mRun specified\u001b[0m",
+      "  \u001b[0m\u001b[38;2;137;220;235mcommand\u001b[0m",
+      "                                                      ⚠ \u001b[0m\u001b[38;2;196;167;103m3 warnings \u001b[0m· \u001b[0m\u001b[1mf2 \u001b[0mto view"
+    ],
+    "paste": "Try asking for help with something"
+  },
+  "literalchip": {
+    "cols": 120,
+    "rows": 24,
+    "ansi": [
+      "\u001b[0m\u001b[38;2;128;128;128m────────────────────────────────────────────────────────────────────────────────\u001b[0m",
+      "\u001b[0m\u001b[1m› \u001b[0m[Pasted text #4 +12 lines]",
+      "\u001b[0m\u001b[38;2;128;128;128m────────────────────────────────────────────────────────────────────────────────\u001b[0m",
+      "  \u001b[0m\u001b[38;2;246;226;183mGPT-6.3 Astra low fast \u001b[0m· \u001b[0m\u001b[38;2;171;223;167m~/Documents/demo--repo/.lab/proj \u001b[0m· \u001b[0m\u001b[38;2;137;220;235mRun specified\u001b[0m",
+      "  \u001b[0m\u001b[38;2;137;220;235mcommand\u001b[0m",
+      "                                                      ⚠ \u001b[0m\u001b[38;2;196;167;103m3 warnings \u001b[0m· \u001b[0m\u001b[1mf2 \u001b[0mto view"
+    ],
+    "paste": "[Pasted text #4 +12 lines]"
+  },
+  "moved": {
+    "cols": 120,
+    "rows": 40,
+    "ansi": [
+      "\u001b[0m\u001b[38;2;128;128;128m───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────\u001b[0m",
+      "\u001b[0m\u001b[1m› \u001b[0mTry something new",
+      "\u001b[0m\u001b[38;2;128;128;128m───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────\u001b[0m",
+      "  \u001b[0m\u001b[38;2;246;226;183mGPT-6.3 Astra low fast \u001b[0m· \u001b[0m\u001b[38;2;171;223;167m~/Documents/demo--repo/.lab/proj \u001b[0m· \u001b[0m\u001b[38;2;137;220;235mRun specified command\u001b[0m",
+      "                                                                                             ⚠ \u001b[0m\u001b[38;2;196;167;103m3 warnings \u001b[0m· \u001b[0m\u001b[1mf2 \u001b[0mto view"
+    ],
+    "paste": "Try something new"
+  },
+  "working": {
+    "cols": 120,
+    "rows": 30,
+    "ansi": [
+      "\u001b[0m\u001b[1m\u001b[38;2;128;128;128m•\u001b[0m \u001b[0m\u001b[2mWorking\u001b[0m \u001b[0m\u001b[2m(0s • \u001b[0m\u001b[1mesc\u001b[0m\u001b[2m to interrupt)\u001b[0m",
+      " ",
+      "                            \u001b[0m\u001b[38;2;196;167;103m⚠ weekly 19% left\u001b[0m",
+      "\u001b[0m\u001b[38;2;128;128;128m──────────────────────────────────────────────\u001b[0m",
+      "\u001b[0m\u001b[1m›\u001b[0m \u001b[0m\u001b[2mAsk Codex to do anything\u001b[0m",
+      "\u001b[0m\u001b[38;2;128;128;128m──────────────────────────────────────────────\u001b[0m",
+      "  \u001b[0m\u001b[38;2;246;226;183mGPT-6.3 Astra low fast\u001b[0m · \u001b[0m\u001b[38;2;171;223;167m~/Documents/demo--\u001b[0m",
+      "  \u001b[0m\u001b[38;2;171;223;167mrepo/.lab/proj\u001b[0m · \u001b[0m\u001b[38;2;137;220;235mRun specified command\u001b[0m",
+      "  \u001b[0m\u001b[1m← \u001b[0mfor agents      ⚠ \u001b[0m\u001b[38;2;196;167;103m3 warnings \u001b[0m· \u001b[0m\u001b[1mf2 \u001b[0mto view"
+    ]
+  },
+  "during": {
+    "cols": 120,
+    "rows": 30,
+    "ansi": [
+      "\u001b[0m\u001b[1m\u001b[38;2;242;242;242m•\u001b[0m \u001b[0m\u001b[2mWorking\u001b[0m \u001b[0m\u001b[2m(1s • \u001b[0m\u001b[1mesc\u001b[0m\u001b[2m to interrupt)\u001b[0m",
+      " ",
+      "                            \u001b[0m\u001b[38;2;196;167;103m⚠ weekly 19% left\u001b[0m",
+      "\u001b[0m\u001b[38;2;128;128;128m──────────────────────────────────────────────\u001b[0m",
+      "\u001b[0m\u001b[1m›\u001b[0m No tools. Reply only: ready",
+      "\u001b[0m\u001b[38;2;128;128;128m──────────────────────────────────────────────\u001b[0m",
+      "  \u001b[0m\u001b[38;2;246;226;183mGPT-6.3 Astra low fast\u001b[0m · \u001b[0m\u001b[38;2;171;223;167m~/Documents/demo--\u001b[0m",
+      "  \u001b[0m\u001b[38;2;171;223;167mrepo/.lab/proj\u001b[0m · \u001b[0m\u001b[38;2;137;220;235mRun specified command\u001b[0m",
+      "  \u001b[0m\u001b[1mtab\u001b[0m to queue message"
+    ],
+    "paste": "No tools. Reply only: ready"
+  },
+  "queued": {
+    "cols": 120,
+    "rows": 30,
+    "ansi": [
+      "\u001b[0m\u001b[1m\u001b[38;2;128;128;128m•\u001b[0m \u001b[0m\u001b[2mWorking\u001b[0m \u001b[0m\u001b[2m(1s • \u001b[0m\u001b[1mesc\u001b[0m\u001b[2m to interrupt)\u001b[0m",
+      " ",
+      "\u001b[0m\u001b[2m• \u001b[0mQueued follow-up inputs",
+      "\u001b[0m\u001b[2m  ↳ \u001b[0m\u001b[2m\u001b[3mNo tools. Reply only: ready\u001b[0m",
+      "    \u001b[0m\u001b[1m⇧←\u001b[0m\u001b[2m edit last queued message\u001b[0m",
+      "                            \u001b[0m\u001b[38;2;196;167;103m⚠ weekly 19% left\u001b[0m",
+      "\u001b[0m\u001b[38;2;128;128;128m──────────────────────────────────────────────\u001b[0m",
+      "\u001b[0m\u001b[1m›\u001b[0m \u001b[0m\u001b[2mAsk Codex to do anything\u001b[0m",
+      "\u001b[0m\u001b[38;2;128;128;128m──────────────────────────────────────────────\u001b[0m",
+      "  \u001b[0m\u001b[38;2;246;226;183mGPT-6.3 Astra low fast\u001b[0m · \u001b[0m\u001b[38;2;171;223;167m~/Documents/demo--\u001b[0m",
+      "  \u001b[0m\u001b[38;2;171;223;167mrepo/.lab/proj\u001b[0m · \u001b[0m\u001b[38;2;137;220;235mRun specified command\u001b[0m",
+      "  \u001b[0m\u001b[1m←\u001b[0m for agents      ⚠ \u001b[0m\u001b[38;2;196;167;103m3 warnings \u001b[0m· \u001b[0m\u001b[1mf2 \u001b[0mto view"
+    ]
+  },
+  "streaming": {
+    "cols": 120,
+    "rows": 30,
+    "ansi": [
+      "\u001b[0m\u001b[1m\u001b[38;2;202;202;202m•\u001b[0m \u001b[0m\u001b[2mWorking\u001b[0m \u001b[0m\u001b[2m(3s • \u001b[0m\u001b[1mesc\u001b[0m\u001b[2m to interrupt)\u001b[0m",
+      " ",
+      "\u001b[0m\u001b[2m• \u001b[0mQueued follow-up inputs",
+      "\u001b[0m\u001b[2m  ↳ \u001b[0m\u001b[2m\u001b[3mNo tools. Reply only: ready\u001b[0m",
+      "    \u001b[0m\u001b[1m⇧←\u001b[0m\u001b[2m edit last queued message\u001b[0m",
+      "                            \u001b[0m\u001b[38;2;196;167;103m⚠ weekly 19% left\u001b[0m",
+      "\u001b[0m\u001b[38;2;128;128;128m──────────────────────────────────────────────\u001b[0m",
+      "\u001b[0m\u001b[1m›\u001b[0m \u001b[0m\u001b[2mAsk Codex to do anything\u001b[0m",
+      "\u001b[0m\u001b[38;2;128;128;128m──────────────────────────────────────────────\u001b[0m",
+      "  \u001b[0m\u001b[38;2;246;226;183mGPT-6.3 Astra low fast\u001b[0m · \u001b[0m\u001b[38;2;171;223;167m~/Documents/demo--\u001b[0m",
+      "  \u001b[0m\u001b[38;2;171;223;167mrepo/.lab/proj\u001b[0m · \u001b[0m\u001b[38;2;137;220;235mRun specified command\u001b[0m",
+      "  \u001b[0m\u001b[1m←\u001b[0m for agents      ⚠ \u001b[0m\u001b[38;2;196;167;103m3 warnings \u001b[0m· \u001b[0m\u001b[1mf2 \u001b[0mto view"
+    ]
+  },
+  "history": {
+    "cols": 120,
+    "rows": 30,
+    "ansi": [
+      "\u001b[0m\u001b[38;2;128;128;128m──────────────────────────────────────────────\u001b[0m",
+      "\u001b[0m\u001b[1m› \u001b[0m\u001b[2mAsk Codex to do anything\u001b[0m",
+      "\u001b[0m\u001b[38;2;128;128;128m──────────────────────────────────────────────\u001b[0m",
+      "  \u001b[0m\u001b[38;2;246;226;183mGPT-6.3 Astra low fast \u001b[0m· \u001b[0m\u001b[38;2;171;223;167m~/Documents/demo--\u001b[0m",
+      "  \u001b[0m\u001b[38;2;171;223;167mrepo/.lab/proj \u001b[0m· \u001b[0m\u001b[38;2;137;220;235mRun specified command\u001b[0m",
+      "  \u001b[0m\u001b[2mreverse-i-search: \u001b[0m"
+    ],
+    "unsafe": true
+  },
+  "picker": {
+    "cols": 120,
+    "rows": 30,
+    "ansi": [
+      "                 \u001b[0m\u001b[2mfrom your IDE\u001b[0m",
+      "  /permissions   \u001b[0m\u001b[2mchoose what Codex is allowed\u001b[0m",
+      "                 \u001b[0m\u001b[2mto do\u001b[0m",
+      "  /keymap        \u001b[0m\u001b[2mremap TUI shortcuts\u001b[0m",
+      "\u001b[0m\u001b[38;2;128;128;128m──────────────────────────────────────────────\u001b[0m",
+      "\u001b[0m\u001b[1m› \u001b[0m/",
+      "\u001b[0m\u001b[38;2;128;128;128m──────────────────────────────────────────────\u001b[0m",
+      "  \u001b[0m\u001b[38;2;246;226;183mGPT-6.3 Astra low fast \u001b[0m· \u001b[0m\u001b[38;2;171;223;167m~/Documents/demo--\u001b[0m",
+      "  \u001b[0m\u001b[38;2;171;223;167mrepo/.lab/proj \u001b[0m· \u001b[0m\u001b[38;2;137;220;235mRun specified command\u001b[0m",
+      " "
+    ],
+    "unsafe": true
+  },
+  "shell": {
+    "cols": 120,
+    "rows": 30,
+    "ansi": [
+      "\u001b[0m\u001b[38;2;128;128;128m──────────────────────────────────────────────\u001b[0m",
+      "\u001b[0m\u001b[1m\u001b[38;5;9m!\u001b[0m",
+      "\u001b[0m\u001b[38;2;128;128;128m──────────────────────────────────────────────\u001b[0m",
+      "  \u001b[0m\u001b[38;2;246;226;183mGPT-6.3 Astra low fast \u001b[0m· \u001b[0m\u001b[38;2;171;223;167m~/Documents/demo--\u001b[0m",
+      "  \u001b[0m\u001b[38;2;171;223;167mrepo/.lab/proj \u001b[0m· \u001b[0m\u001b[38;2;137;220;235mRun specified command\u001b[0m",
+      "       \u001b[0m\u001b[38;5;9mShell mode \u001b[0m· ⚠ \u001b[0m\u001b[38;2;196;167;103m3 warnings \u001b[0m· \u001b[0m\u001b[1mf2 \u001b[0mto view"
+    ],
+    "unsafe": true
+  },
+  "help": {
+    "cols": 120,
+    "rows": 30,
+    "ansi": [
+      "  \u001b[0m\u001b[2m… resize to see all\u001b[0m",
+      "  \u001b[0m\u001b[38;2;99;168;248m/keymap\u001b[0m customize",
+      "\u001b[0m\u001b[38;2;128;128;128m──────────────────────────────────────────────\u001b[0m",
+      "\u001b[0m\u001b[1m›\u001b[0m \u001b[0m\u001b[2mAsk Codex to do anything\u001b[0m",
+      "\u001b[0m\u001b[38;2;128;128;128m──────────────────────────────────────────────\u001b[0m",
+      "  \u001b[0m\u001b[38;2;246;226;183mGPT-6.3 Astra low fast\u001b[0m · \u001b[0m\u001b[38;2;171;223;167m~/Documents/demo--…\u001b[0m",
+      "  \u001b[0m\u001b[1m? \u001b[0m/ \u001b[0m\u001b[1mesc\u001b[0m close"
+    ],
+    "unsafe": true
+  },
+  "mention": {
+    "cols": 120,
+    "rows": 24,
+    "ansi": [
+      "  \u001b[0m\u001b[1menter/tab\u001b[0m\u001b[2m insert · \u001b[0m\u001b[1mesc\u001b[0m\u001b[2m close · \u001b[0m\u001b[1m↑/↓\u001b[0m\u001b[2m select · \u001b[0m\u001b[1m←/→\u001b[0m\u001b[2m filter\u001b[0m",
+      "\u001b[0m\u001b[38;2;128;128;128m────────────────────────────────────────────────────────────────────────────────\u001b[0m",
+      "\u001b[0m\u001b[1m› \u001b[0m@",
+      "\u001b[0m\u001b[38;2;128;128;128m────────────────────────────────────────────────────────────────────────────────\u001b[0m",
+      "  \u001b[0m\u001b[38;2;246;226;183mGPT-6.3 Astra low fast \u001b[0m· \u001b[0m\u001b[38;2;171;223;167m~/Documents/demo--repo/.lab/proj \u001b[0m· \u001b[0m\u001b[38;2;137;220;235mRun specified\u001b[0m",
+      "  \u001b[0m\u001b[38;2;137;220;235mcommand\u001b[0m",
+      " "
+    ],
+    "unsafe": true
+  }
+}

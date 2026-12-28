@@ -1,0 +1,134 @@
+# edits 100
+  Accept this file edit?
+  Edit: src/main.py
+  --- a/src/main.py
+  +++ b/src/main.py
+  @@ -3 +3 @@
+  -print(4)
+  +print(5)
+
+  ❯ 1. Yes, accept this change
+    2. No, reject this change
+
+  ↑↓ Navigate · Enter Select · Tab Amend
+# edits46 46
+  New file: ~/exports/april.txt
+  + April results
+  Allow creation of this file?
+
+    1. Yes, allow creation
+  ❯ 2. Yes, and always allow non-workspace
+       access
+    3. No, deny creation
+
+  ↑/↓ Navigate · Tab Amend
+# command 96
+ Run this command?
+ Command: python -m unittest tests.test_calendar
+
+ ❯ 1. Yes, run command
+   2. Yes, and always allow for commands that start with 'python' (Persist to user)
+   3. No, decline
+
+ ↑↓ Navigate · Enter Select · Tab Amend
+# command46 46
+ Run this command?
+ $ python tools/render_changes.py
+ --dry-run
+   1. Yes, run command
+ ▸ 2. No, cancel
+
+ ↑↓ Navigate · Tab Amend
+# choice 90
+  Question 1/3: Which environment should the smoke test use?
+
+  ❯ 1. Local     No network
+    2. Staging   Shared resources
+
+  ↑↓ Navigate · Enter Select · Esc Skip
+# choice46 46
+  Question 2/3: Which report should we add
+  to the automatic checks?
+
+    1. Coverage
+  ▸ 2. Memory
+
+  Enter Select · Esc Skip
+# multi 96
+  Question 1/1: Which locales should be bundled?
+
+  ❯ 1. [ ] French
+    2. [x] German
+
+  ↑↓ Navigate · Space Toggle · Enter Select · Esc Skip
+# multi46 46
+  Question 1/1: Which languages should we
+  include in the preview?
+
+    1. [x] German
+  ❯ 2. [ ] Polish
+
+  Space Toggle · Enter Select · Esc Skip
+# text 86
+  Question 1/1: What is the name of the local test folder?
+
+  › Type your answer
+  Enter Submit · Esc Skip
+# text46 46
+  Question 1/2: Which heading should we use
+  for the next section?
+
+  › Type your answer
+  Enter Submit · Esc Skip
+# pending 96
+Pending edit
+────────────────────────────────────────────────────────────────────────────
+
+~/sample/greeting.py  +1 -1
+  4 -   return "Good morning"
+  4 +   return "Welcome"
+
+  shift+tab to auto-approve file edits
+Accept this file edit?
+> 1. Yes, accept this change
+  2. No, reject this change
+
+  ↑/↓ Navigate · tab Amend · f full diff
+esc to cancel                                     Gemini 4 Argon · medium
+# pending46 46
+Create file
+──────────────────────────────────────────────
+~/exports/records.py  +2
+  1 + def clean(row):
+  2 +     return row.strip()
+
+Reason: outside workspace
+Allow creation of this file?
+> 1. Yes, allow creation
+  2. Yes, and always allow non-workspace
+     access
+  3. No, deny creation
+
+  ↑/↓ Navigate · tab Amend · f full diff
+esc to cancel          Gemini 4 Argon · medium
+# plan 92
+Action required (1 left)
+› □ new implementation_plan.md   open   approve reject
+    │ # Batch imports
+    │
+    │ Keep the old import route available until integration tests pass.
+
+Keyboard: ↑/↓ Navigate  y/n Approve/reject  shift+a Approve all  p Preview
+  ctrl+g open in editor  esc Done
+
+                                                  plan · Gemini 4 Argon · medium
+# plan46 46
+Action required (1 left)
+› □ implementation_plan.md open approve reject
+  │ # Batch imports
+  │ Keep the old route until the import
+  │ integration tests pass.
+
+Keyboard: ↑/↓ Navigate  y/n Approve/reject
+  shift+a Approve all  p Preview
+  ctrl+g open in editor  esc Done

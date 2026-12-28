@@ -1,0 +1,485 @@
+import Foundation
+
+/// An append-only response keeps the same IDs even when its final block grows
+/// or changes kind. IDs are byte offsets, never String.Index values.
+enum Markdown {
+    struct Block: Identifiable, Equatable, Sendable {
+        let id: Int
+        let kind: Kind
+    }
+
+    enum Kind: Equatable, Sendable {
+        case paragraph(AttributedString)
+        case heading(level: Int, text: AttributedString)
+        case list([ListItem])
+        case quote(AttributedString)
+        case code(language: String?, text: String)
+        case table(header: [AttributedString], rows: [[AttributedString]])
+        case rule
+    }
+
+    struct ListItem: Identifiable, Equatable, Sendable {
+        let id: Int
+        let depth: Int
+        let number: Int? // nil for bullets
+        let checked: Bool? // nil for ordinary list items
+        let text: AttributedString
+    }
+
+    static func parse(_ source: String) -> [Block] {
+        let bytes = Array(source.utf8)
+        let lines = bytes.split(separator: 10, omittingEmptySubsequences: false).map(Line.init)
+        var blocks: [Block] = []
+        var i = 0
+        while i < lines.count {
+            let line = lines[i]
+            i += 1
+            if line.content.isEmpty { continue }
+            let kind: Kind
+            switch line.prefix {
+            case let .fence(mark, width, language):
+                let start = i
+                while i < lines.count && !lines[i].closes(mark, width) { i += 1 }
+                let text = start == i ? "" : string(bytes[lines[start].id..<lines[i - 1].raw.endIndex])
+                if i < lines.count { i += 1 }
+                kind = .code(language: language, text: text)
+            case let .heading(level, text):
+                kind = .heading(level: level, text: inline(text))
+            case .rule:
+                kind = .rule
+            case .quote:
+                var quoted: [UInt8] = []
+                i -= 1
+                while i < lines.count, case .quote = lines[i].prefix {
+                    if lines[i].id != line.id { quoted.append(10) }
+                    let body = lines[i].content.dropFirst()
+                    quoted.append(contentsOf: body.first == 32 ? body.dropFirst() : body)
+                    i += 1
+                }
+                kind = .quote(inline(quoted[...]))
+            case .item:
+                var items: [ListItem] = []
+                var indents: [Int] = []
+                i -= 1
+                while i < lines.count, case let .item(number, checked, text) = lines[i].prefix {
+                    let indent = lines[i].indent
+                    while let last = indents.last, last > indent { indents.removeLast() }
+                    if indents.last != indent { indents.append(indent) }
+                    items.append(ListItem(id: lines[i].id, depth: indents.count - 1,
+                                          number: number, checked: checked, text: inline(text)))
+                    i += 1
+                }
+                kind = .list(items)
+            case .plain:
+                if i < lines.count, line.content.contains(124), lines[i].isDivider,
+                   let header = cells(line.content), header.count == cells(lines[i].content)?.count {
+                    i += 1
+                    // Measure the rectangular grid the reader will lay out,
+                    // including the header and the padding of ragged rows.
+                    var columns = header.count
+                    var rows: [[Bytes]] = []
+                    var oversized = columns > 40
+                    while i < lines.count, let row = cells(lines[i].content) {
+                        columns = max(columns, row.count)
+                        if columns > 40 || rows.count + 2 > 4_000 / columns { oversized = true }
+                        if !oversized { rows.append(row) }
+                        i += 1
+                    }
+                    if oversized {
+                        kind = .code(language: nil, text: string(bytes[line.id..<lines[i - 1].raw.endIndex]))
+                    } else {
+                        kind = .table(header: header.map(inline), rows: rows.map { $0.map(inline) })
+                    }
+                } else if i < lines.count, let level = lines[i].underline {
+                    kind = .heading(level: level, text: inline(line.content))
+                    i += 1
+                } else {
+                    while i < lines.count, !lines[i].content.isEmpty, case .plain = lines[i].prefix {
+                        if i + 1 < lines.count, lines[i].content.contains(124), lines[i + 1].isDivider { break }
+                        i += 1
+                    }
+                    kind = .paragraph(inline(bytes[line.id..<lines[i - 1].raw.endIndex]))
+                }
+            }
+            blocks.append(Block(id: line.id, kind: kind))
+        }
+        return blocks
+    }
+
+    fileprivate typealias Bytes = ArraySlice<UInt8>
+    private static func string(_ bytes: Bytes) -> String { String(decoding: bytes, as: UTF8.self) }
+    private static func space(_ b: UInt8) -> Bool { b == 32 || b == 9 || b == 10 || b == 13 }
+
+    private static func trim(_ bytes: Bytes) -> Bytes {
+        var value = bytes
+        while let first = value.first, space(first) { value = value.dropFirst() }
+        while let last = value.last, space(last) { value = value.dropLast() }
+        return value
+    }
+
+    private enum Prefix {
+        case plain, rule, quote
+        case heading(Int, Bytes)
+        case fence(UInt8, Int, String?)
+        case item(Int?, Bool?, Bytes)
+    }
+
+    private struct Line {
+        let raw: Bytes
+        let content: Bytes
+        var id: Int { raw.startIndex }
+        var indent: Int { content.startIndex - id }
+
+        init(_ bytes: Bytes) {
+            raw = bytes.last == 13 ? bytes.dropLast() : bytes
+            content = trim(raw)
+        }
+
+        var prefix: Prefix {
+            guard let first = content.first else { return .plain }
+            var i = content.startIndex
+            let end = content.endIndex
+            switch first {
+            case 62: return .quote
+            case 35:
+                while i < end && content[i] == 35 { i += 1 }
+                let level = i - content.startIndex
+                guard level <= 6, i == end || space(content[i]) else { return .plain }
+                var last = end
+                while last > i && content[last - 1] == 35 { last -= 1 }
+                if last > i && !space(content[last - 1]) { last = end }
+                return .heading(level, trim(content[i..<last]))
+            case 96, 126:
+                while i < end && content[i] == first { i += 1 }
+                let width = i - content.startIndex
+                guard width >= 3 else { return .plain }
+                let info = trim(content[i...])
+                if first == 96 && info.contains(96) { return .plain }
+                return .fence(first, width, info.isEmpty ? nil : string(info.prefix { !space($0) }))
+            case 42, 45, 95:
+                if content.count >= 3 && content.allSatisfy({ $0 == first || space($0) }),
+                   content.lazy.filter({ $0 == first }).prefix(3).count == 3 { return .rule }
+                guard first != 95 else { return .plain }
+            case 43, 48...57: break
+            default: return .plain
+            }
+            var number: Int?
+            if (48...57).contains(first) {
+                var value = 0
+                while i < end, (48...57).contains(content[i]), i - content.startIndex < 9 {
+                    value = value * 10 + Int(content[i] - 48)
+                    i += 1
+                }
+                guard i < end, content[i] == 46 || content[i] == 41 else { return .plain }
+                number = value
+            }
+            i += 1
+            guard i < end, space(content[i]) else { return .plain }
+            while i < end && space(content[i]) { i += 1 }
+            var checked: Bool?
+            if i + 3 <= end, content[i] == 91, content[i + 2] == 93,
+               i + 3 == end || space(content[i + 3]),
+               content[i + 1] == 32 || content[i + 1] == 120 || content[i + 1] == 88 {
+                checked = content[i + 1] != 32
+                i += 3
+            }
+            return .item(number, checked, trim(content[i...]))
+        }
+
+        func closes(_ mark: UInt8, _ width: Int) -> Bool {
+            content.count >= width && content.allSatisfy { $0 == mark }
+        }
+
+        var underline: Int? {
+            guard let mark = content.first, mark == 61 || mark == 45, closes(mark, 3) else { return nil }
+            return mark == 61 ? 1 : 2
+        }
+
+        var isDivider: Bool {
+            guard let parts = cells(content), !parts.isEmpty else { return false }
+            return parts.allSatisfy { part in
+                var rule = part
+                if rule.first == 58 { rule = rule.dropFirst() }
+                if rule.last == 58 { rule = rule.dropLast() }
+                return !rule.isEmpty && rule.allSatisfy { $0 == 45 }
+            }
+        }
+    }
+
+    // Only unescaped pipes outside matching code spans separate cells.
+    private static func cells(_ line: Bytes) -> [Bytes]? {
+        guard line.contains(124) else { return nil }
+        let ticks = backticks(line)
+        var parts: [Bytes] = []
+        var i = line.startIndex
+        if line.first == 124 { i += 1 }
+        var start = i
+        while i < line.endIndex {
+            if line[i] == 92 { i += 2; continue }
+            if line[i] == 96, let end = ticks[i] { i = end; continue }
+            if line[i] == 124 {
+                parts.append(trim(line[start..<i]))
+                start = i + 1
+            }
+            i += 1
+        }
+        if start < line.endIndex { parts.append(trim(line[start...])) }
+        return parts.isEmpty ? nil : parts
+    }
+
+    // Index runs of identical width once. An unmatched opening run must not
+    // search the rest of the response for a closing run on every visit.
+    private static func backticks(_ bytes: Bytes) -> [Int: Int] {
+        guard bytes.contains(96) else { return [:] }
+        var ends: [Int: Int] = [:]
+        var previous: [Int: Int] = [:]
+        var i = bytes.startIndex
+        while i < bytes.endIndex {
+            if bytes[i] != 96 { i += 1; continue }
+            let start = i
+            repeat { i += 1 } while i < bytes.endIndex && bytes[i] == 96
+            if let open = previous.updateValue(start, forKey: i - start) { ends[open] = i }
+        }
+        return ends
+    }
+}
+
+private extension Markdown {
+    // Keep unresolved delimiters in source order. Matching one activates the
+    // two markers without changing the offsets of any intervening content.
+    struct Marker {
+        let range: Range<Int>
+        var intent: InlinePresentationIntent = []
+        var link: URL?
+        var active = true
+    }
+
+    static func inline(_ bytes: Bytes) -> AttributedString {
+        let ticks = backticks(bytes)
+        var marks: [Marker] = []
+        var open: [Int: Int] = [:]
+        var bracket: Int?
+        var i = bytes.startIndex
+        let end = bytes.endIndex
+        while i < end {
+            let start = i
+            let byte = bytes[i]
+            i += 1
+            switch byte {
+            case 92: // escaped punctuation
+                if i < end, isPunctuation(bytes[i]) {
+                    marks.append(Marker(range: start..<i))
+                    i += 1
+                }
+            case 96:
+                while i < end, bytes[i] == 96 { i += 1 }
+                if let close = ticks[start] {
+                    // Code that is one address or one page, and nothing else, can be opened.
+                    let inside = i..<(close - (i - start)), url = code(bytes[inside])
+                    marks.append(Marker(range: start..<i, intent: .code, link: url))
+                    marks.append(Marker(range: inside.upperBound..<close, intent: .code, link: url))
+                    i = close
+                }
+            case 42, 95, 126: // emphasis, strong, strike
+                while i < end && bytes[i] == byte { i += 1 }
+                let width = i - start
+                if byte == 126 ? width != 2 : width > 3 { continue }
+                let before = start == bytes.startIndex ? 32 : bytes[start - 1]
+                let after = i == end ? 32 : bytes[i]
+                if byte == 95 && isWord(before) && isWord(after) { continue }
+                let key = Int(byte) * 4 + width
+                let style: InlinePresentationIntent
+                if byte == 126 { style = .strikethrough }
+                else if width == 3 { style = [.emphasized, .stronglyEmphasized] }
+                else { style = width == 1 ? .emphasized : .stronglyEmphasized }
+                if !space(before), let index = open.removeValue(forKey: key) {
+                    marks[index].active = true
+                    marks.append(Marker(range: start..<i, intent: style))
+                } else if !space(after) && open[key] == nil {
+                    open[key] = marks.count
+                    marks.append(Marker(range: start..<i, intent: style, active: false))
+                }
+            case 91:
+                bracket = marks.count
+                marks.append(Marker(range: start..<i, active: false))
+            case 93:
+                guard let index = bracket else { continue }
+                bracket = nil
+                guard i < end, bytes[i] == 40 else { continue }
+                let target = i + 1
+                var depth = 1
+                i = target
+                // `[a](</My Site/index.html>)`
+                let isWrapped = i < end && bytes[i] == 60
+                if isWrapped {
+                    while i < end, bytes[i] != 62, bytes[i] != 10 { i += 1 }
+                    guard i + 1 < end, bytes[i] == 62, bytes[i + 1] == 41 else { continue }
+                    i += 1
+                }
+                while i < end, !space(bytes[i]) {
+                    if bytes[i] == 40 { depth += 1 }
+                    if bytes[i] == 41 { depth -= 1 }
+                    if depth == 0 { break }
+                    i += 1
+                }
+                guard depth == 0 else { continue }
+                let url = destination(isWrapped ? bytes[(target + 1)..<(i - 1)] : bytes[target..<i])
+                i += 1
+                if let url {
+                    marks[index].active = true
+                    marks[index].link = url
+                    // A name in code inside of a link belongs to that link.
+                    for inner in marks.indices[(index + 1)...] { marks[inner].link = nil }
+                    marks.append(Marker(range: start..<i, link: url))
+                }
+            case 60:
+                // Keep HTML tags verbatim, including attributes and their URLs.
+                var last = i
+                while last < end, bytes[last] != 62, bytes[last] != 60, bytes[last] != 10 { last += 1 }
+                if last < end, bytes[last] == 62 {
+                    if let url = destination(bytes[i..<last]) {
+                        marks.append(Marker(range: start..<i, link: url))
+                        marks.append(Marker(range: last..<(last + 1), link: url))
+                    }
+                    i = last + 1
+                }
+            case 104, 72, 109, 77, 108, 76, 102, 70:
+                // Bare web and development links, including localhost:port and file://.
+                guard bracket == nil, start == bytes.startIndex || space(bytes[start - 1]) ||
+                        isPunctuation(bytes[start - 1]) || bytes[start - 1] >= 128 else { continue }
+                guard hasLinkPrefix(bytes[start...]) else { continue }
+                while i < end && !space(bytes[i]) && !isBoundary(bytes, at: i) { i += 1 }
+                while i > start && ".,;:!?".utf8.contains(bytes[i - 1]) { i -= 1 }
+                if let url = destination(bytes[start..<i]) {
+                    marks.append(Marker(range: start..<start, link: url))
+                    marks.append(Marker(range: i..<i, link: url))
+                }
+            default: break
+            }
+        }
+        guard !marks.isEmpty else { return AttributedString(string(bytes)) }
+        return render(bytes, marks)
+    }
+
+    static func isWord(_ b: UInt8) -> Bool {
+        (65...90).contains(b) || (97...122).contains(b) || (48...57).contains(b)
+    }
+
+    static func isPunctuation(_ b: UInt8) -> Bool { b > 32 && b < 127 && !isWord(b) }
+
+    static func hasLinkPrefix(_ bytes: Bytes) -> Bool {
+        if bytes.starts(with: "http://".utf8) || bytes.starts(with: "https://".utf8) ||
+            bytes.starts(with: "mailto:".utf8) || bytes.starts(with: "localhost:".utf8) ||
+            bytes.starts(with: "file:///".utf8) { return true }
+        guard bytes.prefix(10).contains(where: { (65...90).contains($0) }) else { return false }
+        let prefix = string(bytes.prefix(10)).lowercased()
+        return prefix.hasPrefix("http://") || prefix.hasPrefix("https://") ||
+            prefix.hasPrefix("mailto:") || prefix.hasPrefix("localhost:") || prefix.hasPrefix("file:///")
+    }
+
+    static func isBoundary(_ bytes: Bytes, at i: Int) -> Bool {
+        switch bytes[i] {
+        case 34, 39, 40, 41, 42, 60, 62, 91, 93, 96, 124, 126: return true
+        case 0xe2, 0xe3, 0xef:
+            // End a bare link at closing punctuation, while retaining Chinese paths.
+            return "，。！？、；：（）【】《》“”‘’".contains(string(bytes[i...].prefix(3)))
+        default: return false
+        }
+    }
+
+    static func destination(_ bytes: Bytes) -> URL? {
+        guard !bytes.isEmpty, bytes.count <= 8192, !bytes.contains(92) else { return nil }
+        let value = string(bytes)
+        if string(bytes.prefix(10)).lowercased() == "localhost:" {
+            guard let url = URL(string: "http://" + value), url.port != nil else { return nil }
+            return url
+        }
+        if let file = MacFile(link: value) ?? URL(string: value).flatMap(MacFile.init(url:)) { return file.url }
+        guard let url = URL(string: value), let scheme = url.scheme?.lowercased() else { return nil }
+        switch scheme {
+        case "http", "https": return url.host?.isEmpty == false ? url : nil
+        case "mailto": return url.path.isEmpty ? nil : url
+        default: return nil
+        }
+    }
+
+    static func code(_ bytes: Bytes) -> URL? {
+        guard bytes.count > 4, bytes.count <= 2048, !bytes.contains(10) else { return nil }
+        let value = string(trim(bytes))
+        if let file = MacFile(code: value) { return file.url }
+        guard !value.contains(where: { $0.isWhitespace || "<>{}*\"'`|$".contains($0) }) else { return nil }
+        let start = value.prefix(12).lowercased()
+        let isLocal = ["localhost", "127.0.0.1", "0.0.0.0", "[::1]"].contains { start.hasPrefix($0) && value.dropFirst($0.count).first == ":" }
+        guard isLocal || start.hasPrefix("http://") || start.hasPrefix("https://"),
+              let url = URL(string: isLocal ? "http://" + value : value), url.host?.isEmpty == false, !isLocal || url.port != nil else { return nil }
+        return url
+    }
+
+    struct Span {
+        let range: NSRange
+        let intent: InlinePresentationIntent
+        let link: URL?
+    }
+
+    // Build the characters once and apply only styled spans. All offsets into
+    // the Foundation attributed string are UTF-16, including emoji and CJK.
+    static func render(_ bytes: Bytes, _ marks: [Marker]) -> AttributedString {
+        var plain = ""
+        plain.reserveCapacity(bytes.count)
+        var spans: [Span] = []
+        var intent: InlinePresentationIntent = []
+        var link: URL?
+        var start = bytes.startIndex
+        var length = 0
+        for mark in marks where mark.active {
+            if start < mark.range.lowerBound {
+                let part = string(bytes[start..<mark.range.lowerBound])
+                let size = part.utf16.count
+                if !intent.isEmpty || link != nil {
+                    spans.append(Span(range: NSRange(location: length, length: size), intent: intent, link: link))
+                }
+                plain += part
+                length += size
+            }
+            start = mark.range.upperBound
+            intent.formSymmetricDifference(mark.intent)
+            if let url = mark.link { link = link == nil ? url : nil }
+        }
+        plain += string(bytes[start...])
+        if spans.isEmpty { return AttributedString(plain) }
+
+        typealias FoundationKeys = AttributeScopes.FoundationAttributes
+        let styleKey = NSAttributedString.Key(FoundationKeys.InlinePresentationIntentAttribute.name)
+        let linkKey = NSAttributedString.Key(FoundationKeys.LinkAttribute.name)
+        let text = NSMutableAttributedString(string: plain)
+        for span in spans {
+            if !span.intent.isEmpty { text.addAttribute(styleKey, value: span.intent.rawValue, range: span.range) }
+            if let url = span.link { text.addAttribute(linkKey, value: url, range: span.range) }
+        }
+        return (try? AttributedString(text, including: \.foundation)) ?? AttributedString(plain)
+    }
+
+    // MARK: Text that is not Markdown
+
+    static let plainAddress = try! NSRegularExpression(
+        pattern: #"(?i)(?<![\w./@-])(?:https?://[^\s<>"'`|，。！？、；（）【】《》「」“”]{2,1500}|(?:localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1\]):[0-9]{4,5}(?![\w@])(?:[/?#][^\s<>"'`|，。！？、；（）【】《》「」“”]{0,1500})?)"#)
+}
+
+extension Markdown {
+    /// Addresses in words that somebody typed. Everything else stays as it is.
+    static func addresses(in text: String, limit: Int = 65_536) -> [(range: Range<String.Index>, url: URL)] {
+        guard text.contains(":"), text.utf8.count <= limit else { return [] }
+        return plainAddress.matches(in: text, range: NSRange(text.startIndex..., in: text)).prefix(200).compactMap { match in
+            guard let range = Range(match.range, in: text) else { return nil }
+            var end = range.upperBound
+            while end > range.lowerBound {
+                let last = text[text.index(before: end)], part = text[range.lowerBound..<end]
+                guard ".,;:!?'*_".contains(last) || last == ")" && part.count(where: { $0 == ")" }) > part.count(where: { $0 == "(" }) || last == "]" && !part.dropFirst(8).contains("[") || last == "}" else { break }
+                end = text.index(before: end)
+            }
+            let part = text[range.lowerBound..<end]
+            guard let url = URL(string: part.contains("://") ? String(part) : "http://" + part), url.host?.isEmpty == false else { return nil }
+            return (range.lowerBound..<end, url)
+        }
+    }
+}

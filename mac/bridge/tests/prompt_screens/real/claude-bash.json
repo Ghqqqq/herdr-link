@@ -1,0 +1,16 @@
+{
+"ansi": "\r\n\u001b[0m\u001b[1m\u001b[38;2;137;180;250m  ~/Documents/herdr-link/.lab/proj\u001b[0m \u001b[0m\u001b[1m\u001b[38;2;203;166;247m main\u001b[0m \u001b[0m\u001b[38;2;249;226;175m[?]\u001b[0m \u001b[0m\u001b[38;2;127;132;156m v3.12.7\u001b[0m \r\n\u001b[0m\u001b[1m\u001b[38;2;166;227;161m❯\u001b[0m \u001b[0m\u001b[38;5;2mclaude\u001b[0m --model haiku --permission-mode default --setting-sources project\r\n\u001b[0m\u001b[38;2;215;119;87m ▐\u001b[0m\u001b[38;2;215;119;87m\u001b[48;2;0;0;0m▛███▛█   \u001b[0m\u001b[1mClaude Code \u001b[0m\u001b[38;2;168;168;168mv2.1.354\u001b[0m\r\n\u001b[0m\u001b[38;2;215;119;87m▝▜\u001b[0m\u001b[38;2;215;119;87m\u001b[48;2;0;0;0m█████\u001b[0m\u001b[38;2;215;119;87m█▀  \u001b[0m\u001b[38;2;168;168;168mHaiku 5.5 · Claude Pro\u001b[0m\r\n\u001b[0m\u001b[38;2;215;119;87m ▝▝   ▝▝   \u001b[0m\u001b[38;2;168;168;168m~/Documents/herdr-link/.lab/proj\u001b[0m\r\n\r\n\r\n\u001b[0m\u001b[38;2;168;168;168m\u001b[48;2;50;50;50m❯ \u001b[0m\u001b[38;2;255;255;255m\u001b[48;2;50;50;50mRun exactly this bash command and nothing else: curl -s \"https://example.com/api/users?token=abc\" -o /tmp/out.json \u001b[0m\u001b[48;2;50;50;50m  \u001b[0m\r\n\u001b[0m\u001b[48;2;50;50;50m  \u001b[0m\u001b[38;2;255;255;255m\u001b[48;2;50;50;50m&& git diff main...HEAD -- calc.py\u001b[0m\u001b[48;2;50;50;50m                                                                                   \u001b[0m\r\n  \r\n\u001b[0m\u001b[38;2;168;168;168m⏺\u001b[0m \u001b[0m\u001b[1mBash\u001b[0m(curl -s \"https://example.com/api/users?token=abc\" -o /tmp/out.json && git diff main...HEAD -- calc.py)\r\n\u001b[0m\u001b[38;2;168;168;168m  ⎿  Waiting…\u001b[0m\r\n\r\n\u001b[0m\u001b[38;2;177;185;249m───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────\u001b[0m\r\n \u001b[0m\u001b[1m\u001b[38;2;177;185;249mBash command\u001b[0m\r\n \u001b[0m\u001b[38;2;168;168;168mFetch users JSON to /tmp/out.json and show calc.py diff vs main\u001b[0m\r\n\r\n\u001b[0m\u001b[38;2;80;80;80m╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌\u001b[0m\r\n \u001b[0m\u001b[2m│ \u001b[0mcurl -s \"https://example.com/api/users?token=abc\" -o /tmp/out.json && git diff main...HEAD -- calc.py\r\n\u001b[0m\u001b[38;2;80;80;80m╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌\u001b[0m\r\n\r\n Do you want to proceed?\r\n \u001b[0m\u001b[38;2;177;185;249m❯ \u001b[0m\u001b[38;2;168;168;168m1. \u001b[0m\u001b[38;2;177;185;249mYes\u001b[0m\r\n   \u001b[0m\u001b[38;2;168;168;168m2. \u001b[0mYes, and don’t ask again for: curl -s \"https://example.com/api/users?token=abc\" -o /tmp/out.json\r\n   \u001b[0m\u001b[38;2;168;168;168m3. \u001b[0mYes, and switch to auto mode\u001b[0m\u001b[38;2;168;168;168m · auto mode handles these prompts for you\u001b[0m\r\n   \u001b[0m\u001b[38;2;168;168;168m4. \u001b[0mNo\r\n\r\n \u001b[0m\u001b[38;2;168;168;168mtab to amend · esc to cancel\u001b[0m",
+"truncated": false,
+"scroll": {
+"offset_from_bottom": 0,
+"max_offset_from_bottom": 0,
+"viewport_rows": 40
+},
+"status": "blocked",
+"rect": {
+"x": 0,
+"y": 0,
+"width": 120,
+"height": 40
+}
+}

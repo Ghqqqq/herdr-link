@@ -1,0 +1,200 @@
+import SwiftUI
+
+/// One session as a conversation: header, crew, feed, the open request, composer.
+struct ConversationScreen: View {
+    let id: SessionID
+    @Environment(AppModel.self) private var app
+    @Environment(Pane.self) private var pane
+    @Environment(\.isCovered) private var isCovered
+    @State private var memory = FeedMemory()
+    @State private var renaming = false
+    @State private var startsTask = false
+    @State private var closes = false
+    /// Where the crew strip stands. Measured, because large text and the
+    /// connection strip push it down.
+    @State private var crewTop = Size.touch
+
+    var body: some View {
+        let chat = app.store.conversation(id)
+        let card = app.decisions.held[id] ?? app.store.sessions.first { $0.id == id }
+        // Pages of workers and messages in the feed use everybody, `chat.crew`.
+        let crew = app.store.listed(chat.crew, in: id)
+        // The feed ends at the header. Behind it nothing can be seen, but the messages there
+        // would count as lying in front of its keys, for tests and for what reads the screen.
+        VStack(spacing: 0) {
+            top(chat, card, crew).zIndex(1)
+            FeedView(chat: chat, card: card, memory: memory)
+                .environment(\.isCovered, isCovered || memory.crewOpen && crew?.workers.isEmpty == false)
+        }
+            .overlay(alignment: .top) { openCrew(chat, crew) }
+            .coordinateSpace(.named("session"))
+            .rail(bar(chat, card))
+            .panel(chat.crew?.workers.first { $0.id == memory.worker }?.name ?? "Worker", isPresented: flag(\.worker), fills: true) {
+                if let worker = memory.worker { WorkerPanel(id: worker, chat: chat) { memory.worker = nil; memory.reading = $0 } }
+            }
+            .panel(memory.reading?.title ?? "", isPresented: Binding { memory.reading != nil } set: { if !$0 { memory.reading = nil } }, fills: true) {
+                if let reading = memory.reading { ReaderPanel(reading: reading) { memory.quote($0, into: chat) } }
+            }
+            .panel("常用语", isPresented: Binding { memory.editsPhrases } set: { memory.editsPhrases = $0 }, fills: true) { PhrasesEditor() }
+            .panel("重命名", isPresented: $renaming) { if let card { RenamePanel(card: card) { renaming = false } } }
+            .panel("关闭会话", isPresented: $closes, asks: true) { ClosePanel(id: id, column: .session) { closes = false } }
+            .panel("新任务", isPresented: $startsTask, scrolls: false) { NewTaskPanel(here: id) { startsTask = false } }
+            .reopensTask(isFree: !startsTask && !renaming && !closes && memory.worker == nil && memory.reading == nil) { startsTask = true }
+            .opensPages(from: id, over: .session)
+            .onChange(of: pane.isShown, initial: true) { _, isShown in app.router.pages.comes(id, isShown) }
+            .onDisappear { app.router.pages.comes(id, false) }
+            .onAppear { memory.crewOpen = app.options.screen == .crew }
+            .accessibilityAction(.escape) { app.router.back() }
+    }
+
+    private func flag(_ path: ReferenceWritableKeyPath<FeedMemory, String?>) -> Binding<Bool> {
+        Binding { memory[keyPath: path] != nil } set: { if !$0 { memory[keyPath: path] = nil } }
+    }
+
+    /// In two columns next to the inbox both titles stand in the same sky.
+    private var sharesSky: Bool { !pane.isSingle && pane.origin > 0 }
+
+    @ViewBuilder private func top(_ chat: Conversation, _ card: SessionCard?, _ crew: CrewState?) -> some View {
+        VStack(spacing: Space.s) {
+            ConversationHeader(card: card, title: card.map(app.actions.title) ?? "会话", bar: bar(chat, card))
+                .accessibilitySortPriority(2)
+                .frame(height: sharesSky ? max(Size.touch, app.sky.height - pane.insets.top - 8) : nil, alignment: .top)
+                .padding(.top, pane.insets.top > 30 ? 0 : 8)
+            VStack(spacing: Space.s) {
+                if pane.leads { LinkStrip().padding(.horizontal, Space.s) }
+                if let crew, !crew.workers.isEmpty {
+                    // The open list floats above this place and has its own strip.
+                    Group {
+                        if memory.crewOpen { Color.clear.frame(height: 58) } else { CrewBar(crew: crew, memory: memory) }
+                    }
+                        .onGeometryChange(for: CGFloat.self) { $0.frame(in: .named("session")).minY } action: { crewTop = $0 }
+                }
+            }
+            .padding(.horizontal, Margin.bar).readingWidth()
+        }
+        .padding(.bottom, Space.xs)
+        .background(alignment: .top) {
+            if sharesSky {
+                VStack(spacing: 0) {
+                    SkyView(sky: app.sky, height: app.sky.height, offset: pane.origin)
+                    Spacer(minLength: 0)
+                }
+                .background(Tone.ground)
+                .overlay(alignment: .bottom) {
+                    LinearGradient(colors: [Tone.ground, Tone.ground.opacity(0)], startPoint: .top, endPoint: .bottom)
+                        .frame(height: 22).offset(y: 22).allowsHitTesting(false)
+                }
+                .padding(.top, -pane.insets.top).padding(.leading, -pane.insets.leading).padding(.trailing, -pane.insets.trailing)
+            } else {
+                EdgeFade(edge: .top)
+                    .padding(.top, -pane.insets.top).padding(.bottom, -22)
+                    .padding(.leading, -pane.insets.leading).padding(.trailing, -pane.insets.trailing)
+            }
+        }
+    }
+
+    /// The open list floats above the feed, so opening it moves nothing.
+    @ViewBuilder private func openCrew(_ chat: Conversation, _ crew: CrewState?) -> some View {
+        if memory.crewOpen, let crew, !crew.workers.isEmpty {
+            GeometryReader { proxy in
+                let lead = crewTop - proxy.frame(in: .named("session")).minY
+                ZStack(alignment: .top) {
+                    Color.clear.contentShape(Rectangle()).onTapGesture { Motion.expand.run { memory.crewOpen = false } }
+                        .padding(.top, lead)
+                        // As an element it would lie over the list for a searching
+                        // finger. The strip itself closes the list as well.
+                        .accessibilityHidden(true)
+                    CrewBar(crew: crew, memory: memory, room: proxy.size.height - lead - memory.barHeight - Space.m) { worker in
+                        // Everybody, also those that are hidden already.
+                        if let all = chat.crew { app.store.clear(all, in: id, only: worker) }
+                        // With the last one the strip goes. It comes back closed.
+                        if app.store.listed(chat.crew, in: id)?.workers.isEmpty != false { memory.crewOpen = false }
+                    }
+                        .padding(.horizontal, Margin.bar).readingWidth().padding(.top, lead)
+                }
+            }
+            .transition(.answer)
+        }
+    }
+
+    private func bar(_ chat: Conversation, _ card: SessionCard?) -> BarSet {
+        BarSet(top: pane.isSingle ? BarItem("chevron.left", "返回收件箱", id: "back") { app.router.back(whole: true) } : nil,
+               second: BarItem(menu: "ellipsis", "会话选项", id: "sessionMore", state: state(of: chat, card)) { more(chat, card) },
+               first: terminal)
+    }
+
+    /// Closes a drawer as well. Beside the terminal it is not needed.
+    private var terminal: BarItem? {
+        let isOpen = app.router.route.terminal && app.router.route.page == nil
+        guard pane.isSingle || !isOpen else { return nil }
+        return BarItem("apple.terminal", isOpen ? "收起终端" : "打开终端", id: "openTerminal") { isOpen ? app.router.back() : app.router.openTerminal() }
+    }
+
+    private func canFill(_ chat: Conversation, _ card: SessionCard?) -> Bool {
+        !chat.draft.isEmpty && !chat.draft.contains("\n") && card?.state != .needsYou && app.canAct && chat.draftTarget == .same && !memory.focus.isMarked
+    }
+
+    /// Everything that decides about the entries below, and who is meant by them.
+    private func state(of chat: Conversation, _ card: SessionCard?) -> [AnyHashable] {
+        [chat.items.contains { $0.kind == .user }, !memory.focus.isMarked && app.actions.canInterrupt(card, with: chat), canFill(chat, card), app.store.isDemo,
+         card.map(app.actions.canClose), card?.agent, card?.key, card?.stateAt]
+    }
+
+    @ViewBuilder private func more(_ chat: Conversation, _ card: SessionCard?) -> some View {
+            Button("跳到我上一句", systemImage: "arrow.up.message") { memory.jump += 1 }
+                .disabled(!chat.items.contains { $0.kind == .user })
+            Button("在这里开新任务", systemImage: "square.and.pencil") { startsTask = true }
+            Button("重命名", systemImage: "pencil") { renaming = true }
+            // With very large text a held key shows its symbol instead of its menu.
+            if let card, !memory.focus.isMarked, app.actions.canInterrupt(card, with: chat) {
+                Button("打断并发送", systemImage: "stop.circle") {
+                    if app.decisions.isMessage(in: id) { _ = app.actions.interrupt(card, with: chat) } else { app.toaster.show(Decisions.gone, in: .session) }
+                }
+            }
+            if canFill(chat, card) {
+                Button("只填入，不提交", systemImage: "text.cursor") { if chat.send(.fill) { Haptic.send.play() } }
+            }
+            if app.store.isDemo { Button("模拟断线", systemImage: "wifi.slash") { app.store.simulateDemoDisconnect() } }
+            if let card, app.actions.canClose(card) {
+                Divider()
+                Button("关闭会话", systemImage: "xmark", role: .destructive) { closes = true }
+            }
+    }
+}
+
+/// Animal and title, and the buttons when the column has no rail for them.
+struct ConversationHeader: View {
+    let card: SessionCard?
+    let title: String
+    let bar: BarSet
+    @Environment(AppModel.self) private var app
+    @Environment(Pane.self) private var pane
+
+    var body: some View {
+        HStack(spacing: Space.s) {
+            if pane.rail == nil, let back = bar.top { BarItemView(item: back, size: Size.touch).floating(in: Circle(), interactive: true) }
+            if let card, pane.size.width > 340 {
+                AnimalView(kind: card.agent, pose: SceneModel.pose(card), cell: 2).padding(.leading, pane.rail == nil && bar.top != nil ? 0 : Space.s)
+            }
+            VStack(alignment: .leading, spacing: 0) {
+                Text(title).role(.name).foregroundStyle(Tone.ink).lines(1).accessibilityAddTraits(.isHeader)
+                if let card {
+                    let state = app.actions.closing.contains(card.id) ? "正在关闭" : Words.state(card)
+                    LinkCaption(active: pane.leads) {
+                        ViewThatFits(in: .horizontal) {
+                            Text("\(state)，\(Words.place(card))")
+                            Text("\(state)，在 \(card.folder)")
+                            Text(state)
+                        }.foregroundStyle(Tone.dim).lines(1)
+                    }.role(.note)
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .accessibilityElement(children: .combine).accessibilityIdentifier("sessionTitle")
+            BarCapsule(items: [bar.first, bar.second])
+        }
+        .frame(minHeight: Size.touch)
+        .padding(.horizontal, Margin.bar)
+    }
+}
+

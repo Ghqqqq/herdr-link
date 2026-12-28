@@ -1,0 +1,16 @@
+{
+"ansi": "\u001b[0m\u001b[1m\u001b[38;2;249;171;0mAccessing workspace:\u001b[0m\r\n\r\n\u001b[0m\u001b[1m/Users/dem/Documents/herdr-link/.lab/proj\u001b[0m\r\n\r\nDo you trust the contents of this project?\r\n\r\n\u001b[0m\u001b[38;2;66;133;244mAntigravity CLI\u001b[0m requires permission to read, edit, and execute files here.\r\n\r\n\u001b[0m\u001b[38;2;138;180;248m> Yes, I trust this folder\u001b[0m\r\n  \u001b[0m\u001b[38;2;154;160;166mNo, exit\u001b[0m\r\n\r\n  \u001b[0m\u001b[1m\u001b[38;2;138;180;248m↑/↓\u001b[0m\u001b[38;2;154;160;166m Navigate · \u001b[0m\u001b[1m\u001b[38;2;138;180;248menter\u001b[0m\u001b[38;2;154;160;166m Confirm\u001b[0m\r\n                                                                                              \u001b[0m\u001b[38;2;249;171;0mauto\u001b[0m\u001b[38;2;154;160;166m · Gemini Neon · high\u001b[0m",
+"truncated": false,
+"scroll": {
+"offset_from_bottom": 0,
+"max_offset_from_bottom": 0,
+"viewport_rows": 40
+},
+"status": "blocked",
+"rect": {
+"x": 0,
+"y": 0,
+"width": 120,
+"height": 40
+}
+}

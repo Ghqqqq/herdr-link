@@ -1,0 +1,201 @@
+"""Thread-affine feed handles. Only bounded batches leave the reader thread."""
+import asyncio
+from collections import OrderedDict
+from copy import copy
+import hashlib
+import os
+from pathlib import Path
+import re
+
+import feed
+import herdr
+from terminal import links
+from wire import encode, require
+
+# Leave space for the envelope and any nonce labels added after projection.
+BUDGET = 512 * 1024
+
+
+def bounded(batch, sizes=None):
+    space = BUDGET
+    count = 0
+    for item in reversed(batch.items):
+        size = len(encode(item)) + 96
+        if sizes is not None:
+            sizes[item["id"]] = size
+        space -= size
+        if space < 0 or count == 512:
+            break
+        count += 1
+    require(count or not batch.items, "too_long")
+    if count == len(batch.items):
+        return batch
+    tail = copy(batch)
+    tail.items = batch.items[-count:]
+    tail.has_more = True
+    return tail
+
+
+def roots():
+    home = Path.home()
+
+    def directories(key, *defaults):
+        override = os.getenv("HERDR_LINK_" + key + "_ROOTS")
+        if override:
+            return [Path(x).expanduser() for x in override.split(os.pathsep) if x]
+        return [Path(item).expanduser() for item in defaults]
+
+    return feed.Roots(claude=directories("CLAUDE", os.getenv("CLAUDE_CONFIG_DIR") or home / ".claude"),
+                      codex=directories("CODEX", os.getenv("CODEX_HOME") or home / ".codex"),
+                      agy=directories("AGY", home / ".gemini/antigravity-cli", home / ".gemini/antigravity"),
+                      home=home)
+
+
+def source(p):
+    return herdr.identity(p), p["project"]
+
+
+def same_launch(original, current):
+    # The agent can report its session id and project after the first
+    # message. A previously known session must still match exactly.
+    (pid, kind, ref, _), _ = original
+    (new_pid, new_kind, new_ref, _), _ = current
+    return pid == new_pid and kind == new_kind and (ref is None or ref == new_ref)
+
+
+def digest(text):
+    # Record writers may normalize newlines and strip trailing blanks.
+    # Preserve interior indentation and the exact text sent to Herdr.
+    lines = text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+    normalized = "\n".join(line.rstrip() for line in lines).strip()
+    return hashlib.sha256(normalized.encode()).digest()
+
+
+def preview(item):
+    text = herdr.display(item.get("text", ""))
+    line = next((s for s in text.splitlines() if s.strip()), "")
+    line = re.sub(r"^#{1,6} ", "", line)
+    return re.sub(r"^(\*\*|__|`)(.+)\1$", r"\2", line)[:160]
+
+
+class Reader:
+    def __init__(self, p, pool):
+        self.pool = pool
+        self.lock = asyncio.Lock()
+        self.source = source(p)
+        self.handle = None
+        self.card = {}
+        self.seen = OrderedDict()
+        self.turn = "idle"
+        self.gen = None
+        self.empty_gen = None
+        self.first_user = None
+        self.due = 0
+        self.urls = []
+        self.recent = None
+        self.sizes = {}
+
+    def move(self, pool):
+        # A handle (notably SQLite) must stay on its creating thread. Hand
+        # over only the immutable view and cursor, then close in FIFO order.
+        other = copy(self)
+        other.pool = pool
+        other.handle = None
+        other.seen = self.seen.copy()
+        other.lock = asyncio.Lock()
+        self.run(self.close)
+        return other
+
+    def run(self, operation, *args):
+        return asyncio.get_running_loop().run_in_executor(self.pool, operation, *args)
+
+    def attach(self, p):
+        if p["kind"] == "shell":
+            raise feed.FeedUnavailable("unsupported")
+        self.handle = feed.open_feed(p["kind"], p.get("agent_session"), p["project"], roots())
+
+    def read(self, p, request):
+        batch, snapshot = self.batch(p, request)
+        sizes = {}
+        if batch is not None:
+            limited = bounded(batch, sizes)
+            if limited is not batch and not snapshot:
+                # Dropping the beginning of a delta would skip upserts.
+                # Replace it with a complete tail at a valid cursor.
+                sizes.clear()
+                limited = bounded(self.handle.snapshot(40), sizes)
+                snapshot = True
+            batch = limited
+        title = getattr(self.handle, "title", None)
+        return batch, snapshot, title() if title else None, self.summary(batch, snapshot), sizes
+
+    def page(self, before, limit):
+        return bounded(self.handle.before(before, limit))
+
+    def summary(self, batch, snapshot):
+        card = dict(feed="ready") if snapshot else dict(self.card, feed="ready")
+        card.pop("engine", None)
+        if observed := getattr(self.handle, "engine", None):
+            card["engine"] = observed.copy()
+        urls = [] if snapshot else self.urls
+        first = self.first_user
+        if batch:
+            if batch.reset:
+                first = None
+            if snapshot and not batch.has_more:
+                first = ""
+            if batch.turn != "working":
+                card.pop("activity", None)
+            for item in batch.items:
+                if item["kind"] == "user" and first == "":
+                    text = herdr.display(item.get("text", "")).strip()
+                    if text:
+                        first = text.splitlines()[0][:96]
+                if snapshot or (batch.gen, item["id"]) not in self.seen:
+                    card["lastItem"] = item["id"]
+                    if type(item.get("at")) is int:
+                        card["lastAt"] = item["at"]
+                if item["kind"] == "assistant":
+                    card["preview"] = preview(item)
+                if item.get("text") or item.get("sub"):
+                    found = links(herdr.plain(item.get("text") or item.get("sub"))[-4096:])
+                    if found:
+                        urls = list(dict.fromkeys(found + urls))[:12]
+                if item.get("state") == "running" and item.get("label") and batch.turn == "working":
+                    card["activity"] = herdr.display(item["label"]).split("\n", 1)[0][:120]
+        return card, urls, first
+
+    def batch(self, p, request):
+        fresh = not self.handle
+        if fresh:
+            self.attach(p)
+            if self.recent and request and "gen" not in request:
+                # Keep the original generation (including echo labels) when
+                # a snapshot is requested just after a thread handover.
+                self.handle.since(self.gen, self.recent["cursor"])
+            if not request:
+                if self.recent:
+                    request = dict(gen=self.gen, cursor=self.recent["cursor"], limit=40)
+                else:
+                    return self.handle.snapshot(32), True
+        if request:
+            if "gen" in request:
+                if not fresh:
+                    self.handle.poll()
+                delta = self.handle.since(request["gen"], request["cursor"])
+                if delta is not None:
+                    return delta, False
+                if self.handle.gen == request["gen"]:
+                    self.close()
+                    self.attach(p)
+            return self.handle.snapshot(request["limit"]), True
+        batch = self.handle.poll()
+        return batch, bool(batch and batch.reset)
+
+    def close(self):
+        if self.handle:
+            try:
+                self.handle.close()
+            except Exception:
+                pass
+            self.handle = None

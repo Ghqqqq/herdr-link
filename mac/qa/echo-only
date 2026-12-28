@@ -1,0 +1,24 @@
+#!/opt/homebrew/bin/python3 -I
+"""No shell. Echo only in the synthetic test environment."""
+import os,sys,tty,termios,signal,time
+saved=termios.tcgetattr(0)
+def line(s):os.write(1,s.encode('utf8'))
+tty.setraw(0)
+def prompt():line("\033[38;2;125;222;201m❯ \033[0m")
+for i in range(1,251):line(f"history line {i:04d}   |   演示  path/filename\r\n")
+line("\033[38;2;142;177;247mHerdr Link\033[0m   ·   Test workspace\r\n\r\n")
+line("模拟会话，只回显文字，不执行命令。\r\n")
+line("Preview  http://localhost:19437/demo?mode=duo\r\n")
+line("选择下方输入框开始。\r\n\r\n");prompt()
+try:
+ while True:
+  b=os.read(0,65536).replace(b'\x1b[200~',b'').replace(b'\x1b[201~',b'')
+  if not b:continue
+  if b==b'\x15':line("\r\033[2K");prompt();continue
+  if b==b'\x03':line("^C\r\n");prompt();continue
+  txt=b.decode('utf8','replace')
+  for ch in txt:
+   if ch in ('\r','\n'):line("\r\n");prompt()
+   elif ch=='\x7f':line("\b \b")
+   elif ch.isprintable():line(ch)
+finally:termios.tcsetattr(0,termios.TCSADRAIN,saved)

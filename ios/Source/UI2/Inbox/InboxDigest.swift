@@ -1,0 +1,212 @@
+import Foundation
+
+/// Groups, order and the one sentence on top of the inbox. Pure, tested.
+struct InboxDigest: Equatable {
+    /// Rows under one title. A long “最近” is divided by days.
+    struct Group: Equatable, Identifiable {
+        enum Day: Equatable { case now, recent, yesterday, older }
+        var title: String
+        /// Written next to the title, only for work that is running.
+        var count: Int?
+        var day: Day
+        var cards: [SessionCard]
+        var id: String { title }
+    }
+
+    /// From this many on, days help more than one long list.
+    static let long = 9
+
+    var waiting: [SessionCard]
+    var groups: [Group]
+    var unread: Set<SessionID>
+    var title: String
+    var subtitle: String
+    var isKnown: Bool
+
+    var working: [SessionCard] { groups.first { $0.day == .now }?.cards ?? [] }
+    var recent: [SessionCard] { groups.filter { $0.day != .now }.flatMap(\.cards) }
+
+    /// `held` are cards that were just answered and keep their place for a moment.
+    /// `known`: the Mac has said at least once what there is.
+    init(_ sessions: [SessionCard], unread: Set<SessionID> = [], held: [SessionID: SessionCard] = [:], known: Bool = true,
+         now: Date = Date(), calendar: Calendar = .current) {
+        // The longest wait comes first and new requests join at the end, so that
+        // no button moves away under a finger.
+        waiting = sessions.filter { $0.state == .needsYou || held[$0.id] != nil }.map { held[$0.id] ?? $0 }
+            .sorted { ($0.stateAt, $0.id) < ($1.stateAt, $1.id) }
+        let rest = sessions.filter { $0.state != .needsYou && held[$0.id] == nil }
+        let working = rest.filter { $0.state == .working }.sorted { ($0.stateAt, $0.id) < ($1.stateAt, $1.id) }
+        let recent = rest.filter { $0.state != .working }.sorted { ($0.lastAt ?? $0.stateAt, $0.id) > ($1.lastAt ?? $1.stateAt, $1.id) }
+        groups = (working.isEmpty ? [] : [Group(title: "进行中", count: working.count, day: .now, cards: working)])
+            + Self.days(recent, now: now, calendar: calendar)
+        self.unread = unread
+
+        // The sentence follows the Mac, like the sun does.
+        let asks = sessions.filter { $0.state == .needsYou }.count
+        let runs = sessions.filter { $0.state == .working }.count
+        let news = sessions.filter { $0.state != .needsYou && $0.state != .working && unread.contains($0.id) }.count
+        isKnown = known || !sessions.isEmpty
+        if !isKnown {
+            title = "正在连接 Mac"
+            subtitle = "会话马上就到"
+        } else if sessions.isEmpty {
+            title = "还没有会话"
+            subtitle = "写下第一个任务就开始"
+        } else if asks > 0 {
+            title = "\(asks) 件事等你"
+            let others = [runs > 0 ? "\(runs) 个进行中" : nil, news > 0 ? "\(news) 个新结果" : nil].compactMap { $0 }
+            subtitle = others.isEmpty ? "没有别的任务在跑" : "另有 " + others.joined(separator: "，")
+        } else if runs > 0 {
+            title = "\(runs) 个进行中"
+            subtitle = news > 0 ? "另有 \(news) 个新结果" : "没有事等你"
+        } else if news > 0 {
+            title = "\(news) 个新结果"
+            subtitle = "没有任务在跑"
+        } else {
+            title = "都忙完了"
+            subtitle = "没有任务在跑，也没有事等你"
+        }
+    }
+
+    /// The last twelve hours count as recent, also after midnight.
+    private static func days(_ cards: [SessionCard], now: Date, calendar: Calendar) -> [Group] {
+        guard !cards.isEmpty else { return [] }
+        guard cards.count >= long else { return [Group(title: "最近", day: .recent, cards: cards)] }
+        let days = Dictionary(grouping: cards) { card -> Group.Day in
+            let at = card.lastAt ?? card.stateAt
+            if Words.isRecent(at, now: now, calendar: calendar) { return .recent }
+            let yesterday = calendar.date(byAdding: .day, value: -1, to: now) ?? now
+            return calendar.isDate(Date(timeIntervalSince1970: Double(at) / 1000), inSameDayAs: yesterday) ? .yesterday : .older
+        }
+        return [(Group.Day.recent, "最近"), (.yesterday, "昨天"), (.older, "更早")].compactMap { day, title in
+            days[day].map { Group(title: title, day: day, cards: $0) }
+        }
+    }
+}
+
+/// One line of the list. A session keeps its identity when its card becomes a
+/// row, so the list moves it instead of taking one away and adding another.
+struct InboxEntry: Identifiable, Equatable {
+    enum Content: Equatable {
+        case link
+        case problem(Launches.Problem)
+        case launch(Launches.Item)
+        case leftover(Leftover)
+        case request(SessionCard)
+        case title(InboxDigest.Group, first: Bool)
+        case row(SessionCard, day: InboxDigest.Group.Day, last: Bool)
+        case empty
+    }
+    var id: String
+    var content: Content
+
+    static func list(_ digest: InboxDigest, launches: [Launches.Item] = [], problems: [Launches.Problem] = [],
+                     leftovers: [Leftover] = []) -> [InboxEntry] {
+        var list = [InboxEntry(id: "link", content: .link)]
+        list += problems.map { InboxEntry(id: "problem-\($0.id)", content: .problem($0)) }
+        list += launches.map { InboxEntry(id: "launch-\($0.id)", content: .launch($0)) }
+        list += digest.waiting.map { InboxEntry(id: $0.id, content: .request($0)) }
+        // Below the requests: they never move because of it.
+        list += leftovers.map { InboxEntry(id: "leftover-\($0.id)", content: .leftover($0)) }
+        for group in digest.groups {
+            // The title itself does not carry the cards, or it would change with each of them.
+            var head = group
+            head.cards = []
+            list.append(InboxEntry(id: "title-\(group.title)", content: .title(head, first: list.count == 1)))
+            list += group.cards.map { InboxEntry(id: $0.id, content: .row($0, day: group.day, last: $0.id == group.cards.last?.id)) }
+        }
+        if digest.isKnown, digest.waiting.isEmpty, digest.groups.isEmpty, launches.isEmpty { list.append(InboxEntry(id: "empty", content: .empty)) }
+        return list
+    }
+}
+
+/// What a row says. Pure, tested.
+struct RowText: Equatable {
+    var title: String
+    /// What it does, what came out of it, or what was typed and not sent.
+    var line: String?
+    var isDraft = false
+    /// State and place.
+    var footer: String
+    /// “新结果” stands in front of the footer.
+    var isNew = false
+    var time: String?
+
+    init(_ card: SessionCard, title: String, unread: Bool, draft: String? = nil, day: InboxDigest.Group.Day = .recent,
+         now: Date = Date(), calendar: Calendar = .current) {
+        let bare = Self.saysNothing(title, card.agent)
+        self.title = bare ? Words.agent(card.agent) : title
+        let live = card.state == .working
+        let draft = draft.map(Self.flat).flatMap { $0.isEmpty ? nil : $0 }
+
+        // The agent is not written twice.
+        let place = bare && card.unsupportedAgent != true ? (card.folder.isEmpty ? "" : "在 \(card.folder)") : Words.place(card)
+        if live {
+            line = Words.activity(card)
+            footer = [draft == nil ? nil : "有草稿", place].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: "，")
+        } else {
+            isNew = unread
+            // “终端” is name and state of a shell without a name.
+            let state = unread ? "新结果" : bare && card.agent == .shell && !place.isEmpty ? "" : Words.state(card)
+            footer = [state, place == state ? "" : place].filter { !$0.isEmpty }.joined(separator: "，")
+            if let draft {
+                line = draft
+                isDraft = true
+            } else if unread || bare {
+                // What was read already is not repeated, unless the name says nothing.
+                line = Words.activity(card)
+            }
+        }
+        line = line.map(Self.flat).flatMap { $0.isEmpty ? nil : $0 }
+        if !live {
+            let at = card.lastAt ?? card.stateAt
+            // Under “昨天” the hour says more than the word again.
+            time = day == .yesterday ? Words.clock(Date(timeIntervalSince1970: Double(at) / 1000), calendar: calendar)
+                : Words.stamp(at, now: now, calendar: calendar)
+        }
+    }
+
+    /// The Mac falls back to the name of the agent or of its program.
+    static func saysNothing(_ title: String, _ agent: AgentKind) -> Bool {
+        let name = title.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let names: Set<String>
+        switch agent {
+        case .claude: names = ["claude", "claude code"]
+        case .codex: names = ["codex", "codex cli"]
+        case .agy: names = ["agy", "antigravity"]
+        case .shell: names = ["shell", "zsh", "-zsh", "bash", "terminal", "终端"]
+        }
+        return name.isEmpty || names.contains(name)
+    }
+
+    /// One line without the marks of Markdown that make no sense in a list.
+    static func flat(_ text: String) -> String {
+        var line = text.split(whereSeparator: \.isNewline).lazy.map { $0.trimmingCharacters(in: .whitespaces) }.first { !$0.isEmpty } ?? ""
+        for mark in ["**", "`"] { line = line.replacingOccurrences(of: mark, with: "") }
+        if let lead = line.range(of: "^(#{1,6}|>|[-*•]) +", options: .regularExpression) { line.removeSubrange(lead) }
+        return line
+    }
+}
+
+/// Size of the sky and of the plain part in which the title stands. Pure, tested.
+struct SkyMetrics: Equatable {
+    /// Height from the top edge of the window to the first row of the list.
+    var height: CGFloat
+    /// Plain part, measured from the top edge.
+    var plain: CGFloat
+    /// Space above the title, inside the safe area.
+    var lead: CGFloat
+    var showsHerd: Bool
+
+    /// - `text`: measured height of title and subtitle.
+    init(single: Bool, size: CGSize, top: CGFloat, text: CGFloat, keyboard: Bool, largest: Bool) {
+        lead = top > 30 ? 2 : 10
+        plain = top + lead + text + 2
+        let nominal: CGFloat = single ? (size.height < 720 ? 148 : 188) : 140
+        // In two columns the keyboard leaves little room, and text beyond
+        // accessibility2 needs it all.
+        showsHerd = !largest && (single || !keyboard)
+        height = showsHerd ? max(nominal, plain + 62) : plain + 22
+        height = (height / 3).rounded(.up) * 3
+    }
+}

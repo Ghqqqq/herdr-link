@@ -1,0 +1,165 @@
+import SwiftUI
+
+/// The connection in plain words: what is wrong and what helps. Used by the
+/// first connection and by the panel. Pure, tested.
+struct LinkStory: Equatable {
+    enum Kind: Equatable {
+        case demo, good, connecting
+        case phoneOffline, tailscaleOff, unreachable, notAllowed, herdrSilent
+    }
+
+    var kind: Kind
+    var title: String
+    var text: String
+    /// What to look at, the most likely reason first.
+    var steps: [String] = []
+
+    var isTrouble: Bool { kind != .demo && kind != .good && kind != .connecting }
+
+    init(_ kind: Kind, _ title: String, _ text: String, _ steps: [String] = []) {
+        self.kind = kind
+        self.title = title
+        self.text = text
+        self.steps = steps
+    }
+
+    init(link: AppStore.Link, waitingReason: String? = nil, phone: PhoneNetwork, isDemo: Bool = false, isFirst: Bool = false) {
+        switch link {
+        case .online where isDemo:
+            self.init(.demo, "这是演示", "内容都是假的，也不会执行任何命令。")
+        case .online(let route):
+            self.init(.good, "已连接", Self.speed(route))
+        case .none, .connecting:
+            self.init(.connecting, isFirst ? "正在连接你的 Mac" : "正在连接 Mac", "一般几秒就好。")
+        case .refused:
+            self.init(.notAllowed, "等 Mac 允许", "Mac 还没有允许这台手机。允许后，这里会自己连上。",
+                      ["在 Mac 的菜单栏打开 Herdr Link", "选中这台手机，点「授权这台 iPhone」"])
+        case .waiting where waitingReason != nil:
+            self.init(.herdrSilent, "Mac 连上了，Herdr 没有回应", "Herdr 恢复后，这里会自己跟上。",
+                      ["在 Mac 上看看 Herdr 是不是开着", "关掉了就重新打开它"])
+        case .waiting where isDemo:
+            self.init(.unreachable, "演示的连接断开了", "几秒后会自己恢复。")
+        case .waiting:
+            switch phone {
+            case .offline:
+                self.init(.phoneOffline, "手机没有联网", "连上无线局域网或蜂窝网络后，这里会自己恢复。")
+            case .noTailscale:
+                self.init(.tailscaleOff, "Tailscale 没有连接", "手机上的 Tailscale 还没有打开，要经过它才能找到 Mac。",
+                          ["打开 Tailscale，把开关打开", "用和 Mac 一样的账号登录", "回到这里，会自己连上"])
+            case .ready:
+                self.init(.unreachable, "找不到 Mac", "手机这边没有问题。这里会一直自己再试。",
+                          ["Mac 可能睡着了，唤醒它", "看 Mac 的菜单栏里有没有 Herdr Link", "Mac 要联网，并登录同一个 Tailscale 账号"]
+                              + (isFirst ? ["核对地址有没有填错"] : []))
+            }
+        }
+    }
+
+    /// Route and round trip as something a person can feel.
+    static func speed(_ route: AppStore.Route) -> String {
+        let way = route.kind == .direct ? "手机和 Mac 直接相连" : route.kind == .relay ? "经过中转站" : nil
+        let pace: String?
+        switch route.rtt {
+        case ..<1: pace = nil
+        case ..<120: pace = "很快"
+        case ..<300: pace = "速度正常"
+        case ..<700: pace = "有点慢，结果会晚一点到"
+        default: pace = "很慢，结果会晚几秒到"
+        }
+        let parts = [way, pace].compactMap { $0 }
+        return parts.isEmpty ? "一切正常。" : parts.joined(separator: "，") + "。"
+    }
+
+    /// 0.1 秒
+    static func seconds(_ rtt: Int) -> String {
+        rtt < 95 ? String(format: "%.2f 秒", Double(max(1, rtt)) / 1000) : String(format: "%.1f 秒", Double(rtt) / 1000)
+    }
+
+    /// While it tries again by itself, the advice stays and does not flicker.
+    static func next(_ old: LinkStory?, _ new: LinkStory) -> LinkStory {
+        guard let old, old.isTrouble, new.kind == .connecting else { return new }
+        return old
+    }
+}
+
+extension AppModel {
+    /// Tries again at once. A refusal ends all attempts, so it needs a new start.
+    func reconnect() {
+        if case .refused = store.link, let address = store.pairedAddress { try? store.pair(address) } else { store.refresh() }
+    }
+}
+
+/// Follows the connection while it is on the screen: keeps the advice still,
+/// looks at the network of the phone, and asks again after a refusal.
+struct LinkGuide<Content: View>: View {
+    var isFirst = false
+    @ViewBuilder let content: (LinkStory) -> Content
+    @Environment(AppModel.self) private var app
+    @State private var phone = PhoneNetwork.now
+    @State private var shown: LinkStory?
+
+    var body: some View {
+        let store = app.store
+        let story = LinkStory(link: store.link, waitingReason: store.waitingReason, phone: phone, isDemo: store.isDemo, isFirst: isFirst)
+        content(LinkStory.next(shown, story))
+            .onChange(of: story, initial: true) { _, new in shown = LinkStory.next(shown, new) }
+            .task {
+                var round = 0
+                while !Task.isCancelled {
+                    try? await Task.sleep(for: .seconds(1))
+                    let now = PhoneNetwork.now
+                    // Tailscale was just switched on: no need to wait for the next attempt.
+                    if now != phone {
+                        phone = now
+                        if case .ready = now, case .waiting = store.link { app.reconnect() }
+                    }
+                    round += 1
+                    if round.isMultiple(of: 4), case .refused = store.link { app.reconnect() }
+                }
+            }
+    }
+}
+
+/// Mark, sentence and steps.
+struct LinkStoryView: View {
+    let story: LinkStory
+    var isLarge = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: Space.m) {
+            VStack(alignment: .leading, spacing: Space.xs) {
+                HStack(spacing: Space.s) {
+                    if !isLarge { MarkView(mark: mark) }
+                    Text(story.title).role(isLarge ? .hero : .section).foregroundStyle(Tone.ink)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .accessibilityAddTraits(.isHeader).accessibilityIdentifier("linkTitle")
+                }
+                HStack(spacing: Space.s) {
+                    if isLarge, story.kind == .connecting { MarkView(mark: .working) }
+                    Text(story.text).role(.live).foregroundStyle(Tone.dim).fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            if !story.steps.isEmpty {
+                VStack(alignment: .leading, spacing: Space.s) {
+                    ForEach(Array(story.steps.enumerated()), id: \.offset) { index, step in
+                        HStack(alignment: .firstTextBaseline, spacing: Space.m) {
+                            Text("\(index + 1)").role(.liveStrong).monospacedDigit().foregroundStyle(Tone.dim)
+                            Text(step).role(.live).foregroundStyle(Tone.ink).fixedSize(horizontal: false, vertical: true)
+                        }
+                        .accessibilityElement(children: .combine)
+                    }
+                }
+                .padding(Space.l).frame(maxWidth: .infinity, alignment: .leading)
+                .background(isLarge ? Tone.surface : Tone.raised.opacity(0.6), in: RoundedRectangle.soft(Radius.option))
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private var mark: Mark {
+        switch story.kind {
+        case .good, .demo: return .fresh
+        case .connecting: return .working
+        default: return .failed
+        }
+    }
+}

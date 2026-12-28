@@ -1,0 +1,16 @@
+{
+"ansi": "\u001b[0m\u001b[48;2;50;50;50m  \u001b[0m\u001b[38;2;255;255;255m\u001b[48;2;50;50;50mwraps over several rows in the dialog'}))\" \u001b[0m\u001b[48;2;50;50;50m \u001b[0m\r\n\u001b[0m\u001b[48;2;50;50;50m  \u001b[0m\u001b[38;2;255;255;255m\u001b[48;2;50;50;50m> /tmp/lab-long.json\u001b[0m\u001b[48;2;50;50;50m                        \u001b[0m\r\n\r\n\u001b[0m\u001b[38;2;255;107;128m⏺ \u001b[0m\u001b[1mBash\u001b[0m(python3 -c \"import json,sys; print(json\r\n      .dumps({'path':'/usr/local/share/demo/co\r\n      nfig.json','items':[1,2,3],'note':'a\r\n      fairly long argument so that this\r\n      command wr…)\r\n\u001b[0m\u001b[38;2;168;168;168m  ⎿  Interrupted · What should Claude do inst…\u001b[0m\r\n\r\n\u001b[0m\u001b[38;2;168;168;168m\u001b[48;2;50;50;50m❯ \u001b[0m\u001b[38;2;255;255;255m\u001b[48;2;50;50;50mUse AskUserQuestion once: which checks to \u001b[0m\u001b[48;2;50;50;50m  \u001b[0m\r\n\u001b[0m\u001b[48;2;50;50;50m  \u001b[0m\u001b[38;2;255;255;255m\u001b[48;2;50;50;50mrun, multi select, options lint, tests, \u001b[0m\u001b[48;2;50;50;50m    \u001b[0m\r\n\u001b[0m\u001b[48;2;50;50;50m  \u001b[0m\u001b[38;2;255;255;255m\u001b[48;2;50;50;50mtypes, each with a short description.\u001b[0m\u001b[48;2;50;50;50m       \u001b[0m\r\n  \r\n──────────────────────────────────────────────\r\n  \u001b[0m\u001b[1mAsk\u001b[0m\u001b[38;2;168;168;168m · \u001b[0mChecks\r\n\r\n  Which checks should be run?\r\n    \u001b[0m\u001b[38;2;168;168;168m1.\u001b[0m \u001b[0m\u001b[38;2;78;186;101m[✔]\u001b[0m Lint\r\n           \u001b[0m\u001b[38;2;168;168;168mStatic style and error checks for\u001b[0m\r\n           \u001b[0m\u001b[38;2;168;168;168mcode quality issues, without \u001b[0m\r\n           \u001b[0m\u001b[38;2;168;168;168mrunning the code.\u001b[0m\r\n    \u001b[0m\u001b[38;2;168;168;168m2. \u001b[0m[ ] Tests\r\n           \u001b[0m\u001b[38;2;168;168;168mRun the test suite to confirm\u001b[0m\r\n           \u001b[0m\u001b[38;2;168;168;168mbehavior matches expectations.\u001b[0m\r\n    \u001b[0m\u001b[38;2;168;168;168m3. \u001b[0m[ ] Types\r\n           \u001b[0m\u001b[38;2;168;168;168mStatic type checking to catch\u001b[0m\r\n           \u001b[0m\u001b[38;2;168;168;168mtype mismatches before runtime.\u001b[0m\r\n  \u001b[0m\u001b[38;2;177;185;249m❯ \u001b[0m\u001b[38;2;168;168;168m4. \u001b[0m\u001b[38;2;78;186;101m[✔] \u001b[0mformat check\u001b[0m\u001b[7m \u001b[0m\r\n       \u001b[0m\u001b[1mSubmit\u001b[0m\r\n\r\n  \u001b[0m\u001b[38;2;168;168;168menter to confirm · ctrl+g to edit in VS \u001b[0m\r\n  \u001b[0m\u001b[38;2;168;168;168mCode · esc to cancel\u001b[0m",
+"truncated": false,
+"scroll": {
+"offset_from_bottom": 0,
+"max_offset_from_bottom": 152,
+"viewport_rows": 34
+},
+"status": "blocked",
+"rect": {
+"x": 0,
+"y": 0,
+"width": 120,
+"height": 40
+}
+}

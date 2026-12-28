@@ -1,0 +1,400 @@
+{
+ "grid": [
+  12,
+  10
+ ],
+ "states": [
+  "look",
+  "a",
+  "b",
+  "rest"
+ ],
+ "sprites": {
+  "claude": {
+   "look": [
+    "..o......o..",
+    "..oo....oo..",
+    "..oooooooo..",
+    "..okooooko..",
+    "..oowwwwoo..",
+    "..owwkkwwo..",
+    "...owwwwo...",
+    "..ooowwooo.o",
+    "..ooowwooooo",
+    "..ddowwodd.."
+   ],
+   "a": [
+    ".......o.o..",
+    "o......oooo.",
+    "oo.....okoow",
+    ".o....ooowwk",
+    ".oooooooowww",
+    ".ooooooooow.",
+    ".oooooooowo.",
+    ".owwwwwooo..",
+    ".oo.....oo..",
+    "d.d....d..d."
+   ],
+   "b": [
+    ".......o.o..",
+    ".o.....oooo.",
+    "oo.....okoow",
+    "oo....ooowwk",
+    ".oooooooowww",
+    ".ooooooooow.",
+    ".oooooooowo.",
+    ".owwwwwooo..",
+    "..oo...oo...",
+    "..dd...dd..."
+   ],
+   "rest": [
+    "............",
+    "............",
+    "............",
+    "............",
+    "............",
+    ".......o..o.",
+    "..oooo.oooo.",
+    ".ooooooodood",
+    "ooooooooowwk",
+    "ooowwwooowdd"
+   ]
+  },
+  "codex": {
+   "look": [
+    "...cccccc...",
+    "..cccccccc..",
+    "ffccccccccff",
+    ".ffffffffff.",
+    "..fhffffhf..",
+    ".csffffffsc.",
+    "ccscffffcscc",
+    "ccccccccccss",
+    ".cssssssssc.",
+    "...ff..ff..."
+   ],
+   "a": [
+    "...cc.cc....",
+    "..ccccccccc.",
+    ".ccccccccff.",
+    ".cccccccffff",
+    "cccccccffhff",
+    ".ccccccsffff",
+    ".cccccccsff.",
+    "..ssssssss..",
+    "..f.f..f.f..",
+    ".f..f..f..f."
+   ],
+   "b": [
+    "...cc.cc....",
+    "..ccccccccc.",
+    ".ccccccccff.",
+    ".cccccccffff",
+    "cccccccffhff",
+    ".ccccccsffff",
+    ".cccccccsff.",
+    "..ssssssss..",
+    "...ff..ff...",
+    "...ff..ff..."
+   ],
+   "rest": [
+    "............",
+    "............",
+    "............",
+    "............",
+    "...cc.cc....",
+    "..ccccccc...",
+    ".ccccccccff.",
+    "ccccccccffff",
+    "cccccccsffff",
+    ".sssssssssff"
+   ]
+  },
+  "agy": {
+   "look": [
+    "..p......p..",
+    "..pppppppp..",
+    ".plllppplllp",
+    ".plkklplkklp",
+    ".plkklplkklp",
+    ".pplllnlllpp",
+    ".qpllnnnllq.",
+    ".qpllllllpq.",
+    "..qpllllpq..",
+    "...nn..nn..."
+   ],
+   "a": [
+    "qq........qq",
+    "qqq......qqq",
+    ".qqqppppqqq.",
+    "..qpkllkpq..",
+    "...plnnlp...",
+    "...pllllp...",
+    "....pllp....",
+    ".....pp.....",
+    "............",
+    "............"
+   ],
+   "b": [
+    "............",
+    "....pppp....",
+    "...pkllkp...",
+    ".qqplnnlpqq.",
+    "qqqpllllpqqq",
+    "qq..pllp..qq",
+    "q....pp....q",
+    "............",
+    "............",
+    "............"
+   ],
+   "rest": [
+    "............",
+    "..p......p..",
+    "..pppppppp..",
+    ".pllllllllp.",
+    ".plkkllkklp.",
+    ".pllllnlllp.",
+    ".qpllllllpq.",
+    ".qpllllllpq.",
+    "..qpllllpq..",
+    "...nn..nn..."
+   ]
+  },
+  "shell": {
+   "look": [
+    ".....tu.....",
+    ".....tu.....",
+    "....ttuu....",
+    "....tyuu....",
+    "...ttyyuu...",
+    "...tyyyuu...",
+    "..ttyyyyuu..",
+    "..tyyyyyuu..",
+    ".ttyyyyyyuu.",
+    "ttyyyyyyyyuu"
+   ],
+   "a": [
+    ".....tu.....",
+    ".....tu.....",
+    "....ttuu....",
+    "....tyuu....",
+    "...ttyyuu...",
+    "...tyyyuu...",
+    "..ttyyyyuu..",
+    "..tyyyyyuu..",
+    ".ttyyyyyyuu.",
+    "ttyyyyyyyyuu"
+   ],
+   "b": [
+    ".....tu.....",
+    ".....tu.....",
+    "....ttuu....",
+    "....tyuu....",
+    "...ttyyuu...",
+    "...tyyyuu...",
+    "..ttyyyyuu..",
+    "..tyyyyyuu..",
+    ".ttyyyyyyuu.",
+    "ttyyyyyyyyuu"
+   ],
+   "rest": [
+    ".....tu.....",
+    ".....tu.....",
+    "....ttuu....",
+    "....tkuu....",
+    "...ttkkuu...",
+    "...tkkkuu...",
+    "..ttkkkkuu..",
+    "..tkkkkkuu..",
+    ".ttkkkkkkuu.",
+    "ttkkkkkkkkuu"
+   ]
+  }
+ },
+ "inks": {
+  "dark": {
+   "o": "#ee9355",
+   "d": "#8a4630",
+   "w": "#ffe6cb",
+   "k": "#241724",
+   "c": "#f3ece2",
+   "s": "#c9b8c6",
+   "f": "#66536a",
+   "h": "#fff6e0",
+   "p": "#8d86cf",
+   "q": "#655ea6",
+   "l": "#e6e2fa",
+   "n": "#f0b35a",
+   "t": "#c9bd9d",
+   "u": "#8f8672",
+   "y": "#ffc56b"
+  },
+  "light": {
+   "o": "#dc7436",
+   "d": "#8a4022",
+   "w": "#fff0dc",
+   "k": "#2b2130",
+   "c": "#ded2e2",
+   "s": "#b7a4be",
+   "f": "#594659",
+   "h": "#fff6e0",
+   "p": "#7a72bf",
+   "q": "#5a5299",
+   "l": "#f3f0ff",
+   "n": "#d98a22",
+   "t": "#b9a67c",
+   "u": "#8a7a58",
+   "y": "#ffb84d"
+  }
+ },
+ "skies": {
+  "dark": {
+   "sunset": {
+    "deep": "#1c1624",
+    "sky": [
+     "#33264a",
+     "#4d2f5c",
+     "#7d416b",
+     "#b9546b",
+     "#e67b5a",
+     "#ffb469"
+    ],
+    "sun": [
+     "#fff1c4",
+     "#ffdb93"
+    ],
+    "far": "#5e3453",
+    "land": "#211a28",
+    "raise": "#34293c",
+    "press": "#43364c",
+    "line": "#483a51",
+    "ink": "#f7efe9",
+    "soft": "#c3b4c1",
+    "star": "#ffeeb8",
+    "dust": "#8d6f98"
+   },
+   "blue": {
+    "deep": "#101926",
+    "sky": [
+     "#15233d",
+     "#1c3452",
+     "#294d68",
+     "#456c7c",
+     "#83918c",
+     "#d6a57c"
+    ],
+    "sun": [
+     "#fff1c4",
+     "#ffdb93"
+    ],
+    "far": "#213b4e",
+    "land": "#161f2a",
+    "raise": "#253341",
+    "press": "#324352",
+    "line": "#384a5a",
+    "ink": "#f0f1ee",
+    "soft": "#adbbc5",
+    "star": "#ffeeb8",
+    "dust": "#56728a"
+   },
+   "night": {
+    "deep": "#0d121b",
+    "sky": [
+     "#0f1626",
+     "#131c32",
+     "#192541",
+     "#203051",
+     "#2a3e63",
+     "#374e74"
+    ],
+    "sun": [
+     "#f3f0df",
+     "#cfd3dc"
+    ],
+    "far": "#1b2742",
+    "land": "#121821",
+    "raise": "#212a37",
+    "press": "#2e3947",
+    "line": "#333f4f",
+    "ink": "#eceef1",
+    "soft": "#a9b2c0",
+    "star": "#ffeeb8",
+    "dust": "#4c5f82"
+   }
+  },
+  "light": {
+   "sunset": {
+    "deep": "#efe6ee",
+    "sky": [
+     "#e6dcec",
+     "#efd0d9",
+     "#f7c0b4",
+     "#fbab8c",
+     "#fd9c68",
+     "#ffb861"
+    ],
+    "sun": [
+     "#e2602c",
+     "#ee8440"
+    ],
+    "far": "#d59fa9",
+    "land": "#f5f0f3",
+    "raise": "#ffffff",
+    "press": "#e9dfe7",
+    "line": "#d9ccd6",
+    "ink": "#2b2130",
+    "soft": "#665769",
+    "star": "#a26a00",
+    "dust": "#c9b3cb"
+   },
+   "blue": {
+    "deep": "#e2eaf0",
+    "sky": [
+     "#ccdbea",
+     "#d3e1ea",
+     "#dde5e6",
+     "#e9e2d8",
+     "#f4d5b7",
+     "#f9c494"
+    ],
+    "sun": [
+     "#e2602c",
+     "#ee8440"
+    ],
+    "far": "#adc2d0",
+    "land": "#eff3f5",
+    "raise": "#ffffff",
+    "press": "#dfe7ec",
+    "line": "#cbd6dd",
+    "ink": "#1c2933",
+    "soft": "#51616b",
+    "star": "#a26a00",
+    "dust": "#a5bccb"
+   },
+   "night": {
+    "deep": "#e8eaf1",
+    "sky": [
+     "#d3d8e8",
+     "#d9ddeb",
+     "#dfe2ee",
+     "#e4e7f0",
+     "#e9ebf2",
+     "#eeeff4"
+    ],
+    "sun": [
+     "#8e97b8",
+     "#a7afc9"
+    ],
+    "far": "#c0c7da",
+    "land": "#f4f4f7",
+    "raise": "#ffffff",
+    "press": "#e5e7ee",
+    "line": "#d3d6e0",
+    "ink": "#21252f",
+    "soft": "#595f6f",
+    "star": "#a26a00",
+    "dust": "#b4bbd0"
+   }
+  }
+ }
+}

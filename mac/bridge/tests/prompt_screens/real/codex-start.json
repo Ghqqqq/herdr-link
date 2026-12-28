@@ -1,0 +1,16 @@
+{
+"ansi": " \r\n\u001b[0m\u001b[1m  Folder access\u001b[0m\r\n  \u001b[0m\u001b[2m/Users/dem/Documents/herdr-link/.lab/proj                                                                          \u001b[0m\r\n \r\n  Trust this folder? Codex can read, edit, and run files here, subject to your permission settings. Folder settings\r\n  can run code automatically, even without a model request. Continue only if you trust these files. Your trust\r\n  decision will be saved.\r\n \r\n\u001b[0m\u001b[1m\u001b[7m› 1. Trust and continue                                                                                                \u001b[0m\r\n  2. Back to Agent Command Center\r\n \r\n  \u001b[0m\u001b[1menter\u001b[0m\u001b[2m continue · \u001b[0m\u001b[1mesc\u001b[0m\u001b[2m back · \u001b[0m\u001b[1m⌃c\u001b[0m\u001b[2m quit\u001b[0m\r\n \r\n \r\n \r\n \r\n \r\n \r\n \r\n \r\n \r\n \r\n \r\n \r\n \r\n \r\n \r\n \r\n \r\n \r\n \r\n \r\n \r\n \r\n \r\n \r\n \r\n \r\n \r\n ",
+"truncated": false,
+"scroll": {
+"offset_from_bottom": 0,
+"max_offset_from_bottom": 0,
+"viewport_rows": 40
+},
+"status": "blocked",
+"rect": {
+"x": 0,
+"y": 0,
+"width": 120,
+"height": 40
+}
+}

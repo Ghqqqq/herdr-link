@@ -1,0 +1,626 @@
+"""Read-only Antigravity trajectory v1. Keep projections, never result blobs."""
+from contextlib import contextmanager
+from dataclasses import dataclass, replace
+import json
+from pathlib import Path
+import re
+from secrets import token_hex
+import sqlite3
+import time
+from zlib import crc32
+
+from . import Batch, Feed, _fugato
+from ._files import FeedUnavailable, digest, identity, valid_id
+from ._proto import Message, require
+from ._shared import Detail, Display, change, clip, human, notice, obj, questions, string, tool
+
+
+# Step.type -> field of its oneof. Field 5 holds CortexStepMetadata.
+USER, PLANNER, ERROR, CHECKPOINT, SYSTEM, GENERIC = 14, 15, 17, 23, 101, 132
+_BODY = {USER: 19, PLANNER: 20, ERROR: 24, CHECKPOINT: 30, SYSTEM: 114, GENERIC: 140}
+_ACTIVE = {1, 2, 8, 9, 11}  # pending, running, generating, waiting, queued
+_TYPES = {"run_command": "RunCommand", "edit_file": "FileEdit", "write_file": "FileEdit",
+          "ask_question": "AskQuestion", "manage_task": "ManageTask", "read_file": "ReadFile"}
+# Herdr 0.9.5 reports its integration's name, not the short agent name.
+_SOURCES = ("herdr:agy", "herdr:antigravity_cli", "herdr:antigravity-cli", "herdr:antigravity")
+_TAIL = 24
+_STALE = 120
+_CHUNK = 256 * 1024
+
+
+def _path(ref, roots):
+    if (not isinstance(ref, dict) or ref.get("agent", "agy") != "agy"
+            or ref.get("source", "herdr:agy") not in _SOURCES):
+        raise FeedUnavailable("no_record")
+    dirs = {Path(d).resolve() / "conversations" for d in roots.agy}
+    dirs = {d for d in dirs if not d.is_symlink()}
+    value = ref.get("value")
+    if ref.get("kind") == "id" and valid_id(value):
+        paths = {d / (value + ".db") for d in dirs}
+    elif ref.get("kind") == "path" and isinstance(value, str) and value.startswith(("/", "~/")):
+        path = roots.home / value[2:] if value.startswith("~/") else Path(value)
+        paths = {path} if (path.parent in dirs and path.suffix == ".db" and valid_id(path.stem)) else set()
+    else:
+        paths = set()
+    paths = {p for p in paths if p.is_file() and not p.is_symlink()}
+    if len(paths) != 1:
+        raise FeedUnavailable("ambiguous" if paths else "no_record")
+    return paths.pop()
+
+
+def _timestamp(meta, key):
+    stamp = meta.child(key)
+    seconds, nanos = stamp.number(1), stamp.number(2)
+    require(seconds < 253402300800 and nanos < 1000000000)
+    return seconds * 1000 + nanos // 1000000
+
+
+def _state(status):
+    if status in _ACTIVE:
+        return "running"
+    if status in (6, 12):
+        return "cancelled"
+    return "failed" if status in (4, 7) else "ok"
+
+
+def _declined(envelope):
+    # A completed user interaction contains the request and its response.
+    # An empty PermissionInteraction encodes allow=false in proto3.
+    for interaction in envelope.many(147):
+        request, reply = interaction.child(1), interaction.child(2)
+        if not reply.number(24):  # a timeout is not a personal rejection
+            for key in (19, 21, 23):  # file permission, permission, approval
+                if key in request and key in reply and not reply.child(key).number(1):
+                    return True
+    return False
+
+
+def _edit(display, payload, detail):
+    # FileEdit.diff is a DiffBlock. Its start_line is zero-based.
+    kind, path = payload.number(1), payload.text(2)
+    require(kind in (1, 2, 3) and path and 3 in payload)
+    block = payload.child(3)
+    start = block.number(1)
+    require(start < 2**31 and 3 in block)
+    op = "create" if kind == 1 else "update"
+    item = tool(display, "edit", {"path": path})
+    if 4 in payload and not detail:
+        # The writer includes DiffStats even for edits that reproduce the
+        # entire file as context. Expand those lines only for feed.detail.
+        stats = payload.child(4)
+        plus, minus = stats.number(1), stats.number(2)
+        require(max(plus, minus) < 2**31)
+        item.update(files=[{"path": display.filename(path), "op": op,
+                            "add": plus, "del": minus}], more=True)
+        return item, ""
+    before = after = 0
+    lines = []
+    for line in block.child(3).many(3, 65536):
+        code = line.number(2)
+        require(code in (1, 2, 3))
+        before += code != 1
+        after += code != 2
+        lines.append("+- "[code - 1] + line.text(1) + "\n")
+    header = f"@@ -{start + bool(before)},{before} +{start + bool(after)},{after} @@\n"
+    file, body = change(display, path, op, header + "".join(lines), detail=detail)
+    item.update(files=[file], more=True)
+    return item, body
+
+
+def _answered(display, payload):
+    result = []
+    skipped = True
+    for entry in payload.many(1, 64):
+        title = display.short(entry.text(1), 1024)
+        require(title)
+        options = {opt.text(1): display.short(opt.text(2)) for opt in entry.many(2, 128)}
+        require(all(options) and all(options.values()))
+        q = dict(title=title, options=list(options.values()), multi=bool(entry.number(3)))
+        if not entry.number(6):
+            skipped = False
+            selected = list(entry.strings(4, 128))
+            require(all(key in options for key in selected))
+            values = [options[key] for key in selected]
+            if entry.text(5):
+                values.append(entry.text(5))
+            if values:
+                q["answer"] = display.short("、".join(values), 1024)
+        result.append(q)
+    require(result)
+    return dict(kind="question", questions=result), skipped
+
+
+def _call(display, call, turn, state, result, detail):
+    # ChatToolCall. Never display arguments_json, thinking signatures, or an
+    # untyped result. Only command output and structured edits have details.
+    key, name = call.text(1), call.text(2)
+    require(valid_id(key) and name)
+    arguments = call.text(3)
+    try:
+        args = json.loads(arguments or "{}")
+        require(isinstance(args, dict))
+        # JSON escapes can introduce lone surrogates even in valid UTF-8.
+        if "\\ud" in arguments or "\\uD" in arguments:
+            json.dumps(args, ensure_ascii=False).encode("utf-8")
+    except UnicodeError as exc:
+        raise FeedUnavailable("unsupported") from exc
+    except (ValueError, RecursionError):
+        # The planner can be part-way through writing a call.
+        require(state != "ok")
+        args = {}
+    typed = result.child(6)  # GenericStepResult.payload (google.protobuf.Any)
+    payload = None
+    if 6 in result and name in _TYPES:
+        require(typed.text(1) == "type.googleapis.com/exa.cortex.core.tools." + _TYPES[name])
+        # ReadFile.value can include a large document or media. It has
+        # nothing to contribute to the feed, even on a detail request.
+        payload = Message() if name == "read_file" else typed.child(2)
+    if state == "ok" and name in _TYPES:
+        require(payload is not None)
+    body = ""
+    path = args.get("Path") or args.get("path")
+    if name == "run_command" or (name.endswith("_bash") and string(args.get("command"))):
+        raw = args.get("CommandLine") or args.get("command")
+        if payload is not None:
+            raw = payload.text(6) or raw
+            if state == "ok" and (payload.number(1) or payload.number(2)):
+                state = "failed"
+        require(state != "ok" or string(raw))
+        description = args.get("description") or args.get("toolSummary")
+        item = tool(display, "bash", {"command": raw, "description": description})
+        if name == "run_command" and 1 in result:
+            output = result.text(1)
+            if output:
+                item["more"] = True
+                if detail:
+                    body = display.clean(output)
+    elif name in ("edit_file", "write_file"):
+        if payload is not None:
+            item, body = _edit(display, payload, detail)
+        else:
+            item = tool(display, "edit", {"path": path})
+    elif name == "ask_question":
+        if payload is not None:
+            item, skipped = _answered(display, payload)
+            if skipped:
+                state = "cancelled"
+        else:
+            entries = args.get("questions", [])
+            require(isinstance(entries, list) and len(entries) <= 64)
+            item = questions(display, args)
+            for q, entry in zip(item["questions"], entries):
+                q["multi"] |= bool(obj(entry).get("is_multi_select"))
+    elif name == "manage_task":
+        plan = payload.text(3) if payload is not None else ""
+        plan = plan or string(args.get("Input")) or string(args.get("toolSummary")) or "更新任务"
+        item = tool(display, "plan", {"plan": plan})
+    elif name in ("read_file", "list_dir") or (path and name.endswith(("_read", "_list"))):
+        require(name != "read_file" or state != "ok" or string(path))
+        item = tool(display, "read", {"path": path})
+    elif name in ("grep_search", "find_by_name") or name.endswith(("_grep", "_glob")):
+        item = tool(display, "grep", args)
+    elif name in ("search_web", "read_url_content"):
+        item = tool(display, "websearch", args)
+    elif name == "invoke_subagent":
+        item = tool(display, "agent", {"description": args.get("toolSummary")})
+    else:
+        item = tool(display, "other", {})
+    item.update(id=f"call:{turn}:{key}", state=state)
+    return item, body
+
+
+@dataclass(slots=True)
+class _Step:
+    checksum: int
+    items: list
+    title: str | None = None
+    active: bool = False
+    updated: int = 0
+    calls: dict | None = None
+    receipt: _fugato.Receipt | None = None
+
+
+def _add_call(step, display, call, turn, state, result, detail, size):
+    name = call.text(2)
+    key = f"call:{turn}:{call.text(1)}"
+    require(key not in step.calls)
+    step.calls[key] = name
+    if name == "call_mcp_tool":
+        require(valid_id(call.text(1)))
+        if size <= _fugato.LIMIT:
+            receipt = _fugato.agy_receipt(display, call, turn, result, state, detail)
+            if receipt is not None:
+                if receipt.job:
+                    step.receipt = receipt
+                step.items.extend(p.data for p in receipt.parts)
+                return next((p.body for p in receipt.parts if p.body), "")
+        # Unknown servers and malformed receipts remain opaque tools.
+        item, body = dict(tool(display, "other", {}), state=state, id=key), ""
+    else:
+        item, body = _call(display, call, turn, state, result, detail)
+    step.items.append(item)
+    return body
+
+
+def _decode(display, idx, kind, status, buf, checksum, detail=False):
+    step = _Step(checksum, [])
+    if kind not in _BODY:
+        return step, ""
+    envelope = Message(buf)
+    require(envelope.number(1) == kind and envelope.number(4) == status)
+    require(status in _ACTIVE or status in (3, 4, 5, 6, 7, 12))
+    require(_BODY[kind] in envelope and sum(field in envelope for field in _BODY.values()) == 1)
+    if kind == SYSTEM or status == 5:
+        return step, ""
+    meta, data = envelope.child(5), envelope.child(_BODY[kind])
+    source = meta.number(3)
+    if kind == USER:
+        require(source in (3, 4, 5, 6))
+        if source != 4:
+            return step, ""
+        require(status != 3 or any(i in data for i in (2, 3, 9)))
+    if kind in (PLANNER, GENERIC):
+        require(source == 2)
+    turn = meta.text(12)
+    require(not turn or valid_id(turn))
+    at = _timestamp(meta, 1)
+    step.updated = max(at, _timestamp(meta, 22), _timestamp(meta, 32))
+    step.active = status in _ACTIVE
+    body = ""
+    if kind == USER:
+        # Ignore implicit prompts, scope items, attached state, and user_config.
+        text = data.text(2) or "".join(part.text(1) for part in data.many(3))
+        text = display.text(text, user=True)
+        if human(text):
+            step.items.append(dict(kind="user", text=text))
+    elif kind == PLANNER:
+        # Only responses are visible. Neither thinking nor raw_thinking is text.
+        require(status != 3 or any(i in data for i in (1, 3, 7, 8, 16, 20)))
+        text = display.text(data.text(8) or data.text(1))
+        if text.strip():
+            step.items.append(dict(kind="assistant", text=text))
+        step.calls = {}
+        for call in data.many(7, 256):
+            state = "running" if status == 3 else _state(status)
+            _add_call(step, display, call, turn, state, Message(), False, len(buf))
+            step.active |= state == "running"
+    elif kind == GENERIC:
+        call = meta.child(4)
+        state = "cancelled" if status in (4, 7) and _declined(envelope) else _state(status)
+        step.calls = {}
+        try:
+            result = data.child(2)
+        except FeedUnavailable:
+            if call.text(2) != "call_mcp_tool":
+                raise
+            result = Message()
+        body = _add_call(step, display, call, turn, state, result, detail, len(buf))
+    elif kind == CHECKPOINT:
+        step.title = display.title(data.text(10))
+        step.items.append(notice("compacted"))
+    if status == 12 or (kind == PLANNER and status == 6):
+        step.items.append(notice("interrupted"))
+    elif kind == ERROR or (kind == PLANNER and status in (4, 7)):
+        step.items.append(notice("error"))
+    for item in step.items:
+        item.setdefault("id", f"{idx}:{item['kind']}")
+        if turn:
+            item["turn"] = turn
+        if at:
+            item["at"] = at
+    return step, body
+
+
+class _Busy(FeedUnavailable):
+    def __init__(self):
+        super().__init__("no_record")
+
+
+@contextmanager
+def _reading():
+    try:
+        yield
+    except sqlite3.Error as exc:
+        code = getattr(exc, "sqlite_errorcode", 0) & 255
+        if code in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
+            raise _Busy() from exc
+        transient = code in (sqlite3.SQLITE_CANTOPEN, sqlite3.SQLITE_IOERR, sqlite3.SQLITE_READONLY)
+        raise FeedUnavailable("no_record" if transient else "unsupported") from exc
+    except OSError as exc:
+        raise FeedUnavailable("no_record") from exc
+
+
+def generation_model(db):
+    # agy 1.6.4: the final generation can contain a very large request.
+    # Seek over it. Only field 1.21 is the model's public display name.
+    import engine
+    try:
+        idx, = db.execute("select idx from gen_metadata order by idx desc limit 1").fetchone()
+        with db.blobopen("gen_metadata", "data", idx, readonly=True) as blob:
+            field = Message(blob).child(1)
+            start, end = field._one(21, None)
+            if 0 < end-start <= 128:
+                return engine.agy_value(blob[start:end].decode())
+    except (sqlite3.Error, FeedUnavailable, ValueError, TypeError):
+        pass
+    return {}
+
+
+class Antigravity(Feed):
+    """One short autocommit read per blob. No locks held between feed calls."""
+    def __init__(self, ref, roots):
+        self._path = _path(ref, roots)
+        self._display = Display(roots.home)
+        self._db = None
+        self._limit = 60
+        self._last = None
+        self._visible = 0
+        self._steps = {}
+        self.bad_records = self.unknown_steps = 0
+        self.gen = token_hex(12)
+        with _reading():
+            self._connect()
+
+    def _connect(self):
+        self.close()
+        if self._path.is_symlink():
+            raise FeedUnavailable("no_record")
+        self._identity = identity(self._path.stat())
+        self._file_id = digest(repr((self._identity, self._path.stem)).encode())
+        self._version = None
+        self._db = sqlite3.connect(self._path.as_uri() + "?mode=ro", uri=True,
+                                   timeout=0, autocommit=True)
+        try:
+            self._db.execute("pragma query_only=on")
+            self._db.execute("pragma trusted_schema=off")
+            self._check()
+        except BaseException:
+            self.close()
+            raise
+
+    def _check(self):
+        require(self._db.execute("pragma user_version").fetchone() == (1,))
+        info = self._db.execute("pragma table_info(steps)").fetchall()
+        columns = {r[1]: r[2].upper() for r in info}
+        require([r[1] for r in info if r[5]] == ["idx"])  # blobopen uses rowid
+        require(all(columns.get(k) == "INTEGER" for k in ("idx", "step_type", "status", "step_format"))
+                and columns.get("step_payload") == "BLOB")
+        ids = self._db.execute("select cascade_id from trajectory_meta limit 2").fetchall()
+        if ids != [(self._path.stem,)]:
+            raise FeedUnavailable("no_record")
+
+    def _version_now(self):
+        return self._db.execute("pragma data_version").fetchone()[0]
+
+    def _read(self, idx, kind, status, length, detail=False):
+        # Stream the checksum of oversized steps (usually read_file media).
+        # Decode just their wire headers and visible fields by offset.
+        require(isinstance(length, int) and 0 <= length <= 128 * 1024 * 1024)
+        with self._db.blobopen("steps", "step_payload", idx, readonly=True) as blob:
+            if len(blob) != length:
+                raise _Busy()  # in flight, retry on next poll
+            if (length > 1024 * 1024 and kind == GENERIC
+                    and Message(blob).child(5).child(4).text(2) in ("read_file", "call_mcp_tool")):
+                checksum = 0
+                while chunk := blob.read(_CHUNK):
+                    checksum = crc32(chunk, checksum)
+                return self._decoded(idx, kind, status, blob, checksum, detail)
+            require(length <= 8 * 1024 * 1024)
+            buf = blob.read()
+        return self._decoded(idx, kind, status, buf, crc32(buf), detail)
+
+    def _decoded(self, idx, kind, status, buf, checksum, detail):
+        checksum = crc32(f"{kind}:{status}:{len(buf)}".encode(), checksum)
+        old = self._steps.get(idx)
+        if not detail and old and old.checksum == checksum:
+            return old, ""
+        return _decode(self._display, idx, kind, status, buf, checksum, detail)
+
+    def _scan(self):
+        # An older row can be rewritten without changing its idx, type, status
+        # or size. Recheck bytes only after a commit, reusing unchanged items.
+        self._check()
+        rows = self._db.execute(
+            "select idx,step_type,status,step_format,length(step_payload) from steps order by idx"
+        ).fetchall()
+        steps = {}
+        unknown = 0
+        calls = {}
+        for idx, kind, status, fmt, length in rows:
+            require(type(idx) is int and idx >= 0 and idx not in steps and fmt == 0
+                    and type(kind) is int and type(status) is int)
+            unknown += kind not in _BODY
+            steps[idx], _ = self._read(idx, kind, status, length)
+            if steps[idx].calls:
+                for key, name in steps[idx].calls.items():
+                    require(calls.setdefault(key, name) == name)
+        return steps, unknown
+
+    def _refresh(self):
+        with _reading():
+            if (not self._db or self._path.is_symlink()
+                    or identity(self._path.stat()) != self._identity):
+                self._connect()
+            for _ in range(2):
+                version = self._version_now()
+                if version == self._version:
+                    return
+                try:
+                    steps, unknown = self._scan()
+                except (FeedUnavailable, sqlite3.Error):
+                    if version != self._version_now():
+                        continue  # the writer changed a row between short reads
+                    raise
+                if identity(self._path.stat()) != self._identity:
+                    self._connect()
+                    continue
+                if version == self._version_now():
+                    self._project_steps(steps)
+                    self.engine = generation_model(self._db)
+                    self._version = version
+                    self.unknown_steps = self.bad_records = unknown
+                    return
+            raise _Busy()
+
+    def _project_steps(self, steps):
+        items, details = {}, {}
+        self._receipts = {}
+        rounds, names = {}, {}
+        latest = first = None
+        self._expires = 0
+        for idx, step in steps.items():
+            latest = step.title or latest
+            receipt = step.receipt
+            if receipt and receipt.count:
+                rounds[receipt.job] = receipt.count
+            if step.items or step.active or step.updated:
+                self._expires = 0
+                if step.active:
+                    updated = step.updated / 1000 or self._path.stat().st_mtime
+                    if updated <= time.time() + 60:
+                        self._expires = updated + _STALE
+            for item in step.items:
+                if receipt and item["kind"] == "worker":
+                    info = item["worker"]
+                    if receipt.by_name:
+                        item = dict(item, worker=dict(info, id=names.get(info["name"], "")))
+                    else:
+                        names[info["name"]] = info["id"]
+                    if not receipt.count and info["event"] == "finished":
+                        item = dict(item, id=_fugato.finish_id(receipt.job, rounds.get(receipt.job, 1)))
+                    if self._receipts.setdefault(item["id"], idx) != idx:
+                        continue
+                key = item["id"]
+                if not first and item["kind"] == "user":
+                    first = self._display.title(item["text"])
+                if key in items and "at" in items[key]:
+                    item = dict(item, at=items[key]["at"])
+                items[key] = item
+                if item.get("more"):
+                    details[key] = idx
+        self._title = latest or first
+        self._steps, self._items, self._details = steps, items, details
+        self._indices = list(steps)
+        self._ids = list(items)
+        self._boundary = self._fingerprint(len(steps), len(items))
+        self._tail = "".join(f"{steps[k].checksum:08x}" for k in self._indices[-_TAIL:])
+        if self._last and self._changed(self._last.cursor) is None:
+            self.gen = token_hex(12)
+
+    def _fingerprint(self, n, count):
+        # Bind a resume token to the old ordered item ids, row indices and
+        # immutable prefix. A disappearing item or row needs a fresh snapshot.
+        prefix = [(idx, self._steps[idx].checksum if i < n - _TAIL else None)
+                  for i, idx in enumerate(self._indices[:n])]
+        return digest(repr((self._file_id, prefix, self._ids[:count])).encode())
+
+    def _cursor(self):
+        end = self._indices[-1] if self._indices else -1
+        return f"{self.gen}.{end}.{len(self._steps)}.{len(self._ids)}.{self._boundary}.{self._tail}.{self._visible}"
+
+    def _changed(self, cursor):
+        try:
+            gen, end, n, count, boundary, tail, visible = cursor.split(".")
+            end, n, count, visible = int(end), int(n), int(count), int(visible)
+        except (ValueError, AttributeError):
+            return None
+        if (not re.fullmatch("[0-9a-f]{24}", gen) or not 0 <= n <= len(self._steps)
+                or not 0 <= visible <= count <= len(self._items) or end != (self._indices[n - 1] if n else -1)
+                or boundary != self._fingerprint(n, count)
+                or not re.fullmatch(f"[0-9a-f]{{{8 * min(n, _TAIL)}}}", tail)):
+            return None
+        changed = set(self._indices[n:])
+        for i, idx in enumerate(self._indices[max(0, n - _TAIL):n]):
+            if self._steps[idx].checksum != int(tail[8 * i:8 * i + 8], 16):
+                changed.add(idx)
+        ids = {item["id"] for idx in changed for item in self._steps[idx].items if item["kind"] != "worker"}
+        ids.update(key for key, idx in self._receipts.items() if idx in changed)
+        return visible, ids
+
+    def _batch(self, items, more=False):
+        return Batch(self.gen, self._cursor(), items, more,
+                     "working" if time.time() < self._expires else "idle")
+
+    def snapshot(self, limit: int) -> Batch:
+        self._refresh()
+        self._limit = max(1, limit)
+        self._visible = max(0, len(self._ids) - self._limit)
+        self._last = self._batch([self._items[k] for k in self._ids[-self._limit:]],
+                                 len(self._ids) > self._limit)
+        return self._last
+
+    def poll(self) -> Batch | None:
+        try:
+            self._refresh()
+        except _Busy:
+            if self._last:
+                return None  # busy, try again without advancing the cursor
+            raise
+        if not self._last:
+            return None  # a reconnect may call poll before since
+        if self.gen != self._last.gen:
+            batch = self.snapshot(self._limit)
+            batch.reset = True
+            return batch
+        now = self._batch([])
+        if now.turn == self._last.turn and now.cursor == self._last.cursor:
+            return None
+        return self._resume(self.gen, self._last.cursor)
+
+    def since(self, gen: str, cursor: str) -> Batch | None:
+        self._refresh()
+        return self._resume(gen, cursor)
+
+    def _resume(self, gen, cursor):
+        if (not isinstance(cursor, str) or cursor.partition(".")[0] != gen
+                or (self._last and self.gen != gen)):
+            return None
+        changed = self._changed(cursor)
+        if changed is None:
+            return None
+        visible, ids = changed
+        self._visible = min(visible, self._visible) if self._last else visible
+        self.gen = gen
+        self._last = self._batch([self._items[k] for k in self._ids[self._visible:] if k in ids])
+        return self._last
+
+    def before(self, item_id: str, limit: int) -> Batch:
+        if not self._last:
+            self._refresh()
+        end = self._ids.index(item_id) if item_id in self._items else 0
+        start = max(0, end - max(0, limit))
+        if start < end and start < self._visible:
+            self._visible = start
+            if self._last:
+                # Paging changes the visible floor, not the committed rows.
+                base = self._last.cursor.rsplit(".", 1)[0]
+                self._last = replace(self._last, cursor=f"{base}.{start}")
+        return self._batch([self._items[k] for k in self._ids[start:end]], start > 0)
+
+    def detail(self, item_id: str) -> Detail:
+        if not self._last:
+            self._refresh()
+        if item_id in self._details:
+            idx = self._details[item_id]
+            with _reading():
+                row = self._db.execute(
+                    "select step_type,status,length(step_payload) from steps where idx=?", (idx,)
+                ).fetchone()
+                if row and identity(self._path.stat()) == self._identity:
+                    step, body = self._read(idx, *row, detail=True)
+                    if step.checksum == self._steps[idx].checksum:
+                        diff = self._items[item_id]["kind"] == "edit"
+                        return Detail(clip(body, _CHUNK), diff, len(body.encode()) > _CHUNK)
+        return Detail("", False, False)
+
+    def title(self) -> str | None:
+        try:
+            self._refresh()
+        except _Busy:
+            return self._title if self._last and self._version is not None else None
+        return self._title
+
+    def close(self) -> None:
+        if self._db is not None:
+            self._db.close()
+            self._db = None

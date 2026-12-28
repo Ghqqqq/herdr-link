@@ -1,0 +1,502 @@
+"""Phone file storage and guarded editor integration. Only temporary homes."""
+from contextlib import contextmanager
+import os
+from pathlib import Path
+import secrets
+import sqlite3
+import stat
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+HERE = Path(__file__).resolve().parent
+sys.path[:0] = [str(HERE), str(HERE.parent)]
+import files
+import herdr
+import prompts
+import run_worker as lab
+from wire import Reject, action, now
+
+
+def key():
+    return "f_" + secrets.token_hex(16)
+
+
+def put_request(name="截图.JPG", size=1):
+    return dict(type="file.put", nonce=secrets.token_hex(8), token=key(),
+                name=name, size=size, kind="image/jpeg", conn=1)
+
+
+def write_file(ready, size=1):
+    path = Path(ready["dir"]) / ready["name"]
+    with path.open("xb") as out:
+        out.truncate(size)
+    path.chmod(0o600)
+    st = path.lstat()
+    return path, dict(type="file.finish", conn=1, token=ready["token"],
+                      code="", dev=st.st_dev, ino=st.st_ino)
+
+
+class Storage(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name).resolve() / "link-files"
+        self.store = files.Files(None)
+        self.store.device = "one"
+        self.store.root = self.root
+        self.db = sqlite3.connect(":memory:")
+        self.addCleanup(self.db.close)
+        self.store.run(self.db, lambda: None)
+
+    def transfer(self, m):
+        return self.store.transfer(m["token"], m, dict(type="file.error", code="failed"))
+
+    def upload(self, size=1):
+        ready = self.transfer(put_request(size=size))
+        path, done = write_file(ready, size)
+        self.assertEqual(self.transfer(done), {"type": "file.done", "token": ready["token"]})
+        return path, ready["token"]
+
+    def test_names(self):
+        names = set()
+        for raw in ("..", "...a/B\\C:中\x00\n\u202e\".JpG", "中文" * 300 + ".PNG",
+                    "𐐷" * 12000 + ".JPEG", "e\u0301ت中🎉.TXT", ".hidden", "a." + "𐐷" * 100):
+            for _ in range(2):
+                name = files.safe_name(raw)
+                self.assertTrue(name.isprintable() and not name.startswith("."))
+                self.assertFalse(set('/\\:"\x00') & set(name))
+                self.assertLessEqual(len(name), 80)
+                self.assertLessEqual(len(name.encode()), 255)
+                self.assertNotIn(name, names)
+                names.add(name)
+        name = files.safe_name("../A/我爱北京（圖）.JPG")
+        self.assertIn("我爱北京", name)
+        self.assertTrue(name.endswith(".jpg"))
+        path, _ = self.upload()
+        other, _ = self.upload()
+        self.assertNotEqual(path, other)
+        for d in (self.root, path.parent):
+            self.assertEqual(stat.S_IMODE(d.stat().st_mode), 0o700)
+
+    def test_cleanup_provenance(self):
+        old, _ = self.upload()
+        edited, _ = self.upload()
+        swapped, _ = self.upload()
+        linked, _ = self.upload()
+        edited.write_bytes(b"user data")
+        swapped.rename(swapped.with_suffix(".keep"))
+        swapped.write_bytes(b"x")
+        swapped.chmod(0o600)
+        linked.unlink()
+        linked.symlink_to(old)
+        unknown = old.with_name("stranger.jpg")
+        unknown.touch()
+        os.utime(unknown, (1, 1))
+        other = self.root / "2000-01-01"
+        other.mkdir(mode=0o700)
+        self.store.clean(now() + 13 * files.DAY)
+        self.assertTrue(old.exists())
+        self.store.clean(now() + 15 * files.DAY)
+        self.assertFalse(old.exists())
+        self.assertTrue(linked.is_symlink() and edited.exists() and swapped.exists() and unknown.exists())
+        self.assertTrue(other.is_dir() and old.parent.is_dir())
+        for name in old.parent.iterdir():
+            name.unlink()
+        self.store.clean(now() + 16 * files.DAY)
+        self.assertFalse(old.parent.exists())
+        self.assertTrue(other.is_dir())
+
+    def test_no_links_or_overwrite(self):
+        target = self.root.parent / "foreign"
+        target.mkdir(mode=0o700)
+        self.root.symlink_to(target)
+        with self.assertRaises(OSError):
+            self.transfer(put_request())
+        self.assertFalse(list(target.iterdir()))
+        self.root.unlink()
+        path, k = self.upload()
+        path.parent.rename(target / "moved")
+        path.parent.symlink_to(target / "moved")
+        with self.assertRaisesRegex(Reject, "gone"):
+            self.store.claim([k], "operation")
+        self.store.clean(now() + 15 * files.DAY)
+        self.assertTrue(path.exists())
+        self.assertTrue(path.parent.is_symlink())
+
+    def test_limits_atomic_and_device(self):
+        m = put_request(size=files.FILE_LIMIT + 1)
+        self.assertEqual(self.transfer(m)["code"], "too_large")
+        keys = [self.upload(files.FILE_LIMIT)[1] for _ in range(8)]
+        keys.append(self.upload()[1])
+        with self.assertRaisesRegex(Reject, "full"):
+            self.store.claim(keys, "all")
+        self.store.device = "two"
+        with self.assertRaisesRegex(Reject, "gone"):
+            self.store.claim(keys[:1], "wrong")
+        self.store.device = "one"
+        self.assertEqual(len(self.store.claim(keys[:8], "ok")), 8)
+        with self.assertRaisesRegex(Reject, "gone"):
+            self.store.claim(keys[:1], "again")
+        with patch.object(files, "now", return_value=now() + files.DAY):
+            with self.assertRaisesRegex(Reject, "expired"):
+                self.store.claim(keys[-1:], "late")
+
+    def test_wire(self):
+        m = dict(type="send", id=lab.TID, nonce="abcdefgh", key="abc", agent="claude",
+                 text="", mode="submit", madeAt=now())
+        k = key()
+        self.assertEqual(action(dict(m, files=[k]))["files"], [k])
+        for bad in (None, k, [], [k, k], [None], ["../a"], [key() for _ in range(11)]):
+            with self.assertRaises(Reject):
+                action(dict(m, files=bad))
+        with self.assertRaises(Reject):
+            action(dict(m, agent="shell", files=[k]))
+        with self.assertRaises(Reject):
+            action(dict(m, text="a\x01b", files=[k]))
+
+    def test_daily_sweep_and_substitution(self):
+        path, k = self.upload()
+        at = now() + 14 * files.DAY - 10_000
+        self.assertEqual(self.store.daily(at), at + files.DAY)
+        self.assertEqual(self.store.daily(at + 20_000), at + files.DAY)
+        self.assertTrue(path.exists())
+        self.store.daily(at + files.DAY)
+        self.assertFalse(path.parent.exists())
+        path, k = self.upload()
+        path.unlink()
+        path.symlink_to(self.root)
+        with self.assertRaisesRegex(Reject, "gone"):
+            self.store.claim([k], "wrong-file")
+
+
+def captured(agent, case):
+    # The actual 148-column editor and status rows, with transcript removed
+    # and local filenames and conversation titles replaced for the fixtures.
+    raw = (HERE / "file_screens" / f"{agent}-{case}.ansi").read_text()
+    if agent == "codex":
+        raw = prompts.unfill(raw)
+    return prompts.Screen(herdr.parser_text(raw), raw, 148, 43, False)
+
+
+class Captures(unittest.TestCase):
+    def test_image_serials_and_separators(self):
+        for agent, first, pair, caption, mixed in (("claude", 8, 9, 11, 13), ("codex", 1, 1, 1, 1)):
+            for case, prefix, part, picture, expected in (
+                ("one", "", '"/tmp/图 一.png"', True, f"[Image #{first}]"),
+                ("two", f"[Image #{pair}]", '"/tmp/图二.jpg"', True,
+                 f"[Image #{pair}] [Image #{pair+1}]"),
+                ("two-text", f"[Image #{caption}] [Image #{caption+1}]", "两张图什么颜色", False,
+                 f"[Image #{caption}] [Image #{caption+1}] 两张图什么颜色"),
+                ("mix", f'[Image #{mixed}] "/tmp/demo files/说明.txt"', "看看这两个", False,
+                 f'[Image #{mixed}] "/tmp/demo files/说明.txt" 看看这两个')):
+                with self.subTest(agent=agent, case=case):
+                    view = captured(agent, case)
+                    self.assertEqual(prompts.composer(agent, view), expected)
+                    self.assertTrue(prompts.holds(agent, view, expected))
+                    editor = files.Editor(agent, prefix)
+                    editor.expect(part, picture)
+                    editor(dict(kind=agent), view)
+                    editor(dict(kind=agent), view)  # another guard look, same step
+                    self.assertEqual(editor.visible, expected)
+                    editor.expect('"/tmp/missing.png"', True)
+                    with self.assertRaises(Reject):
+                        editor(dict(kind=agent), view)
+
+    def test_repeated_look_cannot_replace_a_chip(self):
+        for agent in ("claude", "codex"):
+            view = captured(agent, "one")
+            editor = files.Editor(agent)
+            editor.expect('"/tmp/图 一.png"', True)
+            editor(dict(kind=agent), view)
+            raw = view.ansi.replace("[Image #", "[Image #9")
+            changed = prompts.Screen(herdr.parser_text(raw), raw, 148, 43, False)
+            with self.assertRaises(Reject):
+                editor(dict(kind=agent), changed)
+
+    def test_media_is_separate_from_agy_text(self):
+        for case, count, value in (("one", 1, ""), ("two", 3, ""), ("two-text", 5, "两张图什么颜色"),
+                                   ("mix", 6, '"/tmp/demo files/说明.txt" 看看这两个')):
+            with self.subTest(case=case):
+                view = captured("agy", case)
+                self.assertEqual(prompts.agy_media(view), count)
+                self.assertEqual(prompts.composer("agy", view), value)
+                self.assertEqual(prompts.draft("agy", view), f"已附加 {count} 个文件" + ("\n" + value if value else ""))
+                plain = prompts.Screen(view.text, "", 148, 43, False)
+                self.assertEqual(prompts.agy_media(plain), count)
+                self.assertEqual(prompts.composer("agy", plain), value)
+                if value:
+                    self.assertTrue(prompts.holds("agy", plain, value))
+                editor = files.Editor("agy")
+                editor.media = count - int(not value)
+                editor.expect(value or '"/tmp/图 一.png"', not value)
+                editor(dict(kind="agy"), view)
+                editor(dict(kind="agy"), view)
+                editor.media += 1
+                with self.assertRaises(Reject):
+                    editor(dict(kind="agy"), view)
+        editor = files.Editor("agy")
+        editor.expect('"/tmp/image.png"', True)
+        with self.assertRaises(Reject):  # recording has three, not one
+            editor(dict(kind="agy"), captured("agy", "two"))
+        view = captured("agy", "one")
+        raw = view.ansi.replace("to expand)\x1b[0m", "to expand)\x1b[0m\nold transcript")
+        view = prompts.Screen(herdr.parser_text(raw), raw, 148, 43, False)
+        self.assertEqual(prompts.agy_media(view), 0)
+
+
+class Server(lab.Server):
+    """Actual prompt recognisers read this stand-in's ANSI composer."""
+    real_worker = True
+    fault = None
+    media = 0
+
+    def reply(self, method, params):
+        tid = next((k for k, p in self.panes.items() if p["pane_id"] == params.get("pane_id")), None)
+        old = self.drafts.get(tid, "")
+        result = super().reply(method, params)
+        if tid is None or tid == lab.SHELL:
+            return result
+        agent = self.panes[tid]["agent"]
+        if method == "pane.read":
+            draft = self.drafts.get(tid, "").replace("\n", "\n  ")
+            rule = "─" * 240
+            mark = dict(claude="❯ ", codex="› ", agy="> ")[agent]
+            cursor = "\x1b[7m \x1b[0m" if agent == "claude" else ""
+            foot = "? for shortcuts" if agent != "agy" else (
+                "" if draft else "? for shortcuts  ") + "auto · Gemini Neon · high"
+            if draft.endswith("[Pasted text #1]"):
+                foot = "paste again to expand"
+            media = f"  ▸ 📎 {self.media} media attached  (ctrl+o to expand)\n" if self.media else ""
+            result["read"]["text"] = f"history\n\n\n\n\n{media}{rule}\n{mark}\x1b[1m{draft}\x1b[0m{cursor}\n{rule}\n  {foot}"
+        elif method == "pane.send_text":
+            part = params["text"][6:-6]
+            if part.endswith(('.jpg"', '.png"')) and part.startswith('"/') and self.fault != "literal":
+                if agent == "agy":
+                    self.media += 2 if self.fault == "jump" else 1
+                    part = ""
+                else:
+                    part = f"[Image #{old.count('[Image #')+1}]"
+            if agent == "claude" and len(part) > 800:
+                part = "[Pasted text #1]"
+            if self.fault == "drop" or self.fault == "partial" and old:
+                part = ""
+            if self.fault == "replace" and old:
+                old = ""
+            if self.fault == "change":
+                self.foreground[tid] = "zsh"
+            self.drafts[tid] = old + (" " if part and old.endswith("]") else "") + part
+            if self.fault == "lost_paste":
+                return None
+        elif method == "pane.send_keys" and params["keys"] == ["enter"] and self.fault == "lost_enter":
+            self.drafts[tid] = old  # even if the old editor is still visible
+            return None
+        elif method == "pane.send_keys" and params["keys"] in (["ctrl+u"], ["ctrl+c"]):
+            self.drafts.pop(tid, None)
+        elif method == "pane.send_keys" and params["keys"] == ["esc"] and self.fault != "stuck":
+            self.media = 0
+        return result
+
+
+@contextmanager
+def phone(agent="claude"):
+    original = subprocess.Popen
+
+    def start(*args, **kwargs):
+        if "env" in kwargs:
+            kwargs["env"]["HERDR_LINK_PHONE"] = "paired-device"
+        return original(*args, **kwargs)
+
+    with patch.object(lab, "Server", Server), patch.object(subprocess, "Popen", start):
+        with lab.fixture(panes={lab.TID: lab.pane(lab.TID, agent), lab.SHELL: lab.pane(lab.SHELL, None)}) as pair:
+            yield pair
+
+
+def upload(client, name="图.JPG", kind="image/jpeg"):
+    request = dict(put_request(name), kind=kind)
+    del request["conn"]
+    client.send(request.pop("type"), **request)
+    ready = client.get("file.ready")
+    path, done = write_file(ready)
+    del done["conn"]
+    client.send(done.pop("type"), **done)
+    assert client.get("file.done")["token"] == request["token"]
+    return str(path), request["token"]
+
+
+def pastes(server):
+    return [params["text"][6:-6] for method, params, _ in server.effects if method == "pane.send_text"]
+
+
+class Paste(unittest.TestCase):
+    def test_restart_chips_and_ledger(self):
+        with phone() as (c, s):
+            self.assertIn("files", c.features)
+            first, x = upload(c)
+            second, y = upload(c)
+            doc, z = upload(c, "混合.TXT", "text/plain")
+            c.finish(kill=True)
+            c.start()
+            message = dict(text="看这两个 pictures", madeAt=now(), files=[x, y, z], nonce="restart_1")
+            c.act("send", **message)
+            self.assertEqual(pastes(s), [f'"{first}"', f'"{second}"', f'"{doc}" ', message["text"]])
+            self.assertEqual(s.items[lab.TID][-1]["text"],
+                             f'[Image #1] [Image #2] "{doc}" ' + message["text"])
+            c.finish(kill=True)
+            c.start()
+            c.act("send", **message)
+            c.act("send", status="rejected", code="mismatch", **dict(message, files=[y, x, z]))
+            c.act("send", text="", files=[x], status="rejected", code="gone")
+            self.assertEqual(len(s.effects), 5)
+
+    def test_fill_shell_draft_retry(self):
+        with phone() as (c, s):
+            path, k = upload(c)
+            c.act("send", id=lab.SHELL, text="", files=[k], status="rejected", code="invalid")
+            c.act("send", id=lab.SHELL, agent="claude", text="", files=[k], status="rejected", code="changed")
+            s.drafts[lab.TID] = "from Mac"
+            c.act("send", text="", files=[k], status="rejected", code="draft")
+            self.assertFalse(s.effects)
+            s.drafts.clear()
+            c.act("send", text="", mode="fill", files=[k])
+            self.assertEqual(pastes(s), [f'"{path}"'])
+            self.assertEqual(len(s.effects), 1)
+            self.assertEqual(s.drafts[lab.TID], "[Image #1]")
+
+    def test_quoted_paths(self):
+        for agent in ("codex", "agy"):
+            with self.subTest(agent=agent), phone(agent) as (c, s):
+                path, a = upload(c)
+                data, b = upload(c, "notes.pdf", "application/pdf")
+                c.act("send", text="", files=[a, b])
+                self.assertEqual(pastes(s), [f'"{path}"', f'"{data}"'])
+                self.assertEqual(s.effects[-1][1]["keys"], ["enter"])
+
+    def test_missing_or_replaced_never_returns(self):
+        for fault in ("drop", "replace", "change"):
+            with self.subTest(fault=fault), phone() as (c, s):
+                _, k = upload(c)
+                s.fault = fault
+                n = c.issue("send", text="caption", files=[k])
+                c.outcome(n, "unknown", "changed" if fault == "change" else "unavailable", timeout=5)
+                self.assertEqual(len(pastes(s)), 2 if fault == "replace" else 1)
+                self.assertTrue(all(method == "pane.send_text" for method, _, _ in s.effects))
+                c.act("send", text="", files=[k], status="rejected", code="gone")
+
+    def test_join_and_override(self):
+        with phone() as (c, s):
+            _, a = upload(c)
+            s.drafts[lab.TID] = "原文"
+            for mode in ("join", "aside"):
+                c.act("send", text="new", mac=dict(do=mode, text="原文"), files=[key()],
+                      status="rejected", code="gone")
+            self.assertFalse(s.effects)
+            c.act("send", text="new", mac=dict(do="join", text="原文"), files=[a])
+            self.assertEqual(pastes(s)[0], "\n")
+            self.assertEqual(s.items[lab.TID][-1]["text"], "原文\n[Image #1] new")
+            _, b = upload(c, "doc.pdf", "application/pdf")
+            c.act("send", text="extra", sure=True, files=[b])
+            self.assertEqual(s.effects[-1][1]["keys"], ["enter"])
+
+    def test_aside_and_folded_caption(self):
+        with phone() as (c, s):
+            _, a = upload(c)
+            s.drafts[lab.TID] = "Mac draft"
+            c.act("send", text="注释" * 600, mac=dict(do="aside", text="Mac draft"), files=[a])
+            self.assertEqual(s.items[lab.TID][-1]["text"], "[Image #1] [Pasted text #1]")
+            self.assertEqual(s.effects[-1][1]["keys"], ["enter"])
+
+    def test_override_uses_the_visible_image_evidence(self):
+        for agent in ("claude", "codex", "agy"):
+            with self.subTest(agent=agent), phone(agent) as (c, s):
+                _, first = upload(c)
+                _, second = upload(c)
+                c.act("send", text="看两张图", files=[first, second], sure=True)
+                self.assertEqual(s.effects[-1][1]["keys"], ["enter"])
+                self.assertEqual(len(s.effects), 4)
+        with phone("agy") as (c, s):
+            _, a = upload(c)
+            s.fault = "jump"
+            c.act("send", text="", files=[a], sure=True, status="unknown", code="unavailable")
+            self.assertEqual(len(s.effects), 1)
+
+    def test_agy_refuses_old_media_until_verified_aside(self):
+        with phone("agy") as (c, s):
+            s.media = 2
+            s.drafts[lab.TID] = "from Mac"
+            result = c.act("send", text="new", status="rejected", code="draft")
+            self.assertEqual(result["draft"], "已附加 2 个文件\nfrom Mac")
+            _, a = upload(c)
+            c.act("send", text="", files=[a], status="rejected", code="draft")
+            c.act("send", text="new", mac=dict(do="join", text=result["draft"]),
+                  status="rejected", code="draft")
+            self.assertFalse(s.effects)
+            c.act("send", text="new", mac=dict(do="aside", text=result["draft"]))
+            self.assertEqual([params.get("keys") for _, params, _ in s.effects],
+                             [["esc"], ["ctrl+u"], None, ["enter"]])
+            self.assertEqual(s.media, 0)
+            _, b = upload(c, "another.png", "image/png")
+            c.act("send", text="看两张图", files=[a, b])
+            self.assertEqual(s.media, 2)
+
+    def test_agy_no_second_escape_or_wrong_count(self):
+        with phone("agy") as (c, s):
+            s.media, s.fault = 1, "stuck"
+            n = c.issue("send", text="new", mac=dict(do="aside", text="已附加 1 个文件"))
+            c.outcome(n, "unknown", "unavailable", timeout=5)
+            self.assertEqual([params["keys"] for _, params, _ in s.effects], [["esc"]])
+            s.media, s.fault = 0, "jump"
+            _, a = upload(c)
+            n = c.issue("send", text="caption", files=[a])
+            c.outcome(n, "unknown", "unavailable", timeout=5)
+            self.assertEqual(len(s.effects), 2)
+
+    def test_agy_join_keeps_picture_paste_separate(self):
+        with phone("agy") as (c, s):
+            s.drafts[lab.TID] = "原文"
+            path, a = upload(c)
+            c.act("send", text="看图", mac=dict(do="join", text="原文"), files=[a])
+            self.assertEqual(pastes(s), [f'"{path}"', "\n看图"])
+            self.assertEqual(s.items[lab.TID][-1]["text"], "原文\n看图")
+            self.assertEqual(s.media, 1)
+
+    def test_agy_aside_requires_actual_matching_media(self):
+        with phone("agy") as (c, s):
+            old = "已附加 2 个文件"
+            s.drafts[lab.TID] = old
+            c.act("send", text="new", mac=dict(do="aside", text=old), status="rejected", code="draft")
+            s.drafts.clear()
+            s.media = 1
+            c.act("send", text="new", mac=dict(do="aside", text=old), status="rejected", code="draft")
+            self.assertFalse(s.effects)
+            path, a = upload(c)
+            c.act("send", text="", mac=dict(do="aside", text="已附加 1 个文件"), files=[a])
+            self.assertEqual([params.get("keys") for _, params, _ in s.effects], [["esc"], None, ["enter"]])
+            self.assertEqual(pastes(s), [f'"{path}"'])
+
+    def test_recover_only_a_proven_partial_draft(self):
+        for agent, keypress in (("claude", "ctrl+u"), ("codex", "ctrl+c")):
+            with self.subTest(agent=agent), phone(agent) as (c, s):
+                _, a = upload(c)
+                s.fault = "partial"
+                n = c.issue("send", text="caption", files=[a])
+                c.outcome(n, "unknown", "unavailable", timeout=5)
+                self.assertEqual([params.get("keys") for _, params, _ in s.effects], [None, None, [keypress]])
+                self.assertFalse(s.drafts.get(lab.TID))
+
+    def test_lost_reply_or_literal_path(self):
+        for fault in ("lost_paste", "lost_enter", "literal"):
+            with self.subTest(fault=fault), phone("codex") as (c, s):
+                _, a = upload(c)
+                s.fault = fault
+                n = c.issue("send", text="", files=[a])
+                c.outcome(n, "unknown", "unavailable", timeout=5)
+                keypress = "enter" if fault == "lost_enter" else "ctrl+c"
+                self.assertEqual([params.get("keys") for _, params, _ in s.effects], [None, [keypress]])
+                self.assertEqual(bool(s.drafts.get(lab.TID)), fault == "lost_enter")
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

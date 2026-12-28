@@ -1,0 +1,486 @@
+import Foundation
+import Network
+
+/// A Mac inside of the test: speaks the phone protocol on a loopback port, with
+/// invented content that the test decides. Everything runs on one queue.
+final class TalkHost {
+    typealias Message = [String: Any]
+
+    private let queue = DispatchQueue(label: "TalkHost", qos: .userInteractive)
+    private var listener: NWListener?
+    private var link: NWConnection?
+    private var cards: [Message] = []
+    private var feeds: [String: [Message]] = [:]
+    private var bodies: [String: (String, Bool)] = [:]
+    private var crews: [String: Message] = [:]
+    private var results: [String: Message] = [:]
+    private var openFeed: String?
+    private var generation = 0
+    private var gen: String { "g\(generation)" }
+    private var isClosed = false
+    /// Answer to the next `send`. Empty: delivered, and the message is recorded.
+    private var refusal: Message = [:]
+    private(set) var sent: [String] = []
+    /// The same with everything that came with them, and the answers.
+    private(set) var sends: [Message] = []
+    private(set) var answers: [Message] = []
+    /// How often it was asked to stop, and the seconds until it stands.
+    private(set) var stops = 0
+    var stopTakes = 0.0
+    /// Like Claude: a stopped turn gives its text back into the editor.
+    var givesBack = false
+    private var back: String?
+    /// Commands of this Mac. Nil: it cannot list them.
+    var commands: [Message]?
+    /// What a command opens: values of the card.
+    var pages: [String: Message] = [:]
+    private(set) var port: UInt16 = 0
+    /// Pages of this Mac. Nil: a Mac that cannot do that yet.
+    var lab: WebLab?
+    /// Answer to a path: files, their first page and its name, or a reason.
+    enum Shared { case page(token: String, path: String, name: String), no(String) }
+    var share: (String) -> Shared = { _ in .no("missing") }
+    private(set) var askedFiles: [String] = []
+    /// Takes files. Needs a lab for its tunnel.
+    var takesFiles = false { didSet { lab?.put = { [weak self] in self?.arrived($0, $1) } } }
+    /// Answer to the next announced file, instead of a place for it.
+    var putRefusal: String?
+    private var announced: [String: Message] = [:]
+    /// Files that have come, as they were announced, with their bytes.
+    private(set) var files: [(name: String, kind: String, data: Data)] = []
+    private var watchesPorts = false
+    private var ports: [Int] = []
+    /// Requests to close a session, as they came. A `refusal` counts for them as well.
+    private(set) var closes: [Message] = []
+    /// What every worker hands back.
+    var report = "**Done**\n\n- three files"
+    /// What the terminal shows, and what the phone did with it.
+    var screen = ""
+    private(set) var terminal: [Message] = []
+    /// Seconds for one round trip of every message.
+    var roundTrip = 0.0
+    /// Old conversations, newest first. Nil: a Mac that cannot do that yet.
+    var past: [Message]?
+    /// Models of each assistant, and the settings of this Mac. Nil: it cannot do that yet.
+    var models: [String: [Message]]?
+    var look: Message?
+    /// Whether Ghostty has to be told by hand, and the changes as they came.
+    var reload = false
+    private(set) var changes: [String] = []
+    /// Another model for a session: kept for all of them, and the changes as they came.
+    var sharesEngine = false
+    private(set) var engines: [Message] = []
+    /// What was asked for, and the orders to start something.
+    private(set) var asked: [Message] = []
+    private(set) var launches: [Message] = []
+    /// How long a new session is only a terminal, as on a real Mac, until its assistant is there.
+    var birth: TimeInterval = 0
+
+    init() throws {
+        let options = NWParameters.tcp
+        options.requiredInterfaceType = .loopback
+        options.defaultProtocolStack.applicationProtocols.insert(NWProtocolWebSocket.Options(), at: 0)
+        let listener = try NWListener(using: options)
+        let ready = DispatchSemaphore(value: 0)
+        listener.stateUpdateHandler = { if case .ready = $0 { ready.signal() } }
+        listener.newConnectionHandler = { [weak self] link in self?.accept(link) }
+        listener.start(queue: queue)
+        guard ready.wait(timeout: .now() + 5) == .success, let port = listener.port?.rawValue else { throw URLError(.cannotConnectToHost) }
+        self.listener = listener
+        self.port = port
+    }
+
+    func stop() { queue.sync { link?.cancel(); listener?.cancel() } }
+
+    // MARK: Content
+
+    static func item(_ id: String, _ kind: String, _ more: Message = [:]) -> Message {
+        ["id": id, "kind": kind, "at": Int(Date().timeIntervalSince1970 * 1000) - 60_000].merging(more) { $1 }
+    }
+
+    func add(_ id: String, agent: String = "claude", title: String, state: String = "done", items: [Message], crew: Message? = nil) {
+        queue.sync {
+            feeds[id] = items
+            cards.append(["id": id, "agent": agent, "title": title, "folder": "atlas", "state": state, "feed": "ready", "key": "k-" + id,
+                          "stateAt": Int(Date().timeIntervalSince1970 * 1000) - 120_000, "lastItem": items.last?["id"] as? String ?? ""])
+            if let crew { crews[id] = crew.merging(["type": "crew", "id": id]) { $1 } }
+        }
+    }
+
+    /// A session whose record does not exist yet.
+    func addWithoutRecord(_ id: String, title: String, _ more: Message = [:]) {
+        queue.sync {
+            cards.append(["id": id, "agent": "claude", "title": title, "folder": "atlas", "state": "idle", "feed": "none", "key": "k-" + id,
+                          "stateAt": Int(Date().timeIntervalSince1970 * 1000)].merging(more) { $1 })
+        }
+    }
+
+    /// Another state of the workers, while the session is open.
+    func crew(_ id: String, _ workers: [Message]) {
+        queue.sync {
+            let message: Message = ["type": "crew", "id": id, "workers": workers]
+            crews[id] = message
+            write(message)
+        }
+    }
+
+    /// The record appears while the session is open.
+    func record(_ id: String, _ items: [Message], key: String? = nil) {
+        queue.sync {
+            generation += 1
+            feeds[id] = items
+            if let index = cards.firstIndex(where: { $0["id"] as? String == id }) {
+                cards[index]["feed"] = "ready"
+                if let key {
+                    // The same conversation under its final key.
+                    cards[index]["was"] = cards[index]["key"]
+                    cards[index]["key"] = key
+                }
+            }
+            write(inbox)
+            write(["type": "feed.snapshot", "id": id, "gen": gen, "cursor": "1", "items": items, "hasMore": false, "turn": "idle"])
+        }
+    }
+
+    /// Something has started or ended on the Mac.
+    func listen(on ports: [Int]) {
+        queue.sync {
+            self.ports = ports
+            if watchesPorts { write(["type": "web.ports", "ports": ports]) }
+        }
+    }
+
+    func body(_ item: String, _ text: String, diff: Bool = false) { queue.sync { bodies[item] = (text, diff) } }
+
+    func change(_ id: String, _ values: Message) {
+        queue.sync {
+            guard let index = cards.firstIndex(where: { $0["id"] as? String == id }) else { return }
+            cards[index].merge(values) { $1 }
+            write(inbox)
+        }
+    }
+
+    /// News twenty times a second: each time over a slightly slower way, and somebody is one step further.
+    func murmur(_ times: Int) {
+        queue.asyncAfter(deadline: .now() + 0.05) { [weak self] in
+            guard let self, times > 0 else { return }
+            if !self.cards.isEmpty { self.cards[0]["activity"] = "step \(times)" }
+            self.write(self.inbox.merging(["rtt": 20 + times]) { $1 })
+            self.murmur(times - 1)
+        }
+    }
+
+    /// Closed on the Mac.
+    func remove(_ id: String) { queue.sync { cards.removeAll { $0["id"] as? String == id }; write(inbox) } }
+
+    /// The Mac starts its record again. The same ids can mean something else now.
+    func renew(_ id: String, _ items: [Message]) {
+        queue.sync {
+            generation += 1
+            feeds[id] = items
+            write(["type": "feed.snapshot", "id": id, "gen": gen, "cursor": String(items.count), "items": items, "hasMore": false, "turn": "idle"])
+        }
+    }
+
+    /// Cuts the connection. The phone comes back by itself.
+    func drop() { queue.sync { link?.cancel() } }
+
+    /// While true, nobody gets in.
+    func close(_ isClosed: Bool) { queue.sync { self.isClosed = isClosed; if isClosed { link?.cancel() } } }
+
+    /// New items while the session is open.
+    func push(_ id: String, _ items: [Message], turn: String = "idle") {
+        queue.sync {
+            feeds[id, default: []] += items
+            write(["type": "feed.delta", "id": id, "gen": gen, "cursor": String(feeds[id]?.count ?? 0), "items": items, "turn": turn])
+        }
+    }
+
+    /// The next message is refused with this status, code and sentence.
+    func refuse(_ status: String, _ code: String, _ message: String, change values: Message = [:], showing more: Message = [:]) {
+        queue.sync { refusal = ["status": status, "code": code, "message": message, "change": values, "more": more] }
+    }
+
+    /// The list or page of a command has gone.
+    private func shut(_ id: String) {
+        guard let index = cards.firstIndex(where: { $0["id"] as? String == id }) else { return }
+        for key in ["menu", "prompt", "screen", "page"] { cards[index][key] = nil }
+        if cards[index]["state"] as? String == "needs_you" { cards[index]["state"] = "idle" }
+    }
+
+    // MARK: Protocol
+
+    private var inbox: Message { ["type": "inbox", "rev": 12, "sessions": cards, "usage": [Message](), "route": "direct", "rtt": 20] }
+
+    private func accept(_ new: NWConnection) {
+        link?.cancel()
+        guard !isClosed else { new.cancel(); return }
+        link = new
+        new.start(queue: queue)
+        read(new)
+    }
+
+    private func read(_ source: NWConnection) {
+        source.receiveMessage { [weak self] data, _, _, error in
+            guard let self, error == nil, source === self.link else { return }
+            if let data, let message = try? JSONSerialization.jsonObject(with: data) as? Message {
+                if self.roundTrip > 0 { self.queue.exactly(at: .now() + self.roundTrip / 2) { if source === self.link { self.handle(message) } } }
+                else { self.handle(message) }
+            }
+            self.read(source)
+        }
+    }
+
+    private func write(_ message: Message) {
+        var message = message
+        if message["type"] as? String == "welcome" {
+            let more = [past == nil ? nil : "history", models == nil ? nil : "engine", look == nil ? nil : "look"].compactMap { $0 }
+            if !more.isEmpty { message["features"] = (message["features"] as? [String] ?? []) + more }
+        }
+        guard let link, let data = try? JSONSerialization.data(withJSONObject: message) else { return }
+        let context = NWConnection.ContentContext(identifier: "text", metadata: [NWProtocolWebSocket.Metadata(opcode: .text)])
+        if roundTrip > 0 { queue.exactly(at: .now() + roundTrip / 2) { link.send(content: data, contentContext: context, completion: .idempotent) } }
+        else { link.send(content: data, contentContext: context, completion: .idempotent) }
+    }
+
+    private func snapshot(_ id: String) {
+        openFeed = id
+        guard let rows = feeds[id] else { return write(["type": "feed.none", "id": id, "reason": "no_record"]) }
+        write(["type": "feed.snapshot", "id": id, "gen": gen, "cursor": String(rows.count), "items": Array(rows.suffix(60)), "hasMore": rows.count > 60, "turn": "idle"])
+        if let crew = crews[id] { write(crew) }
+    }
+
+    private func history(_ message: Message, _ nonce: String) -> Message {
+        asked.append(message)
+        let words = (message["query"] as? String ?? "").split(separator: " "), agent = message["agent"] as? String
+        let hits = (past ?? []).filter { chat in
+            let text = ["title", "folder", "last"].compactMap { chat[$0] as? String }.joined(separator: "\n")
+            return (agent == nil || chat["agent"] as? String == agent) && words.allSatisfy { text.localizedCaseInsensitiveContains($0) }
+                && (!words.isEmpty || chat["gone"] == nil)
+        }
+        let start = Int(message["after"] as? String ?? "") ?? 0, end = min(hits.count, start + (message["limit"] as? Int ?? 40))
+        var page: Message = ["type": "history", "nonce": nonce, "items": Array(hits[min(start, end)..<end])]
+        if end < hits.count { page["after"] = String(end) }
+        return page
+    }
+
+    /// While the session works the change waits. A `refusal` counts for it, and one without a status is silence.
+    private func changeEngine(_ message: Message, _ id: String, _ nonce: String) {
+        engines.append(message)
+        guard let index = cards.firstIndex(where: { $0["id"] as? String == id }) else { return }
+        guard refusal.isEmpty else {
+            defer { refusal = [:] }
+            if refusal["status"] as? String == "" { return }
+            return write(["type": "result", "id": id, "nonce": nonce, "status": refusal["status"] ?? "", "code": refusal["code"] ?? "", "message": refusal["message"] ?? ""])
+        }
+        var engine = cards[index]["engine"] as? Message ?? [:], next = message.filter { ["model", "effort"].contains($0.key) }
+        let isBack = next.allSatisfy { engine[$0.key] as? String == $0.value as? String }, waits = cards[index]["state"] as? String == "working" && !isBack
+        engine["next"] = nil
+        if waits { engine["next"] = next } else {
+            if let model = next["model"] as? String { next["label"] = models?.values.joined().first { $0["model"] as? String == model }?["label"] }
+            engine.merge(next) { $1 }
+        }
+        cards[index]["engine"] = engine
+        write(["type": "result", "id": id, "nonce": nonce, "status": waits ? "queued" : "delivered", "engine": engine])
+        write(inbox)
+    }
+
+    private func change(_ message: Message, _ nonce: String) -> Message {
+        let key = message["key"] as? String ?? "", value = message["value"] as? String ?? ""
+        changes.append(key + "=" + value)
+        guard refusal.isEmpty else {
+            defer { refusal = [:] }
+            return ["type": "result", "nonce": nonce, "status": refusal["status"] ?? "", "code": refusal["code"] ?? "", "message": refusal["message"] ?? ""]
+        }
+        var items = look?["items"] as? [Message] ?? [], defaults = look?["defaults"] as? [String: Message] ?? [:]
+        if let index = items.firstIndex(where: { $0["key"] as? String == key }) { items[index]["value"] = value }
+        let parts = key.split(separator: ".").map(String.init)
+        if parts.count == 2 { defaults[parts[0], default: [:]][parts[1]] = value.isEmpty ? nil : value }
+        look = ["items": items, "defaults": defaults]
+        return ["type": "result", "nonce": nonce, "status": "delivered", "look": look ?? [:], "reload": reload]
+    }
+
+    /// Starts something new, or goes on with an old conversation. A `refusal` counts for it.
+    private func launch(_ message: Message, _ nonce: String) {
+        launches.append(message)
+        let chat = past?.first { $0["ref"] as? String == message["resume"] as? String }
+        var result: Message = ["type": "result", "nonce": nonce, "status": "delivered"]
+        if !refusal.isEmpty {
+            for key in ["status", "code", "message"] { result[key] = refusal[key] }
+            refusal = [:]
+        } else {
+            let id = "term_new\(launches.count)", last = chat?["last"] as? String
+            result["id"] = id
+            feeds[id] = last.map { [Self.item("old", "assistant", ["text": $0])] } ?? []
+            cards.insert(["id": id, "agent": message["kind"] ?? "claude", "title": chat?["title"] ?? "New one", "folder": chat?["folder"] ?? "atlas",
+                          "state": "idle", "feed": "ready", "key": "k-" + id, "stateAt": Int(Date().timeIntervalSince1970 * 1000)], at: 0)
+            if birth > 0 {
+                let ready = cards[0]
+                cards[0].merge(["agent": "shell", "state": "shell", "feed": "none"]) { $1 }
+                cards[0]["key"] = nil
+                queue.asyncAfter(deadline: .now() + birth) { [self] in
+                    guard let index = cards.firstIndex(where: { $0["id"] as? String == id }) else { return }
+                    cards[index] = ready
+                    write(inbox)
+                }
+            }
+            write(inbox)
+        }
+        results[nonce] = result
+        write(result)
+    }
+
+    private func arrived(_ token: String, _ data: Data?) {
+        queue.async { [self] in
+            guard let file = announced[token] else { return }
+            guard let data, data.count == file["size"] as? Int else { return write(["type": "file.error", "nonce": file["nonce"] ?? "", "code": "failed"]) }
+            files.append((file["name"] as? String ?? "", file["kind"] as? String ?? "", data))
+            write(["type": "file.done", "token": token])
+        }
+    }
+
+    private func handle(_ message: Message) {
+        let id = message["id"] as? String ?? "", nonce = message["nonce"] as? String ?? ""
+        switch message["type"] as? String {
+        case "hello":
+            let features = (lab == nil ? [] : ["web"]) + (commands == nil ? [] : ["commands", "send2", "menu"]) + (takesFiles ? ["files"] : [])
+            write(features.isEmpty ? ["type": "welcome"] : ["type": "welcome", "features": features])
+            watchesPorts = false
+            write(inbox)
+            if let open = message["open"] as? Message, let id = open["id"] as? String { snapshot(id) }
+        case "ping": write(["type": "pong", "t": message["t"] ?? 0])
+        case "web.open":
+            guard let lab else { return }
+            write(["type": "web.ready", "nonce": nonce, "port": Int(lab.tunnelPort), "ticket": lab.renew(), "hosts": ["lab-mac.local"]])
+        case "web.watch":
+            watchesPorts = message["on"] as? Bool ?? false
+            if watchesPorts { write(["type": "web.ports", "ports": ports]) }
+        case "web.file":
+            let path = message["path"] as? String ?? ""
+            askedFiles.append(path)
+            switch share(path) {
+            case .page(let token, let path, let name): write(["type": "web.file.ready", "nonce": nonce, "token": token, "path": path, "name": name])
+            case .no(let reason): write(["type": "web.file.error", "nonce": nonce, "reason": reason])
+            }
+        case "file.put":
+            if let code = putRefusal { putRefusal = nil; return write(["type": "file.error", "nonce": nonce, "code": code]) }
+            let token = "f_" + UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased()
+            announced[token] = message
+            write(["type": "file.ready", "nonce": nonce, "token": token])
+        case "term.key", "term.text", "term.close": terminal.append(message)
+        case "term.open", "term.size":
+            terminal.append(message)
+            var frame: Message = ["id": id, "view": message["view"] ?? 0, "cols": message["cols"] ?? 80, "rows": message["rows"] ?? 24, "full": true]
+            if message["type"] as? String == "term.open" { write(["type": "term.ready", "id": id, "view": message["view"] ?? 0]) }
+            frame["type"] = "term.frame"
+            frame["bytes"] = Data(screen.utf8).base64EncodedString()
+            write(frame)
+        case "history.list": write(history(message, nonce))
+        case "engine.list":
+            let card = cards.first { $0["id"] as? String == id }, kind = message["kind"] as? String ?? card?["agent"] as? String ?? "claude"
+            write(["type": "engine", "nonce": nonce, "kind": kind, "rev": "r", "current": card?["engine"] ?? Message(), "models": models?[kind] ?? [], "shared": sharesEngine])
+        case "engine.set": changeEngine(message, id, nonce)
+        case "look.get": write((look ?? [:]).merging(["type": "look", "nonce": nonce]) { $1 })
+        case "look.set": write(change(message, nonce))
+        case "launch": launch(message, nonce)
+        case "feed.open": snapshot(id)
+        case "feed.close": openFeed = nil
+        case "feed.before":
+            let rows = feeds[id] ?? [], end = rows.firstIndex { $0["id"] as? String == message["before"] as? String } ?? 0
+            write(["type": "feed.page", "id": id, "gen": gen, "nonce": nonce, "items": Array(rows[..<end].suffix(60)), "hasMore": end > 60])
+        case "feed.detail":
+            let item = message["item"] as? String ?? "", body = bodies[item] ?? ("", false)
+            write(["type": "feed.detail", "id": id, "gen": gen, "item": item, "nonce": nonce, "body": body.0, "diff": body.1, "truncated": false])
+        case "crew.detail":
+            write(["type": "crew.detail", "id": id, "worker": message["worker"] ?? "", "nonce": nonce,
+                   "log": [["at": 1_790_000_000_000, "kind": "command", "text": "swift test"]],
+                   "report": ["summary": report, "files": ["/Users/anna/a/One.swift"], "checks": 4, "failedChecks": 0]])
+        case "close":
+            closes.append(message)
+            var result: Message = ["type": "result", "id": id, "nonce": nonce, "status": "delivered"]
+            if refusal.isEmpty {
+                cards.removeAll { $0["id"] as? String == id }
+                feeds[id] = nil
+            } else {
+                for key in ["status", "code", "message"] { result[key] = refusal[key] }
+                refusal = [:]
+            }
+            results[nonce] = result
+            write(result)
+            write(inbox)
+        case "outcome":
+            for nonce in message["nonces"] as? [String] ?? [] {
+                write(results[nonce] ?? ["type": "result", "nonce": nonce, "status": "rejected", "code": "gone", "message": "没有送达"])
+            }
+        case "commands.list":
+            if let commands { write(["type": "commands", "nonce": nonce, "id": id, "rev": "r", "items": commands]) }
+        case "stop":
+            stops += 1
+            var result: Message = ["type": "result", "id": id, "nonce": nonce, "status": "delivered"]
+            for key in ["status", "code", "message"] where refusal[key] != nil { result[key] = refusal[key] }
+            let isStopped = refusal.isEmpty
+            refusal = [:]
+            queue.asyncAfter(deadline: .now() + stopTakes) { [self] in
+                results[nonce] = result
+                write(result)
+                guard isStopped, let index = cards.firstIndex(where: { $0["id"] as? String == id }) else { return }
+                cards[index]["state"] = "idle"
+                if givesBack { back = feeds[id]?.last { $0["kind"] as? String == "user" }?["text"] as? String }
+                write(inbox)
+                write(["type": "feed.delta", "id": id, "gen": gen, "cursor": String(feeds[id]?.count ?? 0), "items": [Message](), "turn": "idle"])
+            }
+        case "answer":
+            answers.append(message)
+            var result: Message = ["type": "result", "id": id, "nonce": nonce, "status": "delivered"]
+            if refusal.isEmpty { shut(id) } else {
+                for key in ["status", "code", "message"] { result[key] = refusal[key] }
+                refusal = [:]
+            }
+            results[nonce] = result
+            write(result)
+            write(inbox)
+        case "send":
+            let text = message["text"] as? String ?? ""
+            sent.append(text)
+            sends.append(message)
+            var result: Message = ["type": "result", "id": id, "nonce": nonce, "status": "delivered"]
+            if let text = back {
+                if (message["mac"] as? Message)?["text"] as? String == text { back = nil } else {
+                    result.merge(["status": "rejected", "code": "draft", "message": "x", "draft": text]) { $1 }
+                    results[nonce] = result
+                    return write(result)
+                }
+            }
+            if refusal.isEmpty {
+                results[nonce] = result
+                write(result)
+                if message["close"] as? Bool == true { shut(id); write(inbox) }
+                if text.hasPrefix("/"), !text.contains(" ") {
+                    // The assistant keeps no record of a command.
+                    if let page = pages[text], let index = cards.firstIndex(where: { $0["id"] as? String == id }) { cards[index].merge(page) { $1 }; write(inbox) }
+                    return
+                }
+                // Nothing is recorded where there is no record.
+                guard feeds[id] != nil else { return }
+                // As the real one: the pictures are marks in the text, and then nobody says whose message it is.
+                let count = (message["files"] as? [String])?.count ?? 0
+                let marks = count == 0 ? "" : (1...count).map { "[Image #\($0)] " }.joined()
+                let row = Self.item("sent-\(sent.count)", "user", count == 0 ? ["text": text, "nonce": nonce]
+                    : ["at": Int(Date().timeIntervalSince1970 * 1000), "text": (marks + text).trimmingCharacters(in: .whitespaces)])
+                feeds[id, default: []].append(row)
+                write(["type": "feed.delta", "id": id, "gen": gen, "cursor": String(feeds[id]?.count ?? 0), "items": [row], "turn": "idle"])
+            } else {
+                for key in ["status", "code", "message"] { result[key] = refusal[key] }
+                result.merge(refusal["more"] as? Message ?? [:]) { $1 }
+                if let values = refusal["change"] as? Message, !values.isEmpty, let index = cards.firstIndex(where: { $0["id"] as? String == id }) {
+                    cards[index].merge(values) { $1 }
+                    write(inbox)
+                }
+                refusal = [:]
+                results[nonce] = result
+                write(result)
+            }
+        default: break
+        }
+    }
+}

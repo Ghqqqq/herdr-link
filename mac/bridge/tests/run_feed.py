@@ -1,0 +1,2052 @@
+"""Run with python3 -I -B. Use the lab scratch area when present."""
+from compression import zstd
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
+from functools import cache
+import json
+import os
+from pathlib import Path
+import random
+import resource
+import sqlite3
+import subprocess
+import sys
+import tempfile
+from time import perf_counter, thread_time, time
+import unittest
+from unittest.mock import patch
+
+HERE = Path(__file__).resolve().parent
+FIXTURES = HERE / "feed_fixtures"
+sys.path.insert(0, str(HERE.parent))
+from feed import Detail, FeedUnavailable, Roots, latest_engine, open_feed
+from feed._files import BLOCK
+
+CLAUDE = "claude"
+CODEX = "codex"
+AGY = "agy"
+
+
+@cache
+def lab_scratch():
+    lab = HERE.parents[2] / ".lab/tmp"
+    if lab.is_dir():
+        # The unattended run retains generated fixtures for inspection.
+        return Path(subprocess.check_output(["mktemp", "-d", lab / "XXXXXX"], text=True).strip())
+
+
+def scratch(test):
+    if lab := lab_scratch():
+        return Path(tempfile.mkdtemp(dir=lab))
+    tmp = tempfile.TemporaryDirectory(dir=FIXTURES)
+    test.addCleanup(tmp.cleanup)
+    return Path(tmp.name)
+
+
+def line(row):
+    return (json.dumps(row, ensure_ascii=False, separators=(",", ":")) + "\n").encode()
+
+
+def meta(session="garden", **kwargs):
+    return {"type": "session_meta", "payload": {"id": session, **kwargs}}
+
+
+def event(kind, **kwargs):
+    return {"type": "event_msg", "payload": {"type": kind, "turn_id": "spring", **kwargs}}
+
+
+def item(kind, name, started=False, **kwargs):
+    return event("item_started" if started else "item_completed",
+                 item={"type": kind, "id": name, **kwargs})
+
+
+def human(n, text=None, **kwargs):
+    return dict(type="user", uuid=f"u{n}", sessionId="garden",
+                message={"content": str(n) if text is None else text}, **kwargs)
+
+
+def msg(n, text=None):
+    return item("AgentMessage", f"a{n}", phase="commentary", content=str(n) if text is None else text)
+
+
+def response(role, text):
+    return {"type": "response_item", "payload": {"type": "message", "role": role, "content": [
+        {"type": "output_text" if role == "assistant" else "input_text", "text": text}]}}
+
+
+def ref(agent, sid="garden", kind="id"):
+    return {"source": "herdr:" + agent, "agent": agent, "kind": kind, "value": sid}
+
+
+def append(path, *rows):
+    with path.open("ab") as f:
+        for row in rows:
+            f.write(row if isinstance(row, bytes) else line(row))
+
+
+def texts(batch):
+    return [i["text"] for i in batch.items]
+
+
+def start_call(key):
+    return dict(type="assistant", uuid="c" + key, message={"content": [
+        dict(type="tool_use", id=key, name="Bash", input={"command": "date"})]})
+
+
+def end_call(key):
+    return dict(type="user", uuid="r" + key, message={"content": [
+        dict(type="tool_result", tool_use_id=key, content="Friday")]})
+
+
+def mixed(agent, n):
+    key = str(n // 8)
+    if agent == CLAUDE:
+        return (human(n), dict(type="assistant", uuid=f"m{n}", message={"content": "working"}),
+                dict(type="call-started", name="Bash", toolUseId=key, input={"command": "date"}),
+                start_call(key), end_call(key), dict(type="progress", uuid=f"p{n}"),
+                dict(type="assistant", uuid=f"a{n}", message={"content": "done", "stop_reason": "end_turn"}),
+                dict(type="system", subtype="turn_duration", uuid=f"e{n}"))[n % 8]
+    return (event("task_started"), item("UserMessage", f"u{n}", content="start"),
+            item("CommandExecution", key, True, command="date"), msg(n),
+            item("CommandExecution", key, command="date", output="Friday"),
+            event("token_count"), item("AgentMessage", f"f{n}", phase="final_answer", content="done"),
+            event("task_complete"))[n % 8]
+
+
+def plugin_report(**fields):
+    return dict(dict(schemaVersion=2, jobId="job_rose", worker="Iris", title="核对颜色",
+                     status="running", turnCount=1, backend="claude", threadId="hidden-thread",
+                     cwd="/hidden-root", recentActivity=["hidden-activity"]), **fields)
+
+
+def codex_mcp(key, op, args, report, *, started=False, **extra):
+    name = op if op.startswith("forum_") else "fugato_" + op
+    fields = dict(server="fugato", pluginId="codex-fugato@garden", tool=name, arguments=args)
+    if not started:
+        fields.update(status="completed", result=dict(content=["hidden-output"], structuredContent=report))
+    return item("McpToolCall", key, started, **(fields | extra))
+
+
+def activity(agent, key, kind, **fields):
+    return event("item_completed", item=dict(type="SubAgentActivity", id=key, kind=kind,
+                 agent_path="/root/" + agent, agent_thread_id="child-" + agent, **fields))
+
+
+def delivery(agent, body, kind="FINAL_ANSWER"):
+    author = "/root/" + agent
+    text = f"Message Type: {kind}\nTask name: /root\nSender: {author}\nPayload:\n{body}"
+    return dict(type="response_item", payload=dict(type="agent_message", author=author,
+                recipient="/root", content=[dict(type="input_text", text=text)]))
+
+
+def check_worker_stream(test, reader, write):
+    # One set of wire expectations for structured and Markdown-only receipts.
+    write("start", dict(title="核对颜色", prompt="hidden-brief"), plugin_report())
+    f = reader()
+    first = f.snapshot(1)
+    start, = first.items
+    test.assertEqual(start["worker"], dict(id="job-job_rose", name="Iris", event="started"))
+    test.assertEqual((start["kind"], start["label"], start["sub"]), ("worker", "Iris", "核对颜色"))
+    write("wait", {}, plugin_report())
+    write("steer", dict(message="也查夜间模式\nhidden-instructions"), plugin_report())
+    for qid in ("question1", "question2"):
+        pending = plugin_report(status="needs_answer",
+                                pendingQuestion=dict(id=qid, question="哪种红色？", context="hidden-context"))
+        write("wait", {}, pending)
+        write("status", {}, pending)
+        write("answer", dict(answer="深红\nhidden-note", questionId=qid), plugin_report())
+    secret = "sk-" + "x"*23
+    done = plugin_report(status="completed", summary="\x1b[32m检查通过。\x1b[0m\n" + secret)
+    write("wait", {}, done)
+    batch = f.poll()
+    test.assertEqual([i["worker"]["event"] for i in batch.items], ["message"]*5 + ["finished"])
+    test.assertEqual([i.get("sub") or i.get("text") for i in batch.items],
+                     ["也查夜间模式", "哪种红色？", "深红", "哪种红色？", "深红", "检查通过。\n[已隐藏]"])
+    write("status", {}, dict(done, summary="hidden-repeat"))
+    for op in ("mode", "models", "journal", "forum_start", "forum_post", "forum_read", "forum_close"):
+        write(op, {}, {})
+    test.assertEqual(f.poll().items, [])
+    test.assertEqual(reader().since(batch.gen, batch.cursor).items, [])
+    failed = plugin_report(status="failed", turnCount=2, summary="缺少样本。")
+    write("continue", dict(prompt="hidden-next", waitSec=1), failed)
+    write("status", {}, failed)
+    write("review", dict(focus="hidden-focus", title="复查", waitSec=1),
+          plugin_report(jobId="job_green", title="复查", worker="Reed", backend="codex",
+                        status="cancelled", summary="已停止。"))
+    delta = f.poll()
+    test.assertEqual([i["worker"]["event"] for i in delta.items],
+                     ["message", "finished", "started", "finished"])
+    test.assertNotIn("sub", delta.items[0])
+    test.assertEqual(delta.items[2]["sub"], "复查")
+    test.assertEqual(delta.items[2]["worker"]["id"], "job-job_green")
+    test.assertEqual(reader().since(first.gen, first.cursor).items, batch.items + delta.items)
+    expected = first.items + batch.items + delta.items
+    test.assertEqual(len(set(i["id"] for i in expected)), len(expected))
+    test.assertEqual(FeedTests.pages(test, reader(), 1), expected)
+    test.assertEqual(reader().snapshot(100).items, expected)
+    reports = [i for i in expected if i["worker"]["event"] == "finished"]
+    test.assertEqual([r["state"] for r in reports], ["ok", "failed", "cancelled"])
+    for r in reports:
+        test.assertTrue(r["more"])
+        test.assertEqual(f.detail(r["id"]), Detail(r["text"], False, False))
+    test.assertNotIn("hidden", str(expected))
+    test.assertNotIn(secret, str(expected))
+    test.assertEqual(f.bad_records, 0)
+    # The short cancel acknowledgement has no turnCount. It belongs to
+    # the third turn, even on a cold read after a fourth has started.
+    write("continue", dict(prompt="hidden"), plugin_report(turnCount=3))
+    write("cancel", {}, dict(jobId="job_rose", worker="Iris", status="cancelled"))
+    write("status", {}, plugin_report(turnCount=3, status="cancelled"))
+    write("continue", dict(prompt="hidden"), plugin_report(turnCount=4))
+    tail = f.poll().items
+    test.assertEqual([i["worker"]["event"] for i in tail], ["message", "finished", "message"])
+    test.assertEqual(tail[1]["state"], "cancelled")
+    test.assertEqual(FeedTests.pages(test, reader(), 2), expected + tail)
+    # The first terminal observation can be a status call. A serialized
+    # result contributes the public summary alone, including to detail.
+    report = plugin_report(turnCount=4, status="completed",
+                           summary=json.dumps(dict(summary="OK", prompt="hidden", cwd="/hidden")))
+    write("status", {}, report)
+    write("wait", {}, report)
+    last, = f.poll().items
+    test.assertEqual(last["text"], "OK")
+    test.assertEqual(f.detail(last["id"]), Detail("OK", False, False))
+
+
+class FeedTests(unittest.TestCase):
+    def setUp(self):
+        self.home = scratch(self)
+        self.paths = {
+            CLAUDE: self.home / "config/projects/unrelated-slug/garden.jsonl",
+            CODEX: self.home / "code/sessions/2026/01/01/rollout-0001-garden.jsonl",
+        }
+        for path in self.paths.values():
+            path.parent.mkdir(parents=True)
+        self.roots = Roots([self.home / "config"], [self.home / "code"], [], self.home)
+
+    def reader(self, agent, match=None):
+        f = open_feed(agent, match or ref(agent), "different-folder", self.roots)
+        self.addCleanup(f.close)
+        return f
+
+    def test_engine_observations(self):
+        path = self.paths[CLAUDE]
+        append(path, human(1), dict(type="assistant", uuid="a1", effort="high",
+                                    message=dict(model="claude-opus-5-6", content="one")),
+               dict(type="assistant", uuid="a2", effort="low", isSidechain=True,
+                    message=dict(model="claude-haiku-5-5", content="other")))
+        f = self.reader(CLAUDE)
+        f.snapshot(20)
+        self.assertEqual(f.engine, dict(model="opus", label="Opus 5.6", effort="high"))
+        append(path, human(2, "<local-command-stdout>Set effort level to xhigh</local-command-stdout>"))
+        f.poll()
+        self.assertEqual(f.engine["effort"], "xhigh")
+        self.assertEqual(latest_engine(CLAUDE, ref(CLAUDE), self.roots), f.engine)
+        path = self.paths[CODEX]
+        append(path, meta(), dict(type="turn_context", payload=dict(model="gpt-6.3-astra", effort="low")),
+               msg(1), dict(type="turn_context", payload=dict(model="gpt-6.2-sol", effort="medium")), msg(2))
+        f = self.reader(CODEX)
+        f.snapshot(20)
+        self.assertEqual(f.engine, dict(model="gpt-6.2-sol", label="GPT-6.2 Sol", effort="medium"))
+        self.assertEqual(latest_engine(CODEX, ref(CODEX), self.roots), f.engine)
+        append(path, dict(type="turn_context", payload=dict(model="gpt-6.3-astra")))
+        f.poll()
+        self.assertNotIn("effort", f.engine)
+        self.assertEqual(latest_engine(CODEX, ref(CODEX), self.roots), f.engine)
+
+    def test_engine_tail_boundaries(self):
+        path = self.paths[CLAUDE]
+        def read():
+            return latest_engine(CLAUDE, ref(CLAUDE), self.roots)
+
+        self.assertFalse(read())
+        row = dict(type="assistant", sessionId="garden", effort="high", message=dict(model="claude-opus-5-6"))
+        append(path, row, b"x" * (3 * 1024 * 1024))
+        self.assertFalse(read())  # Do not scan backwards through an unfinished record.
+        append(path, b"\n", row, dict(row, sessionId="other", effort="low"), b'{"model":\n',
+               line(dict(row, effort="max"))[:-1])
+        self.assertEqual(read(), dict(model="opus", label="Opus 5.6", effort="high"))
+        duplicate = path.parents[1] / "another/garden.jsonl"
+        duplicate.parent.mkdir()
+        append(duplicate, row)
+        self.assertFalse(read())
+
+    def test_engine_archive(self):
+        path = self.paths[CODEX].with_suffix(".jsonl.zst")
+        data = line(meta()) + line(dict(type="turn_context", payload=dict(model="gpt-6.3-astra", effort="high")))
+        path.write_bytes(zstd.compress(data))
+        self.assertEqual(latest_engine(CODEX, ref(CODEX), self.roots)["effort"], "high")
+        path.write_bytes(zstd.compress(data + b"x" * (3 * 1024 * 1024)))
+        self.assertFalse(latest_engine(CODEX, ref(CODEX), self.roots))
+
+    def test_exact_projection(self):
+        for agent in self.paths:
+            with self.subTest(agent=agent):
+                self.paths[agent].write_bytes((FIXTURES / (agent + ".jsonl")).read_bytes())
+                f = self.reader(agent)
+                b = f.snapshot(60)
+                expected = [
+                    dict(kind="user", text="检查种子", at=1767225600000),
+                    dict(kind="assistant", text="检查 **芽率**。"),
+                    dict(kind="tool", tool="run", label="运行 pytest", sub="pytest beds", state="ok", more=True),
+                    dict(kind="tool", tool="run", label="运行 lint", sub="lint beds", state="failed", more=True),
+                    dict(kind="edit", tool="edit", label="beds.py", state="ok", more=True,
+                         files=[{"path": "src/beds.py", "op": "update", "add": 3, "del": 2}]),
+                    dict(kind="edit", tool="edit", label="notes.txt", state="ok", more=True,
+                         files=[{"path": "notes.txt", "op": "create", "add": 2, "del": 0}]),
+                    dict(kind="question", state="ok",
+                         questions=[{"title": "颜色？", "options": ["蓝", "金"], "multi": False, "answer": "金"}]),
+                    dict(kind="notice", notice="interrupted", text="已中断"),
+                    dict(kind="notice", notice="error", text="执行出错，请在终端里查看"),
+                    dict(kind="notice", notice="compacted", text="上下文已压缩"),
+                    dict(kind="assistant", text="已完成。"),
+                ]
+                ids = ["c1:0", "c2:1", "call1:0", "c5:0", "c7:0", "c9:0",
+                       "c11:0", "c13:interrupted", "c14:0", "c15:0", "c16:0"]
+                if agent == CODEX:
+                    ids = ["spring:" + s for s in "uabcdefghij"]
+                    for d in expected:
+                        d["turn"] = "spring"
+                for i, name in enumerate(ids):
+                    expected[i]["id"] = name
+                self.assertEqual(b.items, expected)
+                self.assertEqual((b.turn, b.has_more, f.bad_records), ("idle", False, 0))
+                self.assertEqual(f.detail(ids[2]), Detail("7 passed", False, False))
+                self.assertEqual(f.detail(ids[3]), Detail("lint failed", False, False))
+                self.assertEqual(f.detail(ids[4]), Detail(
+                    "--- a/src/beds.py\n+++ b/src/beds.py\n@@ -8,2 +8,3 @@\n soil\n-red\n+blue\n+gold\n"
+                    "@@ -14,1 +15,1 @@\n-dry\n+wet\n", True, False))
+                self.assertEqual(f.detail(ids[5]), Detail(
+                    "--- /dev/null\n+++ b/notes.txt\n@@ -0,0 +1,2 @@\n+a\n+b\n", True, False))
+                self.assertEqual(f.since(b.gen, b.cursor).items, [])
+                self.assertIsNone(f.poll())
+                self.assertEqual(self.pages(self.reader(agent), 2), expected)
+
+    def test_resolver(self):
+        p = self.paths[CLAUDE]
+        append(p, human(1))
+        for agent, match, reason in (
+            ("other", None, "unsupported"), (AGY, None, "no_record"), (CLAUDE, None, "no_record"),
+            (CLAUDE, ref(CLAUDE, "different"), "no_record"),
+            (CLAUDE, ref(CODEX), "no_record"), (CLAUDE, ref(CLAUDE, "../garden"), "no_record"),
+        ):
+            with self.assertRaises(FeedUnavailable) as ex:
+                open_feed(agent, match, "", self.roots)
+            self.assertEqual(ex.exception.reason, reason)
+        child = p.parent / "subagents/garden.jsonl"
+        child.parent.mkdir()
+        child.write_bytes(p.read_bytes())
+        with self.assertRaises(FeedUnavailable):
+            self.reader(CLAUDE, ref(CLAUDE, str(child), "path"))
+        other = p.parents[1] / "second/garden.jsonl"
+        other.parent.mkdir()
+        append(other, dict(human(2), sessionId="wrong"))
+        self.assertEqual(texts(self.reader(CLAUDE).snapshot(1)), ["1"])
+        other.write_bytes(p.read_bytes())
+        with self.assertRaisesRegex(FeedUnavailable, "ambiguous"):
+            self.reader(CLAUDE)
+        self.assertEqual(texts(self.reader(CLAUDE, ref(CLAUDE, str(p), "path")).snapshot(2)), ["1"])
+        append(self.paths[CODEX], meta("wrong"), msg(1))
+        with self.assertRaises(FeedUnavailable):
+            self.reader(CODEX)
+
+    def test_concealed_text(self):
+        append(self.paths[CODEX], meta(), msg(1, "start\x1b[8mhidden\n雪\x1b[1;28mend"))
+        self.assertEqual(texts(self.reader(CODEX).snapshot(10)), ["start      \n  end"])
+
+    def test_live_claude(self):
+        path = self.paths[CLAUDE]
+        row = line(human(2, "你好", parentUuid="u1"))
+        append(path, human(1), row[:-4])
+        f = self.reader(CLAUDE)
+        b = f.snapshot(60)
+        self.assertEqual(texts(b), ["1"])
+        self.assertIsNone(f.poll())
+        append(path, row[-4:-1])
+        self.assertIsNone(f.poll())
+        append(path, b"\n", b"not-json\n", b"[]\n",
+               dict(type="call-started", toolUseId="early", name="Bash", input={"command": "build -v"}))
+        delta = f.poll()
+        self.assertEqual(delta.turn, "working")
+        self.assertEqual(f.bad_records, 2)
+        self.assertEqual(delta.items[0]["text"], "你好")
+        active = delta.items[1]
+        self.assertEqual(active["state"], "running")
+        append(path, dict(type="assistant", uuid="a", parentUuid="u2", message={"content": [
+            {"type": "tool_use", "id": "early", "name": "Bash", "input": {"command": "build -v"}}]}),
+            dict(type="user", uuid="r", parentUuid="a", message={"content": [
+                {"type": "tool_result", "tool_use_id": "early"}]}, toolUseResult={"stdout": "ok"}),
+            dict(type="system", subtype="turn_duration", uuid="end", parentUuid="r"))
+        result = f.poll()
+        self.assertEqual(result.turn, "idle")
+        self.assertFalse(result.reset)
+        self.assertEqual(result.items, [dict(active, state="ok", more=True)])
+        self.assertEqual(f.detail(active["id"]).body, "ok")
+        self.assertEqual(f.since(delta.gen, delta.cursor), result)
+        self.assertEqual(self.reader(CLAUDE).since(delta.gen, delta.cursor), result)
+        self.assertEqual(self.reader(CLAUDE).since(b.gen, b.cursor).items, [delta.items[0], *result.items])
+        self.assertIsNone(f.since(b.gen, "bad"))
+        self.assertIsNone(f.poll())
+
+    def test_live_codex(self):
+        path = self.paths[CODEX]
+        append(path, meta(), event("task_started"), item("CommandExecution", "id", True, command="date"))
+        f = self.reader(CODEX)
+        b = f.snapshot(60)
+        self.assertEqual(b.items[0]["state"], "running")
+        append(path, item("CommandExecution", "id", command="date", aggregated_output="Friday",
+                          status="completed", exit_code=0), msg(1), event("task_complete"))
+        result = f.poll()
+        self.assertEqual(result.turn, "idle")
+        self.assertEqual(result.items[0], dict(b.items[0], state="ok", more=True))
+        self.assertEqual(result.items[1]["text"], "1")
+        self.assertEqual(f.since(b.gen, b.cursor), result)
+        self.assertEqual(self.reader(CODEX).since(b.gen, b.cursor), result)
+        self.assertEqual(f.detail("spring:id"), Detail("Friday", False, False))
+        self.assertEqual(f.snapshot(60).items, result.items)
+
+    def test_rewrites(self):
+        path = self.paths[CLAUDE]
+        append(path, human(1), human(2), human(3))
+        f = self.reader(CLAUDE)
+        for mode in ("truncate", "overwrite", "replace"):
+            with self.subTest(mode=mode):
+                old = f.snapshot(60)
+                if mode == "truncate":
+                    path.write_bytes(line(human(4)))
+                elif mode == "overwrite":
+                    path.write_bytes(line(human(5)))
+                else:
+                    new = path.with_suffix(".new")
+                    new.write_bytes(path.read_bytes())
+                    new.replace(path)
+                self.assertIsNone(f.since(old.gen, old.cursor))
+                self.assertIsNone(self.reader(CLAUDE).since(old.gen, old.cursor))
+                batch = f.poll()
+                self.assertTrue(batch.reset)
+                self.assertNotEqual(batch.gen, old.gen)
+                self.assertEqual(texts(batch), ["4" if mode == "truncate" else "5"])
+
+    def test_branch_and_compaction(self):
+        path = self.paths[CLAUDE]
+        append(path, human(1, parentUuid=None), human(2, parentUuid="u1"), human(3, parentUuid="u2"))
+        f = self.reader(CLAUDE)
+        b = f.snapshot(60)
+        append(path, human(4, parentUuid="u1"))
+        reset = f.poll()
+        self.assertTrue(reset.reset)
+        self.assertNotEqual(reset.gen, b.gen)
+        self.assertEqual(texts(reset), ["1", "4"])
+        self.assertIsNone(f.since(b.gen, b.cursor))
+        self.assertIsNone(self.reader(CLAUDE).since(b.gen, b.cursor))
+        append(path, dict(type="system", subtype="compact_boundary", uuid="s", parentUuid=None,
+                          logicalParentUuid="u4"), human(5, parentUuid="s"))
+        delta = f.poll()
+        self.assertFalse(delta.reset)
+        self.assertEqual(texts(delta), ["上下文已压缩", "5"])
+        self.assertEqual(texts(f.snapshot(60)), ["1", "4", "上下文已压缩", "5"])
+
+    def pages(self, f, size):
+        batch = f.snapshot(size)
+        items = batch.items
+        while batch.has_more:
+            self.assertTrue(batch.items)
+            batch = f.before(batch.items[0]["id"], size)
+            self.assertLessEqual(len(batch.items), size)
+            self.assertFalse({i["id"] for i in items} & {i["id"] for i in batch.items})
+            items = batch.items + items
+        self.assertEqual(f.before(items[0]["id"], size).items, [])
+        return items
+
+    def test_pages_and_boundaries(self):
+        for agent, make in ((CLAUDE, human), (CODEX, msg)):
+            path = self.paths[agent]
+            records = [line(meta())] if agent == CODEX else []
+            records.extend(line(make(i, "花" * (i % 29 * 32) + str(i))) for i in range(200))
+            records.append(line(make(200, "s" * (BLOCK * 3))))
+            # Start the last record exactly on a reverse-block boundary.
+            records.append(line(make(201, "e" * (BLOCK - len(line(make(201, "")))))))
+            path.write_bytes(b"".join(records))
+            actual = self.pages(self.reader(agent), 7)
+            self.assertEqual(len(actual), 202)
+            self.assertEqual([i["text"] for i in actual[:200]], ["花" * (i % 29 * 32) + str(i) for i in range(200)])
+            self.assertEqual(actual[200]["text"], "s" * BLOCK)
+            self.assertEqual(actual, self.reader(agent).snapshot(500).items)
+
+    def test_continuation(self):
+        for use_bytes in (False, True):
+            for shared in (True, False):
+                with self.subTest(use_bytes=use_bytes, shared=shared):
+                    sid = "garden" if shared else "old"
+                    base = self.paths[CODEX].with_name(f"rollout-0000-{sid}.jsonl")
+                    prefix = line(meta(sid)) + b"".join(line(msg(n)) for n in range(15))
+                    base.write_bytes(prefix + line(msg(99)))
+                    cut = {"thread_id": sid, "end_ordinal_exclusive": 16}
+                    if use_bytes:
+                        cut["end_byte_offset"] = len(prefix)
+                    path = self.paths[CODEX]
+                    path.write_bytes(line(meta(history_base=cut)) + b"".join(line(msg(n)) for n in range(15, 29)))
+                    self.assertEqual([i["text"] for i in self.pages(self.reader(CODEX), 4)],
+                                     list(map(str, range(29))))
+                    for saved in (path, base):
+                        saved.rename(saved.with_suffix(f".saved-{use_bytes}-{shared}"))
+
+    def test_thread_suffix_and_branch_ambiguity(self):
+        parent = self.paths[CODEX]
+        one = line(meta()) + line(msg(1))
+        append(parent, one, msg(99))
+        middle = parent.with_name("rollout-0002-garden_next.jsonl")
+        base = {"thread_id": "garden", "end_byte_offset": len(one), "end_ordinal_exclusive": 2}
+        two = line(meta(history_base=base)) + line(msg(2))
+        append(middle, two, msg(98))
+        child = parent.with_name("rollout-0003-garden_final.jsonl")
+        link = {"thread_id": "next", "end_ordinal_exclusive": 4}
+        append(child, meta(history_base=link), msg(3))
+        for match in (ref(CODEX), ref(CODEX, "final"), ref(CODEX, str(child), "path")):
+            self.assertEqual(texts(self.reader(CODEX, match).snapshot(60)), ["1", "2", "3"])
+        sibling = child.with_name("rollout-0004-garden_sibling.jsonl")
+        append(sibling, meta(history_base=link), msg(4))
+        with self.assertRaisesRegex(FeedUnavailable, "ambiguous"):
+            self.reader(CODEX)
+
+    def test_wrong_session_after_rotation(self):
+        path = self.paths[CODEX]
+        append(path, meta(), msg(1))
+        f = self.reader(CODEX)
+        b = f.snapshot(60)
+        path.write_bytes(b"")
+        self.assertEqual(f.poll().items, [])
+        append(path, meta("another"), msg("private"))
+        self.assertIsNone(f.since(b.gen, b.cursor))
+        with self.assertRaisesRegex(FeedUnavailable, "no_record"):
+            f.poll()
+
+    def test_parallel_calls_and_late_result(self):
+        path = self.paths[CLAUDE]
+        def call(key, parent):
+            return dict(type="assistant", uuid=key, parentUuid=parent, message={"content": [
+                {"type": "tool_use", "name": "Bash", "id": key, "input": {"command": "check"}}]})
+        def result(key, interrupted):
+            return dict(type="user", uuid=key + "-result", parentUuid=key, message={"content": [
+                {"type": "tool_result", "tool_use_id": key}]},
+                        toolUseResult={"stdout": key, "interrupted": interrupted})
+        append(path, human(1), call("left", "u1"), call("right", "left"),
+               dict(type="attachment", uuid="attachment", parentUuid="right"))
+        f = self.reader(CLAUDE)
+        b = f.snapshot(60)
+        append(path, result("left", False), result("right", True))
+        delta = f.poll()
+        self.assertFalse(delta.reset)
+        self.assertEqual([i["id"] for i in delta.items[:2]], [i["id"] for i in b.items[-2:]])
+        self.assertEqual([i["state"] for i in delta.items[:2]], ["ok", "cancelled"])
+        self.assertEqual(delta.items[-1]["notice"], "interrupted")
+        self.assertEqual(delta.turn, "idle")
+        self.assertEqual(self.reader(CLAUDE).since(b.gen, b.cursor), delta)
+        self.assertEqual(f.detail("left:0").body, "left")
+
+    def test_old_call_outside_snapshot(self):
+        path = self.paths[CLAUDE]
+        append(path, human(1), dict(type="assistant", uuid="old", message={"content": [
+            {"type": "tool_use", "id": "cmd", "name": "Bash", "input": {"command": "check"}}]}))
+        append(path, *(human(n) for n in range(2, 100)))
+        f = self.reader(CLAUDE)
+        b = f.snapshot(5)
+        self.assertEqual(texts(b), ["95", "96", "97", "98", "99"])
+        append(path, dict(type="user", uuid="result", message={"content": [
+            {"type": "tool_result", "tool_use_id": "cmd", "content": "done"}]}))
+        delta = f.poll()
+        self.assertEqual(delta.items, [])
+        page = f.before(b.items[0]["id"], 120)
+        self.assertEqual([i["id"] for i in page.items if i.get("state") == "ok"], ["old:0"])
+        self.assertEqual(texts(f.snapshot(1)), ["99"])
+        self.assertEqual(f.detail("old:0").body, "done")
+        self.assertEqual(self.reader(CLAUDE).since(b.gen, b.cursor), delta)
+
+    def test_soak(self):
+        # Separate processes give each reader its own peak RSS measurement.
+        def run(agent):
+            return subprocess.run([sys.executable, "-I", "-B", __file__, "--soak", agent],
+                                  capture_output=True, text=True, timeout=60)
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            for result in pool.map(run, (CLAUDE, CODEX)):
+                print(result.stdout, end="")
+                self.assertEqual(result.returncode, 0, result.stderr)
+
+    def soak(self, agent):
+        path = self.paths[agent]
+        make = human if agent == CLAUDE else msg
+        with path.open("wb") as out:
+            if agent == CODEX:
+                out.write(line(meta()))
+            for n in range(15360):
+                out.write(line(make(-n-1, "x" * 4096)))
+        size = path.stat().st_size / 1024**2
+        self.assertGreaterEqual(size, 60)
+        def rss():
+            high = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+            return high / (1024**2 if sys.platform == "darwin" else 1024)
+        base = rss()
+        reader = self.reader(agent)
+        first = reader.snapshot(60)
+        anchor = first.items[0]["id"]
+        samples = []
+        worst_p99 = worst_mean = 0
+        with path.open("ab", buffering=0) as out:
+            for n in range(200000):
+                out.write(line(mixed(agent, n)))
+                # Work of this thread, not waiting for a processor that others use.
+                start = thread_time()
+                delta = reader.poll()
+                samples.append((thread_time()-start)*1000)
+                self.assertIsNotNone(delta)
+                self.assertFalse(delta.reset)
+                if n % 8 == 4:
+                    self.assertEqual(delta.items[0]["state"], "ok")
+                if n % 1000 == 999:
+                    worst_p99 = max(worst_p99, sorted(samples)[989])
+                    worst_mean = max(worst_mean, sum(samples) / len(samples))
+                    samples.clear()
+                    page = reader.before(anchor, 50)
+                    self.assertEqual(len(page.items), 50)
+                    anchor = page.items[0]["id"]
+                    self.assertLess(rss() - base, 15)
+        self.assertEqual(reader.dropped_results, 0)
+        print(f"{agent} {size:.1f} MiB + 200000 records, worst 1000-append mean {worst_mean:.3f} ms, "
+              f"worst p99 {worst_p99:.3f} ms, peak RSS growth {rss()-base:.2f} MiB")
+        self.assertLess(worst_mean, 1)
+        self.assertLess(worst_p99, 1)
+
+    def test_differential_replay(self):
+        # Ordered dict assignment has the phone's upsert semantics. No sorting
+        # or repair is allowed on the client after applying a batch.
+        for agent in (CLAUDE, CODEX):
+            for seed in (123, 456, 987):
+                with self.subTest(agent=agent, seed=seed):
+                    rng = random.Random(seed)
+                    path = self.paths[agent]
+                    path.write_bytes(line(meta()) if agent == CODEX else line(human("begin")))
+                    pending = []
+                    def generate(n):
+                        if pending and rng.random() < .22:
+                            name = pending.pop(rng.randrange(len(pending)))
+                            return (end_call(name) if agent == CLAUDE else
+                                    item("CommandExecution", name, command="date", output="Friday"))
+                        if rng.random() < .25:
+                            key = str(n)
+                            pending.append(key)
+                            return (start_call(key) if agent == CLAUDE else
+                                    item("CommandExecution", key, True, command="date"))
+                        if agent == CLAUDE:
+                            return rng.choice([human(n), dict(type="progress", uuid=f"p{n}"),
+                                               dict(type="assistant", uuid=f"m{n}", message={"content": str(n)})])
+                        return rng.choice([msg(n), event("token_count"), item("UserMessage", f"u{n}", content=str(n)),
+                                           response("assistant", "duplicate"), item("ContextCompaction", f"x{n}")])
+
+                    append(path, *(generate(n) for n in range(45)))
+                    f = self.reader(agent)
+                    b = f.snapshot(rng.randint(1, 18))
+                    client = {i["id"]: i for i in b.items}
+
+                    def older():
+                        nonlocal b, client
+                        if not client:
+                            return False
+                        page = f.before(next(iter(client)), rng.randint(1, 20))
+                        self.assertFalse(client.keys() & {i["id"] for i in page.items})
+                        client = {i["id"]: i for i in page.items} | client
+                        b = page
+                        return page.has_more
+
+                    def compare(full=False):
+                        with closing(open_feed(agent, ref(agent), "", self.roots)) as reference:
+                            fresh = reference.snapshot(10000).items
+                        expected = fresh if full else fresh[len(fresh)-len(client):]
+                        self.assertEqual(list(client), [i["id"] for i in expected])
+                        self.assertEqual(list(client.values()), expected)
+
+                    for n in range(45, 345):
+                        if rng.random() < .25:
+                            older()
+                        append(path, generate(n))
+                        action = rng.randrange(12)
+                        if action == 0:
+                            batch = f.snapshot(rng.randint(1, 25))
+                            client.clear()
+                        elif action < 5:
+                            if action == 1:
+                                f.close()
+                                f = self.reader(agent)
+                            batch = f.since(b.gen, b.cursor)
+                            if batch is None:
+                                batch = f.snapshot(20)
+                                client.clear()
+                        else:
+                            batch = f.poll()
+                            self.assertIsNotNone(batch)
+                        if batch.reset:
+                            client.clear()
+                        for entry in batch.items:
+                            client[entry["id"]] = entry
+                        b = batch
+                        if n % 25 == 0:
+                            compare()
+                    while older():
+                        pass
+                    compare(full=True)
+
+    def test_live_cost_and_orphan(self):
+        path = self.paths[CLAUDE]
+        append(path, *(human(n, "s" * 320) for n in range(12000)))
+        f = self.reader(CLAUDE)
+        b = f.snapshot(5)
+        append(path, dict(type="user", uuid="lost", message={"content": [
+            {"type": "tool_result", "tool_use_id": "not-on-disk", "content": "done"}]}))
+        with patch.object(f, "_record", wraps=f._record) as decode:
+            self.assertEqual(f.poll().items, [])
+            self.assertLess(decode.call_count, 16)
+        self.assertEqual(f.dropped_results, 1)
+        anchor = b.items[0]["id"]
+        for _ in range(40):
+            page = f.before(anchor, 100)
+            anchor = page.items[0]["id"]
+        with patch.object(f, "_record", wraps=f._record) as decode:
+            append(path, human(12000))
+            self.assertEqual(texts(f.poll()), ["12000"])
+            self.assertLess(decode.call_count, 5)
+        self.assertLess(len(f._timeline.details) + len(f._timeline.calls), 512)
+
+    def test_visible_and_hidden_upserts(self):
+        path = self.paths[CODEX]
+        append(path, meta(), item("CommandExecution", "old", True, command="date"),
+               *(msg(n) for n in range(10)))
+        f = self.reader(CODEX)
+        b = f.snapshot(3)
+        append(path, item("CommandExecution", "old", command="date", output="Friday"), msg(10))
+        d = f.poll()
+        self.assertEqual(d.items, [dict(id="spring:a10", kind="assistant", turn="spring", text="10")])
+        self.assertEqual(self.reader(CODEX).since(b.gen, b.cursor), d)
+        first = f.before(b.items[0]["id"], 12)
+        self.assertEqual(first.items[0]["state"], "ok")
+        self.assertEqual(f.detail(first.items[0]["id"]).body, "Friday")
+        self.assertEqual(texts(f.snapshot(3)), ["8", "9", "10"])
+        append(path, item("CommandExecution", "other", True, command="date"), *(msg(n) for n in range(11, 20)))
+        b = f.snapshot(3)
+        prior = f.before(b.items[0]["id"], 8)
+        append(path, item("CommandExecution", "other", command="date", output="Saturday"))
+        updated, = f.poll().items
+        self.assertEqual(updated["id"], prior.items[1]["id"])
+        self.assertEqual(updated["state"], "ok")
+        self.assertEqual(texts(f.snapshot(1)), ["19"])
+
+    def test_authority_before_fallback(self):
+        path = self.paths[CODEX]
+        append(path, meta(), event("task_started"), msg(0, "canonical"),
+               *(response("assistant", str(n)) for n in range(240)))
+        f = self.reader(CODEX)
+        b = f.snapshot(60)
+        self.assertEqual(texts(b), ["canonical"])
+        self.assertEqual(f.before(b.items[0]["id"], 10).items, [])
+        self.assertEqual(f.snapshot(60), b)
+        append(path, event("task_started", turn_id="later"), response("assistant", "legacy"))
+        self.assertEqual(texts(f.poll()), ["legacy"])
+        append(path, event("item_completed", turn_id="later",
+                           item=dict(type="AgentMessage", id="next", content="latest")))
+        reset = f.poll()
+        self.assertTrue(reset.reset)
+        self.assertEqual(texts(reset), ["canonical", "latest"])
+        self.assertNotEqual(reset.gen, b.gen)
+
+    def test_backlog_exceeds_wire_budget(self):
+        path = self.paths[CLAUDE]
+        append(path, human(0))
+        f = self.reader(CLAUDE)
+        b = f.snapshot(5)
+        with path.open("ab") as out:
+            for n in range(1, 501):
+                out.write(line(human(n, "s" * 16000)))
+        with patch.object(f, "_record", wraps=f._record) as decode:
+            d = f.poll()
+            self.assertLess(decode.call_count, 160)
+        self.assertTrue(d.reset)
+        self.assertEqual([i["id"] for i in d.items], [f"u{n}:0" for n in range(496, 501)])
+        self.assertIsNone(self.reader(CLAUDE).since(b.gen, b.cursor))
+        self.assertEqual(len(f.before(d.items[0]["id"], 5).items), 5)
+
+    def test_new_leaf_and_middle_rewrite(self):
+        path = self.paths[CODEX]
+        prefix = line(meta()) + line(msg(0))
+        append(path, prefix, msg(1))
+        f = self.reader(CODEX)
+        b = f.snapshot(60)
+        leaf = path.with_name("rollout-0002-garden_second.jsonl")
+        append(leaf, meta(history_base={"thread_id": "garden", "end_byte_offset": len(prefix)}),
+               msg(2), msg(3, "a" * 3000), msg(4, "middle"), msg(5, "b" * 9000))
+        reset = f.poll()
+        self.assertTrue(reset and reset.reset)
+        self.assertNotEqual(b.gen, reset.gen)
+        self.assertEqual(texts(reset)[:2], ["0", "2"])
+        stamp = leaf.stat()
+        leaf.write_bytes(leaf.read_bytes().replace(b"middle", b"edited"))
+        os.utime(leaf, ns=(stamp.st_atime_ns, stamp.st_mtime_ns + 1000000))
+        again = f.poll()
+        self.assertTrue(again and again.reset)
+        self.assertEqual(texts(again)[-2], "edited")
+        self.assertIsNone(self.reader(CODEX).since(reset.gen, reset.cursor))
+
+    def test_incomplete_continuation_on_another_day(self):
+        path = self.paths[CODEX]
+        append(path, meta(), msg(1))
+        other_day = path.parent.with_name("02")
+        other_day.mkdir()
+        f = self.reader(CODEX)
+        b = f.snapshot(5)
+        child = other_day / "rollout-0002-garden_next.jsonl"
+        header = line(meta(history_base={"thread_id": "garden", "end_byte_offset": path.stat().st_size}))
+        append(child, header[:-1])
+        self.assertIsNone(f.poll())
+        append(child, b"\n", msg(2))
+        reset = f.poll()
+        self.assertTrue(reset and reset.reset)
+        self.assertEqual(texts(reset), ["1", "2"])
+        self.assertIsNone(self.reader(CODEX).since(b.gen, b.cursor))
+
+    def test_provisional_and_empty_codex_starts(self):
+        path = self.paths[CODEX]
+        append(path, meta(), item("FileChange", "a", True, changes={}),
+               item("FileChange", "a", changes={"demo": {"type": "add", "content": "A"}}))
+        f = self.reader(CODEX)
+        self.assertEqual([i["id"] for i in f.snapshot(10).items], ["spring:a"])
+        append(path, item("AgentMessage", "b", True, phase="commentary", content="draft"),
+               msg("next"), item("AgentMessage", "b", phase="commentary", content="finished"))
+        self.assertEqual(texts(f.poll()), ["finished", "next"])
+        self.assertEqual([i["id"] for i in f.snapshot(10).items], ["spring:a", "spring:b", "spring:anext"])
+
+    def test_early_call_abandoned(self):
+        path = self.paths[CLAUDE]
+        append(path, human(0), dict(type="call-started", toolUseId="abort", name="Bash", input={"command":"date"}))
+        f = self.reader(CLAUDE)
+        self.assertEqual(f.snapshot(20).items[-1]["state"], "running")
+        append(path, human(1))
+        reset = f.poll()
+        self.assertTrue(reset.reset)
+        self.assertEqual(texts(reset), ["0", "1"])
+
+    def test_final_without_completion(self):
+        path = self.paths[CODEX]
+        append(path, meta(), event("task_started"), item("AgentMessage", "f", phase="final_answer", content="OK"))
+        f = self.reader(CODEX)
+        b = f.snapshot(60)
+        self.assertEqual(b.turn, "working")
+        with patch("time.time", return_value=time()+30):
+            self.assertEqual(f.before(b.items[0]["id"], 5).items, [])
+            d = f.poll()
+            self.assertIsNotNone(d)
+            self.assertEqual((d.items, d.turn, d.gen), ([], "idle", b.gen))
+            self.assertIsNone(f.poll())
+            self.assertEqual(self.reader(CODEX).snapshot(60).turn, "idle")
+        append(path, event("task_started", turn_id="new"))
+        self.assertEqual(f.poll().turn, "working")
+
+    def test_fallback_duplicates_across_page_boundary(self):
+        path = self.paths[CODEX]
+        append(path, meta(), event("task_started"))
+        for n in range(90):
+            append(path, response("assistant", str(n)),
+                   {"type": "response_item", "payload": {"type": "function_call", "name": "wrapper",
+                    "call_id": str(n), "arguments": "{}"}}, msg(n))
+        self.assertEqual([i["text"] for i in self.pages(self.reader(CODEX), 7)], list(map(str, range(90))))
+
+    def test_zstd(self):
+        path = self.paths[CODEX].with_suffix(".jsonl.zst")
+        with zstd.open(path, "wb") as output:
+            output.write(line(meta()) + b"".join(line(msg(n, "z" * 4096 + str(n))) for n in range(55)))
+        self.assertEqual([i["text"][4096:] for i in self.pages(self.reader(CODEX), 5)], list(map(str, range(55))))
+
+    def test_legacy_and_injected(self):
+        path = self.paths[CODEX]
+        append(path, meta(), event("task_started"), response("developer", "PRIVATE"),
+               response("user", "# AGENTS.md instructions for PRIVATE"),
+               response("user", "<environment_context>PRIVATE</environment_context>"),
+               response("user", "<subagent_notification>PRIVATE</subagent_notification>"),
+               response("user", "<turn_aborted>PRIVATE</turn_aborted>"),
+               response("user", "真问题"), response("assistant", "真回答"),
+               {"type": "compacted", "payload": {"replacement_history": [response("user", "PRIVATE")]}},
+               event("task_complete", last_agent_message="PRIVATE"))
+        self.assertEqual(texts(self.reader(CODEX).snapshot(60)), ["真问题", "真回答"])
+
+    def test_legacy_pages_without_local_turn_id(self):
+        path = self.paths[CODEX]
+        append(path, meta(), event("task_started"))
+        for n in range(140):
+            append(path, response("assistant", str(n)))
+        self.assertEqual([i["text"] for i in self.pages(self.reader(CODEX), 7)], list(map(str, range(140))))
+
+    def test_detail_limits_and_privacy(self):
+        path = self.paths[CODEX]
+        secret = "sk-" + "a" * 32
+        output = f"token={secret} {self.home}/readme.txt /external/private/folder/only.txt\n" + "雪" * 100000
+        output = f"<system-reminder>{secret}</system-reminder> file:///external/private/hidden.txt\n" + output
+        append(path, meta(), item("CommandExecution", "exec", command=f"env PASSWORD={secret} --token {secret}",
+                                  aggregated_output=output), msg(2, "雪" * 25000),
+               item("FileChange", "file", changes={"demo.txt": {"type": "add", "content": "水" * 100000}}))
+        f = self.reader(CODEX)
+        b = f.snapshot(60)
+        self.assertNotIn(secret, repr(b.items))
+        self.assertEqual(b.items[0]["sub"], "env PASSWORD=[已隐藏] --token [已隐藏]")
+        self.assertEqual(len(b.items[1]["text"].encode()), 65535)
+        for name, diff in (("exec", False), ("file", True)):
+            detail = f.detail("spring:" + name)
+            self.assertEqual((detail.diff, detail.truncated), (diff, True))
+            self.assertTrue(256 * 1024 - 3 < len(detail.body.encode()) <= 256 * 1024)
+            self.assertNotIn(secret, detail.body)
+            if not diff:
+                self.assertTrue(detail.body.startswith(output.replace(secret, "[已隐藏]").split("雪")[0]))
+
+    def test_text_preserved(self):
+        cases = [
+            'fetch("/api/users")',
+            'const token = await getToken()',
+            'cat /etc/hosts',
+            'if (password == nil) { return }',
+            '  printf "%s  %s"  "$a" "$b"  ',
+            '\tlet api_key = "/api/v2/key";',
+            'curl --token "demo" https://local:example@test.invalid/path',
+            'Authorization: Bearer ordinary-test-value',
+            'Authorization: Basic ordinary-test-value',
+            'export SECRET=sample PASSWORD=sample',
+            '{"access_token":"demo", "path":"/tmp/a  b", "password":null}',
+            r'{"escaped":"\"/var/lib/app\"","url":"file:///etc/hosts"}',
+            '-    const secret = config.secret;',
+            '+    const password = read("/vault/item");',
+            '--- /opt/tools/before.txt',
+            '+++ /opt/tools/after.txt',
+            '[read docs](/api/docs?token=example)  ',
+            '***路径***  /opt/示例/文件名.md',
+            f'cat "{self.home}/my  file.txt"',
+            'sk-short ghp_short github_pat_short AKIAshort',
+        ]
+        path = self.paths[CODEX]
+        append(path, meta())
+        for n, value in enumerate(cases):
+            append(path, item("UserMessage", f"u{n}", content=value), msg(n, value),
+                   item("CommandExecution", f"c{n}", command=["sh", "-lc", value],
+                        aggregated_output=value))
+        diff = ('--- "/original path"\n+++ "/next path"\n'
+                f'@@ -0,0 +1,{len(cases)} @@\n' + "".join("+" + v + "\n" for v in cases))
+        append(path, item("FileChange", "diff", changes={
+            "demo": {"type": "update", "unified_diff": diff}}))
+        f = self.reader(CODEX)
+        items = f.snapshot(100).items
+        self.assertEqual(len(items), 3 * len(cases) + 1)
+        for n, value in enumerate(cases):
+            with self.subTest(line=n):
+                user, assistant, run = items[3 * n:3 * n + 3]
+                self.assertEqual(user["text"], value)
+                self.assertEqual(assistant["text"], value)
+                self.assertEqual(run["sub"], value)
+                self.assertEqual(f.detail(run["id"]), Detail(value, False, False))
+        self.assertEqual(f.detail(items[-1]["id"]), Detail(diff, True, False))
+
+    def test_only_secret_values_masked(self):
+        values = ["sk-proj-" + "x" * 30, "github_pat_" + "a_" * 20, "AKIA" + "Z" * 16,
+                  "xoxb-1234-sample", "xoxp-1234-sample",
+                  *("gh" + c + "_" + "z" * 32 for c in "pousr")]
+        values.append("-----BEGIN RSA PRIVATE KEY-----\ninvented\n-----END RSA PRIVATE KEY-----")
+        lines = [f'const token = "{value}"' for value in values]
+        raw = "\n".join(lines)
+        expected = "\n".join(['const token = "[已隐藏]"'] * len(lines))
+        path = self.paths[CODEX]
+        append(path, meta(), msg(1, raw), item("CommandExecution", "cmd",
+               command="curl --token " + values[0], aggregated_output=raw),
+               item("FileChange", "diff", changes={"sample": {"type": "add", "content": raw}}))
+        f = self.reader(CODEX)
+        assistant, run, edit = f.snapshot(10).items
+        self.assertEqual(assistant["text"], expected)
+        self.assertEqual(run["sub"], "curl --token [已隐藏]")
+        self.assertEqual(f.detail(run["id"]).body, expected)
+        self.assertEqual(f.detail(edit["id"]).body,
+                         f"--- /dev/null\n+++ b/sample\n@@ -0,0 +1,{len(raw.splitlines())} @@\n"
+                         + "".join("+" + v + "\n" for v in expected.splitlines()))
+
+    def test_file_fields_and_verbatim_arguments(self):
+        path = self.paths[CODEX]
+        title = '  Read "/var/a  b"  or\nset password = nil?'
+        answer = f'  token = "{self.home}/a  b"  '
+        plan = title + "\n" + answer
+        append(path, meta(), item("McpToolCall", "q", tool="request_user_input",
+               arguments={"questions": [{"id": "q", "question": title, "options": [answer]}]},
+               result={"answers": {"q": {"answers": [answer]}}}),
+               item("Plan", "plan", plan=plan))
+        paths = [(f"{self.home}/src/file  name", "~/src/file  name", "file  name"),
+                 ("/etc/hosts", "/etc/hosts", "hosts")]
+        for n, (raw, _, _) in enumerate(paths):
+            append(path, item("McpToolCall", f"read{n}", tool="Read", arguments={"file_path": raw}),
+                   item("FileChange", f"edit{n}", changes={raw: {"type": "add", "content": answer}}))
+        f = self.reader(CODEX)
+        question, plan_item, *tools = f.snapshot(10).items
+        self.assertEqual(question["questions"], [
+            {"title": title, "options": [answer], "answer": answer, "multi": False}])
+        self.assertEqual(plan_item["text"], plan)
+        for n, (raw, shown, label) in enumerate(paths):
+            read, edit = tools[2 * n:2 * n + 2]
+            self.assertEqual(read["sub"], shown)
+            self.assertEqual(read["label"], "读取 " + label)
+            self.assertEqual(edit["label"], label)
+            self.assertEqual(edit["files"][0]["path"], shown)
+            self.assertEqual(f.detail(edit["id"]).body,
+                             f"--- /dev/null\n+++ {raw}\n@@ -0,0 +1,1 @@\n+{answer}\n")
+
+    def test_short_labels(self):
+        commands = ["/opt/demo/python3 calc.py", f"{self.home}/bin/python3 calc.py",
+                    '"~/demo tools/python3" calc.py', "./bin/python3 calc.py"]
+        append(self.paths[CODEX], meta(), *(item("CommandExecution", str(i), command=cmd)
+                                           for i, cmd in enumerate(commands)))
+        runs = self.reader(CODEX).snapshot(10).items
+        self.assertEqual([r["label"] for r in runs], ["运行 python3"] * len(commands))
+        self.assertEqual([r["sub"] for r in runs], commands)
+        path = f"{self.home}/code/calc.py"
+        append(self.paths[CLAUDE], human(1),
+               dict(type="assistant", uuid="a", message={"content": [
+                   {"type": "tool_use", "id": "read", "name": "Read", "input": {"file_path": path}},
+                   {"type": "tool_use", "id": "edit", "name": "Write", "input": {"file_path": path}}]}),
+               dict(type="user", uuid="r", message={"content": [
+                   {"type": "tool_result", "tool_use_id": "edit"}]},
+                    toolUseResult={"type": "create", "filePath": path, "content": "print(2)"}))
+        _, read, edit = self.reader(CLAUDE).snapshot(10).items
+        self.assertEqual((read["label"], read["sub"]), ("读取 calc.py", "~/code/calc.py"))
+        self.assertEqual((edit["label"], edit["files"][0]["path"]), ("calc.py", "~/code/calc.py"))
+
+    def test_declined_tools(self):
+        path = self.paths[CLAUDE]
+        rows = (FIXTURES / "claude-declined.jsonl").read_bytes().splitlines(keepends=True)
+        append(path, rows[0])
+        f = self.reader(CLAUDE)
+        active, = f.snapshot(10).items
+        self.assertEqual(active["state"], "running")
+        append(path, *rows[1:])
+        delta = f.poll()
+        self.assertFalse(delta.reset)
+        self.assertEqual(delta.items[0]["id"], active["id"])
+        self.assertEqual([(i["kind"], i["state"]) for i in delta.items], [
+            ("tool", "cancelled"), ("edit", "cancelled"), ("plan", "cancelled"),
+            ("question", "cancelled"), ("tool", "failed")])
+        self.assertEqual([i.get("label") for i in delta.items[:2]], ["运行 python3", "calc.py"])
+        self.assertEqual(self.reader(CLAUDE).snapshot(10).items, delta.items)
+        self.assertEqual(f.detail(delta.items[-1]["id"]).body, "User rejected the request")
+
+    def test_structured_decisions(self):
+        cases = [({"toolDenialKind": "user-rejected"}, "cancelled"),
+                 ({"toolDenialByPerson": True}, "cancelled"),
+                 ({"permissionDecision": {"decision": "reject", "source": "user"}}, "cancelled"),
+                 ({"permissionDecision": {"decision": "deny", "source": "config"}}, "failed"),
+                 ({"toolDenialBeforeRun": True}, "failed"), ({}, "failed")]
+        for i, (fields, _) in enumerate(cases):
+            append(self.paths[CLAUDE], dict(type="assistant", sessionId="garden", uuid=f"a{i}", message={"content": [
+                {"type": "tool_use", "name": "Bash", "id": str(i), "input": {"command": "check"}}]}),
+                dict(type="user", uuid=f"r{i}", message={"content": [
+                    {"type": "tool_result", "tool_use_id": str(i), "is_error": True,
+                     "content": "User rejected the request"}]}, **fields))
+        items = self.reader(CLAUDE).snapshot(10).items
+        self.assertEqual([i["state"] for i in items], [expected for _, expected in cases])
+        append(self.paths[CODEX], meta(),
+               item("CommandExecution", "run", command="check", status="rejected"),
+               item("FileChange", "edit", status="declined", changes={"calc.py": {"type": "add"}}),
+               item("McpToolCall", "question", tool="request_user_input", status="cancelled",
+                    result={"isError": True}),
+               item("CommandExecution", "failed", command="check", status="completed", exit_code=3))
+        self.assertEqual([i["state"] for i in self.reader(CODEX).snapshot(10).items],
+                         ["cancelled", "cancelled", "cancelled", "failed"])
+
+    def test_controls_and_injection_are_role_specific(self):
+        tag = "<system-reminder>example</system-reminder>"
+        text = f"See {tag} here"
+        command = '  echo\t"a  b"\r\n  echo /etc/hosts\n' + "花" * 200
+        path = self.paths[CLAUDE]
+        append(path, human(1, text), human(2, tag),
+               dict(type="assistant", uuid="a", message={"content": [
+                   {"type": "text", "text": "\x1b[32m" + text + "\x1b[0m"},
+                   {"type": "tool_use", "name": "Bash", "id": "run", "input": {"command": command}}]}),
+               dict(type="user", uuid="r", message={"content": [
+                   {"type": "tool_result", "tool_use_id": "run"}]}, toolUseResult={"stdout": text + "\x07"}))
+        f = self.reader(CLAUDE)
+        user, assistant, run = f.snapshot(10).items
+        self.assertEqual(user["text"], "See  here")
+        self.assertEqual(assistant["text"], text)
+        self.assertEqual(run["sub"], command.replace("\r\n", " ").replace("\n", " ")[:200])
+        self.assertEqual(f.detail(run["id"]).body, text)
+        append(self.paths[CODEX], meta(), response("user", text), response("assistant", text),
+               event("task_started", turn_id="later"),
+               event("item_completed", turn_id="later", item={"type": "UserMessage", "id": "u", "content": text}),
+               event("item_completed", turn_id="later", item={"type": "AgentMessage", "id": "a", "content": text}),
+               event("item_completed", turn_id="later", item={"type": "FileChange", "id": "edit",
+                     "changes": {"demo": {"type": "add", "content": tag}}}))
+        f = self.reader(CODEX)
+        *messages, edit = f.snapshot(10).items
+        self.assertEqual([m["text"] for m in messages], ["See  here", text] * 2)
+        self.assertIn("+" + tag + "\n", f.detail(edit["id"]).body)
+
+    def test_codex_native_workers(self):
+        path = self.paths[CODEX]
+        wrapper = dict(type="response_item", payload=dict(type="function_call", call_id="dispatch",
+                       namespace="collaboration", name="spawn_agent", arguments="hidden-brief"))
+        done = activity("oak", "completed-one", "completed")
+        append(path, meta(), event("task_started"), item("UserMessage", "u", content="检查树木"),
+               wrapper, activity("oak", "dispatch", "started"),
+               item("CollabAgentToolCall", "dispatch", prompt="hidden-brief"),
+               dict(type="response_item", payload=dict(type="function_call_output",
+                    call_id="dispatch", output="hidden-receipt")),
+               activity("pine", "other", "started", agent_nickname="Piper"),
+               done, delivery("oak", "hidden-progress", "MESSAGE"),
+               delivery("elm", "hidden-other"))
+        f = self.reader(CODEX)
+        first = f.snapshot(10)
+        user, oak, pine, finished = first.items
+        self.assertEqual(oak["worker"], dict(id="child-oak", name="oak", event="started"))
+        self.assertEqual(pine["worker"], dict(id="child-pine", name="Piper", event="started"))
+        self.assertEqual(finished["worker"], dict(oak["worker"], event="finished"))
+        self.assertNotIn("text", finished)
+        # The parent can receive a final message well after the activity.
+        # Update the original completion even on a cold reconnect.
+        append(path, activity("pine", "completed-two", "completed", agent_nickname="Piper"),
+               delivery("pine", "松树正常。"), delivery("oak", "\x1b[32m有两棵。\x1b[0m"),
+               done, delivery("oak", "hidden-duplicate"))
+        delta = f.poll()
+        self.assertFalse(delta.reset)
+        self.assertEqual(self.reader(CODEX).since(first.gen, first.cursor).items, delta.items)
+        oak_done, pine_done = delta.items
+        self.assertEqual(oak_done, dict(finished, text="有两棵。", more=True))
+        self.assertEqual(pine_done["worker"], dict(pine["worker"], event="finished"))
+        self.assertEqual(pine_done["text"], "松树正常。")
+        append(path, activity("oak", "follow", "interacted", prompt="hidden-follow"),
+               activity("oak", "completed-three", "completed"),
+               delivery("oak", json.dumps(dict(summary="已复核。", prompt="hidden-prompt"))),
+               activity("oak", "close", "interrupted"), activity("pine", "end", "interrupted"),
+               event("task_complete"))
+        follow, again = f.poll().items
+        self.assertEqual(follow["worker"], dict(oak["worker"], event="message"))
+        self.assertEqual(again["worker"], finished["worker"])
+        self.assertNotEqual(again["id"], finished["id"])
+        self.assertEqual(again["text"], "已复核。")
+        expected = [user, oak, pine, oak_done, pine_done, follow, again]
+        self.assertNotIn("hidden", str(expected))
+        self.assertEqual(self.pages(self.reader(CODEX), 1), expected)
+        for row in (oak_done, pine_done, again):
+            self.assertEqual(f.detail(row["id"]), Detail(row["text"], False, False))
+        self.assertEqual(f.dropped_results, 0)
+
+    def test_codex_native_delayed_report_outside_page(self):
+        path = self.paths[CODEX]
+        append(path, meta(), activity("elm", "answer", "completed"),
+               *(msg(i, "x"*16000) for i in range(80)))
+        f = self.reader(CODEX)
+        batch = f.snapshot(80)
+        append(path, delivery("elm", "Late reply"))
+        self.assertEqual(f.poll().items, [])
+        previous, = f.before(batch.items[0]["id"], 1).items
+        self.assertEqual(f.detail(previous["id"]).body, "Late reply")
+        self.assertEqual(previous["text"], "Late reply")
+        self.assertEqual(f.dropped_results, 0)
+
+    def test_codex_worker_wrappers_without_turn_context(self):
+        path = self.paths[CODEX]
+        for name, receipt in (
+                ("spawn_agent", activity("elm", "dispatch", "started")),
+                ("exec", codex_mcp("start", "start", {}, plugin_report()))):
+            wrapper = dict(type="response_item", payload=dict(type="function_call",
+                           call_id="wrapper", name=name, arguments="{}"))
+            path.write_bytes(line(meta()) + line(wrapper))
+            f = self.reader(CODEX)
+            self.assertEqual(f.snapshot(5).items[0]["kind"], "tool")  # legacy
+            append(path, receipt)
+            delta = f.poll()
+            self.assertTrue(delta.reset)
+            self.assertEqual([i["kind"] for i in delta.items], ["worker"])
+            self.assertEqual(self.pages(self.reader(CODEX), 1), delta.items)
+
+    def test_codex_fugato(self):
+        path = self.paths[CODEX]
+        append(path, meta(), event("task_started"))
+        keys = iter(range(100))
+
+        def write(op, args, report):
+            key = f"exec-{next(keys)}"
+            wrapper = dict(type="response_item", payload=dict(type="function_call", call_id=key,
+                           name="exec", arguments="hidden-wrapper"))
+            append(path, wrapper, codex_mcp(key, op, args, {}, started=True),
+                   codex_mcp(key, op, args, report))
+
+        check_worker_stream(self, lambda: self.reader(CODEX), write)
+
+    def test_codex_fugato_cold_resume(self):
+        path = self.paths[CODEX]
+        done = plugin_report(status="completed", summary="first")
+        append(path, meta(), codex_mcp("s", "start", dict(waitSec=5), done),
+               *(msg(i, "x"*16000) for i in range(80)))
+        b = self.reader(CODEX).snapshot(2)
+        # The original completion is outside both the page and call lookup window.
+        append(path, event("task_started", turn_id="summer"))
+        repeated = codex_mcp("again", "status", {}, dict(done, summary="late"))
+        repeated["payload"]["turn_id"] = "summer"
+        append(path, repeated)
+        self.assertEqual(self.reader(CODEX).since(b.gen, b.cursor).items, [])
+        f = self.reader(CODEX)
+        rows = self.pages(f, 3)
+        self.assertEqual(len(rows), 82)
+        self.assertEqual(rows[1]["text"], "first")
+        self.assertEqual(f.detail(rows[1]["id"]).body, "first")
+
+    def test_codex_fugato_guards(self):
+        path = self.paths[CODEX]
+        report = plugin_report(status="completed", summary="hidden")
+        append(path, meta(),
+               codex_mcp("a", "start", {}, report, pluginId="other@garden"),
+               codex_mcp("b", "start", {}, report, server="other"),
+               codex_mcp("c", "start", {}, report, pluginId="codex-fugato-extra@garden"),
+               codex_mcp("d", "start", {}, dict(report, jobId="../hidden")),
+               codex_mcp("e", "start", {}, dict(report, turnCount=True)),
+               codex_mcp("f", "start", {}, dict(report, worker=["hidden"])),
+               codex_mcp("g", "wait", {}, dict(report, summary="X"*300000)),
+               codex_mcp("h", "review", {}, report, result={"isError": True}),
+               codex_mcp("i", "not_a_tool", {}, report),
+               codex_mcp("j", "wait", {}, dict(report, status="needs_answer", pendingQuestion={})))
+        f = self.reader(CODEX)
+        items = f.snapshot(100).items
+        self.assertEqual([i["tool"] for i in items], ["other"]*10)
+        self.assertNotIn("hidden", str(items))
+        self.assertEqual(f.bad_records, 0)
+
+    def test_worker_events(self):
+        path = self.paths[CLAUDE]
+        rows = (FIXTURES / "claude-workers.jsonl").read_bytes().splitlines(keepends=True)
+        append(path, *rows[:5])
+        f = self.reader(CLAUDE)
+
+        def worker(ident, agent, name, event, **fields):
+            return dict(id=ident, kind="worker", label=name,
+                        worker=dict(id=agent, name=name, event=event), **fields)
+
+        expected = [
+            dict(id="person:0", kind="user", text="检查三个模块"),
+            worker("dispatch:0", "worker1", "Iris", "started", sub="核对颜色", state="ok"),
+            worker("dispatch:1", "worker2", "Reed", "started", sub="核对间距", state="ok"),
+            worker("dispatch:2", "worker3", "检查文案", "started", sub="检查文案", state="ok"),
+            worker("worker-f47196a00ec3fec82de9705725841552", "worker1", "Iris", "message",
+                   text="包括深色模式吗？"),
+            worker("follow:0", "worker1", "Iris", "message", sub="也检查深色模式", state="ok"),
+            worker("worker-0126076264673ba58ee42bdc8a316b71", "worker1", "Iris", "finished",
+                   state="ok", text="深色模式通过。\n共检查 8 项。", more=True),
+            worker("worker-a34eefa687f7d8ad3dcb3aad19c68616", "worker2", "Reed", "finished",
+                   state="failed", text="缺少测试字体。", more=True),
+            worker("native:0", "worker3", "检查文案", "finished", state="ok",
+                   text="**文案**准确，保留 &amp; 转义。", more=True),
+            dict(id="cmd:0", kind="tool", label="运行 lint", sub="lint labels",
+                 tool="run", state="failed", more=True),
+        ]
+        start = f.snapshot(60)
+        self.assertEqual(start.items, expected[:4])
+        append(path, *rows[5:9])
+        self.assertEqual(f.poll().items, expected[4:7])
+        append(path, rows[9])  # duplicate job completion with a different notification UUID
+        self.assertEqual(f.poll().items, [])
+        append(path, *rows[10:14])
+        self.assertEqual(f.poll().items, [*expected[7:9], dict(expected[-1], state="running")])
+        append(path, *rows[14:])
+        self.assertEqual(f.poll().items, expected[-1:])
+        self.assertEqual(f.since(start.gen, start.cursor).items, expected[4:])
+        self.assertEqual(f.snapshot(60).items, expected)
+        for finished in expected[6:9]:
+            self.assertEqual(f.detail(finished["id"]), Detail(finished["text"], False, False))
+        self.assertEqual(f.detail("cmd:0"), Detail("started", False, False))
+        self.assertEqual(self.pages(self.reader(CLAUDE), 2), expected)
+        self.assertEqual(f.bad_records, 0)
+
+    def test_calls_of_one_message_that_start_later(self):
+        path = self.paths[CLAUDE]
+
+        def started(key):
+            return dict(type="call-started", name="Bash", toolUseId=key, input={"command": "date"})
+
+        rows = [dict(human(1), parentUuid=None), started("left"), dict(start_call("left"), parentUuid="u1"),
+                dict(start_call("right"), parentUuid="cleft"), dict(end_call("left"), parentUuid="cleft"), started("right"),
+                dict(type="attachment", uuid="hook", parentUuid="rleft"), dict(end_call("right"), parentUuid="cright"),
+                dict(human(2), parentUuid="rright")]
+        append(path, *rows[:4])
+        f = self.reader(CLAUDE)
+        states = lambda batch: [(i["id"], i["state"]) for i in batch.items if i["kind"] == "tool"]
+        first, second = (i["id"] for i in f.snapshot(20).items if i["kind"] == "tool")
+        append(path, *rows[4:6])
+        self.assertEqual(states(f.poll()), [(first, "ok"), (second, "running")])
+        running = f.snapshot(20)
+        self.assertEqual(states(running), [(first, "ok"), (second, "running")])
+        append(path, *rows[6:])
+        self.assertEqual(states(f.poll()), [(second, "ok")])
+        whole = f.snapshot(20)
+        self.assertEqual(states(whole), [(first, "ok"), (second, "ok")])
+        self.assertEqual(self.pages(self.reader(CLAUDE), 1), whole.items)
+        # A result for a call which this reader has not shown leaves no second row.
+        late = self.reader(CLAUDE)
+        late.snapshot(1)
+        append(path, dict(end_call("right"), uuid="again", parentUuid="u2"))
+        self.assertEqual((late.poll().items, late.dropped_results), ([], 0))
+        self.assertEqual(states(late.snapshot(20)), [(first, "ok"), (second, "ok")])
+
+    def test_what_was_queued_while_claude_worked(self):
+        path = self.paths[CLAUDE]
+
+        def queued(n, prompt, parent, mode="prompt", origin="human", **fields):
+            return dict(type="attachment", uuid=f"q{n}", parentUuid=parent, sessionId="garden",
+                        timestamp=f"2026-12-28T01:00:0{n}Z",
+                        attachment=dict(type="queued_command", prompt=prompt, commandMode=mode,
+                                        origin={"kind": origin}, **fields))
+
+        done = ("<task-notification><task-id>shell</task-id><tool-use-id>build</tool-use-id>"
+                "<status>completed</status><summary>Background command \"Build\" completed (exit code 0)</summary>"
+                "</task-notification>")
+        sage = ("<task-notification><task-id>a9</task-id><status>completed</status><summary>Agent \"Sage\" finished"
+                "</summary><result>Done</result></task-notification>")
+        append(path, dict(human(1, "开始"), parentUuid=None), dict(start_call("build"), parentUuid="u1"),
+               dict(end_call("build"), parentUuid="cbuild", toolUseResult={"backgroundTaskId": "shell"}))
+        f = self.reader(CLAUDE)
+        start = f.snapshot(20)
+        self.assertEqual([i.get("state") for i in start.items], [None, "running"])
+        append(path, queued(1, "顺便看看深色模式", "rbuild", humanTurn=True),
+               dict(type="call-started", name="Bash", toolUseId="next", input={"command": "date"}),
+               queued(2, [{"type": "text", "text": "[Image #1] 这里"}, {"type": "image", "source": {}}], "q1"),
+               queued(3, done, "q2", "task-notification", "task-notification"),
+               queued(4, sage, "q3", "task-notification", "task-notification"),
+               queued(5, "PRIVATE", "q4", origin="peer", isMeta=True), queued(6, "PRIVATE", "q5", origin="peer"),
+               queued(7, "PRIVATE", "q6", "bash"), queued(8, "<system-reminder>PRIVATE</system-reminder>", "q7"),
+               dict(type="attachment", uuid="q9", parentUuid="q8", attachment={"type": "file", "prompt": "PRIVATE"}))
+        batch = f.poll()
+        self.assertEqual((batch.gen, batch.turn), (start.gen, "working"))
+        rows = {i["id"]: i for i in batch.items}
+        self.assertEqual(rows["q1:0"], dict(id="q1:0", kind="user", text="顺便看看深色模式", at=1798419601000))
+        self.assertEqual(rows["q2:0"]["text"], "[Image #1] 这里")
+        self.assertEqual(rows["cbuild:0"]["state"], "ok")
+        self.assertEqual(rows["q4:0"]["worker"], dict(id="a9", name="Sage", event="finished"))
+        # A message inside the turn does not abandon the call that has just begun.
+        self.assertEqual([i["state"] for i in batch.items if i["kind"] == "tool"], ["ok", "running"])
+        whole = f.snapshot(20)
+        self.assertEqual([i["id"] for i in whole.items], [i["id"] for i in start.items] + [
+            i["id"] for i in batch.items if i["id"] != "cbuild:0"])
+        self.assertNotIn("PRIVATE", str(whole.items))
+        self.assertEqual(self.pages(self.reader(CLAUDE), 2), whole.items)
+        self.assertEqual(f.detail("q4:0"), Detail("Done", False, False))
+        self.assertEqual((f.bad_records, f.dropped_results), (0, 0))
+
+    def test_worker_metadata_and_long_result(self):
+        path = self.paths[CLAUDE]
+        append(path, dict(type="assistant", uuid="launch", sessionId="garden", message={"content": [
+            {"type": "tool_use", "id": "start", "name": "Agent",
+             "input": {"description": "审阅说明", "prompt": "PRIVATE"}}]}))
+        f = self.reader(CLAUDE)
+        pending, = f.snapshot(10).items
+        self.assertEqual(pending["label"], "审阅说明")
+        directory = path.with_suffix("") / "subagents"
+        directory.mkdir(parents=True)
+        append(directory / "agent-sage-id.meta.json", dict(agentType="review", toolUseId="start",
+                                                          name="Sage", description="审阅说明"))
+        append(path, dict(type="user", uuid="result", message={"content": [
+            {"type": "tool_result", "tool_use_id": "start"}]}, toolUseResult={"agentId": "sage-id"}))
+        update, = f.poll().items
+        self.assertEqual((update["id"], update["label"]), (pending["id"], "Sage"))
+        body = "长" * 4100 + "\n完整结果。"
+        append(path, dict(type="assistant", uuid="msg", message={"content": [
+                   {"type": "tool_use", "id": "follow", "name": "SendMessage",
+                    "input": {"to": "Sage", "message": "检查用例\nPRIVATE"}}]}),
+               human(2, "<task-notification><task-id>sage-id</task-id><status>stopped</status>"
+                     f"<result>{body}</result></task-notification>", origin={"kind": "task-notification"}),
+               human(3, "PRIVATE", origin={"kind": "hook"}), human(4, "PRIVATE", rowSource="hook"))
+        launch, sent, finished = f.snapshot(60).items
+        self.assertEqual([i["worker"] for i in (launch, sent, finished)], [
+            {"id": "sage-id", "name": "Sage", "event": event} for event in ("started", "message", "finished")])
+        self.assertEqual(launch["sub"], "审阅说明")
+        self.assertEqual(sent["sub"], "检查用例")
+        self.assertEqual(finished["state"], "cancelled")
+        self.assertEqual(finished["text"], body[:4000])
+        self.assertEqual(f.detail(finished["id"]), Detail(body, False, False))
+        self.assertIsNone(f.title())
+
+    def test_paging_across_delayed_worker_launch(self):
+        path = self.paths[CLAUDE]
+        args = dict(description="检查清单", prompt="PRIVATE")
+        append(path, human(0), dict(type="call-started", name="Agent", toolUseId="call", input=args))
+        append(path, *(human(n) for n in range(1, 9)))
+        append(path, dict(type="assistant", uuid="launch", message={"content": [
+            {"type": "tool_use", "id": "call", "name": "Agent", "input": args}]}),
+            dict(type="user", uuid="receipt", message={"content": [
+                {"type": "tool_result", "tool_use_id": "call"}]},
+                toolUseResult={"agentId": "a9", "agentName": "Birch"}),
+            human("done", "<task-notification><task-id>a9</task-id><status>completed</status>"
+                  "<result>Done</result></task-notification>", origin={"kind": "task-notification"}))
+        append(path, *(human(n) for n in range(9, 22)))
+        f = self.reader(CLAUDE)
+        tail = f.snapshot(15)
+        start, end = tail.items[:2]
+        self.assertEqual(start["worker"], dict(id="a9", name="Birch", event="started"))
+        self.assertEqual(end["worker"], dict(id="a9", name="Birch", event="finished"))
+        self.assertEqual(texts(f.before(start["id"], 15)), list(map(str, range(9))))
+        self.assertEqual(f.snapshot(15).items, tail.items)
+        self.assertEqual(f.detail(end["id"]), Detail("Done", False, False))
+
+    def test_claude_titles(self):
+        path = self.paths[CLAUDE]
+        append(path, human(0, "hidden", origin={"kind": "system"}),
+               human(1, "summary", isCompactSummary=True), human(2, "<system-reminder>hidden</system-reminder>"),
+               {"type": "ai-title", "sessionId": "elsewhere", "aiTitle": "unrelated"})
+        f = self.reader(CLAUDE)
+        self.assertIsNone(f.title())
+        append(path, human(3, '  First  /api/request   \nsecond line', origin={"kind": "human"}), human(4))
+        self.assertEqual(f.title(), "First  /api/request")
+        self.assertEqual(texts(f.poll()), ['  First  /api/request   \nsecond line', "4"])
+        append(path, {"type": "ai-title", "sessionId": "garden", "aiTitle": "  First suggestion\nignored"})
+        f.poll()
+        self.assertEqual(f.title(), "First suggestion")
+        append(path, {"type": "ai-title", "aiTitle": "New suggestion"})
+        self.assertEqual(f.title(), "New suggestion")
+        append(path, {"type": "custom-title", "customTitle": "  \x1b[32mMy  title\x1b[0m  "},
+               {"type": "ai-title", "aiTitle": "Unwanted suggestion"})
+        self.assertEqual(f.title(), "My  title")
+        rename = line({"type": "custom-title", "customTitle": "风" * 105})
+        append(path, rename[:-1])
+        f.poll()
+        self.assertEqual(f.title(), "My  title")
+        append(path, b"\n", human(5))
+        self.assertEqual(f.title(), "风" * 96)
+        self.assertEqual(texts(f.poll()), ["5"])
+        self.assertEqual(self.reader(CLAUDE).title(), "风" * 96)
+
+    def test_codex_reply_to_a_question(self):
+        from feed.codex import _text
+        given = json.dumps([{"answer": "归档旧数据", "question": "先做哪一件？", "questionItemId": "[]"},
+                            {"answer": "由我来决定", "question": "谁来决定？"}], ensure_ascii=False)
+        text = "<send_user_message_question_reply>\n" + given + "\n</send_user_message_question_reply>"
+        for content in (text, [{"type": "input_text", "text": text}]):
+            self.assertEqual(_text(content, "user"), "归档旧数据\n由我来决定")
+        self.assertEqual(_text(text, "assistant"), text)
+        broken = text.replace("}]", "}")
+        self.assertEqual(_text(broken, "user"), broken)
+
+    def test_codex_titles(self):
+        path = self.paths[CODEX]
+        index = self.roots.codex[0] / "session_index.jsonl"
+        append(path, meta(), event("task_started"), response("user", "<environment_context>hidden</environment_context>"),
+               response("developer", "hidden"))
+        f = self.reader(CODEX)
+        self.assertIsNone(f.title())
+        append(path, response("user", "Legacy prompt"))
+        self.assertEqual(f.title(), "Legacy prompt")
+        append(path, item("UserMessage", "u", content=[{"type": "text", "text": "  First prompt \nmore"}]),
+               item("UserMessage", "v", content="Later"))
+        f.poll()
+        self.assertEqual(f.title(), "First prompt")
+        def entry(name, day, sid="garden"):
+            return dict(id=sid, thread_name=name, updated_at=f"2026-01-{day:02}T00:00:00Z")
+        append(index, entry("  /api/v1  ", 3), entry("older", 1), entry("unrelated", 6, "garden-two"))
+        self.assertEqual(f.title(), "/api/v1")
+        append(index, entry("renamed\nignored", 4))
+        self.assertIsNone(f.poll())
+        self.assertEqual(f.title(), "renamed")
+        stamp = index.stat()
+        index.write_bytes(index.read_bytes().replace(b"renamed", b"changed"))
+        os.utime(index, ns=(stamp.st_atime_ns, stamp.st_mtime_ns + 1000000))
+        self.assertEqual(f.title(), "changed")
+        append(index, entry("token = sk-" + "a" * 32 + " /etc/hosts", 5))
+        self.assertEqual(f.title(), "token = [已隐藏] /etc/hosts")
+        append(index, entry("空" * 105, 6))
+        self.assertEqual(f.title(), "空" * 96)
+        index.rename(index.with_suffix(".saved"))
+        self.assertEqual(f.title(), "First prompt")
+
+    def test_legacy_title(self):
+        append(self.paths[CODEX], meta(), response("user", "# AGENTS.md instructions for hidden"),
+               response("user", "  First <system-reminder>hidden</system-reminder>line\nmore"),
+               event("task_complete"), event("task_started", turn_id="next"),
+               item("UserMessage", "later", content="Later"))
+        self.assertEqual(self.reader(CODEX).title(), "First line")
+
+    def test_large_title_index(self):
+        append(self.paths[CODEX], meta(), msg(0))
+        index = self.roots.codex[0] / "session_index.jsonl"
+        padding = line(dict(id="other", thread_name="x" * 4096, updated_at="2026-01-01T00:00:00Z"))
+        with index.open("wb") as out:
+            out.write(line(dict(id="garden", thread_name="From index", updated_at="2026-01-01T00:00:00Z")))
+            for _ in range(12800):
+                out.write(padding)
+        self.assertGreaterEqual(index.stat().st_size, 50 * 1024 * 1024)
+        t = perf_counter()
+        f = self.reader(CODEX)
+        f.snapshot(60)
+        start = perf_counter()
+        self.assertEqual(f.title(), "From index")
+        elapsed = perf_counter()
+        self.assertLess(elapsed - t, 0.1)
+        t = perf_counter()
+        self.assertIsNone(f.poll())
+        again = perf_counter()
+        self.assertEqual(f.title(), "From index")
+        done = perf_counter()
+        self.assertLess(done - t, 0.005)
+        print(f"codex index {index.stat().st_size / 1024**2:.1f} MiB  first title {(elapsed-start)*1000:.3f} ms  "
+              f"repeated title {(done-again)*1000:.3f} ms")
+
+    def test_bounded_tail(self):
+        for agent, make in ((CLAUDE, human), (CODEX, msg)):
+            path = self.paths[agent]
+            with path.open("wb") as out:
+                if agent == CODEX:
+                    out.write(line(meta()))
+                    out.write(line(item("UserMessage", "u", content="First prompt\nmore")))
+                else:
+                    out.write(line(human("first", "First prompt")))
+                    out.write(line({"type": "ai-title", "sessionId": "garden", "aiTitle": "Early title"}))
+                for n in range(12800):
+                    out.write(line(make(n, "a" * 4096 + str(n))))
+            self.assertGreaterEqual(path.stat().st_size, 50 * 1024 * 1024)
+            self.reader(agent).snapshot(60)
+            t = perf_counter()
+            f = self.reader(agent)
+            batch = f.snapshot(60)
+            start = perf_counter()
+            title = f.title()
+            elapsed = perf_counter()
+            first = (elapsed - start) * 1000
+            snap = (elapsed - t) * 1000
+            t = perf_counter()
+            update = f.poll()
+            start = perf_counter()
+            repeated = f.title()
+            elapsed = perf_counter()
+            repeat = (elapsed - start) * 1000
+            poll = (elapsed - t) * 1000
+            print(f"{agent} {path.stat().st_size / 1024**2:.1f} MiB  snapshot(60)+title {snap:.2f} ms  "
+                  f"poll()+title {poll:.3f} ms  first title {first:.3f} ms  repeated title {repeat:.3f} ms")
+            self.assertEqual(title, "Early title" if agent == CLAUDE else "First prompt")
+            self.assertEqual(repeated, title)
+            self.assertIsNone(update)
+            self.assertTrue(batch.has_more)
+            self.assertEqual([i["text"][4096:] for i in batch.items], list(map(str, range(12740, 12800))))
+            self.assertLess(f._log.end - f._timeline.oldest[1], 1024 * 1024)
+            self.assertLess(snap, 100)
+            self.assertLess(poll, 5)
+
+
+def varint(n):
+    out = bytearray()
+    while n >= 128:
+        out.append(128 | (n & 127))
+        n >>= 7
+    return bytes(out) + bytes([n])
+
+
+def pb(*fields):
+    """Encode invented varint and length-delimited fields in wire order."""
+    out = bytearray()
+    for key, value in fields:
+        if isinstance(value, int):
+            out.extend(varint(key << 3) + varint(value))
+        else:
+            if isinstance(value, str):
+                value = value.encode()
+            out.extend(varint((key << 3) + 2) + varint(len(value)) + value)
+    return bytes(out)
+
+
+def agy_call(key, name, **args):
+    return pb((1, key), (2, name), (3, json.dumps(args)), (7, b"hidden-signature"))
+
+
+def agy_result(kind, value, output="hidden-result"):
+    typed = pb((1, "type.googleapis.com/exa.cortex.core.tools." + kind), (2, value))
+    return pb((2, pb((1, output), (6, typed))))
+
+
+def anti_receipt(op, args, r):
+    if not r:
+        return "hidden"
+    worker = f"**{r['worker']}**"
+    job = f"`{r['jobId']}`"
+    if op == "cancel":
+        return f"Worker {worker} ({job}) is `cancelled` (turn/interrupt confirmed)."
+    if op == "answer":
+        return (f"Delivered answer for `{args['questionId']}` to {worker} ({job}). "
+                "Worker resumed in the same turn.")
+    if op == "steer":
+        return f"Steered {worker} ({job}, turn `hidden-turn`) mid-turn."
+    text = (f"{worker} ({job}) · status: `{r['status']}` · {r['backend'].title()} · elapsed: 1.0s\n"
+            f"threadId: `hidden-thread` (turn {r['turnCount']})\n\n")
+    if q := r.get("pendingQuestion"):
+        text += (f"### Pending Question (`{q['id']}`)\n{q['question']}\n\n"
+                 "Context: hidden-context\nOptions:\n- hidden-option\n\n")
+    if r["status"] == "failed":
+        text += "### Error\nhidden-runtime-error\n\n"
+    if "summary" in r:
+        text += "### Worker Report (Model Statement)\n" + r["summary"] + "\n\n"
+    return text + "### Observed Evidence (Captured by Runtime)\n- hidden-path\n\n**Next:** hidden"
+
+
+def anti_call(key, op, args, text, server="anti-fugato_codex", receipt=None, tool=None):
+    name = op if op.startswith("forum_") else "codex_" + op
+    call = agy_call(key, "call_mcp_tool", ServerName=server, ToolName=name, Arguments=args)
+    inner = pb((1, key), (2, tool or name), (3, json.dumps(args)))
+    data = pb((1, receipt or server), (2, inner), (3, text))
+    return call, agy_result("McpTool", data, text)
+
+
+class AntigravityTests(unittest.TestCase):
+    def setUp(self):
+        self.home = scratch(self)
+        self.roots = Roots([], [], [self.home / "cli", self.home / "app"], self.home)
+        self.path = self.roots.agy[1] / "conversations/garden.db"
+        self.writer = self.database(self.path)
+
+    def database(self, path):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        db = sqlite3.connect(path, timeout=0, autocommit=True)
+        self.addCleanup(db.close)
+        db.executescript("""
+            pragma user_version=1;
+            pragma journal_mode=memory;
+            create table trajectory_meta(trajectory_id text primary key, cascade_id text);
+            insert into trajectory_meta values('seed', 'garden');
+            create table steps(idx integer primary key, step_type integer not null,
+                status integer not null, metadata blob, step_payload blob, step_format integer not null);
+        """)
+        return db
+
+    def reader(self, match=None):
+        f = open_feed(AGY, match or ref(AGY), "", self.roots)
+        self.addCleanup(f.close)
+        return f
+
+    def test_anti_fugato(self):
+        ids = iter(range(0, 100, 2))
+
+        def write(op, args, report):
+            idx = next(ids)
+            call, data = anti_call(f"m{idx}", op, args, anti_receipt(op, args, report))
+            self.step(idx, 15, pb((7, call)))
+            self.step(idx+1, 132, data, call=call)
+
+        check_worker_stream(self, self.reader, write)
+
+    def test_anti_fugato_guards(self):
+        text = anti_receipt("start", {}, plugin_report(status="completed", summary="hidden"))
+        for idx, (value, options) in enumerate([
+                (text, dict(server="other")), (text, dict(receipt="other")),
+                (text, dict(tool="codex_wait")), ("hidden", {}),
+                (text.replace("Worker Report (Model Statement)", "Unknown"), {}),
+                (text.replace("Observed Evidence", "Missing boundary"), {}),
+                (text + "x"*300000, {})]):
+            call, data = anti_call(f"call{idx}", "start", {"prompt": "hidden"}, value, **options)
+            self.step(idx, 132, data, call=call)
+        call, _ = anti_call("invalid", "start", {}, text)
+        self.step(7, 132, agy_result("McpTool", b"\xff", text), call=call)
+        f = self.reader()
+        items = f.snapshot(100).items
+        self.assertEqual([i["tool"] for i in items], ["other"]*8)
+        self.assertNotIn("hidden", str(items))
+        self.assertEqual(f.bad_records, 0)
+
+    def test_anti_fugato_queued_steer(self):
+        call, data = anti_call("a", "start", {}, anti_receipt("start", {}, plugin_report()))
+        self.step(1, 132, data, call=call)
+        call, data = anti_call("b", "steer", dict(jobId="Iris", message="Check dates"),
+                               "Steering queued for Iris. Check delivery in status.")
+        self.step(2, 132, data, call=call)
+        start, message = self.reader().snapshot(10).items
+        self.assertEqual(message["worker"], dict(start["worker"], event="message"))
+        self.assertEqual(message["sub"], "Check dates")
+
+    def test_engine_latest_generation(self):
+        self.assertFalse(latest_engine(AGY, ref(AGY), self.roots))
+        self.writer.execute("create table gen_metadata(idx integer primary key, data blob)")
+        for idx, level in enumerate(("Low", "High")):
+            data = pb((1, pb((21, f"Gemini Neon ({level})"))))
+            self.writer.execute("insert into gen_metadata values(?,?)", (idx, data))
+        self.assertEqual(latest_engine(AGY, ref(AGY), self.roots),
+                         dict(model="gemini-4-neon", label="Gemini Neon", effort="high"))
+        self.writer.execute("update trajectory_meta set cascade_id='other'")
+        self.assertFalse(latest_engine(AGY, ref(AGY), self.roots))
+
+    def step(self, idx, kind, data, status=3, call=None, at=1767225600, source=None,
+             turn="spring", field=None):
+        if source is None:
+            source = 4 if kind == 14 else 2
+        meta = pb((1, pb((1, at), (2, 1000000))), (3, source), (12, turn))
+        if call is not None:
+            meta += pb((4, call))
+        field = field or {14: 19, 15: 20, 17: 24, 23: 30, 101: 114, 132: 140}.get(kind, 150)
+        payload = pb((1, kind), (4, status), (5, meta), (field, data))
+        self.writer.execute("""insert into steps values(?,?,?,?,?,0) on conflict(idx) do update set
+            step_type=excluded.step_type, status=excluded.status, metadata=excluded.metadata,
+            step_payload=excluded.step_payload""", (idx, kind, status, meta, payload))
+
+    def test_exact_projection(self):
+        self.step(0, 101, pb((1, "hidden-instruction")))
+        self.step(1, 14, pb((2, "hidden-implicit")), source=3)
+        self.step(2, 14, pb((2, "hidden-system")), source=5)
+        self.step(3, 14, pb((2, "<system-reminder>hidden</system-reminder>")))
+        self.step(4, 14, pb((3, pb((1, "颜色"))), (3, pb((2, "hidden-scope"))),
+                            (3, pb((1, "？"))), (4, "hidden-state")))
+        self.step(5, 14, pb((2, "路径 /etc/hosts"), (3, pb((1, "hidden-fallback")))))
+        path = str(self.home / "plants/seeds.py")
+        read = agy_call("r", "read_file", Path=path)
+        run = agy_call("c", "run_command", CommandLine="pytest\n-x", toolSummary="检查花园")
+        self.step(6, 15, pb((1, "hidden-original"), (8, "**种子**"), (3, "hidden-thinking"),
+                            (16, "hidden-raw"), (7, read), (7, run)))
+        self.step(7, 132, agy_result("RunCommand", pb((1, 2)), "failed /api/users"), call=run)
+        self.step(8, 132, agy_result("ReadFile", pb((1, "hidden-content"))), call=read)
+        edit = agy_call("e", "edit_file", Path=path)
+        lines = b"".join(pb((3, pb((1, line), (2, code))))
+                         for code, line in [(3, "soil"), (2, "red"), (1, "gold"), (1, "")])
+        diff = pb((1, 7), (2, 9), (3, lines))
+        self.step(9, 132, agy_result("FileEdit", pb((1, 3), (2, path), (3, diff),
+                                                    (4, pb((1, 2), (2, 1))))), call=edit)
+        new = agy_call("n", "write_file", Path="notes")
+        one = pb((3, pb((3, pb((1, "A"), (2, 1))))))
+        self.step(10, 132, agy_result("FileEdit", pb((1, 1), (2, "notes"), (3, one))), call=new)
+        ask = agy_call("q", "ask_question", questions=[dict(question="颜色？", options=["蓝", "金"])])
+        blue = pb((1, "b"), (2, "蓝"))
+        gold = pb((1, "g"), (2, "金"))
+        q1 = pb((1, "颜色？"), (2, blue), (2, gold), (3, 1), (4, "g"), (4, "b"))
+        q2 = pb((1, "其他？"), (2, blue), (5, "绿"))
+        self.step(11, 132, agy_result("AskQuestion", pb((1, q1), (1, q2))), call=ask)
+        plan = agy_call("p", "manage_task", Action="update")
+        self.step(12, 132, agy_result("ManageTask", pb((1, "update"), (3, "1. 浇水"))), call=plan)
+        self.step(13, 15, pb((3, "hidden")), status=12)
+        self.step(14, 17, pb((3, pb((3, "hidden-error")))))
+        self.step(15, 23, pb((5, "hidden-summary"), (10, "  新花园\nignored")))
+        self.step(16, 15, pb((1, "已完成。")))
+        self.step(17, 900, pb((1, "hidden-unknown")))
+        expected = [
+            dict(id="4:user", kind="user", text="颜色？"),
+            dict(id="5:user", kind="user", text="路径 /etc/hosts"),
+            dict(id="6:assistant", kind="assistant", text="**种子**"),
+            dict(id="call:spring:r", kind="tool", tool="read", label="读取 seeds.py",
+                 sub="~/plants/seeds.py", state="ok"),
+            dict(id="call:spring:c", kind="tool", tool="run", label="检查花园", sub="pytest -x",
+                 state="failed", more=True),
+            dict(id="call:spring:e", kind="edit", tool="edit", state="ok", label="seeds.py", more=True,
+                 files=[{"path": "~/plants/seeds.py", "op": "update", "add": 2, "del": 1}]),
+            dict(id="call:spring:n", kind="edit", tool="edit", state="ok", label="notes", more=True,
+                 files=[{"path": "notes", "op": "create", "add": 1, "del": 0}]),
+            dict(id="call:spring:q", kind="question", state="ok", questions=[
+                dict(title="颜色？", options=["蓝", "金"], multi=True, answer="金、蓝"),
+                dict(title="其他？", options=["蓝"], multi=False, answer="绿")]),
+            dict(id="call:spring:p", kind="plan", state="ok", text="1. 浇水"),
+            dict(id="13:notice", kind="notice", notice="interrupted", text="已中断"),
+            dict(id="14:notice", kind="notice", notice="error", text="执行出错，请在终端里查看"),
+            dict(id="15:notice", kind="notice", notice="compacted", text="上下文已压缩"),
+            dict(id="16:assistant", kind="assistant", text="已完成。"),
+        ]
+        for item in expected:
+            item.update(at=1767225600001, turn="spring")
+        f = self.reader()
+        b = f.snapshot(60)
+        self.assertEqual(b.items, expected)
+        self.assertEqual((f.title(), f.unknown_steps, b.turn, b.has_more), ("新花园", 1, "idle", False))
+        self.assertEqual(FeedTests.pages(self, f, 2), expected)
+        self.assertEqual(f.detail("call:spring:r"), Detail("", False, False))
+        self.assertEqual(f.detail("call:spring:c"), Detail("failed /api/users", False, False))
+        self.assertEqual(f.detail("call:spring:e"), Detail(
+            f"--- {path}\n+++ {path}\n@@ -8,2 +8,3 @@\n soil\n-red\n+gold\n+\n", True, False))
+        self.assertEqual(f.detail("call:spring:n"),
+                         Detail("--- /dev/null\n+++ b/notes\n@@ -0,0 +1,1 @@\n+A\n", True, False))
+        self.assertEqual(f.since(b.gen, b.cursor).items, [])
+        self.assertIsNone(f.poll())
+
+    def test_live_mutation_and_resume(self):
+        self.writer.execute("pragma journal_mode=wal")
+        now = int(time())
+        f = self.reader()
+        empty = f.snapshot(4)
+        self.assertIsNone(f.title())
+        self.step(0, 14, pb((2, "  First\nsecond")), at=now)
+        self.step(1, 15, pb((1, "draft")), status=8, at=now)
+        self.assertEqual(f.title(), "First")
+        b = f.poll()
+        self.assertEqual((b.gen, b.turn, texts(b)), (empty.gen, "working", ["  First\nsecond", "draft"]))
+        call = agy_call("cmd", "run_command", CommandLine="/bin/date")
+        self.step(1, 15, pb((1, "ready"), (7, call)), at=now)
+        self.step(2, 132, b"", status=2, at=now, call=call)
+        d = f.poll()
+        self.assertEqual(d.items[0], dict(b.items[1], text="ready"))
+        self.assertEqual((len(d.items), d.items[1]["state"], d.turn), (2, "running", "working"))
+        self.assertEqual(self.reader().since(b.gen, b.cursor), d)
+        self.assertIsNone(f.poll())
+        self.step(2, 132, agy_result("RunCommand", pb((6, "/bin/date")), "Friday"), call=call, at=now)
+        completed = f.poll()
+        self.assertEqual(completed.items, [dict(d.items[1], state="ok", more=True)])
+        self.assertEqual(completed.turn, "idle")
+        self.assertEqual(self.reader().since(d.gen, d.cursor), completed)
+        self.assertEqual(f.detail(d.items[1]["id"]), Detail("Friday", False, False))
+        self.assertIsNone(f.since(b.gen, "not-a-cursor"))
+        self.assertIsNone(f.since("wrong", b.cursor))
+        self.assertLess(len(completed.cursor), 512)
+        self.step(3, 23, pb((10, "花" * 100)))
+        self.assertEqual(f.title(), "花" * 96)
+        self.assertEqual(f.poll().items[0]["notice"], "compacted")
+
+    def test_stale_and_cancelled(self):
+        now = int(time())
+        self.step(0, 15, pb((1, "old")), status=8, at=now-86400)
+        f = self.reader()
+        self.assertEqual(f.snapshot(60).turn, "idle")
+        self.step(1, 15, pb((1, "new")), status=8, at=now)
+        self.assertEqual(f.poll().turn, "working")
+        with patch("feed.agy.time.time", return_value=now+3600):
+            self.assertEqual(f.poll().turn, "idle")
+            self.assertIsNone(f.poll())
+        self.step(2, 132, b"", status=6, call=agy_call("x", "run_command", CommandLine="false"))
+        self.step(3, 132, agy_result("AskQuestion", pb((1, pb((1, "skipped?"), (6, 1))))),
+                  call=agy_call("y", "ask_question"))
+        self.step(4, 132, b"", status=7, call=agy_call("z", "run_command", CommandLine="x"))
+        b = f.poll()
+        self.assertEqual([i["state"] for i in b.items], ["cancelled", "cancelled", "failed"])
+        self.assertEqual(b.turn, "idle")
+
+    def test_reset(self):
+        for i in range(75):
+            self.step(i, 15, pb((1, f"s{i}")))
+        f = self.reader()
+        for change in ("old-content", "missing-row", "replacement"):
+            with self.subTest(change=change):
+                b = f.snapshot(4)
+                if change == "old-content":
+                    self.step(0, 15, pb((1, "t0")))
+                elif change == "missing-row":
+                    self.writer.execute("update steps set idx=75 where idx=73")
+                else:
+                    self.writer.close()
+                    self.path.rename(self.path.with_suffix(".saved"))
+                    self.writer = self.database(self.path)
+                    self.step(0, 14, pb((2, "new")))
+                self.assertIsNone(f.since(b.gen, b.cursor))
+                self.assertIsNone(self.reader().since(b.gen, b.cursor))
+                reset = f.poll()
+                self.assertTrue(reset.reset)
+                self.assertNotEqual(reset.gen, b.gen)
+                self.assertLessEqual(len(reset.items), 4)
+        self.assertEqual(texts(reset), ["new"])
+
+    def test_resolution_and_locks(self):
+        self.step(0, 14, pb((2, "test")))
+        f = self.reader(ref(AGY, str(self.path), "path"))
+        self.assertEqual(texts(f.snapshot(1)), ["test"])
+        with self.assertRaises(sqlite3.OperationalError):
+            f._db.execute("update steps set status=8")
+        self.writer.execute("begin exclusive")
+        self.step(1, 15, pb((1, "after lock")))
+        self.assertIsNone(f.poll())
+        self.assertEqual(f.title(), "test")
+        with self.assertRaisesRegex(FeedUnavailable, "no_record"):
+            self.reader()
+        self.writer.execute("commit")
+        self.assertEqual(texts(f.poll()), ["after lock"])
+        for match in (ref(AGY, "../garden"), ref(CLAUDE), ref(AGY, str(self.home / "garden.db"), "path")):
+            with self.assertRaisesRegex(FeedUnavailable, "no_record"):
+                self.reader(match)
+        self.writer.execute("update trajectory_meta set cascade_id='other'")
+        with self.assertRaisesRegex(FeedUnavailable, "no_record"):
+            f.poll()
+        with self.assertRaisesRegex(FeedUnavailable, "no_record"):
+            self.reader()
+        self.writer.execute("update trajectory_meta set cascade_id='garden'")
+        self.database(self.roots.agy[0] / "conversations/garden.db")
+        with self.assertRaisesRegex(FeedUnavailable, "ambiguous"):
+            self.reader()
+
+    def test_denied_edit(self):
+        for n, allow in enumerate((False, True, None)):
+            call = agy_call(str(n), "edit_file", Path="demo.py")
+            self.step(n, 132, b"", status=7, call=call)
+            if allow is None:
+                continue
+            reply = pb((1, "seed"), (2, n), (21, pb((1, 1)) if allow else b""))
+            interaction = pb((1, pb((21, b""))), (2, reply))
+            payload, = self.writer.execute("select step_payload from steps where idx=?", (n,)).fetchone()
+            self.writer.execute("update steps set step_payload=? where idx=?", (payload + pb((147, interaction)), n))
+        self.assertEqual([i["state"] for i in self.reader().snapshot(10).items],
+                         ["cancelled", "failed", "failed"])
+
+    def test_update_below_window(self):
+        call = agy_call("old", "run_command", CommandLine="date")
+        self.step(0, 132, b"", status=2, call=call)
+        self.step(1, 15, pb((1, "newest")))
+        f = self.reader()
+        b = f.snapshot(1)
+        self.step(0, 132, agy_result("RunCommand", b"", "Friday"), call=call)
+        self.assertEqual(f.poll().items, [])
+        self.assertEqual(self.reader().since(b.gen, b.cursor).items, [])
+        page = f.before(b.items[0]["id"], 1)
+        self.assertEqual(page.items[0]["state"], "ok")
+        self.assertIsNone(f.poll())
+
+    def test_schema_and_corruption(self):
+        self.step(0, 14, pb((2, "ok")))
+        f = self.reader()
+        f.snapshot(3)
+        for malformed in [b"\x12\x80", b"\x12\x04abc", b"\x10\x01", b"\xff" * 11, pb((35, "new")),
+                          b"\x12\x01\xff", b"\x00", b"\x13", pb((2, "a"), (2, "b"))]:
+            self.step(1, 14, malformed)
+            with self.assertRaisesRegex(FeedUnavailable, "unsupported"):
+                f.poll()
+        self.step(1, 14, pb((1, "unknown")), field=21)
+        with self.assertRaisesRegex(FeedUnavailable, "unsupported"):
+            f.poll()
+        self.step(1, 132, agy_result("RunCommandV2", pb((1, 1))), call=agy_call("k", "run_command"))
+        with self.assertRaisesRegex(FeedUnavailable, "unsupported"):
+            f.poll()
+        self.writer.execute("update steps set step_format=2")
+        with self.assertRaisesRegex(FeedUnavailable, "unsupported"):
+            self.reader().snapshot(5)
+        self.writer.execute("pragma user_version=2")
+        with self.assertRaisesRegex(FeedUnavailable, "unsupported"):
+            self.reader()
+        self.writer.execute("pragma user_version=1")
+        self.writer.execute("alter table steps rename column step_payload to v2")
+        with self.assertRaisesRegex(FeedUnavailable, "unsupported"):
+            self.reader()
+
+    def test_shapes_and_call_identity(self):
+        f = self.reader()
+        self.step(0, 15, pb((1, "hidden")), source=5)
+        with self.assertRaisesRegex(FeedUnavailable, "unsupported"):
+            f.snapshot(60)
+        self.step(0, 15, pb((7, agy_call("a", "run_command", CommandLine="\ud800"))))
+        with self.assertRaisesRegex(FeedUnavailable, "unsupported"):
+            f.snapshot(60)
+        self.step(0, 15, pb((7, agy_call("a", "read_file", Path="notes"))))
+        self.step(1, 132, agy_result("RunCommand", b"", "hidden"),
+                  call=agy_call("a", "run_command", CommandLine="date"))
+        with self.assertRaisesRegex(FeedUnavailable, "unsupported"):
+            f.snapshot(60)
+        self.step(1, 132, agy_result("ReadFile", b""), call=agy_call("a", "read_file", Path="notes"))
+        other = agy_call("a", "run_command", CommandLine="date")
+        self.step(2, 132, agy_result("RunCommand", b"", "Friday"), turn="fall", call=other)
+        self.step(3, 132, agy_result("McpTool", b"", "hidden"), call=agy_call("b", "extension"))
+        b = f.snapshot(60)
+        self.assertEqual([item["tool"] for item in b.items], ["read", "run", "other"])
+        self.assertEqual(f.detail(b.items[1]["id"]), Detail("Friday", False, False))
+        self.assertEqual(f.detail(b.items[2]["id"]), Detail("", False, False))
+
+    def test_text_and_detail_limits(self):
+        secret = "sk-" + "a"*25
+        self.step(0, 14, pb((2, "  " + secret + " /etc/hosts\nsecond")))
+        self.step(1, 15, pb((8, "风" * 40000)))
+        raw = "fetch('/api/users')\n" + secret + " " + "A"*201
+        out = "\x1b[31m" + secret + " token = 4\n" + "雪" * 90000
+        self.step(2, 132, agy_result("RunCommand", b"", out),
+                  call=agy_call("large", "run_command", CommandLine=raw))
+        self.step(3, 132, agy_result("ReadFile", pb((1, "hidden" * 400000))),
+                  call=agy_call("big", "read_file", Path="/garden/large"))
+        f = self.reader()
+        b = f.snapshot(4)
+        self.assertEqual(f.title(), "[已隐藏] /etc/hosts")
+        self.assertEqual(len(b.items[1]["text"].encode()), 65535)
+        self.assertEqual(b.items[2]["sub"], raw.replace("\n", " ").replace(secret, "[已隐藏]")[:200])
+        detail = f.detail(b.items[2]["id"])
+        self.assertTrue(detail.truncated)
+        self.assertTrue(detail.body.startswith("[已隐藏] token = 4\n雪"))
+        self.assertLessEqual(len(detail.body.encode()), 256*1024)
+        self.assertNotIn("hidden", json.dumps(b.items))
+
+
+def agy_smoke(roots):
+    paths = sorted((p for root in roots.agy for p in (root / "conversations").glob("*.db")
+                    if p.is_file()), key=lambda p: p.stat().st_size, reverse=True)
+    counts = dict(files=len(paths), decoded=0, empty=0, titles=0, items=0, details=0,
+                  unknown=0, unsupported=0, invalid_text=0, errors=0)
+    snapshot = idle = None
+    for i, path in enumerate(paths):
+        try:
+            start = perf_counter()
+            with closing(open_feed(AGY, ref(AGY, str(path), "path"), "", roots)) as f:
+                b = f.snapshot(60)
+                title = f.title()
+                opened = perf_counter()
+                f.poll()
+                end = perf_counter()
+                if i == 0:
+                    snapshot = (opened-start)*1000
+                    idle = (end-opened)*1000
+                counts["titles"] += title is not None
+                counts["empty"] += not b.items
+                counts["unknown"] += f.unknown_steps
+                # Check every page, including trimmed question and command
+                # fields. Never log data, identifiers or exception messages.
+                while True:
+                    counts["items"] += len(b.items)
+                    json.dumps([title, b.items], ensure_ascii=False).encode("utf-8")
+                    for item in b.items:
+                        if item.get("more"):
+                            detail = f.detail(item["id"])
+                            detail.body.encode("utf-8")
+                            counts["details"] += 1
+                    if not b.has_more:
+                        break
+                    b = f.before(b.items[0]["id"], 60)
+                counts["decoded"] += 1
+        except FeedUnavailable as exc:
+            counts["unsupported" if exc.reason == "unsupported" else "errors"] += 1
+        except UnicodeError:
+            counts["invalid_text"] += 1
+        except Exception:
+            counts["errors"] += 1
+    share = counts["decoded"] / max(1, len(paths))
+    print(AGY, *(f"{key}={n}" for key, n in counts.items()), f"share={share:.2%}")
+    if snapshot is not None:
+        print(f"agy largest_bytes={paths[0].stat().st_size} snapshot_ms={snapshot:.3f} poll_ms={idle:.3f}")
+    return (counts["errors"] or counts["invalid_text"] or counts["decoded"] < min(200, len(paths))
+            or (paths and (snapshot is None or snapshot >= 100 or idle >= 5)))
+
+
+def smoke():
+    home = Path.home()
+    configs = {home / ".claude", Path(os.environ.get("CLAUDE_CONFIG_DIR", home / ".claude"))}
+    codes = {home / ".codex", Path(os.environ.get("CODEX_HOME", home / ".codex"))}
+    roots = Roots(list(configs), list(codes), [home / ".gemini/antigravity-cli",
+                                             home / ".gemini/antigravity"], home)
+    failures = 0
+    for agent, dirs, glob in ((CLAUDE, configs, "projects/*/*.jsonl"),
+                             (CODEX, codes, "sessions/*/*/*/rollout-*.jsonl*")):
+        files = [p for d in dirs for p in d.glob(glob) if p.is_file() and not p.name.startswith("agent-")]
+        files.sort(key=lambda path: path.stat().st_size, reverse=True)
+        counts = dict(files=0, items=0, titles=0, details=0, bad_records=0, errors=0)
+        for path in files[:6] + files[max(6, len(files) - 6):]:
+            try:
+                with closing(open_feed(agent, ref(agent, str(path), "path"), "", roots)) as f:
+                    b = f.snapshot(60)
+                    counts["titles"] += f.title() is not None
+                    counts["files"] += 1
+                    counts["items"] += len(b.items)
+                    if b.has_more:
+                        counts["items"] += len(f.before(b.items[0]["id"], 10).items)
+                    for i in b.items:
+                        if i.get("more"):
+                            f.detail(i["id"])
+                            counts["details"] += 1
+                            break
+                    f.poll()
+                    counts["bad_records"] += f.bad_records
+            except Exception:
+                counts["errors"] += 1
+                failures += 1
+        print(agent, *(f"{key}={n}" for key, n in counts.items()))
+    agy_failed = agy_smoke(roots)
+    return int(bool(failures or agy_failed))
+
+
+if __name__ == "__main__":
+    if sys.argv[1:2] == ["--soak"]:
+        case = FeedTests()
+        case.setUp()
+        try:
+            case.soak(sys.argv[2])
+        finally:
+            case.doCleanups()
+        sys.exit(0)
+    if sys.argv[1:] == ["--real"]:
+        sys.exit(smoke())
+    unittest.main()

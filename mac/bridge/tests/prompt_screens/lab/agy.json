@@ -1,0 +1,718 @@
+{
+  "question-plain": {
+    "cols": 120,
+    "rows": 40,
+    "ansi": [
+      "? Which colour would you like?",
+      "",
+      "Question",
+      "───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────",
+      "",
+      "Question 1/1: Which colour would you like?",
+      "",
+      "> 1. (Recommended) red",
+      "  2. green",
+      "  3. blue",
+      "  4. Write-in...",
+      "",
+      "  ↑/↓ Navigate · enter Select · esc Skip",
+      "esc to cancel                                                         Gemini Neon · high · ⚑ 1 needs you · alt+[ agents"
+    ]
+  },
+  "touch": {
+    "cols": 120,
+    "rows": 40,
+    "ansi": [
+      "Command",
+      "───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────",
+      "",
+      "Requesting permission for:",
+      "   touch ink41.txt",
+      "",
+      "Run this command?",
+      "> 1. Yes, run command",
+      "  2. Yes, and always allow in this conversation for commands that start with 'touch'",
+      "  3. Yes, and always allow for commands that start with 'touch' (Persist to settings.json)",
+      "  4. No, cancel",
+      "",
+      "  ↑/↓ Navigate · tab Amend · ctrl+g edit/expand command",
+      "esc to cancel                                                                                        Gemini Neon · high"
+    ]
+  },
+  "command": {
+    "cols": 120,
+    "rows": 24,
+    "ansi": [
+      "Command",
+      "────────────────────────────────────────────────────────────────────────────────",
+      "",
+      "Requesting permission for:",
+      "   touch ink42.txt",
+      "",
+      "Run this command?",
+      "> 1. Yes, run command",
+      "  2. Yes, and always allow in this conversation for commands that start with",
+      "'touch'",
+      "  3. Yes, and always allow for commands that start with 'touch' (Persist to",
+      "settings.json)",
+      "  4. No, cancel",
+      "",
+      "  ↑/↓ Navigate · tab Amend · ctrl+g edit/expand command",
+      "esc to cancel                  Gemini Neon · high · ⚑ 1 needs you · alt+[ agents"
+    ]
+  },
+  "create": {
+    "cols": 120,
+    "rows": 24,
+    "ansi": [
+      "Create file",
+      "────────────────────────────────────────────────────────────────────────────────",
+      "",
+      "/Users/dem/Documents/herdr-link/.lab/proj/ink43.md  +1",
+      "  1  +  violet",
+      "",
+      "Allow creation of this file?",
+      "> 1. Yes, allow creation",
+      "  2. No, deny creation",
+      "",
+      "  ↑/↓ Navigate · f full diff",
+      "esc to cancel                                                 Gemini Neon · high"
+    ]
+  },
+  "printf": {
+    "cols": 120,
+    "rows": 24,
+    "ansi": [
+      "Command",
+      "────────────────────────────────────────────────────────────────────────────────",
+      "",
+      "Requesting permission for:",
+      "   printf blue > ink44.txt",
+      "",
+      "Run this command?",
+      "> 1. Yes, run command",
+      "  2. Yes, and always allow in this conversation for commands that start with",
+      "'printf blue > ink44.txt'",
+      "  3. Yes, and always allow for commands that start with 'printf blue >",
+      "ink44.txt' (Persist to settings.json)",
+      "  4. No, cancel",
+      "",
+      "  ↑/↓ Navigate · tab Amend · ctrl+g edit/expand command",
+      "esc to cancel                  Gemini Neon · high · ⚑ 1 needs you · alt+[ agents"
+    ]
+  },
+  "animals": {
+    "cols": 120,
+    "rows": 24,
+    "ansi": [
+      "? Choose an animal:",
+      "",
+      "Question",
+      "────────────────────────────────────────────────────────────────────────────────",
+      "",
+      "Question 1/1: Choose an animal:",
+      "",
+      "> 1. (Recommended) fox",
+      "  2. cat",
+      "  3. dog",
+      "  4. Write-in...",
+      "",
+      "  ↑/↓ Navigate · enter Select · esc Skip",
+      "esc to cancel                                                 Gemini Neon · high"
+    ]
+  },
+  "seasons": {
+    "cols": 120,
+    "rows": 24,
+    "ansi": [
+      "? Pick a season",
+      "",
+      "Question",
+      "────────────────────────────────────────────────────────────────────────────────",
+      "",
+      "Question 1/1: Pick a season",
+      "",
+      "> 1. (Recommended) Summer — Warm days, long sunshine, and outdoor weather.",
+      "  2. Winter — Cold weather, crisp air, and cozy indoor season.",
+      "  3. Write-in...",
+      "",
+      "  ↑/↓ Navigate · enter Select · esc Skip",
+      "esc to cancel                                                 Gemini Neon · high"
+    ]
+  },
+  "pipe": {
+    "cols": 120,
+    "rows": 24,
+    "ansi": [
+      "Command",
+      "────────────────────────────────────────────────────────────────────────────────",
+      "",
+      "Requesting permission for:",
+      "   echo first | sort > ink47.txt",
+      "",
+      "Run this command?",
+      "> 1. Yes, run command",
+      "  2. Yes, and always allow in this conversation for commands that start with",
+      "'echo first | sort > ink47.txt'",
+      "  3. Yes, and always allow for commands that start with 'echo first | sort >",
+      "ink47.txt' (Persist to settings.json)",
+      "  4. No, cancel",
+      "",
+      "  ↑/↓ Navigate · tab Amend · ctrl+g edit/expand command",
+      "esc to cancel                                                 Gemini Neon · high"
+    ]
+  },
+  "create-lines": {
+    "cols": 120,
+    "rows": 24,
+    "ansi": [
+      "Create file",
+      "────────────────────────────────────────────────────────────────────────────────",
+      "",
+      "/Users/dem/Documents/herdr-link/.lab/proj/ink48.md  +2",
+      "  1  +  Sun",
+      "  2  +  Moon",
+      "",
+      "Allow creation of this file?",
+      "> 1. Yes, allow creation",
+      "  2. No, deny creation",
+      "",
+      "  ↑/↓ Navigate · f full diff",
+      "esc to cancel                                                 Gemini Neon · high"
+    ]
+  },
+  "compound": {
+    "cols": 120,
+    "rows": 24,
+    "ansi": [
+      "Command",
+      "────────────────────────────────────────────────────────────────────────────────",
+      "",
+      "Requesting permission for:",
+      "   echo north && touch ink49.txt",
+      "",
+      "Run this command?",
+      "> 1. Yes, run command",
+      "  2. Yes, and always allow in this conversation for commands that start with",
+      "'echo'",
+      "  3. Yes, and always allow for commands that start with 'echo' (Persist to",
+      "settings.json)",
+      "  4. No, cancel",
+      "",
+      "  ↑/↓ Navigate · tab Amend · ctrl+g edit/expand command",
+      "esc to cancel                                                 Gemini Neon · high"
+    ]
+  },
+  "create-accepted": {
+    "cols": 120,
+    "rows": 24,
+    "ansi": [
+      "Create file",
+      "────────────────────────────────────────────────────────────────────────────────",
+      "",
+      "/Users/dem/Documents/herdr-link/.lab/proj/ink410.md  +1",
+      "  1  +  north",
+      "",
+      "Allow creation of this file?",
+      "> 1. Yes, allow creation",
+      "  2. No, deny creation",
+      "",
+      "  ↑/↓ Navigate · f full diff",
+      "esc to cancel                  Gemini Neon · high · ⚑ 1 needs you · alt+[ agents"
+    ]
+  },
+  "edit": {
+    "cols": 120,
+    "rows": 24,
+    "ansi": [
+      "Pending edit",
+      "────────────────────────────────────────────────────────────────────────────────",
+      "",
+      "/Users/dem/Documents/herdr-link/.lab/proj/ink410.md  +1 -1",
+      "  1  -  north",
+      "  1  +  south",
+      "",
+      "  shift+tab to auto-approve file edits",
+      "Accept this file edit?",
+      "> 1. Yes, accept this change",
+      "  2. No, reject this change",
+      "",
+      "  ↑/↓ Navigate · f full diff",
+      "esc to cancel                                                 Gemini Neon · high"
+    ]
+  },
+  "edit-refused": {
+    "cols": 120,
+    "rows": 24,
+    "ansi": [
+      "Pending edit",
+      "────────────────────────────────────────────────────────────────────────────────",
+      "",
+      "/Users/dem/Documents/herdr-link/.lab/proj/ink410.md  +1 -1",
+      "  1  -  south",
+      "  1  +  east",
+      "",
+      "  shift+tab to auto-approve file edits",
+      "Accept this file edit?",
+      "> 1. Yes, accept this change",
+      "  2. No, reject this change",
+      "",
+      "  ↑/↓ Navigate · f full diff",
+      "esc to cancel                  Gemini Neon · high · ⚑ 1 needs you · alt+[ agents"
+    ]
+  },
+  "fruits": {
+    "cols": 120,
+    "rows": 24,
+    "ansi": [
+      "? Choose your preferred fruits:",
+      "",
+      "Question",
+      "────────────────────────────────────────────────────────────────────────────────",
+      "",
+      "Question 1/1: Choose your preferred fruits:",
+      "",
+      "> 1. [ ] (Recommended) apple",
+      "  2. [ ] pear",
+      "  3. [ ] melon",
+      "  4. Write-in...",
+      "",
+      "  ↑/↓ Navigate · space Toggle · enter Submit · esc Skip",
+      "esc to cancel                  Gemini Neon · high · ⚑ 1 needs you · alt+[ agents"
+    ]
+  },
+  "fruits-checked": {
+    "cols": 120,
+    "rows": 24,
+    "ansi": [
+      "? Choose your preferred fruits:",
+      "",
+      "Question",
+      "────────────────────────────────────────────────────────────────────────────────",
+      "",
+      "Question 1/1: Choose your preferred fruits:",
+      "",
+      "  1. [ ] (Recommended) apple",
+      "> 2. [x] pear",
+      "  3. [ ] melon",
+      "  4. Write-in...",
+      "",
+      "  ↑/↓ Navigate · space Toggle · enter Submit · esc Skip",
+      "esc to cancel                  Gemini Neon · high · ⚑ 1 needs you · alt+[ agents"
+    ]
+  },
+  "no-model": {
+    "cols": 120,
+    "rows": 24,
+    "ansi": [
+      "? Red or Blue?",
+      "",
+      "Question",
+      "─────────────────────────────────────────────",
+      "",
+      "Question 1/1: Red or Blue?",
+      "",
+      "> 1. (Recommended) Red",
+      "  2. Blue",
+      "  3. Write-in...",
+      "",
+      "  ↑/↓ Navigate · enter Select · esc Skip",
+      "esc to cancel    ⚑ 1 needs you · alt+[ agents"
+    ]
+  },
+  "clipped-footer": {
+    "cols": 120,
+    "rows": 24,
+    "ansi": [
+      "Command",
+      "─────────────────────────────────────────────",
+      "",
+      "Requesting permission for:",
+      "   touch ink415.txt",
+      "",
+      "Run this command?",
+      "> 1. Yes, run command",
+      "  2. Yes, and always allow in this",
+      "conversation for commands that start with",
+      "'touch'",
+      "  3. Yes, and always allow for commands that",
+      "start with 'touch' (Persist to",
+      "settings.json)",
+      "  4. No, cancel",
+      "",
+      "  ↑/↓ Navigate · tab Amend · ctrl+g edit/expa",
+      "esc to cancel    ⚑ 1 needs you · alt+[ agents"
+    ]
+  },
+  "wider": {
+    "cols": 120,
+    "rows": 40,
+    "ansi": [
+      "Command",
+      "────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────",
+      "",
+      "Requesting permission for:",
+      "   touch ink415.txt",
+      "",
+      "Run this command?",
+      "> 1. Yes, run command",
+      "  2. Yes, and always allow in this conversation for commands that start with 'touch'",
+      "  3. Yes, and always allow for commands that start with 'touch' (Persist to settings.json)",
+      "  4. No, cancel",
+      "",
+      "  ↑/↓ Navigate · tab Amend · ctrl+g edit/expand command",
+      "esc to cancel                                                          Gemini Neon · high · ⚑ 1 needs you · alt+[ agents"
+    ]
+  },
+  "city": {
+    "cols": 120,
+    "rows": 40,
+    "ansi": [
+      "? Which city do you prefer?",
+      "? Which drink do you prefer?",
+      "",
+      "Question",
+      "────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────",
+      "",
+      "Question 1/2: Which city do you prefer?",
+      "",
+      "> 1. (Recommended) Paris — Iconic museums, cafes, and riverside boulevards.",
+      "  2. Rome — Ancient ruins, historic piazzas, and classic Italian cuisine.",
+      "  3. Write-in...",
+      "",
+      "  ↑/↓ Navigate · → Next · enter Select · esc Skip",
+      "esc to cancel                                                          Gemini Neon · high · ⚑ 1 needs you · alt+[ agents"
+    ]
+  },
+  "drink": {
+    "cols": 120,
+    "rows": 40,
+    "ansi": [
+      "? Which city do you prefer?",
+      "? Which drink do you prefer?",
+      "",
+      "Question",
+      "────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────",
+      "",
+      "Question 2/2: Which drink do you prefer?",
+      "",
+      "> 1. (Recommended) Tea — Light, aromatic, and soothing steeped beverage.",
+      "  2. Coffee — Rich, bold, and energizing roasted brew.",
+      "  3. Write-in...",
+      "",
+      "  ↑/↓ Navigate · ← Back · enter Submit All · esc Skip",
+      "esc to cancel                                                          Gemini Neon · high · ⚑ 1 needs you · alt+[ agents"
+    ]
+  },
+  "number": {
+    "cols": 120,
+    "rows": 40,
+    "ansi": [
+      "? Pick a number",
+      "? Pick a letter",
+      "? Pick high or low",
+      "",
+      "Question",
+      "────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────",
+      "",
+      "Question 1/3: Pick a number",
+      "",
+      "> 1. (Recommended) 1",
+      "  2. 2",
+      "  3. Write-in...",
+      "",
+      "  ↑/↓ Navigate · → Next · enter Select · esc Skip",
+      "esc to cancel                                                          Gemini Neon · high · ⚑ 1 needs you · alt+[ agents"
+    ]
+  },
+  "letter": {
+    "cols": 120,
+    "rows": 40,
+    "ansi": [
+      "? Pick a number",
+      "? Pick a letter",
+      "? Pick high or low",
+      "",
+      "Question",
+      "────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────",
+      "",
+      "Question 2/3: Pick a letter",
+      "",
+      "> 1. (Recommended) A",
+      "  2. B",
+      "  3. Write-in...",
+      "",
+      "  ↑/↓ Navigate · ← Back · → Next · enter Select · esc Skip",
+      "esc to cancel                                                          Gemini Neon · high · ⚑ 1 needs you · alt+[ agents"
+    ]
+  },
+  "level": {
+    "cols": 120,
+    "rows": 40,
+    "ansi": [
+      "? Pick a number",
+      "? Pick a letter",
+      "? Pick high or low",
+      "",
+      "Question",
+      "────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────",
+      "",
+      "Question 3/3: Pick high or low",
+      "",
+      "> 1. (Recommended) high",
+      "  2. low",
+      "  3. Write-in...",
+      "",
+      "  ↑/↓ Navigate · ← Back · enter Submit All · esc Skip",
+      "esc to cancel                                                          Gemini Neon · high · ⚑ 1 needs you · alt+[ agents"
+    ]
+  },
+  "running": {
+    "cols": 120,
+    "rows": 24,
+    "ansi": [
+      "> pear",
+      "⣟ Working...",
+      "└ Tip: Use @ to mention files and give the model more context.",
+      "────────────────────────────────────────────────────────────────────────────────",
+      ">",
+      "────────────────────────────────────────────────────────────────────────────────",
+      "esc to cancel                                                 Gemini Neon · high"
+    ]
+  },
+  "scrolled": {
+    "cols": 120,
+    "rows": 24,
+    "scrolled": true,
+    "ansi": [
+      "? Choose your preferred fruits:",
+      "",
+      "Question",
+      "────────────────────────────────────────────────────────────────────────────────",
+      "",
+      "Question 1/1: Choose your preferred fruits:",
+      "",
+      "> 1. [ ] (Recommended) apple",
+      "  2. [ ] pear"
+    ]
+  },
+  "landscape": {
+    "cols": 120,
+    "rows": 40,
+    "ansi": [
+      "? Which peaceful outdoor landscape would you rather explore during a quiet, unhurried weekend trip?",
+      "",
+      "Question",
+      "────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────",
+      "",
+      "Question 1/1: Which peaceful outdoor landscape would you rather explore during a quiet, unhurried weekend trip?",
+      "",
+      "> 1. (Recommended) River — Follow winding banks beside clear flowing water, skipping smooth stones, listening to steady",
+      "currents, and watching sunlight shimmer across the surface.",
+      "  2. Forest — Wander beneath towering evergreen canopies along mossy trails, breathing cool pine-scented air while",
+      "birdsong echoes softly through the dappled shade.",
+      "  3. Write-in...",
+      "",
+      "  ↑/↓ Navigate · enter Select · esc Skip",
+      "esc to cancel                                                          Gemini Neon · high · ⚑ 1 needs you · alt+[ agents"
+    ]
+  },
+  "colors": {
+    "cols": 120,
+    "rows": 40,
+    "ansi": [
+      "? Pick two colors:",
+      "",
+      "Question",
+      "────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────",
+      "",
+      "Question 1/1: Pick two colors:",
+      "",
+      "> 1. [ ] (Recommended) Blue — Calm and versatile primary shade.",
+      "  2. [ ] Red — Bold and energetic warm tone.",
+      "  3. [ ] Green — Fresh and balanced natural hue.",
+      "  4. Write-in...",
+      "",
+      "  ↑/↓ Navigate · space Toggle · enter Submit · esc Skip",
+      "esc to cancel                                                          Gemini Neon · high · ⚑ 1 needs you · alt+[ agents"
+    ]
+  },
+  "colors-green": {
+    "cols": 120,
+    "rows": 40,
+    "ansi": [
+      "? Pick two colors:",
+      "",
+      "Question",
+      "────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────",
+      "",
+      "Question 1/1: Pick two colors:",
+      "",
+      "  1. [ ] (Recommended) Blue — Calm and versatile primary shade.",
+      "  2. [ ] Red — Bold and energetic warm tone.",
+      "> 3. [x] Green — Fresh and balanced natural hue.",
+      "  4. Write-in...",
+      "",
+      "  ↑/↓ Navigate · space Toggle · enter Submit · esc Skip",
+      "esc to cancel                                                          Gemini Neon · high · ⚑ 1 needs you · alt+[ agents"
+    ]
+  },
+  "colors-both": {
+    "cols": 120,
+    "rows": 40,
+    "ansi": [
+      "? Pick two colors:",
+      "",
+      "Question",
+      "────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────",
+      "",
+      "Question 1/1: Pick two colors:",
+      "",
+      "> 1. [x] (Recommended) Blue — Calm and versatile primary shade.",
+      "  2. [ ] Red — Bold and energetic warm tone.",
+      "  3. [x] Green — Fresh and balanced natural hue.",
+      "  4. Write-in...",
+      "",
+      "  ↑/↓ Navigate · space Toggle · enter Submit · esc Skip",
+      "esc to cancel                                                          Gemini Neon · high · ⚑ 1 needs you · alt+[ agents"
+    ]
+  },
+  "tree-question": {
+    "cols": 120,
+    "rows": 40,
+    "ansi": [
+      "? Pick trees:",
+      "? Pick sizes:",
+      "",
+      "Question",
+      "────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────",
+      "",
+      "Question 1/2: Pick trees:",
+      "",
+      "> 1. [ ] (Recommended) Oak",
+      "  2. [ ] Pine",
+      "  3. [ ] Elm",
+      "  4. [ ] Birch",
+      "  5. Write-in...",
+      "",
+      "  ↑/↓ Navigate · → Next · space Toggle · enter Submit · esc Skip",
+      "esc to cancel                                                                                         Gemini Neon · high"
+    ]
+  },
+  "tree-checked": {
+    "cols": 120,
+    "rows": 40,
+    "ansi": [
+      "? Pick trees:",
+      "? Pick sizes:",
+      "",
+      "Question",
+      "────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────",
+      "",
+      "Question 1/2: Pick trees:",
+      "",
+      "  1. [ ] (Recommended) Oak",
+      "> 2. [x] Pine",
+      "  3. [ ] Elm",
+      "  4. [ ] Birch",
+      "  5. Write-in...",
+      "",
+      "  ↑/↓ Navigate · → Next · space Toggle · enter Submit · esc Skip",
+      "esc to cancel                                                          Gemini Neon · high · ⚑ 1 needs you · alt+[ agents"
+    ]
+  },
+  "size-question": {
+    "cols": 120,
+    "rows": 40,
+    "ansi": [
+      "? Pick trees:",
+      "? Pick sizes:",
+      "",
+      "Question",
+      "────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────",
+      "",
+      "Question 2/2: Pick sizes:",
+      "",
+      "> 1. [ ] (Recommended) M",
+      "  2. [ ] XS",
+      "  3. [ ] S",
+      "  4. [ ] L",
+      "  5. Write-in...",
+      "",
+      "  ↑/↓ Navigate · ← Back · space Toggle · enter Submit All · esc Skip",
+      "esc to cancel                                                          Gemini Neon · high · ⚑ 1 needs you · alt+[ agents"
+    ]
+  },
+  "size-checked": {
+    "cols": 120,
+    "rows": 40,
+    "ansi": [
+      "? Pick trees:",
+      "? Pick sizes:",
+      "",
+      "Question",
+      "────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────",
+      "",
+      "Question 2/2: Pick sizes:",
+      "",
+      "  1. [ ] (Recommended) M",
+      "  2. [ ] XS",
+      "> 3. [x] S",
+      "  4. [ ] L",
+      "  5. Write-in...",
+      "",
+      "  ↑/↓ Navigate · ← Back · space Toggle · enter Submit All · esc Skip",
+      "esc to cancel                                                          Gemini Neon · high · ⚑ 1 needs you · alt+[ agents"
+    ]
+  },
+  "lake-160": {
+    "cols": 120,
+    "rows": 40,
+    "ansi": [
+      "? Which types of trees should we select to plant beside the small lake and picnic area in the northern half of the park?",
+      "",
+      "Question",
+      "────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────",
+      "",
+      "Question 1/1: Which types of trees should we select to plant beside the small lake and picnic area in the northern half of the park?",
+      "",
+      "> 1. [ ] (Recommended) Oak — Broad canopy provides deep summer shade and lasting structure near picnic tables.",
+      "  2. [ ] Pine — Evergreen needles offer year-round color and windbreak shelter along the water.",
+      "  3. [ ] Elm — Graceful arching branches create an inviting, airy canopy over park paths.",
+      "  4. [ ] Birch — Slender white bark and delicate foliage thrive naturally near lakeside soil.",
+      "  5. Write-in...",
+      "",
+      "  ↑/↓ Navigate · space Toggle · enter Submit · esc Skip",
+      "esc to cancel                                                                                                  Gemini Neon · high · ⚑ 1 needs you · alt+[ agents"
+    ]
+  },
+  "lake-60": {
+    "cols": 120,
+    "rows": 36,
+    "ansi": [
+      "? Which types of trees should we select to plant beside the",
+      "small lake and picnic area in the northern half of the",
+      "park?",
+      "",
+      "Question",
+      "────────────────────────────────────────────────────────────",
+      "",
+      "Question 1/1: Which types of trees should we select to plant",
+      "beside the small lake and picnic area in the northern half",
+      "of the park?",
+      "",
+      "> 1. [ ] (Recommended) Oak — Broad canopy provides deep",
+      "summer shade and lasting structure near picnic tables.",
+      "  2. [ ] Pine — Evergreen needles offer year-round color and",
+      "windbreak shelter along the water.",
+      "  3. [ ] Elm — Graceful arching branches create an inviting,",
+      "airy canopy over park paths.",
+      "  4. [ ] Birch — Slender white bark and delicate foliage",
+      "thrive naturally near lakeside soil.",
+      "  5. Write-in...",
+      "",
+      "  ↑/↓ Navigate · space Toggle · enter Submit · esc Skip",
+      "esc to cancel                   ⚑ 1 needs you · alt+[ agents"
+    ]
+  }
+}

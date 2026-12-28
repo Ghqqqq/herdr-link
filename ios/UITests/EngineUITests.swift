@@ -1,0 +1,194 @@
+import XCTest
+
+/// Model and effort at the editor of a session. The models are invented.
+final class EngineUITests: WalkCase {
+    private var host: TalkHost!
+    private let a = "term_a" + UUID().uuidString.prefix(6)
+    private var look: String { ProcessInfo.processInfo.environment["HL_LOOK"] ?? "dark" }
+    private let comet: TalkHost.Message = ["model": "comet", "label": "Comet 3", "effort": "high"]
+
+    override func setUpWithError() throws {
+        try super.setUpWithError()
+        host = try TalkHost()
+        host.add(a, title: "Atlas site", items: [TalkHost.item("x", "assistant", ["text": "Done with the site."])])
+        host.models = ["claude": [["model": "comet", "label": "Comet 3", "note": "", "efforts": ["low", "medium", "high", "max"], "effort": "high"],
+                                  ["model": "pebble", "label": "Pebble 1", "note": "", "efforts": ["low", "medium"], "effort": "medium"]]]
+        host.commands = [["name": "/clear", "about": "Starts anew", "hint": ""]]
+        host.change(a, ["engine": comet])
+    }
+
+    override func tearDownWithError() throws {
+        try super.tearDownWithError()
+        host.stop()
+    }
+
+    private func start(_ more: String...) {
+        app.launchArguments = ["--fixture-port", String(host.port), "--screen", "session", "--session", a, "--appearance", look] + more
+        app.launch()
+        wait("draft", 10)
+    }
+
+    private func says(_ id: String, _ text: String, file: StaticString = #filePath, line: UInt = #line) {
+        let match = app.descendants(matching: .any).matching(NSPredicate(format: "identifier == %@ AND (label CONTAINS %@ OR value CONTAINS %@)", id, text, text)).firstMatch
+        XCTAssertTrue(match.waitForExistence(timeout: 6), "\(id) does not say “\(text)”, but “\(item(id).label) \(item(id).value ?? "")”", file: file, line: line)
+    }
+
+    func testAChoiceAtTheEditor() {
+        start()
+        says("sessionEngine", "Comet 3 · high")
+        let bar = item("draft").frame
+        XCTAssertLessThan(item("sessionEngine").frame.maxX, item("slash").frame.minX + 1)
+        settle()
+        capture("bar-\(look)")
+        tap("sessionEngine")
+        tap("model-pebble")
+        says("sessionEngine", "Pebble 1 · medium")
+        settle()
+        capture("bar-panel-\(look)")
+        XCTAssertEqual(host.engines[0]["agent"] as? String, "claude")
+        XCTAssertEqual(host.engines[0]["key"] as? String, "k-" + a)
+        tap("effort-low")
+        says("sessionEngine", "Pebble 1 · low")
+        XCTAssertNil(host.engines[1]["model"], "Only what is different")
+        tap("panelDone")
+        gone("model-comet")
+        settle()
+        XCTAssertEqual(item("draft").frame.height, bar.height, accuracy: 1)
+        // It leaves the room to the text, and changes on the Mac come by themselves.
+        item("draft").tap()
+        item("draft").enter("a")
+        XCTAssertFalse(item("sessionEngine").exists)
+        app.typeText(XCUIKeyboardKey.delete.rawValue)
+        host.change(a, ["engine": comet])
+        says("sessionEngine", "Comet 3 · high")
+    }
+
+    func testItWaitsForTheTurn() {
+        host.sharesEngine = true
+        host.change(a, ["state": "working", "turn": "working"])
+        start()
+        tap("sessionEngine")
+        tap("effort-max")
+        says("engineNote", "这一轮结束后生效，以后的新会话也会用它")
+        says("sessionEngine", "Comet 3 · max，这一轮结束后生效")
+        settle()
+        capture("bar-waits-panel-\(look)")
+        tap("panelDone")
+        settle()
+        capture("bar-waits-\(look)")
+        // The present one takes it back.
+        tap("sessionEngine")
+        tap("effort-high")
+        says("sessionEngine", "Comet 3 · high")
+        XCTAssertFalse((item("sessionEngine").value as? String ?? "").contains("生效"))
+        tap("effort-max")
+        says("sessionEngine", "生效")
+        host.change(a, ["state": "done", "turn": "idle", "engine": comet.merging(["effort": "max"]) { $1 }])
+        says("sessionEngine", "Comet 3 · max")
+        XCTAssertFalse((item("sessionEngine").value as? String ?? "").contains("生效"))
+    }
+
+    func testARefusalSaysWhyAndGoesOn() {
+        start()
+        host.refuse("rejected", "draft", "输入框里已有文字，请在终端中查看，未发送。")
+        tap("sessionEngine")
+        tap("effort-max")
+        says("engineNote", "Mac 的输入框里有没发的文字，先处理它")
+        settle()
+        capture("bar-refused-\(look)")
+        app.buttons["再试一次"].firstMatch.tap()
+        says("sessionEngine", "Comet 3 · max")
+        XCTAssertEqual(host.engines.count, 2)
+        // Nobody knows: the assistant is asked, and it still uses the old one.
+        host.refuse("unknown", "unavailable", "目前无法确认结果，请查看会话。")
+        tap("effort-low")
+        says("engineNote", "没有换成，这里是它现在用的")
+        says("sessionEngine", "Comet 3 · max")
+    }
+
+    func testLongNamesAndLargestText() {
+        host.change(a, ["engine": ["model": "comet", "label": "Comet 3 Extraordinarily Long", "effort": "persistent"], "state": "working", "turn": "working"])
+        start("-UIPreferredContentSizeCategoryName", "UICTContentSizeCategoryAccessibilityXXXL")
+        wait("sessionEngine")
+        settle()
+        capture("bar-large-\(look)")
+        XCTAssertLessThan(item("sessionEngine").frame.maxX, item("slash").frame.minX + 1)
+        XCTAssertLessThanOrEqual(item("sessionEngine").frame.height, 51)
+        app.terminate()
+        start()
+        wait("sessionEngine")
+        settle()
+        capture("bar-long-\(look)")
+        XCTAssertGreaterThan(item("sessionEngine").frame.minX, item("draft").frame.minX + 52, "The placeholder keeps its room")
+    }
+
+    /// Every key of the bar at once: 44 points each, none over another, in every pose.
+    func testEverythingInTheBar() throws {
+        let lab = try WebLab()
+        defer { lab.stop() }
+        host.lab = lab
+        host.takesFiles = true
+        for look in ["dark", "light"] {
+            for size in ["L", "AccessibilityXXXL"] {
+                for pose in hasHinge ? [Pose.outer, .wide] : [Pose.outer] {
+                    if hasHinge { self.pose(pose) }
+                    app.launchArguments = ["--fixture-port", String(host.port), "--screen", "session", "--session", a, "--choose", "picture,wide", "--appearance", look,
+                                           "-UIPreferredContentSizeCategoryName", "UICTContentSizeCategory" + size]
+                    app.launch()
+                    wait("draft", 10)
+                    wait("sessionEngine")
+                    let name = "bar-\(hasHinge ? "duo-\(pose)" : "phone")-\(look)-\(size)"
+                    settle()
+                    keysStandApart(["addFiles", "sessionEngine", "slash", "send"], name)
+                    capture(name)
+                    item("draft").tap()
+                    wait("dismissKeyboard")
+                    settle()
+                    keysStandApart(["addFiles", "dismissKeyboard", "sessionEngine", "slash", "send"], name + "-writing")
+                    capture(name + "-writing")
+                    guard look == "dark" else { continue }
+                    // Higher than one line, both still answer the finger.
+                    for file in 1...2 where !item("file-\(file)").exists {
+                        tap("addFiles")
+                        let entry = app.buttons["照片"].firstMatch
+                        XCTAssertTrue(entry.waitForExistence(timeout: 4), "The menu is dead in \(name)")
+                        settle(0.6)
+                        entry.tap()
+                        wait("file-\(file)")
+                    }
+                    settle()
+                    capture(name + "-files")
+                    // Files go with a message, never with a command.
+                    keysStandApart(["addFiles", "dismissKeyboard", "sessionEngine", "send"], name + "-files")
+                    tap("sessionEngine")
+                    wait("model-comet")
+                    tap("panelDone")
+                    gone("model-comet")
+                    settle()
+                    while item("removeFile-1").exists { tap("removeFile-1"); settle() }
+                }
+            }
+        }
+    }
+
+    private func keysStandApart(_ ids: [String], _ name: String, file: StaticString = #filePath, line: UInt = #line) {
+        let frames = ids.map { ($0, item($0).frame) }
+        for (id, frame) in frames {
+            XCTAssertGreaterThanOrEqual(min(frame.width, frame.height), 43.5, "\(id) in \(name)", file: file, line: line)
+        }
+        // The usual sentences stand above the bar, not on it.
+        let above = item("editPhrases").frame
+        XCTAssertGreaterThanOrEqual(min(above.width, above.height), 43.5, "editPhrases in \(name)", file: file, line: line)
+        XCTAssertLessThanOrEqual(above.maxY, frames[0].1.minY + 0.5, "editPhrases and the bar in \(name)", file: file, line: line)
+        for (left, right) in zip(frames, frames.dropFirst()) {
+            XCTAssertLessThanOrEqual(left.1.maxX, right.1.minX + 0.5, "\(left.0) and \(right.0) in \(name)", file: file, line: line)
+        }
+    }
+
+    func testNotWithoutTheFeatureOrForAShell() {
+        host.models = nil
+        start()
+        settle()
+        XCTAssertFalse(item("sessionEngine").exists)
+    }
+}

@@ -1,0 +1,427 @@
+"""Retained feed views with separate foreground and background reads."""
+import asyncio
+from collections import OrderedDict
+import secrets
+import time
+
+import feed
+import herdr
+import prompts
+from readers import BUDGET, Reader, digest, same_launch, source
+from wire import error, integer, nonce, now, require, terminal_id, token
+
+
+def validate(message):
+    kind = message["type"]
+    if kind == "feed.peek":
+        ids = message.get("ids")
+        require(isinstance(ids, list) and 1 <= len(ids) <= 8)
+        return dict(type=kind, ids=list(dict.fromkeys(terminal_id(tid) for tid in ids)),
+                    limit=integer(message.get("limit", 30), 1, 40), nonce=nonce(message.get("nonce")))
+    request = dict(type=kind, id=terminal_id(message.get("id")))
+    if kind in ("feed.open", "feed.before"):
+        request["limit"] = integer(message.get("limit", 60), 1, 200)
+    if kind == "feed.open" and ("gen" in message or "cursor" in message):
+        request.update(gen=token(message.get("gen")), cursor=token(message.get("cursor")))
+    if kind in ("feed.before", "feed.detail"):
+        request.update(nonce=nonce(message.get("nonce")), gen=token(message.get("gen")))
+        field = "before" if kind == "feed.before" else "item"
+        request[field] = token(message.get(field))
+    return request
+
+
+class Feeds:
+    def __init__(self, worker):
+        self.worker = worker
+        self.cache = {}
+        self.active = None
+        self.peek_lock = asyncio.Lock()
+        self.loading = 0
+        self.background_wake = asyncio.Event()
+        self.versions = {}
+        self.lines = None
+        self.live_at = 0
+        self.clear_timer = None
+        self.opened = asyncio.Event()
+        self.opened.set()
+        self.refresh = asyncio.Event()
+        self.expected = OrderedDict()
+        self.labels = OrderedDict()
+
+    def summary(self, p):
+        reader = self.cache.get(p["terminal_id"])
+        return reader.card if reader and reader.source == source(p) else {}
+
+    def expect(self, p, key, text, at, *, first=False):
+        # Only in memory, never put a message or a text digest in the ledger.
+        self.expected[key] = (p["terminal_id"], source(p), at, digest(text), first)
+        if len(self.expected) > 256:
+            self.expected.popitem(last=False)
+
+    def forget(self, key):
+        self.expected.pop(key, None)
+
+    def retire(self, key):
+        self.forget(key)
+        for ident, nonce in list(self.labels.items()):
+            if nonce == key:
+                del self.labels[ident]
+                reader = self.cache.get(ident[0])
+                if reader and reader.recent:
+                    for item in reader.recent["items"]:
+                        if item.get("nonce") == key:
+                            item.pop("nonce")
+
+    def mark(self, tid, reader, gen, items, historical=False):
+        result = []
+        for original in items:
+            item = original
+            ident = (tid, gen, item["id"])
+            if item["kind"] == "user":
+                if self.expected and not historical and ident[1:] not in reader.seen and ident not in self.labels:
+                    hashed = digest(item.get("text", ""))
+                    for key, (target, src, start, expected, first) in list(self.expected.items()):
+                        if now() - start > 600_000:
+                            self.forget(key)
+                        elif (tid == target and expected == hashed and
+                              (reader.source == src or (first and same_launch(src, reader.source))) and
+                              type(item.get("at")) is int and item["at"] >= start):
+                            self.labels[ident] = key
+                            self.forget(key)
+                            if len(self.labels) > 512:
+                                self.labels.popitem(last=False)
+                            break
+                if ident in self.labels:
+                    item = dict(item, nonce=self.labels[ident])
+            result.append(item)
+            if not historical:
+                reader.seen[ident[1:]] = True
+                if len(reader.seen) > 4096:
+                    reader.seen.popitem(last=False)
+        return result
+
+    def project(self, tid, reader, batch, snapshot, title, summary, sizes):
+        if batch and reader.gen != batch.gen:
+            reader.seen.clear()
+            reader.recent = None
+        card, reader.urls, reader.first_user = summary
+        card["title"] = title or reader.first_user
+        if reader.card != card:
+            reader.card = card
+            self.worker.inbox.changed.set()
+        if batch is None:
+            return
+        reader.gen = batch.gen
+        reader.turn = batch.turn
+        reader.empty_gen = None
+        cached = reader.recent if not snapshot else None
+        tail = {i["id"]: i for i in cached["items"]} if cached else {}
+        older = {i["id"] for i in batch.items if not snapshot and i["id"] not in tail
+                 and (batch.gen, i["id"]) in reader.seen}
+        items = self.mark(tid, reader, batch.gen, batch.items)
+        for item in items:
+            if item["id"] not in older:
+                tail[item["id"]] = item
+        if cached:
+            sizes = reader.sizes | sizes
+        recent = []
+        remaining = BUDGET
+        for item in reversed(tail.values()):
+            remaining -= sizes[item["id"]]
+            if remaining < 0 or len(recent) == 40:
+                break
+            recent.append(item)
+        reader.sizes = {i["id"]: sizes[i["id"]] for i in recent}
+        more = batch.has_more or len(tail) > len(recent) or (cached and cached["hasMore"])
+        reader.recent = dict(gen=batch.gen, cursor=batch.cursor, turn=batch.turn,
+                             hasMore=bool(more), items=recent[::-1])
+        return items
+
+    def bump(self, tid):
+        self.versions[tid] = self.versions.get(tid, 0) + 1
+
+    def current(self, tid, version):
+        return self.versions.get(tid, 0) == version
+
+    def close(self):
+        self.clear_live()
+        self.active = None
+        self.opened.set()
+        self.refresh.set()
+
+    def open(self, message):
+        self.clear_live()
+        self.bump(message["id"])
+        self.active = message
+        self.opened.clear()
+        self.refresh.set()
+
+    def replaced(self, tid):
+        if self.active and self.active["id"] == tid:
+            self.open(dict(type="feed.open", id=tid, limit=self.active["limit"]))
+        else:
+            self.bump(tid)
+
+    def send_batch(self, request, batch, items, snapshot):
+        message = dict(type="feed.snapshot" if snapshot else "feed.delta", id=request["id"],
+                       gen=batch.gen, cursor=batch.cursor, items=items, turn=batch.turn)
+        if snapshot:
+            message["hasMore"] = batch.has_more
+        self.bump(request["id"])
+        return self.worker.send(message, owner=request)
+
+    async def peek(self, request, serial):
+        # Never queue a batch of disk reads ahead of the foreground feed.
+        async with self.peek_lock:
+            if serial != self.worker.serial:
+                return
+            panes = self.worker.inbox.panes
+            for tid in request["ids"]:
+                await asyncio.sleep(0)
+                await self.opened.wait()
+                await self.worker.writable.wait()
+                if serial != self.worker.serial or not self.worker.inbox.online:
+                    return
+                p = panes.get(tid)
+                if p and p["kind"] != "shell" and self.current(tid, request["versions"][tid]):
+                    await self.update(p, peek=request, serial=serial)
+
+    def warm_open(self, p, active):
+        # While the background lane is occupied serve the cached tail now
+        # and catch up from its exact cursor, including any upserts.
+        reader = self.cache.get(active["id"])
+        if ("gen" in active or not reader or not self.loading
+                or reader.source != source(p) or not reader.recent):
+            return None
+        cached = reader.recent
+        limit = active["limit"]
+        message = dict(cached, type="feed.snapshot", id=active["id"], items=cached["items"][-limit:],
+                       hasMore=cached["hasMore"] or len(cached["items"]) > limit)
+        if self.worker.send(message, owner=active):
+            return dict(active, gen=cached["gen"], cursor=cached["cursor"], turn=cached["turn"])
+
+    def waiting(self, p, reader, active, opening):
+        tid = p["terminal_id"]
+        observed = self.worker.inbox.panes.get(tid)
+        if observed and herdr.identity(observed) == herdr.identity(p):
+            p = observed
+        if (reader.gen is not None or not herdr.session_ref(p)
+                or ("finished_at" in p and time.monotonic() >= p["finished_at"] + 10)):
+            return False
+        reader.due = time.monotonic() + .5
+        old_turn = reader.turn
+        reader.turn = "working" if herdr.state(p) == "working" else "idle"
+        if reader.empty_gen is None:
+            reader.empty_gen = secrets.token_hex(12)
+            reader.card = dict(feed="ready")
+            self.worker.inbox.changed.set()
+        if active and active is self.active and (opening or old_turn != reader.turn):
+            message = dict(type="feed.snapshot", id=tid, gen=reader.empty_gen, cursor="0",
+                           items=[], hasMore=False, turn=reader.turn)
+            if not opening or (active.get("gen") == reader.empty_gen and active.get("cursor") == "0"):
+                message["type"] = "feed.delta"
+                del message["hasMore"]
+            self.bump(tid)
+            self.worker.send(message, owner=active)
+        return True
+
+    async def update(self, p, active=None, opening=False, *, peek=None, serial=None):
+        tid = p["terminal_id"]
+        resume = self.warm_open(p, active) if opening and active is self.active else None
+        if active is None and self.active and self.active["id"] == tid:
+            return
+        if active and self.active is not active:
+            return
+        pool = self.worker.readers if active else self.worker.background_readers
+        reader = self.cache.get(tid)
+        if reader and reader.source != source(p):
+            reader.run(reader.close)
+            reader = None
+        if not reader:
+            reader = Reader(p, pool)
+        elif reader.pool is not pool:
+            reader = reader.move(pool)
+        self.cache[tid] = reader
+        async with reader.lock:
+            if self.cache.get(tid) is not reader:
+                return
+            reader.due = time.monotonic() + (1.5 if herdr.state(p) == "working" else 6)
+            if not active:
+                self.loading += 1
+            try:
+                request = (resume or active) if opening else peek
+                if active and reader.empty_gen:
+                    request = dict(limit=active["limit"])
+                data = await reader.run(reader.read, p, request)
+            except Exception as exc:
+                if active and self.active is active:
+                    await self.worker.inbox.live.wait()
+                if self.cache.get(tid) is not reader:
+                    return
+                reader.run(reader.close)
+                if (isinstance(exc, feed.FeedUnavailable) and exc.reason == "no_record"
+                        and self.waiting(p, reader, active, opening)):
+                    return
+                reader.card = {}
+                reader.recent = None
+                reader.empty_gen = None
+                self.worker.inbox.changed.set()
+                if active is not None and self.active is active:
+                    reason = getattr(exc, "reason", "no_record")
+                    if reason not in ("no_record", "ambiguous", "unsupported"):
+                        reason = "no_record"
+                    self.worker.send(dict(type="feed.none", id=tid, reason=reason))
+                    self.close()
+                return
+            finally:
+                if not active:
+                    self.loading -= 1
+            if active and self.active is active:
+                # poll() has already advanced the handle. Keep this bounded
+                # batch through a short outage instead of losing its delta.
+                await self.worker.inbox.live.wait()
+            if self.cache.get(tid) is not reader:
+                return
+            previous_urls = reader.urls
+            items = self.project(tid, reader, *data)
+            batch, snapshot = data[:2]
+            if batch is None:
+                return
+            if peek:
+                version = peek["versions"][tid]
+                if serial == self.worker.serial and self.worker.inbox.online and self.current(tid, version):
+                    message = dict(type="feed.peek", id=tid, nonce=peek["nonce"], items=items,
+                                   gen=batch.gen, cursor=batch.cursor, turn=batch.turn, hasMore=batch.has_more)
+                    await self.worker.bulk_send(message, version=version)
+                return
+            if active is None or self.active is not active or not self.worker.inbox.online:
+                return
+            if (resume and not snapshot and not items and batch.cursor == resume["cursor"]
+                    and batch.turn == resume["turn"]):
+                return
+            if reader.urls != previous_urls or (opening and reader.urls):
+                self.worker.send(dict(type="links", id=tid, urls=reader.urls), owner=active)
+            if batch.turn != "working":
+                self.clear_live()
+            if not self.send_batch(active, batch, items, snapshot):
+                self.worker.send(error("too_long"))
+                self.close()
+
+    async def more(self, request, active):
+        tid = request["id"]
+        await self.worker.writable.wait()
+        reader = self.cache.get(tid)
+        require(reader, "gone")
+        async with reader.lock:
+            if (self.active is not active or self.cache.get(tid) is not reader
+                    or ("version" in request and not self.current(tid, request["version"]))):
+                return
+            require(reader and reader.gen == request["gen"], "gone")
+            message = dict(id=tid, gen=reader.gen, nonce=request["nonce"])
+            if request["type"] == "feed.before":
+                batch = await reader.run(reader.page, request["before"], request["limit"])
+                require(batch.gen == reader.gen, "gone")
+                items = self.mark(tid, reader, batch.gen, batch.items, historical=True)
+                message.update(type="feed.page", items=items, hasMore=batch.has_more)
+            else:
+                detail = await reader.run(reader.handle.detail, request["item"])
+                raw = detail.body.encode()
+                message.update(type="feed.detail", item=request["item"], diff=detail.diff,
+                               body=raw[:262144].decode("utf-8", "ignore"),
+                               truncated=bool(detail.truncated or len(raw) > 262144))
+            if self.active is active:
+                await self.worker.bulk_send(message, active, request.get("version"))
+
+    async def poll(self):
+        while True:
+            self.refresh.clear()
+            active = self.active
+            if active and self.worker.inbox.online:
+                await self.worker.writable.wait()
+                try:
+                    tid = active["id"]
+                    opening = not self.opened.is_set()
+                    p = self.worker.inbox.panes.get(tid)
+                    if opening or not p:
+                        p = await self.worker.io(herdr.resolve, tid)
+                    reader = self.cache.get(tid)
+                    if not reader or reader.source != source(p):
+                        # A different session can take over the same terminal.
+                        # Retire the old owner (including queued crew/detail
+                        # replies) and never reuse its resume cursor.
+                        if not opening and self.active is active:
+                            self.replaced(tid)
+                            active = self.active
+                        opening = True
+                    await self.update(p, active, opening)
+                    if self.active is active:
+                        self.opened.set()
+                        if opening:
+                            self.worker.crews.refresh.set()
+                except Exception:
+                    if self.active is active and self.worker.inbox.online:
+                        self.worker.send(dict(type="feed.none", id=active["id"], reason="no_record"))
+                        self.close()
+            try:
+                await asyncio.wait_for(self.refresh.wait(), .25 if active else 5)
+            except TimeoutError:
+                pass
+
+    async def background(self):
+        while True:
+            if self.worker.conn is not None and self.worker.inbox.online:
+                panes = self.worker.inbox.panes
+                for tid in list(self.cache):
+                    if tid not in panes:
+                        reader = self.cache.pop(tid)
+                        reader.run(reader.close)
+                        self.bump(tid)
+                for tid, p in panes.items():
+                    if not self.worker.inbox.online or panes is not self.worker.inbox.panes:
+                        break
+                    reader = self.cache.get(tid)
+                    if p["kind"] == "shell" or (self.active and self.active["id"] == tid):
+                        continue
+                    if not reader or reader.source != source(p) or reader.due <= time.monotonic():
+                        await self.update(p)
+            self.background_wake.clear()
+            try:
+                await asyncio.wait_for(self.background_wake.wait(), .35)
+            except TimeoutError:
+                pass
+
+    def clear_live(self):
+        if self.clear_timer:
+            self.clear_timer.cancel()
+            self.clear_timer = None
+        if self.lines and self.active:
+            self.worker.send(dict(type="live", id=self.active["id"], lines=[], at=now()), owner=self.active)
+        self.lines = None
+
+    def live_view(self, p, view):
+        active = self.active
+        tid = p["terminal_id"]
+        reader = self.cache.get(tid)
+        if (not active or active["id"] != tid or not self.opened.is_set() or not reader
+                or reader.turn != "working" or reader.source != source(p)):
+            return
+        try:
+            text = herdr.plain(view.ansi)
+            if text != view.text:
+                view = prompts.Screen(text=text, ansi="", cols=view.cols, rows=view.rows, scrolled=view.scrolled)
+            lines = prompts.live_lines(p["kind"], view)[:3]
+            lines = [line[:512] for line in herdr.display("\n".join(lines)).splitlines()[:3]]
+        except Exception:
+            return
+        if self.clear_timer:
+            self.clear_timer.cancel()
+        self.clear_timer = self.worker.loop.call_later(5, self.clear_live)
+        if self.lines != lines and (self.lines is None or time.monotonic() >= self.live_at + .7):
+            self.live_at = time.monotonic()
+            self.worker.send(dict(type="live", id=tid, lines=lines, at=now()), owner=active)
+            self.lines = lines
+
+    async def shutdown(self):
+        for reader in self.cache.values():
+            await reader.run(reader.close)
+

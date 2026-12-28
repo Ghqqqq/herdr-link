@@ -1,0 +1,568 @@
+import XCTest
+
+/// Inbox, new task, connection, usage and pairing. The demo answers after 600
+/// milliseconds, `Rehearsal` plays the Macs that are hard to get.
+final class InboxUITests: XCTestCase {
+    private let app = XCUIApplication()
+
+    override func setUpWithError() throws {
+        continueAfterFailure = false
+        fold(pose == "wide" || pose == "tall")
+        XCUIDevice.shared.orientation = pose == "tall" ? .landscapeRight : .portrait
+    }
+
+    override func tearDownWithError() throws {
+        app.terminate()
+        fold(false)
+        XCUIDevice.shared.orientation = .portrait
+    }
+
+    // MARK: Helpers
+
+    /// HL_POSE: outer (default), wide or tall. Only for pictures.
+    private var pose: String { ProcessInfo.processInfo.environment["HL_POSE"] ?? "outer" }
+
+    private func fold(_ open: Bool) {
+        #if targetEnvironment(simulator) && compiler(>=6.4)
+        if #available(iOS 27.1, *) { XCUIDevice.shared.hinge?.angle = open ? .pi : 0 }
+        #endif
+    }
+
+    private func launch(_ arguments: String...) {
+        let look = ProcessInfo.processInfo.environment["HL_LOOK"].map { ["--appearance", $0] } ?? []
+        var size: [String] = []
+        if let type = ProcessInfo.processInfo.environment["HL_TYPE"] { size = ["-UIPreferredContentSizeCategoryName", type] }
+        app.launchArguments = arguments + look + size
+        app.launch()
+    }
+
+    private func item(_ id: String) -> XCUIElement { app.descendants(matching: .any).matching(identifier: id).firstMatch }
+
+    @discardableResult
+    private func wait(_ id: String, _ seconds: TimeInterval = 8, file: StaticString = #filePath, line: UInt = #line) -> XCUIElement {
+        let element = item(id)
+        XCTAssertTrue(element.waitForExistence(timeout: seconds), "\(id) is missing", file: file, line: line)
+        return element
+    }
+
+    private func tap(_ id: String, file: StaticString = #filePath, line: UInt = #line) { wait(id, file: file, line: line).tap() }
+
+    private func gone(_ id: String, _ seconds: TimeInterval = 8, file: StaticString = #filePath, line: UInt = #line) {
+        XCTAssertTrue(item(id).waitForNonExistence(timeout: seconds), "\(id) is still there", file: file, line: line)
+    }
+
+    private func label(_ id: String, contains part: String, _ seconds: TimeInterval = 8, file: StaticString = #filePath, line: UInt = #line) {
+        let match = app.descendants(matching: .any).matching(NSPredicate(format: "identifier == %@ AND (label CONTAINS %@ OR value CONTAINS %@)", id, part, part)).firstMatch
+        XCTAssertTrue(match.waitForExistence(timeout: seconds), "\(id) does not say “\(part)”, but “\(item(id).label)”", file: file, line: line)
+    }
+
+    private func find(_ id: String, file: StaticString = #filePath, line: UInt = #line) {
+        wait("inboxTitle", file: file, line: line)
+        // With the rail nothing covers the end of the list. Elsewhere the bar does.
+        // Rows outside of the screen have no valid place to tap, so only the frame is asked.
+        let screen = app.frame
+        for _ in 0..<18 {
+            let place = place(id) ?? .zero
+            if place.height > 0, place.minY > 60, place.maxY < screen.height - (item("inboxMore").frame.minY > 400 ? 40 : 90) { return }
+            scroll()
+        }
+        XCTFail("\(id) cannot be reached", file: file, line: line)
+    }
+
+    /// In the list, which is the left column of an open Duo.
+    private func scroll(fast: Bool = false) { app.collectionViews.firstMatch.swipeUp(velocity: fast ? .fast : .default) }
+
+    /// A row can be recycled between two questions, so it is asked only once.
+    private func place(_ id: String) -> CGRect? { (try? item(id).snapshot())?.frame }
+
+    private func capture(_ name: String) {
+        guard let folder = ProcessInfo.processInfo.environment["HL_SHOTS"] else { return }
+        try? XCUIScreen.main.screenshot().pngRepresentation.write(to: URL(fileURLWithPath: folder).appending(path: "\(name).png"))
+    }
+
+    private func pause(_ seconds: TimeInterval) { Thread.sleep(forTimeInterval: seconds) }
+
+    // MARK: Inbox
+
+    /// Nothing moves under the finger while other requests wait below.
+    func testAnsweredCardWaitsForTheFinger() {
+        launch("--demo", "--latency", "100")
+        let next = wait("card-term_p2").frame
+        tap("approve-term_p1")
+        let start = Date()
+        while Date().timeIntervalSince(start) < 2.6 {
+            let place = item("card-term_p2").frame
+            // The query itself takes a while.
+            if Date().timeIntervalSince(start) < 3.6 { XCTAssertEqual(place.minY, next.minY, accuracy: 1, "The next request has moved") }
+        }
+        gone("card-term_p1")
+        XCTAssertLessThan(item("card-term_p2").frame.minY, next.minY - 100)
+        find("session-term_p1")
+    }
+
+    func testStopOnlyWhereSomethingRuns() {
+        launch("--demo", "--latency", "300")
+        find("session-term_crew")
+        item("session-term_crew").swipeLeft()
+        XCTAssertTrue(app.buttons["重命名"].firstMatch.waitForExistence(timeout: 2))
+        XCTAssertFalse(app.buttons["停止"].firstMatch.exists, "Only workers are running")
+        item("session-term_crew").swipeRight()
+        find("session-term_work")
+        item("session-term_work").swipeLeft()
+        pause(0.5); capture("swipe")
+        app.buttons["停止"].firstMatch.tap()
+        label("session-term_work", contains: "已停止")
+    }
+
+    func testMenuStartsATaskInTheSameFolder() {
+        launch("--demo", "--latency", "300")
+        find("session-term_done")
+        item("session-term_done").press(forDuration: 0.9)
+        capture("menu")
+        app.buttons["在这里开新任务"].firstMatch.tap()
+        label("folder", contains: "Afterglow")
+        wait("taskDraft")
+    }
+
+    func testMarkAsRead() {
+        launch("--rehearse", "crowd")
+        find("session-crowd_11")
+        label("session-crowd_11", contains: "新结果")
+        item("session-crowd_11").press(forDuration: 0.9)
+        app.buttons["标为已读"].firstMatch.tap()
+        let news = app.descendants(matching: .any).matching(NSPredicate(format: "identifier == 'session-crowd_11' AND label CONTAINS '新结果'")).firstMatch
+        XCTAssertTrue(news.waitForNonExistence(timeout: 3))
+    }
+
+    func testPullingGivesAnAnswer() {
+        launch("--demo", "--latency", "600", "--state", "calm")
+        wait("inboxTitle")
+        pause(1.5)
+        let start = app.coordinate(withNormalizedOffset: CGVector(dx: 0.4, dy: 0.35))
+        start.press(forDuration: 0.05, thenDragTo: app.coordinate(withNormalizedOffset: CGVector(dx: 0.4, dy: 0.95)))
+        var said: [String] = []
+        for _ in 0..<12 where said.last?.contains("核对过") != true { said.append(item("inboxSubtitle").label) }
+        XCTAssertTrue(said.last?.contains("核对过") == true, "\(said)")
+        capture("refreshed")
+    }
+
+    func testEmpty() {
+        launch("--demo", "--state", "empty")
+        label("inboxTitle", contains: "还没有会话")
+        capture("empty")
+        tap("newTask")
+        label("folder", contains: "主目录")
+    }
+
+    // MARK: New task
+
+    /// The place that a finger touches, whatever accessibility says about it.
+    func testTheLastRowTakesTheFinger() {
+        launch("--rehearse", "crowd")
+        tap("newTask")
+        wait("taskDraft").enter("tidy up")
+        let place = item("folder").frame
+        app.coordinate(withNormalizedOffset: .zero).withOffset(CGVector(dx: place.midX, dy: place.midY)).tap()
+        wait("folderText")
+        XCTAssertTrue(item("folderText").isHittable)
+    }
+
+    func testVeryLargeTextReachesTheStart() {
+        launch("--demo", "--latency", "100", "-UIPreferredContentSizeCategoryName", "UICTContentSizeCategoryAccessibilityL")
+        tap("newTask")
+        wait("taskDraft").enter("tidy up")
+        capture("large-task")
+        let keys = app.keyboards.firstMatch.frame.minY
+        if item("startTask").frame.maxY > keys {
+            let from = item("taskDraft").frame
+            let start = app.coordinate(withNormalizedOffset: .zero).withOffset(CGVector(dx: from.midX, dy: keys - 20))
+            start.press(forDuration: 0.05, thenDragTo: start.withOffset(CGVector(dx: 0, dy: -200)))
+        }
+        capture("large-task-end")
+        XCTAssertLessThanOrEqual(item("startTask").frame.maxY, keys)
+        let place = item("startTask").frame
+        app.coordinate(withNormalizedOffset: .zero).withOffset(CGVector(dx: place.midX, dy: place.midY)).tap()
+        gone("taskDraft")
+    }
+
+    func testDraftOfATaskIsKept() {
+        launch("--demo", "--latency", "300")
+        tap("newTask")
+        let draft = wait("taskDraft")
+        XCTAssertTrue(app.keyboards.firstMatch.waitForExistence(timeout: 3))
+        draft.enter("tidy up")
+        tap("panelDone")
+        gone("taskDraft")
+        tap("newTask")
+        XCTAssertEqual(wait("taskDraft").value as? String, "tidy up")
+    }
+
+    func testATerminalNeedsNoText() {
+        launch("--demo", "--latency", "300")
+        tap("newTask")
+        wait("taskDraft").enter("keep me")
+        tap("agent-shell")
+        XCTAssertTrue(app.keyboards.firstMatch.waitForNonExistence(timeout: 3))
+        XCTAssertTrue(item("startTask").isEnabled)
+        capture("task-terminal")
+        tap("agent-claude")
+        XCTAssertTrue(app.keyboards.firstMatch.waitForExistence(timeout: 3))
+        XCTAssertEqual(wait("taskDraft").value as? String, "keep me")
+    }
+
+    /// Nobody has to know yet what it is to do.
+    func testStartsWithoutAText() {
+        launch("--demo", "--latency", "300")
+        tap("newTask")
+        wait("taskDraft")
+        tap("agent-claude")
+        // The start key stands above the keyboard, so this way is as short as the other.
+        XCTAssertTrue(app.keyboards.firstMatch.waitForExistence(timeout: 3))
+        label("startTask", contains: "直接打开")
+        capture("task-empty")
+        wait("taskDraft").enter("x")
+        label("startTask", contains: "开始")
+        app.typeText(XCUIKeyboardKey.delete.rawValue)
+        label("startTask", contains: "直接打开")
+        tap("startTask")
+        let draft = wait("draft", 8)
+        XCTAssertTrue(app.keyboards.firstMatch.waitForExistence(timeout: 4), "The first words can be written at once")
+        pause(1)
+        XCTAssertTrue((draft.value(forKey: "hasKeyboardFocus") as? Bool) == true)
+        capture("task-empty-open")
+        draft.enter("tidy up")
+        tap("send")
+        XCTAssertTrue(app.staticTexts["tidy up"].firstMatch.waitForExistence(timeout: 5))
+    }
+
+    func testFailedTaskGivesItsTextBack() {
+        launch("--rehearse", "crowd")
+        tap("newTask")
+        wait("taskDraft").enter("tidy up")
+        tap("agent-codex")
+        tap("startTask")
+        capture("task-starting")
+        wait("launchPutBack")
+        pause(0.5)
+        capture("task-failed")
+        tap("launchPutBack")
+        XCTAssertEqual(wait("taskDraft").value as? String, "tidy up")
+        XCTAssertTrue(item("agent-codex").isSelected)
+    }
+
+    func testFindAFolder() {
+        launch("--rehearse", "crowd")
+        tap("newTask")
+        wait("taskDraft")
+        tap("folder")
+        let field = wait("folderText")
+        XCTAssertTrue(app.keyboards.firstMatch.waitForExistence(timeout: 3))
+        field.enter("ghos")
+        capture("find-folder")
+        tap("folder-ghostty")
+        label("folder", contains: "ghostty")
+        wait("taskDraft").enter("a")
+        XCTAssertEqual(wait("taskDraft").value as? String, "a", "The keyboard went back to the task")
+    }
+
+    func testTaskFromASession() {
+        launch("--demo", "--latency", "300", "--screen", "session", "--session", "term_done")
+        tap("sessionMore")
+        app.buttons["在这里开新任务"].firstMatch.tap()
+        label("folder", contains: "Afterglow")
+        wait("taskDraft").enter("look again")
+        capture("task-from-session")
+        tap("startTask")
+        gone("taskDraft")
+        label("sessionTitle", contains: "新会话")
+    }
+
+    /// Beside an open session on the unfolded Duo, where the panel is highest.
+    func testThePanelIsReachableBesideASession() throws {
+        #if targetEnvironment(simulator) && compiler(>=6.4)
+        guard #available(iOS 27.1, *), XCUIDevice.shared.hinge != nil else { throw XCTSkip("Needs the Duo simulator") }
+        #endif
+        fold(true)
+        launch("--demo", "--latency", "300", "--screen", "session", "--session", "term_done")
+        wait("draft")
+        tap("newTask")
+        wait("taskDraft")
+        pause(1)
+        let ids = ["panelDone", "taskDraft", "agent-claude", "agent-codex", "agent-agy", "agent-shell", "folder", "startTask"]
+        let covered = ids.filter { !item($0).isHittable }
+        for id in ids { print("PLACE", id, item(id).frame, item(id).isHittable) }
+        XCTAssertEqual(covered, [])
+    }
+
+    /// Two sessions in folders with the same name, and news while the panel is open.
+    func testEqualFoldersAreToldApart() {
+        launch("--rehearse", "crowd")
+        tap("newTask")
+        wait("taskDraft")
+        let place = wait("folder").label
+        pause(2.5)
+        XCTAssertEqual(item("folder").label, place, "The Mac reports something every 0.4 s")
+        tap("folder")
+        wait("folderText").enter("api")
+        let choices = app.descendants(matching: .any).matching(identifier: "folder-api")
+        XCTAssertTrue(choices.element(boundBy: 1).waitForExistence(timeout: 3), "One line for each folder")
+        capture("folders-equal")
+        app.buttons.matching(NSPredicate(format: "identifier == 'folder-api' AND label CONTAINS 'atlas'")).firstMatch.tap()
+        label("folder", contains: "在 atlas 里")
+        capture("folder-parent")
+    }
+
+    /// From a Mac that sends only the name: the session says which folder is meant.
+    func testFoldersWithoutAPathNameTheSession() {
+        launch("--rehearse", "leftover")
+        wait("inboxTitle")
+        find("session-crowd_10")
+        item("session-crowd_10").press(forDuration: 0.9)
+        app.buttons["在这里开新任务"].firstMatch.tap()
+        label("folder", contains: "api")
+        label("folder", contains: "在同一个目录")
+        tap("folder")
+        capture("folder-menu")
+        app.buttons["api"].firstMatch.tap()
+        capture("folder-submenu")
+        app.buttons.matching(NSPredicate(format: "label BEGINSWITH '和「Codex」'")).firstMatch.tap()
+        label("folder", contains: "和「Codex」")
+    }
+
+    /// The folder of the session has changed on the Mac while the task was on its way.
+    func testAMovedFolderHasToBeChosenAgain() {
+        launch("--rehearse", "few")
+        tap("newTask")
+        wait("taskDraft").enter("tidy up")
+        XCTAssertFalse(wait("folder").label.contains("还没有选"))
+        tap("startTask")
+        // Nobody taps anything here.
+        label("taskIssue", contains: "这个会话换了目录，请重新选", 10)
+        XCTAssertEqual(wait("taskDraft").value as? String, "tidy up")
+        label("folder", contains: "还没有选")
+        XCTAssertFalse(item("startTask").isEnabled)
+        pause(0.6); capture("folder-moved")
+        tap("folder")
+        app.buttons["主目录"].firstMatch.tap()
+        label("folder", contains: "主目录")
+        gone("taskIssue")
+        XCTAssertTrue(item("startTask").isEnabled)
+    }
+
+    // MARK: Unsent text without a session
+
+    func testTextThatMayHaveArrivedCannotBeMoved() {
+        launch("--rehearse", "leftover")
+        label("leftover-unsure", contains: "可能已经送到了")
+        capture("leftover-unsure-row")
+        tap("leftover-unsure")
+        wait("leftoverCopy")
+        XCTAssertFalse(item("leftoverMove").exists)
+        pause(0.6); capture("leftover-unsure")
+        tap("leftoverDiscard")
+        tap("leftoverDiscardConfirm")
+        gone("leftover-unsure")
+    }
+
+    func testUnsentTextCanBeReadMovedAndDiscarded() {
+        launch("--rehearse", "leftover")
+        wait("leftover-gone")
+        XCTAssertFalse((item("session-crowd_4").value as? String ?? "").contains("草稿"), "A terminal offers no draft")
+        capture("leftovers")
+        tap("leftover-gone")
+        wait("leftoverMove")
+        pause(0.6); capture("leftover-panel")
+        tap("leftoverMove")
+        pause(0.5); capture("leftover-move")
+        app.buttons.matching(NSPredicate(format: "label CONTAINS 'release notes'")).firstMatch.tap()
+        XCTAssertTrue((wait("draft").value as? String ?? "").contains("CachePolicy"))
+        pause(0.6); capture("leftover-moved")
+        tap("back")
+        gone("leftover-gone")
+        tap("leftover-crowd_4")
+        tap("leftoverDiscard")
+        pause(0.4); capture("leftover-discard")
+        XCTAssertTrue(item("leftover-crowd_4").exists, "Asked first")
+        tap("leftoverDiscardConfirm")
+        gone("leftover-crowd_4")
+        gone("leftoverDiscard")
+    }
+
+    // MARK: Connection and pairing
+
+    func testPairingExplainsARefusalAndGoesOnByItself() {
+        launch("--rehearse", "allowed-later")
+        let field = wait("address")
+        field.tap()
+        field.enter("192.168.1.4")
+        wait("invalidAddress")
+        capture("pair-wrong")
+        tap("清空")
+        field.enter("100.88.12.34")
+        tap("connect")
+        label("linkTitle", contains: "等 Mac 允许")
+        capture("pair-refused")
+        // Nobody taps anything here. The Mac allows it, the phone notices.
+        wait("inboxTitle", 14)
+    }
+
+    /// Somebody who updates from 1.2 never sees the address field.
+    func testVersion12GoesOnWithoutPairing() {
+        launch("--rehearse", "new", "-privateMac", "100.88.12.34")
+        label("inboxTitle", contains: "还没有会话", 10)
+        XCTAssertFalse(item("address").exists)
+        launch("--rehearse", "allowed-later", "-privateMac", "100.88.12.34")
+        label("linkTitle", contains: "等 Mac 允许", 10)
+        label("inboxTitle", contains: "件事等你", 14)
+        label("inboxSubtitle", contains: "连上了", 3)
+        capture("after-pairing")
+    }
+
+    func testPasteFillsTheAddress() {
+        UIPasteboard.general.string = "主机地址 100.88.12.34:80"
+        launch("--rehearse", "crowd-lost")
+        // Forget the prepared Mac first.
+        wait("inboxTitle")
+        tap("inboxMore")
+        app.buttons["连接"].firstMatch.tap()
+        tap("forget")
+        tap("forgetConfirm")
+        tap("pasteAddress")
+        XCTAssertEqual(wait("address").value as? String, "100.88.12.34")
+        XCTAssertTrue(item("connect").isEnabled)
+    }
+
+    func testPairingSaysWhatIsMissing() {
+        launch("--rehearse", "asleep,paired")
+        label("linkTitle", contains: "找不到 Mac")
+        capture("pair-asleep")
+        tap("changeAddress")
+        XCTAssertEqual(wait("address").value as? String, "100.88.12.34")
+        launch("--rehearse", "asleep,paired,no-tailscale")
+        label("linkTitle", contains: "Tailscale 没有连接")
+        capture("pair-tailscale")
+        launch("--rehearse", "silent,paired")
+        label("linkTitle", contains: "Herdr 没有回应")
+        capture("pair-silent")
+    }
+
+    func testForgetSaysWhatIsLost() {
+        launch("--rehearse", "crowd-lost", "--screen", "settings")
+        label("linkTitle", contains: "找不到 Mac", 12)
+        capture("link-lost")
+        tap("forget")
+        wait("forgetConfirm")
+        capture("link-forget")
+        tap("forgetBack")
+        tap("forget")
+        tap("forgetConfirm")
+        wait("address")
+    }
+
+    /// For a film of the way from a card to its row.
+    func testCardBecomesARow() {
+        launch("--rehearse", "few")
+        // A card that has only just come up does not count a tap yet.
+        wait("approve-crowd_1")
+        pause(0.8)
+        tap("approve-crowd_1")
+        gone("card-crowd_1")
+        wait("session-crowd_1")
+        pause(1)
+        tap("newTask")
+        wait("taskDraft")
+        pause(1)
+        tap("panelDone")
+        pause(0.6)
+    }
+
+    /// A short outage must not move anything in the list. A long one says what helps.
+    func testShortOutageMovesNothing() {
+        launch("--rehearse", "crowd-lost")
+        wait("inboxTitle")
+        let first = item("card-crowd_2")
+        XCTAssertTrue(first.waitForExistence(timeout: 4))
+        let top = first.frame.minY
+        var said = ""
+        let start = Date()
+        while !said.contains("重新连接"), Date().timeIntervalSince(start) < 9 {
+            // The caption takes the place of the subtitle, see LinkCaption.
+            said = item("linkStrip").exists ? item("linkStrip").label : ""
+            XCTAssertEqual(first.frame.minY, top, accuracy: 1)
+        }
+        XCTAssertTrue(said.contains("重新连接"), said)
+        XCTAssertEqual(first.frame.minY, top, accuracy: 1)
+        capture("outage-short")
+        wait("linkProblem", 12)
+        capture("outage-long")
+        app.buttons["怎么办"].firstMatch.tap()
+        label("linkTitle", contains: "找不到 Mac")
+    }
+
+    /// Sixty sessions that change all the time. “FRAMES” lines in the log of the app.
+    func testFastScroll() throws {
+        guard ProcessInfo.processInfo.environment["HL_METER"] != nil else { throw XCTSkip("Only for measuring") }
+        launch("--rehearse", "crowd", "--meter")
+        wait("inboxTitle")
+        for _ in 0..<5 { app.swipeUp(velocity: .fast) }
+        for _ in 0..<5 { app.swipeDown(velocity: .fast) }
+    }
+
+    /// Rows and a new task through mac/qa/simhost.zsh. HL_PORT. Starts one Claude
+    /// Code session with a tiny question. Answers no request of anybody.
+    func testRealInboxAndTask() throws {
+        guard let port = ProcessInfo.processInfo.environment["HL_PORT"] else { throw XCTSkip("Needs the test host") }
+        launch("--fixture-port", port)
+        wait("inboxTitle", 20); pause(2); capture("real-inbox")
+        scroll(); pause(1); capture("real-rows")
+        tap("newTask")
+        wait("taskDraft").enter("Reply with the single word ok.")
+        tap("agent-claude")
+        capture("real-task")
+        tap("startTask")
+        gone("taskDraft", 2)
+        capture("real-starting")
+        wait("sessionTitle", 20); capture("real-session")
+        pause(12); capture("real-session-later")
+        tap("back"); pause(1); capture("real-back")
+    }
+
+    // MARK: Pictures
+
+    /// All screens of this area in one pose. HL_SHOTS, HL_POSE, HL_LOOK, HL_TYPE.
+    func testPictures() throws {
+        guard ProcessInfo.processInfo.environment["HL_SHOTS"] != nil else { throw XCTSkip("Only for pictures") }
+        continueAfterFailure = true
+        launch("--demo", "--latency", "100")
+        wait("inboxTitle"); pause(1.5); capture("01-inbox")
+        scroll(); pause(0.8); capture("02-inbox-rows")
+        launch("--demo", "--latency", "100", "--state", "full")
+        find("session-term_slow"); pause(0.8); capture("02-draft")
+        launch("--rehearse", "crowd")
+        wait("inboxTitle"); pause(2); capture("03-crowd")
+        scroll(); scroll(); pause(0.8); capture("04-crowd-middle")
+        scroll(fast: true); scroll(fast: true); scroll(fast: true); scroll(fast: true); pause(1); capture("05-crowd-end")
+        launch("--demo", "--latency", "100", "--state", "calm")
+        wait("inboxTitle"); pause(1.5); capture("06-calm")
+        launch("--demo", "--state", "empty")
+        wait("inboxTitle"); pause(1.5); capture("07-empty")
+        launch("--demo", "--latency", "100", "--screen", "newtask")
+        wait("taskDraft"); pause(1.2); capture("08-newtask")
+        launch("--demo", "--latency", "100", "--screen", "usage")
+        wait("inboxTitle"); pause(1.5); capture("09-usage")
+        launch("--rehearse", "crowd", "--screen", "usage")
+        wait("inboxTitle"); pause(1.5); capture("10-usage-tight")
+        launch("--rehearse", "crowd", "--screen", "settings")
+        wait("inboxTitle"); pause(1.5); capture("11-connection")
+        launch("--rehearse", "crowd-lost", "--screen", "settings")
+        label("linkTitle", contains: "找不到 Mac", 12); pause(0.6); capture("12-connection-lost")
+        tap("forget"); pause(0.8); capture("13-forget")
+        UIPasteboard.general.string = "100.88.12.34"
+        launch("--rehearse", "asleep")
+        wait("address"); pause(1); capture("14-pairing")
+        launch("--rehearse", "refused,paired")
+        label("linkTitle", contains: "等 Mac 允许"); pause(0.6); capture("15-pairing-refused")
+        launch("--rehearse", "asleep,paired")
+        label("linkTitle", contains: "找不到 Mac"); pause(0.6); capture("16-pairing-asleep")
+    }
+}

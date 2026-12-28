@@ -1,0 +1,257 @@
+{
+  "index": {
+    "version": 1,
+    "updatedAt": "2026-12-27T07:17:53.342Z",
+    "jobs": [
+      {
+        "id": "job_plum_123abc",
+        "workerName": "Plum",
+        "kind": "task",
+        "status": "completed",
+        "role": "reviewer",
+        "model": "test-model",
+        "effort": "high",
+        "sandbox": "workspace-write",
+        "cwd": "/garden",
+        "conversation": {
+          "id": "sprout",
+          "rootId": "orchard"
+        },
+        "conversationRoots": [
+          "orchard"
+        ],
+        "owner": {
+          "instanceId": "abcd12345678",
+          "pid": 42
+        },
+        "threadId": "thread_one",
+        "turnId": "turn_two",
+        "turnCount": 2,
+        "summary": "Done. I claim all 99 checks passed.",
+        "error": null,
+        "startedAt": "2030-01-01T00:00:08.000Z",
+        "updatedAt": "2030-01-01T00:00:15.000Z",
+        "completedAt": "2030-01-01T00:00:15.000Z",
+        "reportDeliveredAt": null,
+        "endingNoticedAt": null,
+        "hasPendingQuestion": false,
+        "pendingQuestion": null,
+        "commandCount": 2,
+        "touchedFileCount": 1,
+        "usage": {
+          "totalTokens": 395
+        }
+      }
+    ]
+  },
+  "job": {
+    "id": "job_plum_123abc",
+    "workerName": "Plum",
+    "owner": {
+      "instanceId": "abcd12345678",
+      "pid": 42,
+      "startedAt": "2030-01-01T00:00:00.000Z"
+    },
+    "conversation": {
+      "id": "sprout",
+      "rootId": "orchard"
+    },
+    "conversationRoots": [
+      "orchard"
+    ],
+    "kind": "task",
+    "roundtable": null,
+    "status": "completed",
+    "role": "reviewer",
+    "model": "test-model",
+    "effort": "high",
+    "sandbox": "workspace-write",
+    "cwd": "/garden",
+    "prompt": "\n  Inspect the orchard\nKindly do not repeat this paragraph.",
+    "threadId": "thread_one",
+    "turnId": "turn_two",
+    "turnCount": 2,
+    "summary": "Done. I claim all 99 checks passed.",
+    "error": null,
+    "pendingQuestion": null,
+    "answeredQuestions": [
+      {
+        "id": "q_a",
+        "kind": "question",
+        "question": "Which tree?",
+        "context": "hidden context",
+        "options": [
+          "Pear",
+          "Apple"
+        ],
+        "createdAt": "2030-01-01T00:00:03.000Z",
+        "expiresAt": "2030-01-01T00:00:43.000Z",
+        "answer": "Pear",
+        "answeredAt": "2030-01-01T00:00:04.000Z"
+      }
+    ],
+    "steers": [],
+    "commandsRan": [
+      {
+        "id": "c1",
+        "command": "env GARDEN=hidden-value python3 check.py",
+        "cwd": "/garden",
+        "exitCode": 1,
+        "status": "completed",
+        "durationMs": 81,
+        "outputSnippet": "hidden result"
+      },
+      {
+        "id": "c2",
+        "command": "echo ok",
+        "cwd": "/garden",
+        "exitCode": 0,
+        "status": "completed",
+        "durationMs": 9,
+        "outputSnippet": "ok"
+      }
+    ],
+    "touchedFiles": [
+      {
+        "path": "/garden/tree.py",
+        "kind": "update",
+        "added": 2,
+        "removed": 1,
+        "diffSnippet": "hidden patch"
+      }
+    ],
+    "usage": {
+      "totalTokens": 395
+    },
+    "activity": [
+      {
+        "seq": 1,
+        "ts": "2030-01-01T00:00:01.000Z",
+        "type": "started",
+        "summary": "Started Plum (test-model/high, workspace-write)"
+      },
+      {
+        "seq": 2,
+        "ts": "2030-01-01T00:00:02.000Z",
+        "type": "message",
+        "text": "Looking at trees",
+        "summary": "Looking at trees"
+      },
+      {
+        "seq": 3,
+        "ts": "2030-01-01T00:00:03.000Z",
+        "type": "question",
+        "questionId": "q_a",
+        "question": "Which tree?",
+        "context": "hidden context",
+        "options": [
+          "Pear",
+          "Apple"
+        ],
+        "summary": "Asked parent (q_a): Which tree?"
+      },
+      {
+        "seq": 4,
+        "ts": "2030-01-01T00:00:04.000Z",
+        "type": "answer",
+        "questionId": "q_a",
+        "answer": "Pear",
+        "summary": "Parent answered (q_a): Pear"
+      },
+      {
+        "seq": 5,
+        "ts": "2030-01-01T00:00:05.000Z",
+        "type": "tool_start",
+        "itemId": "read-a",
+        "summary": "Tool: garden.read"
+      },
+      {
+        "seq": 6,
+        "ts": "2030-01-01T00:00:06.000Z",
+        "type": "tool",
+        "itemId": "read-a",
+        "summary": "garden.read → completed"
+      },
+      {
+        "seq": 7,
+        "ts": "2030-01-01T00:00:07.000Z",
+        "type": "turn_completed",
+        "summary": "Turn completed"
+      },
+      {
+        "seq": 8,
+        "ts": "2030-01-01T00:00:08.000Z",
+        "type": "continued",
+        "turnNumber": 2,
+        "prompt": "Follow up\nhidden follow-up",
+        "summary": "Turn 2: Follow up\nhidden follow-up"
+      },
+      {
+        "seq": 9,
+        "ts": "2030-01-01T00:00:09.000Z",
+        "type": "turn",
+        "summary": "Turn started (turn_two)"
+      },
+      {
+        "seq": 10,
+        "ts": "2030-01-01T00:00:10.000Z",
+        "type": "command_start",
+        "itemId": "c1",
+        "command": "env GARDEN=hidden-value python3 check.py",
+        "summary": "Running: env GARDEN=hidden-value python3 check.py"
+      },
+      {
+        "seq": 11,
+        "ts": "2030-01-01T00:00:11.000Z",
+        "type": "command",
+        "itemId": "c1",
+        "command": "env GARDEN=hidden-value python3 check.py",
+        "exitCode": 1,
+        "status": "completed",
+        "outputSnippet": "hidden result",
+        "summary": "env GARDEN=hidden-value python3 check.py → exit 1"
+      },
+      {
+        "seq": 12,
+        "ts": "2030-01-01T00:00:12.000Z",
+        "type": "file_change",
+        "itemId": "edit-a",
+        "path": "/garden/tree.py",
+        "kind": "update",
+        "added": 2,
+        "removed": 1,
+        "diffSnippet": "hidden patch",
+        "summary": "Edit(/garden/tree.py) +2 -1"
+      },
+      {
+        "seq": 13,
+        "ts": "2030-01-01T00:00:13.000Z",
+        "type": "command",
+        "itemId": "c2",
+        "command": "echo ok",
+        "status": "completed",
+        "exitCode": 0,
+        "summary": "echo ok → exit 0"
+      },
+      {
+        "seq": 14,
+        "ts": "2030-01-01T00:00:14.000Z",
+        "type": "message",
+        "itemId": "final",
+        "text": "Done. I claim all 99 checks passed.",
+        "summary": "Done. I claim all 99 checks passed."
+      },
+      {
+        "seq": 15,
+        "ts": "2030-01-01T00:00:15.000Z",
+        "type": "turn_completed",
+        "summary": "Turn completed"
+      }
+    ],
+    "startedAt": "2030-01-01T00:00:08.000Z",
+    "updatedAt": "2030-01-01T00:00:15.000Z",
+    "completedAt": "2030-01-01T00:00:15.000Z",
+    "reportDeliveredAt": null,
+    "endingNoticedAt": null
+  }
+}

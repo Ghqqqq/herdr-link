@@ -1,0 +1,287 @@
+"""Private, nonblocking connection to the Mac phone host."""
+import fcntl
+import ipaddress
+import json
+import os
+from pathlib import Path
+import queue
+import select
+import socket
+import subprocess
+import threading
+import time
+
+
+def _wake(sock):
+    try:
+        sock.send(b".")
+    except OSError:
+        pass  # already readable, or the home is closing
+
+
+def _text(value):
+    return (isinstance(value, str) and len(value) <= 4096
+            and all(c.isprintable() for c in value))
+
+
+def _address(value):
+    if not value:
+        return True
+    try:
+        return "%" not in value and str(ipaddress.ip_address(value)) == value
+    except ValueError:
+        return False
+
+
+def _number(value):
+    return type(value) is int and 0 <= value <= 2**31 - 1
+
+
+def _snapshot(raw):
+    try:
+        obj = json.loads(raw.decode("utf-8"))
+    except (ValueError, RecursionError):
+        return None
+    if not isinstance(obj, dict) or obj.get("type") != "state" or not obj.get("state"):
+        return None
+    result = {}
+    for key in ("type", "version", "build", "state", "address", "url", "chosen", "webKind",
+                "inputCheck", "hint", "info", "check", "route"):
+        value = obj.get(key, "")
+        if key == "url" and (not _text(value) or not value.startswith("https://login.tailscale.com/")
+                             or "\\" in value or " " in value):
+            value = ""
+        if not _text(value):
+            return None
+        result[key] = value
+    if not _address(result["address"]):
+        return None
+    for key in ("webReady", "phoneOnline", "enabled", "attached", "available"):
+        value = obj.get(key, False)
+        if type(value) is not bool:
+            return None
+        result[key] = value
+    for key in ("cols", "rows", "rtt"):
+        value = obj.get(key, 0)
+        if not _number(value):
+            return None
+        result[key] = value
+    keys = obj.get("keys", [])
+    if not isinstance(keys, list) or not all(map(_text, keys)):
+        return None
+    result["keys"] = keys
+    phones = obj.get("phones", [])
+    if not isinstance(phones, list):
+        return None
+    result["phones"] = []
+    seen = set()
+    for phone in phones:
+        if (not isinstance(phone, dict) or not phone.get("id")
+                or not all(_text(phone.get(k)) for k in ("id", "name", "ip"))
+                or not _address(phone["ip"]) or type(phone.get("online")) is not bool
+                or phone["id"] in seen):
+            return None
+        result["phones"].append({k: phone[k] for k in ("id", "name", "ip", "online")})
+        seen.add(phone["id"])
+    facts = obj.get("network", {})
+    if not isinstance(facts, dict):
+        return None
+    result["network"] = {}
+    for key in ("endpoint", "egress", "udp", "lan", "mapping", "minMs", "maxMs", "nearestMs", "tunnelMs"):
+        if key in facts:
+            val = facts[key]
+            valid = _number if key.endswith("Ms") else _text
+            if not valid(val):
+                return None
+            result["network"][key] = val
+    return result
+
+
+class PhoneLink:
+    """Select fileno(), then pump() on the UI thread. close() only leaves this home.
+
+    Only the supervisor connects, sends commands, parses states or launches
+    the app. Each command belongs to the connection on which it was chosen.
+    """
+
+    def __init__(self, root=None, app=None):
+        testing = any(k.startswith("HERDR_DESK_") for k in os.environ)
+        home = Path.home()
+        self._root = Path(root) if root else home / ".config/herdr/iphone-net"
+        self._app = Path(app) if app else home / "Applications/Herdr Link.app"
+        self._stamp = home / ".config/herdr/desk-state/phone-start"
+        self._can_start = not testing and not root and not app
+        self._requested = False
+        self._conn = 0
+        self.online = self.closed = self.installed = False
+        self.state = {}
+        self._latest = (0, {}, False, False)
+        self._stopped = False
+        self._commands = queue.Queue(maxsize=32)
+        self._ui, self._io = socket.socketpair()
+        for sock in (self._ui, self._io):
+            sock.setblocking(False)
+        self._thread = None
+        if not testing or root:
+            self._thread = threading.Thread(target=self._supervise, name="desk-phone", daemon=True)
+            self._thread.start()
+
+    def fileno(self):
+        return self._ui.fileno()
+
+    def pump(self):
+        try:
+            if not self._ui.recv(65536):
+                return False
+        except OSError:
+            return False
+        self._conn, self.state, self.closed, self.installed = self._latest
+        self.online = bool(self._conn)
+        return True
+
+    def close(self):
+        self._stopped = True
+        self.online = False
+        self.state = {}
+        self._ui.close()
+        if self._thread is None:
+            self._io.close()
+
+    def _action(self, action, id=""):
+        if self._stopped or not self.online:
+            return
+        try:
+            self._commands.put_nowait((self._conn, action, id))
+        except queue.Full:
+            return
+        _wake(self._ui)
+
+    def login(self):
+        self._action("login")
+
+    def allow(self, id):
+        if id and any(p["id"] == id for p in self.state.get("phones", ())):
+            self._action("allow", id)
+
+    def pause(self):
+        self._action("pause")
+
+    def go_on(self):
+        self.allow(self.state.get("chosen"))
+
+    def revoke(self):
+        self._action("revoke")
+
+    def check(self):
+        self._action("check")
+
+    def logout(self):
+        self._action("logout")
+
+    def close_service(self):
+        self._action("close")
+
+    def start_app(self):
+        if self._can_start and not self._stopped and not self.online:
+            self._requested = True
+            _wake(self._ui)
+
+    def _publish(self, conn=0, state=None):
+        latest = (conn, state or {}, (self._root / "closed").exists(), self._app.is_dir())
+        if latest != self._latest:
+            self._latest = latest
+            _wake(self._io)
+
+    def _drain(self, conn=0, sock=None):
+        while True:
+            try:
+                source, action, id = self._commands.get_nowait()
+            except queue.Empty:
+                return
+            if source == conn and sock is not None:
+                raw = json.dumps(dict(action=action, id=id)).encode()
+                if len(raw) <= 4096:
+                    sock.sendall(raw + b"\n")
+
+    def _serve(self, sock, conn):
+        incoming = bytearray()
+        deadline = time.monotonic() + 5
+        while not self._stopped:
+            timeout = deadline - time.monotonic()
+            if timeout <= 0:
+                break
+            ready = select.select([self._io, sock], [], [], timeout)[0]
+            if self._io in ready:
+                if not self._io.recv(65536):
+                    break
+                self._drain(conn, sock)
+            if sock in ready:
+                part = sock.recv(65536)
+                if not part:
+                    break
+                incoming.extend(part)
+                while (end := incoming.find(b"\n")) >= 0:
+                    state = _snapshot(incoming[:end])
+                    del incoming[:end+1]
+                    if state is not None:
+                        self._requested = False
+                        self._publish(conn, state)
+                        deadline = time.monotonic() + 35
+                if len(incoming) > 1024 * 1024:
+                    break
+
+    def _open(self, initial):
+        requested, self._requested = self._requested, False
+        if not self._can_start or not self._latest[3] or not (requested or initial and not self._latest[2]):
+            return
+        # A replacement home can overlap its predecessor during an upgrade.
+        # Keep the throttle with the desk, outside the host's private files.
+        try:
+            self._stamp.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            fd = os.open(self._stamp, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+            with os.fdopen(fd, "r+b") as stamp:
+                fcntl.flock(stamp, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                stat = os.fstat(fd)
+                if stat.st_size and 0 <= time.time() - stat.st_mtime < 60:
+                    return
+                if self._stopped or (not requested and (self._root / "closed").exists()):
+                    return
+                stamp.write(b"1")
+            subprocess.run(["/usr/bin/open", "-g", "-j", str(self._app)], timeout=5,
+                           stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+
+    def _supervise(self):
+        delay = .2
+        conn = 0
+        initial = True
+        try:
+            while not self._stopped:
+                conn += 1
+                try:
+                    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
+                        sock.settimeout(1)
+                        sock.connect(str(self._root / "control.sock"))
+                        self._serve(sock, conn)
+                except OSError:
+                    pass
+                if self._stopped:
+                    break
+                if self._latest[0]:
+                    delay = .2
+                    initial = False
+                self._publish()
+                self._drain()
+                self._open(initial)
+                initial = False
+                if select.select([self._io], [], [], delay)[0]:
+                    if not self._io.recv(65536):
+                        break
+                    delay = .2
+                else:
+                    delay = min(5, delay * 2)
+        except OSError:
+            pass  # the UI closed its end of the socketpair
+        finally:
+            self._io.close()

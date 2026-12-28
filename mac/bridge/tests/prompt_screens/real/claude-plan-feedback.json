@@ -1,0 +1,16 @@
+{
+"ansi": "\u001b[0m\u001b[38;2;168;168;168m\u001b[48;2;50;50;50m❯ \u001b[0m\u001b[38;2;255;255;255m\u001b[48;2;50;50;50m3.11 pleasePlan a tiny change: rename add to plus in \u001b[0m\u001b[48;2;50;50;50m     \u001b[0m\r\n\u001b[0m\u001b[48;2;50;50;50m  \u001b[0m\u001b[38;2;255;255;255m\u001b[48;2;50;50;50mcalc.py. Max 4 lines, present it for approval now.\u001b[0m\u001b[48;2;50;50;50m        \u001b[0m\r\n  \r\n  \u001b[0m\u001b[38;2;168;168;168mSearched for \u001b[0m\u001b[1m\u001b[38;2;168;168;168m1\u001b[0m\u001b[38;2;168;168;168m pattern (ctrl+o to expand)\u001b[0m\r\n\r\n\u001b[0m\u001b[38;2;78;186;101m⏺ \u001b[0m\u001b[1mUpdated plan\u001b[0m\r\n\u001b[0m\u001b[38;2;168;168;168m  ⎿  /plan to preview\u001b[0m\r\n\r\n\u001b[0m\u001b[38;2;177;185;249m────────────────────────────────────────────────────────────\u001b[0m\r\n \u001b[0m\u001b[1m\u001b[38;2;177;185;249mReady to code?\u001b[0m\r\n \u001b[0m\u001b[38;2;168;168;168mHere is Claude's plan:\u001b[0m\r\n\r\n\u001b[0m\u001b[38;2;80;80;80m╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌\u001b[0m\r\n \u001b[0m\u001b[1mContext: \u001b[0mRename \u001b[0m\u001b[38;2;177;185;249madd \u001b[0mto \u001b[0m\u001b[38;2;177;185;249mplus \u001b[0min \u001b[0m\u001b[38;2;177;185;249mcalc.py \u001b[0m(target Python\r\n 3.11); no other references found.\r\n 1. In \u001b[0m\u001b[38;2;177;185;249mcalc.py\u001b[0m, change \u001b[0m\u001b[38;2;177;185;249mdef add(a, b):\u001b[0m to \u001b[0m\u001b[38;2;177;185;249mdef plus(a, b):\u001b[0m.\r\n 2. Verify: \u001b[0m\u001b[38;2;177;185;249mpython3 -B -c \"import calc; assert calc.plus(2,\u001b[0m\r\n    \u001b[0m\u001b[38;2;177;185;249m3) == 5 and not hasattr(calc, 'add')\"\u001b[0m\r\n\u001b[0m\u001b[38;2;80;80;80m╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌\u001b[0m\r\n\r\n\u001b[0m\u001b[38;2;177;185;249m────────────────────────────────────────────────────────────\u001b[0m\r\n Would you like to proceed?\r\n\r\n   \u001b[0m\u001b[38;2;168;168;168m1. \u001b[0mYes, and use auto mode\r\n   \u001b[0m\u001b[38;2;168;168;168m2. \u001b[0mYes, manually approve edits\r\n \u001b[0m\u001b[38;2;177;185;249m❯ \u001b[0m\u001b[38;2;168;168;168m3. \u001b[0m\u001b[7mT\u001b[0m\u001b[2mell Claude what to change\u001b[0m\r\n      \u001b[0m\u001b[38;2;168;168;168mshift+tab to approve with this feedback\u001b[0m\r\n\r\n \u001b[0m\u001b[38;2;168;168;168mctrl+g to edit in VS Code · …ng-parasol.md · esc to cancel\u001b[0m",
+"truncated": false,
+"scroll": {
+"offset_from_bottom": 0,
+"max_offset_from_bottom": 46,
+"viewport_rows": 30
+},
+"status": "blocked",
+"rect": {
+"x": 0,
+"y": 0,
+"width": 120,
+"height": 40
+}
+}

@@ -1,0 +1,372 @@
+import SwiftUI
+import WebKit
+
+/// The pages of the app: the one in front, the last ones in memory, and the
+/// tunnel that they share. `Router` opens and closes them.
+@MainActor @Observable final class WebPages {
+    /// In front, or still sliding away.
+    private(set) var current: WebPage?
+    /// A page is meant to be seen. Ports of the phone are only open then.
+    private(set) var isOpen = false
+    /// Text of the last measurement, `--meter` only.
+    private(set) var meter = "-"
+
+    @ObservationIgnored let store: AppStore
+    @ObservationIgnored let tunnel = LocalTunnel()
+    /// The finger pulls the page. The shell moves it.
+    @ObservationIgnored var pulled: ((UIPanGestureRecognizer) -> Void)?
+    @ObservationIgnored private var kept: [WebPage] = []
+    /// A web view takes a while to begin, so one is ready before the tap.
+    @ObservationIgnored private var spare: WKWebView?
+    @ObservationIgnored private var isAway = false
+    @ObservationIgnored private var usesMac = false
+    @ObservationIgnored private var closing: Task<Void, Never>?
+    @ObservationIgnored private var fading: Task<Void, Never>?
+    @ObservationIgnored private var warming: Task<Void, Never>?
+    @ObservationIgnored private var lease: WebLease?
+    @ObservationIgnored private var tapped: ContinuousClock.Instant?
+    /// The conversation on the screen, and its answers in sight that link to the Mac.
+    @ObservationIgnored private var front: SessionID?
+    @ObservationIgnored private var links: [SessionID: Set<String>] = [:]
+    @ObservationIgnored private var resting: Task<Void, Never>?
+    @ObservationIgnored private var isReady = false
+    @ObservationIgnored private let calm: Duration
+
+    /// Pages that stay in memory after they were closed, and for how long.
+    static let most = 3
+    static let patience = Duration.seconds(900)
+
+    /// `calm`: how long a conversation has to stand still.
+    init(store: AppStore, calm: Duration = .milliseconds(900)) {
+        self.store = store
+        self.calm = calm
+        store.webChanged = { [weak self] in self?.macChanged() }
+        NotificationCenter.default.addObserver(forName: UIApplication.didReceiveMemoryWarningNotification, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated { self?.shrink() }
+        }
+        NotificationCenter.default.addObserver(forName: .NSProcessInfoPowerStateDidChange, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated { self?.getReady() }
+        }
+    }
+
+    func link(_ url: URL, session: SessionID?) -> PageLink? { PageLink(url, session: session, hosts: store.webHosts) }
+
+    // MARK: Opening and closing
+
+    /// `session`: where the link was. Its news decide whether a kept page is still right.
+    func open(_ link: PageLink, from session: SessionID? = nil) {
+        tapped = .now
+        closing?.cancel()
+        fading?.cancel()
+        isOpen = true
+        if let current, current.link == link { return comeBack(current) }
+        if let old = current { keep(old) }
+        if let index = kept.firstIndex(where: { $0.link == link }) {
+            let page = kept.remove(at: index)
+            current = page
+            return comeBack(page)
+        }
+        let page = WebPage(link, origin: link.session ?? session, web: takeWeb(), pages: self)
+        current = page
+        page.start()
+    }
+
+    /// It is on the screen at once, where it was left. When the session went on
+    /// since it was loaded, the page may have changed, so it is loaded again behind that.
+    private func comeBack(_ page: WebPage) {
+        let doors = page.doors, isOld = !doors.isEmpty && page.news != news(of: page)
+        if !doors.isEmpty { beginMac() }
+        Task {
+            for (port, goal) in doors { _ = await tunnel.open(port, to: goal) }
+            page.nameFiles()
+            if page.problem != nil { page.returned() } else if isOld { page.reload() } else { page.returned() }
+        }
+        if page.hasPainted { painted(page) }
+    }
+
+    /// The newest thing that the session has said.
+    func news(of page: WebPage) -> String? {
+        store.sessions.first { $0.id == page.origin }.map { ($0.lastItem ?? "") + $0.state.rawValue }
+    }
+
+    func close() {
+        guard isOpen else { return }
+        isOpen = false
+        current?.web.endEditing(true)
+        current?.isEditing = false
+        closing = Task { [weak self] in
+            // It is still seen while it slides away.
+            try? await Task.sleep(for: .milliseconds(600))
+            guard !Task.isCancelled, let self else { return }
+            self.endMac()
+            if let page = self.current { self.current = nil; self.keep(page) }
+        }
+        fading = Task { [weak self] in
+            try? await Task.sleep(for: Self.patience)
+            if !Task.isCancelled { self?.drop() }
+        }
+    }
+
+    private func keep(_ page: WebPage) {
+        page.web.removeFromSuperview()
+        kept.append(page)
+        while kept.count > Self.most { kept.removeFirst().end() }
+    }
+
+    private func drop() {
+        kept.forEach { $0.end() }
+        kept = []
+    }
+
+    private func shrink() {
+        drop()
+        spare = nil
+    }
+
+    /// Another Mac, or none.
+    func forget() {
+        closing?.cancel()
+        fading?.cancel()
+        isOpen = false
+        links = [:]
+        endMac()
+        current?.end()
+        current = nil
+        drop()
+    }
+
+    /// What pages of the Mac have stored, or everything.
+    static func erase(all: Bool) {
+        let data = WKWebsiteDataStore.default(), kinds = WKWebsiteDataStore.allWebsiteDataTypes()
+        if all { data.removeData(ofTypes: kinds, modifiedSince: .distantPast) {}; return }
+        data.fetchDataRecords(ofTypes: kinds) { records in
+            data.removeData(ofTypes: kinds, for: records.filter { PageAddress.isLoopback($0.displayName) }) {}
+        }
+    }
+
+    func shows(_ page: WebPage) -> Bool { isOpen && !isAway && current === page }
+
+    // MARK: Web views
+
+    private func takeWeb() -> WKWebView {
+        defer { spare = nil }
+        return spare ?? Self.makeWeb()
+    }
+
+    private static func makeWeb() -> WKWebView {
+        let configuration = WKWebViewConfiguration()
+        configuration.websiteDataStore = .default()
+        configuration.allowsInlineMediaPlayback = true
+        configuration.dataDetectorTypes = []
+        configuration.userContentController.addUserScript(WebPage.paintScript)
+        let web = WKWebView(frame: CGRect(x: 0, y: 0, width: 390, height: 700), configuration: configuration)
+        web.accessibilityIdentifier = "pageContent"
+        web.allowsLinkPreview = true
+        #if DEBUG
+        web.isInspectable = true
+        #endif
+        return web
+    }
+
+    /// Called when a conversation or a terminal has come to rest.
+    func warm() {
+        #if DEBUG
+        // Hundreds of models are made in unit tests, and each would start a process.
+        guard NSClassFromString("XCTestCase") == nil else { return }
+        #endif
+        guard spare == nil, warming == nil else { return }
+        warming = Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(900))
+            guard let self else { return }
+            self.warming = nil
+            guard self.spare == nil, !self.isAway else { return }
+            let web = Self.makeWeb()
+            // Starts the process of the page, which is what takes the time.
+            web.loadHTMLString("", baseURL: nil)
+            self.spare = web
+        }
+    }
+
+    // MARK: The Mac
+
+    /// Waits until the Mac can be reached, or says on the page why it cannot.
+    func reachMac(for page: WebPage?) async -> Bool {
+        if store.isDemo { page?.fail(.demo); return false }
+        beginMac()
+        store.openWeb()
+        // Connecting takes a moment. After that the page says what is missing.
+        for _ in 0..<60 {
+            if Task.isCancelled { return false }
+            if store.webLease != nil { return true }
+            if store.hasWeb == false { page?.fail(.old); return false }
+            if case .connecting = store.link {} else if case .online = store.link {} else { break }
+            try? await Task.sleep(for: .milliseconds(50))
+        }
+        if store.webLease != nil { return true }
+        if case .online = store.link { page?.fail(.unreachable) } else { page?.fail(.offline) }
+        return false
+    }
+
+    /// The Mac did not take a connection. Right after the app came back that only
+    /// means that the old lease is over and the new one is on its way.
+    func waitForLease(after old: WebLease?) async -> Bool {
+        for _ in 0..<80 where !Task.isCancelled {
+            if store.webLease != old, store.webLease != nil { return true }
+            try? await Task.sleep(for: .milliseconds(50))
+        }
+        return false
+    }
+
+    /// The port is open on the phone and the Mac is there.
+    func reach(_ port: UInt16, for page: WebPage?) async -> Bool {
+        if store.isDemo { page?.fail(.demo); return false }
+        beginMac()
+        // First the port, so that it is there while the Mac is still on its way.
+        async let isFree = tunnel.open(port)
+        let isThere = page == nil ? true : await reachMac(for: page)
+        guard await isFree else { if isThere { page?.fail(.taken(port)) }; return false }
+        return isThere
+    }
+
+    /// A port for files. The same file gets the same one, so what its page has
+    /// stored is there again.
+    func door(for file: MacFile, _ session: SessionID, token: String) async -> UInt16? {
+        let key = file.path.hasPrefix("/") || file.path.hasPrefix("~") ? file.path : session + "/" + file.path
+        let first = key.utf8.reduce(UInt64(14_695_981_039_346_656_037)) { ($0 ^ UInt64($1)) &* 1_099_511_628_211 }
+        for step in 0..<20 {
+            let port = UInt16(20_000 + (first &+ UInt64(step * 37)) % 9_000)
+            if store.webPorts.contains(Int(LocalTunnel.remote(port))) { continue }
+            if await tunnel.open(port, to: .file(token)) { return port }
+        }
+        return nil
+    }
+
+    private func beginMac() {
+        guard isOpen else { return }
+        if !usesMac {
+            usesMac = true
+            lease = store.webLease
+            tunnel.use(lease.map(Self.tunnelLease))
+            tunnel.hold()
+            store.watchWeb(true)
+            getReady()
+        }
+        tunnel.warm()
+    }
+
+    private func endMac() {
+        guard usesMac else { return }
+        usesMac = false
+        store.watchWeb(false)
+        tunnel.close()
+        lease = nil
+        getReady()
+    }
+
+    // MARK: Ready before the tap
+
+    /// The conversation has come to the screen, or has left it.
+    func comes(_ session: SessionID, _ isShown: Bool) {
+        if isShown { front = session } else if front == session { front = nil } else { return }
+        getReady()
+    }
+
+    /// An answer that links to the Mac is in sight, or no longer.
+    func sees(_ row: String, in session: SessionID, _ isSeen: Bool) {
+        if isSeen { links[session, default: []].insert(row) } else if links[session]?.remove(row) == nil { return }
+        getReady()
+    }
+
+    /// One connection to the Mac while a page is open, and before the tap when a
+    /// link to the Mac is on the screen and nothing moves any more.
+    private func getReady() {
+        resting?.cancel()
+        let isSeen = front.map { links[$0]?.isEmpty == false } ?? false
+        // The conversation leaves the screen before the page has asked for anything.
+        let isOpening = isOpen && current.map { if case .web = $0.link.address { return false } else { return true } } ?? false
+        guard !isAway, !ProcessInfo.processInfo.isLowPowerModeEnabled, let next = store.webLease, usesMac || isSeen || isOpening else {
+            isReady = false
+            tunnel.keepReady(false)
+            if !usesMac { tunnel.use(nil) }
+            return
+        }
+        guard !isReady, !usesMac, !isOpening else {
+            isReady = true
+            tunnel.use(Self.tunnelLease(next))
+            tunnel.keepReady(true)
+            return
+        }
+        resting = Task { [weak self, calm] in
+            try? await Task.sleep(for: calm)
+            guard !Task.isCancelled, let self, let lease = self.store.webLease else { return }
+            self.isReady = true
+            self.tunnel.use(Self.tunnelLease(lease))
+            self.tunnel.keepReady(true)
+        }
+    }
+
+    static func tunnelLease(_ lease: WebLease) -> LocalTunnel.Lease {
+        var host = lease.address
+        #if DEBUG && targetEnvironment(simulator)
+        if let fixtureHost { host = fixtureHost }
+        #endif
+        return LocalTunnel.Lease(host: host, port: lease.port, ticket: lease.ticket)
+    }
+
+    #if DEBUG && targetEnvironment(simulator)
+    /// The test host listens on this Mac only, not in the private network.
+    static var fixtureHost: String?
+    #endif
+
+    private func macChanged() {
+        guard usesMac else { return getReady() }
+        if lease != store.webLease {
+            lease = store.webLease
+            tunnel.use(lease.map(Self.tunnelLease))
+            if lease != nil {
+                tunnel.warm()
+                current?.leaseArrived()
+            }
+            getReady()
+        }
+        guard store.knowsWebPorts else { return }
+        let ports = Set(store.webPorts.compactMap(LocalTunnel.local))
+        Task {
+            guard usesMac else { return }
+            await withTaskGroup(of: Void.self) { group in
+                for port in ports { group.addTask { [tunnel] in _ = await tunnel.open(port) } }
+            }
+            tunnel.release()
+            current?.portsChanged(ports)
+        }
+    }
+
+    /// Ports are only taken while the app is in front.
+    func scene(_ phase: ScenePhase) {
+        switch phase {
+        case .background:
+            isAway = true
+            tunnel.pause()
+            getReady()
+        case .active:
+            guard isAway else { return }
+            isAway = false
+            tunnel.resume()
+            getReady()
+            if isOpen { current?.returned() }
+        default: break
+        }
+    }
+
+    // MARK: Measuring
+
+    func painted(_ page: WebPage) {
+        guard page === current, let start = tapped else { return }
+        tapped = nil
+        #if DEBUG
+        let time = start.duration(to: .now)
+        meter = "\(Int(time.components.seconds * 1000 + time.components.attoseconds / 1_000_000_000_000_000))"
+        NSLog("PAGE content after %@ ms", meter)
+        #endif
+    }
+}

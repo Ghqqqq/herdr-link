@@ -1,0 +1,16 @@
+Herdr Link
+Copyright 2026 Ghqqqq
+
+Parts of other projects that are in this repository:
+
+- xterm.js, MIT License (mac/phone/source/web/LICENSE)
+- Symbols of Maple Mono NF CN and Nerd Fonts, SIL Open Font License 1.1 (ios/Resources/Icons-LICENSE.txt)
+
+The host is built with these, among the modules listed in mac/phone/source/go.mod:
+
+- Tailscale, BSD 3-Clause License (mac/phone/LICENSE-tailscale)
+- coder/websocket, ISC License (mac/phone/LICENSE-websocket.txt)
+- creack/pty, MIT License (mac/phone/LICENSE-pty)
+
+The words in the banners under docs/assets are set in Cormorant Garamond, SIL Open Font License 1.1.
+The icon for Ghostty is a new drawing. Ghostty and its ghost belong to the Ghostty project.

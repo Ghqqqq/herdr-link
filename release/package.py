@@ -1,0 +1,120 @@
+"""Common deterministic package checks. Does not expand links or private folders."""
+from datetime import datetime
+import hashlib
+import json
+from pathlib import Path
+import plistlib
+import shutil
+import stat
+import subprocess
+
+from probe import PYTHON, require, scratch
+
+HERE = Path(__file__).resolve().parent
+ROOT = HERE.parent
+APP = "Herdr Link.app"
+VERSION = "3.0"
+BUNDLE = "local.ghostty.herdr-link"
+DESK_VERSION = "Herdr 首页 3.0"
+DESK_FILES = ("VERSION", ".zshenv", "desk.py", "bridge_client.py", "asks.py", "frame.py", "sky.py",
+              "phone_page.py", "phone_link.py", "qr.py",
+              "gate.py", "keys.py", "hands.py", "glyphs.py",
+              "layout.py", "runtime.py", "paint.py", "accounts.py", "mobile.py", "remote.py",
+              "look.py", "settings_page.py", "wallpaper/Ghostty.icns", "wallpaper/herdr-pasture.png",
+              "wallpaper/herdr-pasture-dusk.png", "wallpaper/herdr-pasture-dawn.png",
+              "bridge/worker.py", "assets/scene.json")
+EXCLUDE = ("__pycache__", "*.pyc", ".DS_Store", "bin", "_build", "build", "SwiftCache",
+           ".git", "DerivedData", "xcuserdata", ".pytest_cache")
+RUNTIME = EXCLUDE + ("tests", "test", "test_*.py", "*_test.py", "run_test*.py", "*.sock", "lock",
+                     "*.lock", ".tmp-*", "access.json", "*.key", "*.pem", "*.mobileprovision")
+
+
+def stamp():
+    return datetime.now().strftime("%Y%m%d-%H%M%S-%f")
+
+
+def copy(src, dest, exclusions=EXCLUDE):
+    shutil.copytree(src, dest, symlinks=True, ignore=shutil.ignore_patterns(*exclusions))
+
+
+def digest(path):
+    h = hashlib.sha256()
+    for f in sorted(path.rglob("*")) if path.is_dir() else [path]:
+        mode = f.lstat().st_mode
+        require(stat.S_ISREG(mode) or stat.S_ISDIR(mode), "发现链接或特殊文件，已停止。")
+        if stat.S_ISREG(mode):
+            h.update(str(f.relative_to(path)).encode() + b"\0")
+            with f.open("rb") as src:
+                h.update(hashlib.file_digest(src, "sha256").digest())
+    return h.hexdigest()
+
+
+def version(app):
+    data = plistlib.loads((app / "Contents/Info.plist").read_bytes())
+    require(data["CFBundleIdentifier"] == BUNDLE and data["CFBundleExecutable"] == "HerdrLink",
+            "应用标识不符，已停止。")
+    return data["CFBundleShortVersionString"]
+
+
+def verify(app):
+    result = subprocess.run(["/usr/bin/codesign", "--verify", "--strict", "--deep", app],
+                            capture_output=True, timeout=30)
+    require(result.returncode == 0, "Mac 应用签名校验未通过。")
+
+
+def manifest(folder):
+    return {entry: digest(folder / entry) for entry in (APP, "desk", "config.toml")}
+
+
+def validate_runtime(folder):
+    for item in folder.rglob("*"):
+        require(not item.is_symlink() and item.name not in ("tests", "test", "__pycache__", "lock")
+                and not item.name.endswith((".lock", ".pyc")), "运行目录含链接、测试、锁文件或缓存。")
+
+
+def validate_desk(desk):
+    validate_runtime(desk)
+    require(all((desk / name).is_file() for name in DESK_FILES), "新版首页文件不完整，请重新构建。")
+    require((desk / "VERSION").read_text().strip() == DESK_VERSION, "首页版本不符，请重新构建。")
+
+
+def package_desk(source, output, bridge):
+    """Stage the same home for a desk-only check and for the actual Mac release."""
+    desk = output / "desk"
+    copy(source / "mac/desktop/desk", desk, RUNTIME + ("bridge", "assets", "wallpaper", "AccountBridge"))
+    copy(bridge, desk / "bridge", RUNTIME)
+    copy(source / "assets", desk / "assets", RUNTIME)
+    copy(source / "mac/desktop/wallpaper", desk / "wallpaper", RUNTIME + ("*.py",))
+    shutil.copy2(source / "mac/desktop/config.toml", output)
+    validate_desk(desk)
+    require(digest(desk / "assets/scene.json") == digest(source / "assets/scene.json"), "首页图像副本不一致。")
+    # Never run code from the payload during --check. Drawing belongs to the build.
+    home = scratch()
+    subprocess.run([PYTHON, "-I", "-B", HERE / "desk_probe.py", desk.resolve()],
+                   cwd=home, timeout=20, check=True,
+                   env=dict(HOME=str(home), TMPDIR=str(home), LANG="en_US.UTF-8",
+                            HERDR_SOCKET_PATH=str(home / "unused.sock"), PATH="/opt/homebrew/bin:/usr/bin:/bin"))
+    validate_desk(desk)
+
+
+def validate(folder, fake=False, *, preview=False):
+    require(json.loads((folder / "ready.json").read_text()) == manifest(folder),
+            "构建不完整或内容已变化，请重新构建。")
+    app = folder / APP
+    require(version(app) == VERSION, "Mac 版本不符。")
+    if not fake:
+        verify(app)
+    resources = app / "Contents/Resources"
+    for item in (resources / "Bridge/worker.py", resources / "Phone/phone_api.py",
+                 folder / "desk/desk.py", folder / "desk/assets/scene.json"):
+        require(item.is_file(), "构建缺少首页、图像或桥接文件。")
+    require(digest(folder / "desk/bridge") == digest(resources / "Bridge"), "桥接副本不一致。")
+    validate_runtime(resources / "Bridge")
+    validate_runtime(resources / "Phone")
+    desk = folder / "desk"
+    # Only a read-only preview may open an older, intact build made before
+    # the 3.0 dashboard landed. Never let --apply install it as a 3.0 release.
+    if preview and (desk / "VERSION").read_text().strip() == "Herdr Dusk 2.4.1 · Afterglow":
+        return False
+    validate_desk(desk)
+    return True

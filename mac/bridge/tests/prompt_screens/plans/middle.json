@@ -1,0 +1,12 @@
+{
+  "ansi": "\r\n\u001b[0m\u001b[38;2;168;168;168m  ⎿  /plan to preview\u001b[0m\r\n\u001b[0m\u001b[38;2;177;185;249m▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔\u001b[0m\r\n   ┌────────┬──────────┐                                                                                              \u001b[0m\u001b[38;2;168;168;168m↑\u001b[0m\r\n   │ Colour │ Hex code │\r\n   ├────────┼──────────┤\r\n   │ Red    │ #FF0000  │\r\n   ├────────┼──────────┤\r\n   │ Orange │ #FFA500  │\r\n   ├────────┼──────────┤\r\n   │ Yellow │ #FFFF00  │\r\n   ├────────┼──────────┤\r\n   │ Green  │ #008000  │\r\n   ├────────┼──────────┤\r\n   │ Blue   │ #0000FF  │\r\n   ├────────┼──────────┤\r\n   │ Indigo │ #4B0082  │\r\n   ├────────┼──────────┤\r\n   │ Violet │ #EE82EE  │\r\n   ├────────┼──────────┤\r\n   │ Black  │ #000000  │\r\n   └────────┴──────────┘\r\n\r\n   \u001b[0m\u001b[1mExample code (illustrative only)\u001b[0m\r\n\r\n   primary = \u001b[0m\u001b[38;5;1m\"red\"\u001b[0m\r\n   secondary = \u001b[0m\u001b[38;5;1m\"orange\"\u001b[0m\r\n   accent = \u001b[0m\u001b[38;5;1m\"teal\"\u001b[0m\r\n   background = \u001b[0m\u001b[38;5;1m\"ivory\"\u001b[0m\r\n   text = \u001b[0m\u001b[38;5;1m\"charcoal\"\u001b[0m\r\n                                                                                                                      \u001b[0m\u001b[38;2;168;168;168m↓\u001b[0m\r\n  \u001b[0m\u001b[38;2;177;185;249m───────────────────────────────────────────────────────────────────────────────────────────────────────────────────\u001b[0m\r\n   Would you like to proceed?\r\n\r\n   \u001b[0m\u001b[38;2;177;185;249m❯\u001b[0m \u001b[0m\u001b[38;2;168;168;168m1. \u001b[0m\u001b[38;2;177;185;249mYes, and use auto mode\u001b[0m\r\n     \u001b[0m\u001b[38;2;168;168;168m2. \u001b[0mYes, manually approve edits\r\n     \u001b[0m\u001b[38;2;168;168;168m3. Tell Claude what to change\u001b[0m\r\n        \u001b[0m\u001b[38;2;168;168;168mshift+tab to approve with this feedback\u001b[0m\r\n\r\n   \u001b[0m\u001b[38;2;168;168;168mctrl+g to edit in VS Code · ~/.claude/plans/colours.md · esc to cancel\u001b[0m",
+  "truncated": false,
+  "rect": {
+    "width": 119
+  },
+  "scroll": {
+    "offset_from_bottom": 0,
+    "max_offset_from_bottom": 0,
+    "viewport_rows": 40
+  }
+}

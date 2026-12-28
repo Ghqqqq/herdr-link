@@ -1,0 +1,16 @@
+{
+"ansi": "\u001b[0m\u001b[48;2;50;50;50m  \u001b[0m\u001b[38;2;255;255;255m\u001b[48;2;50;50;50mwraps over several rows in the dialog'}))\" \u001b[0m\u001b[48;2;50;50;50m \u001b[0m\r\n\u001b[0m\u001b[48;2;50;50;50m  \u001b[0m\u001b[38;2;255;255;255m\u001b[48;2;50;50;50m> /tmp/lab-long.json\u001b[0m\u001b[48;2;50;50;50m                        \u001b[0m\r\n\r\n\u001b[0m\u001b[38;2;168;168;168m⏺ \u001b[0m\u001b[1mBash\u001b[0m(python3 -c \"import json,sys; print(json\r\n      .dumps({'path':'/usr/local/share/demo/co\r\n      nfig.json','items':[1,2,3],'note':'a\r\n      fairly long argument so that this\r\n      command wr…)\r\n\u001b[0m\u001b[38;2;168;168;168m  ⎿  Waiting…\u001b[0m\r\n\r\n\u001b[0m\u001b[38;2;177;185;249m──────────────────────────────────────────────\u001b[0m\r\n \u001b[0m\u001b[1m\u001b[38;2;177;185;249mBash command\u001b[0m\r\n \u001b[0m\u001b[38;2;168;168;168mWrite a JSON sample to /tmp/lab-long.json\u001b[0m\r\n \u001b[0m\u001b[38;2;168;168;168mvia python3\u001b[0m\r\n\r\n\u001b[0m\u001b[38;2;80;80;80m╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌\u001b[0m\r\n \u001b[0m\u001b[2m│ \u001b[0mpython3 -c \"import json,sys; print(json.du\r\n \u001b[0m\u001b[2m│ \u001b[0mmps({'path':'/usr/local/share/demo/config.\r\n \u001b[0m\u001b[2m│ \u001b[0mjson','items':[1,2,3],'note':'a fairly\r\n \u001b[0m\u001b[2m│  \u001b[0mlong argument so that this command wraps\r\n \u001b[0m\u001b[2m│  \u001b[0mover several rows in the dialog'}))\" >\r\n \u001b[0m\u001b[2m│  \u001b[0m/tmp/lab-long.json\r\n\u001b[0m\u001b[38;2;80;80;80m╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌\u001b[0m\r\n\r\n Do you want to proceed?\r\n \u001b[0m\u001b[38;2;177;185;249m❯ \u001b[0m\u001b[38;2;168;168;168m1. \u001b[0m\u001b[38;2;177;185;249mYes\u001b[0m\r\n   \u001b[0m\u001b[38;2;168;168;168m2. \u001b[0mYes, and always allow access to \u001b[0m\u001b[1m/tmp\u001b[0m\r\n      from this project\r\n   \u001b[0m\u001b[38;2;168;168;168m3. \u001b[0mYes, and switch to auto mode\u001b[0m\u001b[38;2;168;168;168m · auto\u001b[0m\r\n      \u001b[0m\u001b[38;2;168;168;168mmode handles these prompts for you\u001b[0m\r\n   \u001b[0m\u001b[38;2;168;168;168m4. \u001b[0mNo\r\n\r\n \u001b[0m\u001b[38;2;168;168;168mtab to amend · esc to cancel\u001b[0m",
+"truncated": false,
+"scroll": {
+"offset_from_bottom": 0,
+"max_offset_from_bottom": 152,
+"viewport_rows": 34
+},
+"status": "blocked",
+"rect": {
+"x": 0,
+"y": 0,
+"width": 120,
+"height": 40
+}
+}

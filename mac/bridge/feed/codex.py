@@ -1,0 +1,238 @@
+"""Codex rollout projection. Compacted history and reasoning never enter the feed."""
+from datetime import datetime
+import json
+import re
+
+from ._shared import (Event, Part, answers, array, change, file_label, human, notice, obj, state,
+                      string, timestamp, tool)
+
+
+def _index_rows(index, thread):
+    # Skip whole blocks of unrelated threads without splitting or parsing them.
+    needle = re.compile(re.escape(b'"' + thread.encode() + b'"'))
+    while block := index.read(256 * 1024):
+        if not block.endswith(b"\n"):
+            block += index.readline()
+        if needle.search(block):
+            for line in block.split(b"\n")[:-1]:
+                if needle.search(line):
+                    row = _object(line)
+                    if row.get("id") == thread:
+                        yield row
+
+
+def index_title(path, thread, display):
+    newest = float("-inf")
+    title = None
+    with path.open("rb") as index:
+        for row in _index_rows(index, thread):
+            updated = row.get("updated_at")
+            try:
+                when = (datetime.fromisoformat(updated).timestamp()
+                        if isinstance(updated, str) else float(updated))
+            except (TypeError, ValueError, OSError, OverflowError):
+                when = 0
+            if when >= newest:
+                newest, title = when, display.title(row.get("thread_name"))
+    return title
+
+
+def _object(value):
+    if isinstance(value, (bytes, str)):
+        try:
+            return obj(json.loads(value))
+        except (ValueError, RecursionError):
+            return {}
+    return obj(value)
+
+
+def _text(content, role):
+    if isinstance(content, str):
+        return content if role == "assistant" else _reply(content) if human(content) else ""
+    kinds = ("text", "Text", "input_text") if role == "user" else ("text", "Text", "output_text")
+    pieces = [string(obj(p).get("text")) for p in array(content) if obj(p).get("type") in kinds]
+    text = "\n".join(s for s in pieces if s and (role == "assistant" or human(s)))
+    return _reply(text) if role == "user" else text
+
+
+def _reply(text):
+    """What the user answered to questions, without the envelope Codex puts around it."""
+    found = re.fullmatch(r"\s*<(send_user_message_question_reply)>\s*(\[.*\])\s*</\1>\s*", text, re.S)
+    try:
+        given = [string(obj(a).get("answer")) for a in array(json.loads(found[2]))] if found else []
+    except (ValueError, RecursionError):
+        given = []
+    return "\n".join(a for a in given if a) or text
+
+
+def _files(item, display, detail):
+    files, bodies = [], []
+    for path, record in obj(item.get("changes")).items():
+        d = obj(record)
+        op = {"add": "create", "create": "create", "delete": "delete",
+              "update": "update", "move": "move"}.get(d.get("type"))
+        if op is None:
+            continue
+        file, body = change(display, path, op, string(d.get("unified_diff")),
+                            string(d.get("content")), d.get("move_path"), detail)
+        files.append(file)
+        if body:
+            bodies.append(body)
+    if files:
+        label = file_label(files[0]["path"])
+        more = any(f["add"] or f["del"] or f["op"] == "move" for f in files)
+        return Part({"kind": "edit", "tool": "edit", "label": label,
+                     "files": files, "more": more}, body="".join(bodies))
+
+
+def _item(item, display, detail, started):
+    kind = item.get("type")
+    if kind in ("UserMessage", "AgentMessage"):
+        role = "user" if kind == "UserMessage" else "assistant"
+        if role == "user" and "origin" in item and obj(item["origin"]).get("kind") != "human":
+            return None
+        if role == "assistant" and item.get("phase") not in (None, "commentary", "final_answer"):
+            return None
+        text = _text(item.get("content", item.get("text")), role)
+        if text.strip():
+            return Part({"kind": role, "text": display.text(text, user=role == "user")})
+        return None
+    if kind == "ContextCompaction":
+        return Part(notice("compacted"))
+    if kind in ("Error", "ErrorMessage"):
+        return Part(notice("error"))
+    code = item.get("exit_code")
+    if kind == "FileChange":
+        part = _files(item, display, detail)
+    elif kind in ("CommandExecution", "McpToolCall", "WebSearchCall", "RequestUserInput",
+                  "UserInput", "Question", "Plan", "ToolRequestUserInput", "DynamicToolCall"):
+        name = item.get("tool") or item.get("name") or kind
+        if kind == "ToolRequestUserInput":
+            name = "request_user_input"
+        args = _object(item.get("arguments", item))
+        result = _object(item.get("result"))
+        data = tool(display, name, args)
+        part = Part(data)
+        if data["kind"] == "question":
+            part.answers = answers(display, args, result or item)
+        elif data.get("tool") == "run":
+            output = string(item.get("aggregated_output") or item.get("output"))
+            if not output:
+                output = "\n".join(s for s in (string(item.get("stdout")), string(item.get("stderr"))) if s)
+            if output:
+                data["more"] = True
+                if detail:
+                    part.body = display.clean(output)
+        if result.get("isError"):
+            code = 1
+    else:
+        return None
+    if part:
+        part.data["state"] = "running" if started else state(item.get("status"), code)
+    return part
+
+
+def _fallback(payload, display, detail):
+    kind = payload.get("type")
+    if kind == "message":
+        role = payload.get("role")
+        if role not in ("user", "assistant"):
+            return None
+        if role == "assistant" and payload.get("phase") not in (None, "commentary", "final_answer"):
+            return None
+        text = _text(payload.get("content"), role)
+        if text.strip():
+            return Part({"kind": role, "text": display.text(text, user=role == "user")}, fallback=True)
+    key = string(payload.get("call_id"))
+    if kind in ("function_call", "local_shell_call") and key:
+        args = _object(payload.get("arguments") or payload.get("action"))
+        data = tool(display, payload.get("name", "local_shell"), args)
+        return Part(dict(data, state="running"), key, fallback=True)
+    if kind == "function_call_output" and key:
+        output = string(payload.get("output"))
+        parsed = _object(output) if detail or len(output) <= 8192 else {}
+        code = obj(parsed.get("metadata")).get("exit_code")
+        output = string(parsed.get("output")) or output
+        data = {"state": state(payload.get("status"), code)}
+        if output:
+            data["more"] = True
+        return Part(data, key, result=True, fallback=True, body=display.clean(output) if detail else "")
+    return None
+
+
+def decode(row, pos, display, sid, detail=False, *, workers=None):
+    kind = row.get("type")
+    if kind not in ("turn_context", "event_msg", "response_item"):
+        return None
+    payload = obj(row.get("payload"))
+    event = Event(pos, turn=string(payload.get("turn_id")))
+    subtype = payload.get("type")
+    item = payload
+    if kind == "turn_context":
+        return event
+    if kind == "response_item":
+        if workers and subtype == "agent_message":
+            part = workers.reply(payload, pos, detail)
+        else:
+            part = _fallback(payload, display, detail)
+        if part and not part.result:
+            event.state = "working"
+            event.final = payload.get("phase") == "final_answer"
+    elif subtype in ("task_started", "task_complete"):
+        event.state = "working" if subtype == "task_started" else "idle"
+        return event
+    elif subtype == "turn_aborted":
+        event.state, event.interrupt = "idle", True
+        part = Part(notice("interrupted"))
+    elif subtype in ("error", "turn_error", "task_error"):
+        event.state = "idle"
+        part = Part(notice("error"))
+    elif subtype in ("item_started", "item_completed"):
+        item = obj(payload.get("item"))
+        started = subtype == "item_started"
+        parts = None
+        if workers and item.get("type") == "McpToolCall":
+            parts = workers.parts(item, pos, event.turn, started, detail)
+        elif workers and item.get("type") == "SubAgentActivity":
+            parts = [] if started else workers.activity(item, pos, detail)
+        if parts is not None:
+            # Even a quiet status call supersedes its response_item
+            # wrapper. A synchronous start can carry two events.
+            event.authoritative = True
+            if parts or item.get("type") == "McpToolCall":
+                event.state = "working"
+            event.parts = parts
+            for part in parts:
+                field = "completed_at_ms" if part.data.get("text") else "started_at_ms"
+                at = payload.get(field)
+                if type(at) is not int:
+                    at = timestamp(row)
+                if at is not None:
+                    part.data["at"] = at
+            return event
+        part = _item(item, display, detail, started)
+        if part:
+            event.provisional = started
+            event.final = not started and item.get("phase") == "final_answer"
+            # Message previews and their completions can share an id too.
+            part.key = string(item.get("id"))
+            event.authoritative = True
+            if part.data["kind"] != "notice":
+                event.state = "working"
+            elif part.data["notice"] == "error":
+                event.state = "idle"
+    else:
+        return None
+    if not part:
+        return None
+    if not part.result:
+        # A byte ordinal is stable even when reading from the tail of a rollout.
+        part.data["id"] = (string(item.get("id")) or string(item.get("call_id"))
+                           or f"r{pos[0]}-{pos[1]}")
+        at = payload.get("started_at_ms")
+        if type(at) is not int:
+            at = timestamp(row)
+        if at is not None:
+            part.data["at"] = at
+    event.parts.append(part)
+    return event

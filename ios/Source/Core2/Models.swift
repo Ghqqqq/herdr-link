@@ -1,0 +1,662 @@
+import Foundation
+import Observation
+
+typealias SessionID = String
+
+enum DraftTarget: Equatable {
+    case same, newConversation, otherAgent(AgentKind), shell
+}
+
+struct Leftover: Identifiable, Equatable {
+    let id: SessionID
+    let title: String
+    let agent: AgentKind
+    let texts: [String]
+    var isUncertain = false
+    /// How many files belong to it.
+    var files = 0
+}
+
+// Keep protocol timestamps as integer milliseconds, including across a disk round trip.
+extension Date {
+    var linkMilliseconds: Int64 { Int64((timeIntervalSince1970 * 1000).rounded()) }
+}
+
+// Dates are Unix milliseconds. Keep subtraction and summing counters safe
+// even for a whole 2 MiB frame of rows, including after a cache round trip.
+private extension KeyedDecodingContainer {
+    func timestamp(_ key: Key) throws -> Int64 {
+        let value = try decode(Int64.self, forKey: key)
+        return (0...253_402_300_799_999).contains(value) ? value : 0
+    }
+
+    func counter(_ key: Key) throws -> Int {
+        min(1_000_000_000, max(0, try decode(Int.self, forKey: key)))
+    }
+}
+
+private protocol WireValue: RawRepresentable, Codable where RawValue == String {
+    static var fallback: Self { get }
+}
+
+extension WireValue {
+    init(from decoder: Decoder) throws {
+        let raw = try decoder.singleValueContainer().decode(String.self)
+        self = Self(rawValue: raw) ?? Self.fallback
+    }
+}
+
+enum AgentKind: String, WireValue, CaseIterable {
+    case codex, claude, agy, shell
+    static let fallback = Self.shell
+}
+
+enum Turn: String, WireValue {
+    case idle, working
+    static let fallback = Self.idle
+}
+
+enum Unavailable: String, WireValue {
+    case noRecord = "no_record", ambiguous, unsupported
+    static let fallback = Self.unsupported
+}
+
+/// How an assistant starts: without a single question, and with the folder
+/// trusted, or as the user has set it up on the Mac.
+enum LaunchAccess: String, Codable, CaseIterable { case full, ask }
+
+enum SendMode: String, Codable { case submit, fill }
+enum Answer: Equatable { case option(String), options([String]), text(String) }
+enum Delivery: Equatable, Codable {
+    case queued, sending, delivered, failed(String), unknown
+}
+
+struct SessionCard: Codable, Equatable, Identifiable {
+    enum State: String, WireValue {
+        case needsYou = "needs_you", working, done, idle, stopped, shell
+        static let fallback = Self.idle
+    }
+
+    enum Feed: String, WireValue {
+        case ready, none
+        static let fallback = Self.none
+    }
+
+    var id: SessionID
+    var agent: AgentKind
+    var title: String
+    var folder: String
+    var path: String?
+    var state: State
+    var stateAt: Int64
+    var activity: String?
+    var preview: String?
+    var lastItem: String?
+    var lastAt: Int64?
+    var feed: Feed
+    var key: String?
+    var was: String?
+    var prompt: Prompt?
+    var crew: CrewCounts?
+    var turn: Turn?
+    // An unknown agent uses the terminal-only presentation, but is never an
+    // authorization to submit what was typed as a shell command.
+    var unsupportedAgent: Bool?
+    /// A list or page that the user's own command has opened. The state stays what it was.
+    var menu: Bool?
+    /// The last lines on the Mac, when they cannot be shown as a list.
+    var screen: [String]?
+    /// Names exactly this screen, when Esc closes it.
+    var page: String?
+    /// Model and effort, as the assistant itself says.
+    var engine: SessionEngine?
+
+    /// What can be chosen from, or a page that can only be closed.
+    var list: Prompt? {
+        if let prompt { return prompt.kind == .menu ? prompt : nil }
+        return page.map { Prompt(id: $0, fp: $0, kind: .menu, title: "", options: [], freeText: false, assurance: .checked) }
+    }
+
+    /// The open list or page of a command. It is no request and waits for nobody.
+    var isPage: Bool { menu == true && state != .needsYou && (prompt != nil || screen != nil) }
+
+    /// Something would be cut off when it ended now. A terminal cannot tell.
+    var isBusy: Bool { agent == .shell || state == .working || state == .needsYou }
+
+    var canReceiveDraft: Bool { agent != .shell && state != .shell && unsupportedAgent != true }
+
+    // Called only for the same terminal ID. A missing key is not evidence
+    // that a newly reported conversation owns the previous draft.
+    func replaces(_ oldKey: String?, for owner: AgentKind?) -> Bool {
+        canReceiveDraft && agent == owner && key != nil && oldKey != nil && was == oldKey && key != oldKey
+    }
+}
+
+// A future or malformed prompt must not make the entire inbox unreadable,
+// and should never turn into an actionable approval by default.
+extension SessionCard {
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(String.self, forKey: .id)
+        let rawAgent = try c.decode(String.self, forKey: .agent)
+        let known = AgentKind(rawValue: rawAgent)
+        agent = known ?? .shell
+        if known == nil || (try? c.decode(Bool.self, forKey: .unsupportedAgent)) == true {
+            unsupportedAgent = true
+        }
+        title = try c.decode(String.self, forKey: .title)
+        folder = try c.decode(String.self, forKey: .folder)
+        if let value = try? c.decode(String.self, forKey: .path), !value.isEmpty {
+            path = String(value.prefix(200))
+        }
+        state = try c.decode(State.self, forKey: .state)
+        stateAt = try c.timestamp(.stateAt)
+        activity = try? c.decode(String.self, forKey: .activity)
+        preview = try? c.decode(String.self, forKey: .preview)
+        lastItem = try? c.decode(String.self, forKey: .lastItem)
+        lastAt = try? c.timestamp(.lastAt)
+        if let value = try? c.decode(String.self, forKey: .key), !value.isEmpty { key = value }
+        if agent == .shell { feed = .none }
+        else {
+            feed = try c.decode(Feed.self, forKey: .feed)
+            turn = try? c.decode(Turn.self, forKey: .turn)
+            if key != nil, let value = try? c.decode(String.self, forKey: .was), !value.isEmpty, value != key {
+                was = value
+            }
+        }
+        engine = try? c.decode(SessionEngine.self, forKey: .engine)
+        if (try? c.decode(Bool.self, forKey: .menu)) == true { menu = true }
+        if state == .needsYou || menu == true { prompt = try? c.decode(Prompt.self, forKey: .prompt) }
+        // Only a list may stand open without waiting for the user.
+        if state != .needsYou, prompt?.kind != .menu { prompt = nil }
+        if prompt == nil, let lines = try? c.decode([String].self, forKey: .screen) {
+            screen = Array(lines.suffix(14))
+            if let value = try? c.decode(String.self, forKey: .page), !value.isEmpty { page = value }
+        }
+        if let counts = try? c.decode(CrewCounts.self, forKey: .crew),
+           [counts.running, counts.waiting, counts.done, counts.failed].allSatisfy({ (0...1_000_000).contains($0) }) {
+            crew = counts
+        }
+    }
+}
+
+struct Usage: Codable, Equatable {
+    var label: String
+    var active: Bool
+    var week: Double?
+    var fiveHour: Double?
+    var stale: Bool
+}
+
+extension Usage {
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        label = try c.decode(String.self, forKey: .label)
+        active = try c.decode(Bool.self, forKey: .active)
+        stale = try c.decode(Bool.self, forKey: .stale)
+        if let value = try? c.decode(Double.self, forKey: .week), (0...100).contains(value) { week = value }
+        if let value = try? c.decode(Double.self, forKey: .fiveHour), (0...100).contains(value) { fiveHour = value }
+    }
+}
+
+struct Prompt: Codable, Equatable, Identifiable {
+    enum Kind: String, Codable, CaseIterable { case approval, choice, plan, text, menu }
+    enum Assurance: String, Codable { case bound, checked }
+
+    struct Option: Codable, Equatable, Identifiable {
+        enum Role: String, Codable {
+            case accept, acceptMore = "accept_more", reject, neutral
+        }
+        var id: String
+        var label: String
+        var hint: String?
+        var role: Role
+        var checked: Bool?
+        /// Only in a list: what the screen says about the row, and whether it is in force now.
+        var note: String?
+        var current: Bool?
+
+        var text: String {
+            // Brackets in ordinary choices and approvals are literal.
+            guard checked != nil,
+                  let box = ["[ ] ", "[x] ", "[X] ", "[✓] ", "[✔] ", "☐ ", "☑ ", "☒ "]
+                    .first(where: { label.hasPrefix($0) }) else { return label }
+            return String(label.dropFirst(box.count).drop(while: { $0 == " " }))
+        }
+    }
+
+    var id: String
+    var fp: String
+    var kind: Kind
+    var title: String
+    var detail: String?
+    var note: String?
+    var warning: String?
+    var diff: String?
+    var step: String?
+    var options: [Option]
+    var freeText: Bool
+    var assurance: Assurance
+    var multi: Bool?
+    /// Only for a list: what else its screen offers, and whether it has rows that are not here.
+    var keys: [String]?
+    var more: Bool?
+}
+
+/// Something the assistant does when its name is sent, such as “/compact”.
+struct Command: Codable, Equatable, Identifiable {
+    var name: String
+    /// Its arguments. Empty when it takes none.
+    var hint = ""
+    var about = ""
+    /// It opens a list or page on the Mac, so the next step is a card and not the keyboard.
+    var asks = false
+    /// It throws something away or ends the session, so the phone asks once.
+    var careful = false
+    var id: String { name }
+}
+
+extension Command {
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        name = try c.decode(String.self, forKey: .name)
+        hint = (try? c.decode(String.self, forKey: .hint)) ?? ""
+        about = (try? c.decode(String.self, forKey: .about)) ?? ""
+        asks = (try? c.decode(Bool.self, forKey: .asks)) ?? false
+        careful = (try? c.decode(Bool.self, forKey: .careful)) ?? false
+    }
+}
+
+struct CommandList: Codable, Equatable {
+    var agent: AgentKind
+    var rev: String
+    var items: [Command]
+}
+
+/// Text in the editor on the Mac, and what happens to it when a message is sent.
+struct MacText: Codable, Equatable {
+    enum Way: String, Codable { case join, aside }
+    var text: String
+    var `do`: Way
+}
+
+/// How a refused message goes on.
+enum SendWay: Equatable { case sure, close, join, aside }
+
+/// What the Mac showed when it refused a message.
+struct Refusal: Codable, Equatable {
+    var screen: [String]?
+    var draft: String?
+    var canClose: Bool?
+
+    /// Only what the Mac has named itself.
+    func ways(_ code: String?) -> [SendWay] {
+        switch code {
+        case "unavailable": return screen == nil ? [] : [.sure]
+        case "prompt_pending": return canClose == true ? [.close] : []
+        case "draft": return draft?.isEmpty == false ? [.join, .aside] : []
+        default: return []
+        }
+    }
+}
+
+struct FeedItem: Codable, Equatable, Identifiable {
+    enum Kind: String, WireValue, CaseIterable {
+        case user, assistant, tool, edit, question, plan, notice, worker
+        static let fallback = Self.notice
+    }
+
+    enum State: String, WireValue {
+        case running, ok, failed, cancelled
+        static let fallback = Self.cancelled
+    }
+
+    enum Tool: String, WireValue {
+        case run, read, search, edit, web, agent, other
+        static let fallback = Self.other
+    }
+
+    enum Notice: String, WireValue {
+        case error, interrupted, compacted
+        static let fallback = Self.error
+    }
+
+    struct File: Codable, Equatable {
+        enum Operation: String, WireValue {
+            case create, update, delete, move
+            static let fallback = Self.update
+        }
+        var path: String
+        var add: Int
+        var del: Int
+        var op: Operation
+    }
+
+    struct Question: Codable, Equatable {
+        var title: String
+        var options: [String]
+        var multi: Bool
+        var answer: String?
+    }
+
+    struct WorkerEvent: Codable, Equatable {
+        enum Event: String, WireValue {
+            case started, message, finished, unknown
+            static let fallback = Self.unknown
+        }
+        var id: String
+        var name: String
+        var event: Event
+    }
+
+    var id: String
+    var kind: Kind
+    var at: Int64?
+    var turn: String?
+    var state: State?
+    var text: String?
+    var label: String?
+    var sub: String?
+    var tool: Tool?
+    var files: [File]?
+    var questions: [Question]?
+    var notice: Notice?
+    var more: Bool?
+    var nonce: String?
+    var worker: WorkerEvent?
+    var delivery: Delivery?
+    // Local only. A manual retry of an uncertain send can produce a duplicate.
+    var mayDuplicate = false
+    var deliveryMessage: String?
+    var deliveryCode: String?
+    var refusal: Refusal?
+    /// The name of a command. The assistant keeps no record of it.
+    var isCommand = false
+    /// It leaves when the running turn has ended.
+    var afterStop = false
+    // A recorded Mac row may still have an unconfirmed phone action.
+    var recorded = false
+    var isLocal: Bool { delivery != nil && !recorded }
+
+    /// A sent command that this row came after.
+    func follows(_ other: Self) -> Bool { other.isCommand && other.delivery == .delivered && (at ?? 0) >= (other.at ?? 0) }
+
+    var withoutOutcome: Self {
+        guard recorded else { return self }
+        var row = self
+        row.recorded = false
+        row.delivery = nil
+        row.deliveryMessage = nil
+        row.deliveryCode = nil
+        row.refusal = nil
+        row.mayDuplicate = false
+        return row
+    }
+
+    // Delivery is exclusively managed by the phone, never decoded from the Mac.
+    enum CodingKeys: String, CodingKey {
+        case id, kind, at, turn, state, text, label, sub, tool, files, questions, notice, more, nonce, worker
+    }
+}
+
+extension FeedItem.File {
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        path = try c.decode(String.self, forKey: .path)
+        add = try c.counter(.add)
+        del = try c.counter(.del)
+        op = try c.decode(Operation.self, forKey: .op)
+    }
+}
+
+extension FeedItem {
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(String.self, forKey: .id)
+        kind = try c.decode(Kind.self, forKey: .kind)
+        at = try? c.timestamp(.at)
+        turn = try? c.decode(String.self, forKey: .turn)
+        state = try? c.decode(State.self, forKey: .state)
+        text = try? c.decode(String.self, forKey: .text)
+        label = try? c.decode(String.self, forKey: .label)
+        sub = try? c.decode(String.self, forKey: .sub)
+        tool = try? c.decode(Tool.self, forKey: .tool)
+        files = try? c.decode([File].self, forKey: .files)
+        questions = try? c.decode([Question].self, forKey: .questions)
+        notice = try? c.decode(Notice.self, forKey: .notice)
+        more = try? c.decode(Bool.self, forKey: .more)
+        nonce = try? c.decode(String.self, forKey: .nonce)
+        worker = try? c.decode(WorkerEvent.self, forKey: .worker)
+    }
+}
+
+struct ItemDetail: Codable, Equatable {
+    var body: String
+    var diff: Bool
+    var truncated: Bool
+}
+
+// MARK: - Session crew
+
+struct CrewCounts: Codable, Equatable {
+    var running: Int
+    var waiting: Int
+    var done: Int
+    var failed: Int
+}
+
+struct Worker: Codable, Equatable, Identifiable {
+    enum Backend: String, WireValue {
+        case codex, gemini, claude, unknown
+        static let fallback = Self.unknown
+    }
+
+    enum State: String, WireValue {
+        case running, waiting, done, failed, stopped, unknown
+        static let fallback = Self.unknown
+    }
+
+    enum Speed: String, WireValue {
+        case fast, normal, ultrafast, unknown
+        static let fallback = Self.unknown
+    }
+
+    enum Verdict: String, WireValue {
+        case accepted, rework, reassigned, unknown
+        static let fallback = Self.unknown
+    }
+
+    var id: String
+    var name: String
+    var backend: Backend
+    var task: String
+    var model: String?
+    var effort: String?
+    var speed: Speed?
+    var state: State
+    var startedAt: Int64
+    var roundAt: Int64
+    var endedAt: Int64?
+    var round: Int
+    var activity: String?
+    var activityAt: Int64?
+    var question: String?
+    var summary: String?
+    var verdict: Verdict?
+    var tools: Int?
+    var tokens: Int?
+
+    var isSettled: Bool { state == .done || state == .failed || state == .stopped }
+}
+
+struct CrewRun: Codable, Equatable {
+    enum Closed: String, WireValue {
+        case passed, blocked, abandoned, unknown
+        static let fallback = Self.unknown
+    }
+
+    enum Mode: String, WireValue {
+        case ultra, pair, duel, roundtable, unknown
+        static let fallback = Self.unknown
+    }
+
+    var goal: String
+    var startedAt: Int64
+    var criteria: Int
+    var closed: Closed?
+    var mode: Mode?
+}
+
+struct CrewState: Codable, Equatable {
+    var run: CrewRun?
+    var workers: [Worker]
+    var confirmedAt: Date
+
+    var running: [Worker] { workers.filter { $0.state == .running } }
+    var waiting: [Worker] { workers.filter { $0.state == .waiting } }
+    var finished: [Worker] { workers.filter { $0.state != .running && $0.state != .waiting } }
+    /// Nothing more comes from these, unless they are sent out again.
+    var settled: [Worker] { workers.filter(\.isSettled) }
+
+    // Advance past each row before decoding it so a damaged row cannot
+    // suppress the remaining workers or make decoding loop on the same value.
+    struct Roster: Decodable {
+        var workers: [Worker] = []
+
+        init(from decoder: Decoder) throws {
+            var rows = try decoder.unkeyedContainer()
+            var seen = Set<String>()
+            while !rows.isAtEnd, workers.count < 60 {
+                let row = try rows.superDecoder()
+                guard let worker = try? Worker(from: row), !worker.id.isEmpty, !worker.name.isEmpty,
+                      worker.round > 0, seen.insert(worker.id).inserted else { continue }
+                workers.append(worker)
+            }
+        }
+    }
+}
+
+extension CrewState {
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        run = try? c.decode(CrewRun.self, forKey: .run)
+        workers = try c.decode(Roster.self, forKey: .workers).workers
+        confirmedAt = try c.decodeIfPresent(Date.self, forKey: .confirmedAt) ?? .distantPast
+    }
+}
+
+struct WorkerDetail: Codable, Equatable {
+    struct Entry: Codable, Equatable {
+        enum Kind: String, WireValue {
+            case message, command, edit, tool, report, question, answer, unknown
+            static let fallback = Self.unknown
+        }
+        var at: Int64
+        var kind: Kind
+        var text: String
+    }
+
+    struct Report: Codable, Equatable {
+        var summary: String
+        var files: [String]
+        var checks: Int
+        var failedChecks: Int
+    }
+
+    var log: [Entry]
+    var report: Report?
+}
+
+extension Worker {
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(String.self, forKey: .id)
+        name = try c.decode(String.self, forKey: .name)
+        backend = try c.decode(Backend.self, forKey: .backend)
+        task = try c.decode(String.self, forKey: .task)
+        model = try? c.decode(String.self, forKey: .model)
+        effort = try? c.decode(String.self, forKey: .effort)
+        speed = try? c.decode(Speed.self, forKey: .speed)
+        state = try c.decode(State.self, forKey: .state)
+        startedAt = try c.timestamp(.startedAt)
+        roundAt = try c.timestamp(.roundAt)
+        endedAt = try? c.timestamp(.endedAt)
+        round = try c.counter(.round)
+        activity = try? c.decode(String.self, forKey: .activity)
+        activityAt = try? c.timestamp(.activityAt)
+        question = try? c.decode(String.self, forKey: .question)
+        summary = try? c.decode(String.self, forKey: .summary)
+        verdict = try? c.decode(Verdict.self, forKey: .verdict)
+        tools = try? c.counter(.tools)
+        tokens = try? c.counter(.tokens)
+    }
+}
+
+extension CrewRun {
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        goal = try c.decode(String.self, forKey: .goal)
+        startedAt = try c.timestamp(.startedAt)
+        criteria = try c.counter(.criteria)
+        closed = try? c.decode(Closed.self, forKey: .closed)
+        mode = try? c.decode(Mode.self, forKey: .mode)
+    }
+}
+
+extension WorkerDetail.Entry {
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        at = try c.timestamp(.at)
+        kind = try c.decode(Kind.self, forKey: .kind)
+        text = try c.decode(String.self, forKey: .text)
+    }
+}
+
+extension WorkerDetail.Report {
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        summary = try c.decode(String.self, forKey: .summary)
+        files = try c.decode([String].self, forKey: .files)
+        checks = try c.counter(.checks)
+        failedChecks = min(checks, try c.counter(.failedChecks))
+    }
+}
+
+@MainActor @Observable final class Pending {
+    enum State: Equatable { case sending, done, rejected(String), unknown }
+    private(set) var state: State = .sending
+    private(set) var id: SessionID?
+    /// Launch refusal code, including "changed" for a locally invalidated reference.
+    private(set) var code: String?
+    /// Names the order in `launchIssues`.
+    var nonce: String?
+    private(set) var notSent = false
+    private(set) var returnedText: String?
+
+    func returnedAnswer(_ text: String) { returnedText = text }
+    func returnedToDraft() { notSent = true }
+    func launchOverdue() { if state == .sending { state = .unknown } }
+    func resumeLaunch() { if state == .unknown { state = .sending } }
+
+    func settle(_ state: State, id: SessionID? = nil, code: String? = nil) {
+        guard self.state == .sending else { return }
+        self.id = id
+        self.code = code
+        self.state = state
+    }
+}
+
+enum LinkIssue: LocalizedError {
+    case address, disconnected, outdated, unavailable, timeout, storage
+
+    var errorDescription: String? {
+        switch self {
+        case .address: return "请填写 Herdr Link 显示的 Tailscale IPv4 地址"
+        case .disconnected: return "与 Mac 的连接已断开，请在恢复后重试"
+        case .outdated: return "会话已更新，请重新打开"
+        case .unavailable: return "无法读取这项内容，请在终端里查看"
+        case .timeout: return "Mac 暂时没有响应，请稍后重试"
+        case .storage: return "无法保存消息，请检查手机的可用空间后重试"
+        }
+    }
+}

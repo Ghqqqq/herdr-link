@@ -1,0 +1,744 @@
+package main
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"encoding/json"
+	"io"
+	"net/http"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync"
+	"syscall"
+	"time"
+	"unicode/utf8"
+
+	"github.com/coder/websocket"
+)
+
+const (
+	v2PhoneLimit = 100 << 10
+	v2StdinLimit = 128 << 10
+	v2MacLimit   = 2 << 20
+	v2QueueLimit = 4 << 20
+	v2Heartbeat  = 18 * time.Second
+)
+
+type live2Config struct {
+	command          func(context.Context) *exec.Cmd
+	lookup           func(context.Context, string) nodeAccess
+	idle, checkEvery time.Duration
+}
+
+func bridgeCommand(ctx context.Context, home string) *exec.Cmd {
+	cmd := clientCmd(ctx, home)
+	cmd.Args = []string{cmd.Path, "-I", "-B", filepath.Join(filepath.Dir(phonePath()), "..", "Bridge", "worker.py")}
+	return cmd
+}
+
+// The hub authorizes exactly one (owner, device) at a time. Its lock protects
+// worker and controller transitions, including the order of all stdin messages.
+// Neither pipe I/O, network I/O nor waiting for a child happens under that lock.
+type live2State struct {
+	worker  *bridgeWorker
+	stopped bool
+	starts  []time.Time
+}
+
+type bridgeWorker struct {
+	h                            *hub
+	identity                     permission
+	ctx                          context.Context
+	cancel                       context.CancelFunc
+	done                         chan struct{}
+	input                        chan *bridgeInput
+	inputBytes                   int
+	pendingRoute                 *bridgeInput
+	statusUnknown, lookupUnknown bool
+	current                      *live2Conn
+	remote                       string
+	route                        string
+	rtt                          int
+	idle                         time.Duration
+	timer                        *time.Timer
+}
+
+type bridgeInput struct {
+	line  []byte
+	event string
+	// Host events survive a socket replacement. Queued phone actions do not.
+	socket context.Context
+}
+
+type live2Conn struct {
+	worker  *bridgeWorker
+	id      uint64
+	ctx     context.Context
+	cancel  context.CancelFunc
+	out     live2Queue
+	folders map[string]webFolderRequest // guarded by worker.h
+	puts    map[string]*webPut          // guarded by worker.h
+}
+
+func (h *hub) canLiveV2Locked() bool {
+	return !h.v2.stopped && h.online && h.Enabled && h.user != 0 && h.user == h.Owner &&
+		h.Device != "" && h.peers[h.Device].ID == h.Device
+}
+
+func (g *browserGateway) allowV2(r *http.Request) (accessGeneration, bool) {
+	if r.URL.ForceQuery || len(r.Header.Values("Origin")) != 0 ||
+		len(r.Header.Values("X-Herdr-Client")) != 1 || r.Header.Get("X-Herdr-Client") != "ios-v2" {
+		return accessGeneration{}, false
+	}
+	for _, site := range r.Header.Values("Sec-Fetch-Site") {
+		if site != "" && site != "same-origin" && site != "none" {
+			return accessGeneration{}, false
+		}
+	}
+	h := g.owner
+	h.Lock()
+	generation := h.access
+	h.Unlock()
+	if !g.check(r.Context(), r.RemoteAddr) {
+		return accessGeneration{}, false
+	}
+	h.Lock()
+	defer h.Unlock()
+	return generation, generation == h.access && h.canLiveV2Locked()
+}
+
+// Fence upgrades still in progress, even when access is immediately restored.
+func (h *hub) invalidateAccessLocked() {
+	h.access.policy++
+	if w := h.v2.worker; w != nil {
+		w.stopLocked()
+	}
+}
+
+func (w *bridgeWorker) stopLocked() {
+	w.cancel()
+	if w.timer != nil {
+		w.timer.Stop()
+	}
+	if w.current != nil {
+		w.current.cancel()
+	}
+}
+
+func (h *hub) shutdownV2() {
+	h.Lock()
+	h.v2.stopped = true
+	h.invalidateAccessLocked()
+	w := h.v2.worker
+	h.Unlock()
+	if w != nil {
+		<-w.done
+	}
+}
+
+func (g *browserGateway) startWorkerLocked() *bridgeWorker {
+	h := g.owner
+	// A missing or crashing worker must not turn a reconnect loop into a fork loop.
+	now := time.Now()
+	for len(h.v2.starts) > 0 && now.Sub(h.v2.starts[0]) >= 10*time.Second {
+		h.v2.starts = h.v2.starts[1:]
+	}
+	if len(h.v2.starts) >= 3 || g.v2.command == nil {
+		return nil
+	}
+	h.v2.starts = append(h.v2.starts, now)
+	ctx, cancel := context.WithCancel(context.Background())
+	cmd := g.v2.command(ctx)
+	cmd.Env = append(cmd.Environ(), "HERDR_LINK_PHONE="+fileDevice(h.permission))
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.Cancel = func() error { return cmd.Process.Signal(syscall.SIGHUP) }
+	cmd.WaitDelay = 650 * time.Millisecond
+	in, err := cmd.StdinPipe()
+	if err != nil {
+		cancel()
+		return nil
+	}
+	// Own the read end so Wait can reap an exited child independently of
+	// stdout, even if a descendant inadvertently inherited the write end.
+	out, childOut, err := os.Pipe()
+	if err != nil {
+		in.Close()
+		cancel()
+		return nil
+	}
+	cmd.Stdout = childOut
+	err = cmd.Start()
+	childOut.Close()
+	if err != nil {
+		out.Close()
+		in.Close()
+		cancel()
+		return nil
+	}
+	w := &bridgeWorker{h: h, identity: h.permission, ctx: ctx, cancel: cancel,
+		input: make(chan *bridgeInput, 512), done: make(chan struct{}), idle: g.v2.idle}
+	if w.idle <= 0 {
+		w.idle = 15 * time.Minute
+	}
+	h.v2.worker = w
+	go w.writeInput(in)
+	go w.readOutput(out)
+	go w.checkAccess(g)
+	go func() {
+		_ = cmd.Wait()
+		// WaitDelay only kills the leader. Kill any remaining terminal
+		// controller in its private process group, even on an unexpected exit.
+		_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+		out.Close()
+		h.Lock()
+		w.stopLocked()
+		h.v2.worker = nil
+		close(w.done)
+		h.Unlock()
+	}()
+	return w
+}
+
+// No socket survives an inconclusive check. The process can survive one
+// such result. A good status snapshot cannot clear a failed WhoIs lookup.
+func (w *bridgeWorker) unknownLocked(status bool) {
+	if w.statusUnknown || w.lookupUnknown {
+		w.stopLocked()
+		return
+	}
+	w.statusUnknown, w.lookupUnknown = status, !status
+	if w.current != nil {
+		w.current.cancel()
+	}
+}
+
+// Check the last verified endpoint even during the reconnect window. Pings,
+// slow WebSocket writes and a worker stuck reading stdin cannot delay this.
+func (w *bridgeWorker) checkAccess(g *browserGateway) {
+	interval := g.v2.checkEvery
+	if interval <= 0 {
+		interval = v2Heartbeat
+	}
+	t := time.NewTicker(interval)
+	defer t.Stop()
+	for {
+		select {
+		case <-w.ctx.Done():
+			return
+		case <-t.C:
+			h := w.h
+			h.Lock()
+			// A missing status has already closed the socket. Wait for a
+			// fresh snapshot instead of treating an empty peer map as denial.
+			if w.statusUnknown {
+				h.Unlock()
+				continue
+			}
+			remote, serial, generation := w.remote, h.webSerial, h.access
+			h.Unlock()
+			result := accessDenied
+			if g.v2.lookup != nil {
+				result = g.v2.lookup(w.ctx, remote)
+			} else if g.check(w.ctx, remote) {
+				result = accessAllowed
+			}
+			h.Lock()
+			if w.ctx.Err() == nil && serial == h.webSerial && generation == h.access {
+				if !h.canLiveV2Locked() || h.permission != w.identity {
+					result = accessDenied
+				}
+				if result == accessAllowed {
+					w.lookupUnknown = false
+				} else {
+					h.access.lookup++
+					if result == accessUnknown {
+						w.unknownLocked(false)
+					} else {
+						w.stopLocked()
+					}
+				}
+			}
+			h.Unlock()
+		}
+	}
+}
+
+func (w *bridgeWorker) enqueueLocked(msg bridgeInput) {
+	// Reserve two entries and enough bytes for the latest route and a
+	// mandatory close. Phone bursts may disconnect a socket, never strand it.
+	switch msg.event {
+	case "conn.route":
+		if pending := w.pendingRoute; pending != nil {
+			w.inputBytes += len(msg.line) - len(pending.line)
+			pending.line = msg.line
+			return
+		}
+		w.pendingRoute = &msg
+	case "conn.close":
+		w.pendingRoute = nil
+	default:
+		if len(w.input) >= cap(w.input)-2 || w.inputBytes+len(msg.line) > v2QueueLimit-512 {
+			if msg.event == "conn.open" {
+				// Even session transitions are backed up. No controller can
+				// safely attach until this unresponsive worker is replaced.
+				w.stopLocked()
+			} else if w.current != nil {
+				w.current.cancel()
+			}
+			return
+		}
+	}
+	w.inputBytes += len(msg.line)
+	w.input <- &msg
+}
+
+func (w *bridgeWorker) writeInput(in io.Writer) {
+	for {
+		select {
+		case <-w.ctx.Done():
+			return
+		case msg := <-w.input:
+			w.h.Lock()
+			w.inputBytes -= len(msg.line)
+			if msg == w.pendingRoute {
+				w.pendingRoute = nil
+			}
+			w.h.Unlock()
+			if w.ctx.Err() != nil || (msg.socket != nil && msg.socket.Err() != nil) {
+				continue
+			}
+			if _, err := in.Write(msg.line); err != nil {
+				w.cancel()
+				return
+			}
+		}
+	}
+}
+
+func (w *bridgeWorker) eventLocked(kind string, id uint64) {
+	event := map[string]any{"type": kind, "conn": id}
+	if kind != "conn.close" {
+		w.route, w.rtt = w.h.path, w.h.rtt
+		event["route"], event["rtt"] = w.route, w.rtt
+	}
+	if kind == "conn.open" {
+		event["resumed"] = w.remote != ""
+	}
+	line, _ := json.Marshal(event)
+	w.enqueueLocked(bridgeInput{line: append(line, '\n'), event: kind})
+}
+
+// state() runs after each route probe notification. An idle worker neither
+// counts as attached nor initiates probes.
+func (h *hub) routeV2Locked() {
+	w := h.v2.worker
+	if w == nil {
+		return
+	}
+	if w.identity != h.permission {
+		h.invalidateAccessLocked()
+		return
+	}
+	if c := w.current; c != nil && c.currentLocked() && (w.route != h.path || w.rtt != h.rtt) {
+		w.eventLocked("conn.route", c.id)
+	}
+}
+
+func (w *bridgeWorker) detachLocked(c *live2Conn) {
+	if w.current != c {
+		return
+	}
+	w.current = nil
+	if w.ctx.Err() != nil {
+		return
+	}
+	w.eventLocked("conn.close", c.id)
+	// A stopped timer may already be waiting for the hub lock.
+	var timer *time.Timer
+	timer = time.AfterFunc(w.idle, func() {
+		w.h.Lock()
+		defer w.h.Unlock()
+		if w.timer == timer && w.current == nil {
+			w.stopLocked()
+		}
+	})
+	w.timer = timer
+}
+
+func (c *live2Conn) currentLocked() bool {
+	w := c.worker
+	h := w.h
+	return c.ctx.Err() == nil && w.ctx.Err() == nil && h.v2.worker == w && w.current == c &&
+		h.webSerial == c.id && h.webCancel != nil && h.canLiveV2Locked() && h.permission == w.identity
+}
+
+func (c *live2Conn) current() bool {
+	h := c.worker.h
+	h.Lock()
+	defer h.Unlock()
+	return c.currentLocked()
+}
+
+func (g *browserGateway) attachV2(c *live2Conn, remote string, generation accessGeneration) bool {
+	h := g.owner
+	for {
+		if !g.check(c.ctx, remote) {
+			return false
+		}
+		h.Lock()
+		if c.ctx.Err() != nil || h.access != generation || !h.canLiveV2Locked() {
+			h.Unlock()
+			return false
+		}
+		w := h.v2.worker
+		if w != nil && (w.ctx.Err() != nil || w.identity != h.permission) {
+			w.stopLocked()
+			h.Unlock()
+			select {
+			case <-w.done:
+				continue // Recheck the device after waiting for the previous process.
+			case <-c.ctx.Done():
+				return false
+			}
+		}
+		defer h.Unlock()
+		if w == nil {
+			w = g.startWorkerLocked()
+			if w == nil {
+				return false
+			}
+		}
+		if h.webCancel != nil {
+			h.webCancel()
+		}
+		if w.current != nil {
+			w.detachLocked(w.current)
+		}
+		if w.timer != nil {
+			w.timer.Stop()
+			w.timer = nil
+		}
+		h.webSerial++
+		c.id, c.worker = h.webSerial, w
+		h.webCancel, h.webKind = c.cancel, "ios"
+		h.lastProbe = time.Time{}
+		h.path, h.rtt = "", 0
+		w.current = c
+		w.lookupUnknown = false
+		w.eventLocked("conn.open", c.id)
+		w.remote = remote
+		return true
+	}
+}
+
+func (c *live2Conn) detach() {
+	c.cancel()
+	h := c.worker.h
+	h.Lock()
+	c.worker.detachLocked(c)
+	if c.id == h.webSerial {
+		h.webCancel, h.webKind = nil, ""
+		if h.shutdown == nil {
+			h.path, h.rtt = "", 0
+		}
+	}
+	h.Unlock()
+	h.notify()
+}
+
+func (g *browserGateway) upgradeV2(rw http.ResponseWriter, r *http.Request, generation accessGeneration) {
+	ws, err := websocket.Accept(rw, r, &websocket.AcceptOptions{CompressionMode: websocket.CompressionDisabled})
+	if err != nil {
+		return
+	}
+	defer ws.CloseNow()
+	ws.SetReadLimit(v2PhoneLimit)
+	ctx, cancel := context.WithTimeout(r.Context(), 8*time.Hour)
+	defer cancel()
+	c := &live2Conn{ctx: ctx, cancel: cancel, out: live2Queue{ready: make(chan struct{}, 1)}}
+	if !g.attachV2(c, r.RemoteAddr, generation) {
+		return
+	}
+	defer c.detach()
+	g.owner.notify()
+	go c.readPhone(g, ws)
+	go c.ping(ws)
+	for c.current() {
+		data := c.out.next(ctx)
+		if data == nil || !c.current() {
+			return
+		}
+		call, done := context.WithTimeout(ctx, 10*time.Second)
+		err := ws.Write(call, websocket.MessageText, data)
+		done()
+		if err != nil {
+			return
+		}
+	}
+}
+
+func (c *live2Conn) ping(ws *websocket.Conn) {
+	t := time.NewTicker(v2Heartbeat)
+	defer t.Stop()
+	defer c.cancel()
+	for {
+		select {
+		case <-c.ctx.Done():
+			return
+		case <-t.C:
+			call, done := context.WithTimeout(c.ctx, 8*time.Second)
+			err := ws.Ping(call)
+			done()
+			if err != nil {
+				return
+			}
+		}
+	}
+}
+
+// Read names individually. Unmarshaling directly into a map would silently
+// accept the last of two equivalent keys, including escaped spellings.
+type live2Message map[string]json.RawMessage
+
+func decodeLive2(data []byte) (live2Message, string) {
+	data = bytes.Trim(data, " \t\r\n")
+	if len(data) == 0 || data[0] != '{' || !utf8.Valid(data) || !json.Valid(data) {
+		return nil, ""
+	}
+	dec := json.NewDecoder(bytes.NewReader(data))
+	_, _ = dec.Token()
+	m := make(live2Message)
+	for dec.More() {
+		token, err := dec.Token()
+		key, ok := token.(string)
+		if err != nil || !ok {
+			return nil, ""
+		}
+		if _, exists := m[key]; exists {
+			return m, ""
+		}
+		var raw json.RawMessage
+		if dec.Decode(&raw) != nil {
+			return nil, ""
+		}
+		m[key] = raw
+	}
+	var kind string
+	_ = json.Unmarshal(m["type"], &kind)
+	return m, kind
+}
+
+func plainField(name string) bool {
+	for i := 0; i < len(name); i++ {
+		ch := name[i]
+		if ch != '_' && !(ch >= 'a' && ch <= 'z') && !(ch >= 'A' && ch <= 'Z') && !(i > 0 && ch >= '0' && ch <= '9') {
+			return false
+		}
+	}
+	return name != ""
+}
+
+func (m live2Message) encode() []byte {
+	var b bytes.Buffer
+	enc := json.NewEncoder(&b)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(m); err != nil {
+		return nil
+	}
+	return b.Bytes()
+}
+
+func (c *live2Conn) readPhone(g *browserGateway, ws *websocket.Conn) {
+	defer c.cancel()
+	var web *webLease
+	defer func() { web.close() }()
+	var lease *previewLease
+	var requestID string
+	invalid := func() { c.send("error", []byte(`{"type":"error","code":"invalid","message":"消息格式无效"}`)) }
+	defer func() { lease.close() }()
+	for {
+		typ, data, err := ws.Read(c.ctx)
+		if err != nil || typ != websocket.MessageText || !c.current() {
+			return
+		}
+		m, kind := decodeLive2(data)
+		if m == nil {
+			return
+		}
+		if kind == "" {
+			invalid()
+			continue
+		}
+		if strings.HasPrefix(kind, "conn.") || kind == "session.folder" {
+			continue
+		}
+		if strings.HasPrefix(kind, "file.") {
+			// Only file.put comes from the phone. In particular it can
+			// never report success to the worker or choose a token.
+			if kind == "file.put" && !c.preparePut(web, m) {
+				invalid()
+			}
+			continue
+		}
+		if strings.HasPrefix(kind, "web.") {
+			var ok bool
+			web, ok = c.handleWeb(g, web, kind, m, len(data))
+			if !ok {
+				invalid()
+			}
+			continue
+		}
+		if strings.HasPrefix(kind, "preview.") {
+			if kind != "preview.open" && kind != "preview.close" {
+				continue
+			}
+			req, ok := parseV2Preview(m, kind, len(data))
+			if !ok {
+				invalid()
+				continue
+			}
+			switch kind {
+			case "preview.close":
+				if req.Nonce == requestID {
+					lease.close()
+					lease, requestID = nil, ""
+				}
+			case "preview.open":
+				lease.close()
+				var answer previewReply
+				lease, answer = g.startPreview(c.ctx, c.current, req)
+				requestID = req.Nonce
+				raw, _ := json.Marshal(answer)
+				c.send(answer.Type, raw)
+			}
+			continue
+		}
+		delete(m, "route")
+		delete(m, "rtt")
+		delete(m, "resumed")
+		// RawMessage copies the original values (compacting whitespace).
+		// Plain ASCII keys cannot grow when re-encoded, even for inputs
+		// full of Unicode line separators or HTML-sensitive characters.
+		for key := range m {
+			if !plainField(key) {
+				delete(m, key)
+			}
+		}
+		m["conn"] = json.RawMessage(strconv.FormatUint(c.id, 10))
+		line := m.encode()
+		// The stdio allowance includes the injected envelope, excluding LF.
+		if len(line) == 0 || len(line)-1 > v2StdinLimit {
+			return
+		}
+		h := c.worker.h
+		h.Lock()
+		if c.currentLocked() {
+			c.worker.enqueueLocked(bridgeInput{line: line, socket: c.ctx})
+		}
+		h.Unlock()
+	}
+}
+
+func (w *bridgeWorker) readOutput(out io.Reader) {
+	defer w.cancel()
+	scanner := bufio.NewScanner(out)
+	scanner.Buffer(make([]byte, 64<<10), v2MacLimit+1)
+	for scanner.Scan() && w.ctx.Err() == nil {
+		m, kind := decodeLive2(scanner.Bytes())
+		var id uint64
+		if kind == "" || strings.HasPrefix(kind, "conn.") || strings.HasPrefix(kind, "preview.") || strings.HasPrefix(kind, "web.") ||
+			json.Unmarshal(m["conn"], &id) != nil || id == 0 {
+			continue
+		}
+		w.h.Lock()
+		c := w.current
+		ok := c != nil && c.id == id && c.currentLocked()
+		w.h.Unlock()
+		if !ok {
+			continue
+		}
+		if strings.HasPrefix(kind, "file.") {
+			c.receivePut(kind, m)
+			continue
+		}
+		if kind == "session.folder" {
+			c.receiveWebFolder(m)
+			continue
+		}
+		if kind == "welcome" {
+			addWebFeature(m)
+		}
+		delete(m, "conn")
+		line := m.encode()
+		if len(line) == 0 {
+			return
+		}
+		c.send(kind, line[:len(line)-1])
+	}
+}
+
+// A single WebSocket writer chooses the next frame only when the previous
+// write finishes. Both queues are bounded separately so control traffic can
+// still jump ahead when bulk sits exactly at the limit.
+type live2Queue struct {
+	sync.Mutex
+	ready         chan struct{}
+	control, bulk live2FIFO
+}
+
+type live2FIFO struct {
+	messages [][]byte
+	bytes    int
+}
+
+func (c *live2Conn) send(kind string, data []byte) {
+	q := &c.out
+	q.Lock()
+	defer q.Unlock()
+	if c.ctx.Err() != nil {
+		return
+	}
+	fifo := &q.control
+	switch kind {
+	case "term.frame", "term.history", "feed.page", "feed.peek", "feed.detail", "crew.detail":
+		fifo = &q.bulk
+	}
+	if len(data) > v2MacLimit || fifo.bytes+len(data) > v2QueueLimit {
+		c.cancel()
+		return
+	}
+	fifo.messages = append(fifo.messages, data)
+	fifo.bytes += len(data)
+	select {
+	case q.ready <- struct{}{}:
+	default:
+	}
+}
+
+func (q *live2Queue) next(ctx context.Context) []byte {
+	for {
+		q.Lock()
+		fifo := &q.control
+		if len(fifo.messages) == 0 {
+			fifo = &q.bulk
+		}
+		if len(fifo.messages) > 0 {
+			data := fifo.messages[0]
+			fifo.messages[0] = nil
+			fifo.messages = fifo.messages[1:]
+			fifo.bytes -= len(data)
+			q.Unlock()
+			return data
+		}
+		q.Unlock()
+		select {
+		case <-ctx.Done():
+			return nil
+		case <-q.ready:
+		}
+	}
+}

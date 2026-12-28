@@ -1,0 +1,16 @@
+{
+"ansi": "\u001b[0m\u001b[48;2;50;50;50m  \u001b[0m\u001b[38;2;255;255;255m\u001b[48;2;50;50;50mwraps over several rows in the dialog'}))\" \u001b[0m\u001b[48;2;50;50;50m \u001b[0m\r\n\u001b[0m\u001b[48;2;50;50;50m  \u001b[0m\u001b[38;2;255;255;255m\u001b[48;2;50;50;50m> /tmp/lab-long.json\u001b[0m\u001b[48;2;50;50;50m                        \u001b[0m\r\n\r\n\u001b[0m\u001b[38;2;255;107;128m⏺ \u001b[0m\u001b[1mBash\u001b[0m(python3 -c \"import json,sys; print(json\r\n      .dumps({'path':'/usr/local/share/demo/co\r\n      nfig.json','items':[1,2,3],'note':'a\r\n      fairly long argument so that this\r\n      command wr…)\r\n\u001b[0m\u001b[38;2;168;168;168m  ⎿  Interrupted · What should Claude do inst…\u001b[0m\r\n\r\n\u001b[0m\u001b[38;2;168;168;168m\u001b[48;2;50;50;50m❯ \u001b[0m\u001b[38;2;255;255;255m\u001b[48;2;50;50;50mUse AskUserQuestion once: which checks to \u001b[0m\u001b[48;2;50;50;50m  \u001b[0m\r\n\u001b[0m\u001b[48;2;50;50;50m  \u001b[0m\u001b[38;2;255;255;255m\u001b[48;2;50;50;50mrun, multi select, options lint, tests, \u001b[0m\u001b[48;2;50;50;50m    \u001b[0m\r\n\u001b[0m\u001b[48;2;50;50;50m  \u001b[0m\u001b[38;2;255;255;255m\u001b[48;2;50;50;50mtypes, each with a short description.\u001b[0m\u001b[48;2;50;50;50m       \u001b[0m\r\n  \r\n\u001b[0m\u001b[38;2;168;168;168m⏺\u001b[0m Answered Claude's questions:\r\n\u001b[0m\u001b[38;2;168;168;168m  ⎿  · Which checks should be run? → Lint, \u001b[0m\r\n     \u001b[0m\u001b[38;2;168;168;168mformat check\u001b[0m\r\n\r\n\u001b[0m\u001b[38;2;215;119;87m·\u001b[0m \u001b[0m\u001b[38;2;228;144;112mDoing…\u001b[0m\u001b[38;2;215;119;87m \u001b[0m\u001b[38;2;168;168;168m(2s · ↓ 190 tokens)\u001b[0m\r\n\u001b[0m\u001b[38;2;168;168;168m  ⎿  Tip: Run local and cloud sessions in the \u001b[0m\r\n     \u001b[0m\u001b[38;2;168;168;168mClaude desktop app · run \u001b[0m\u001b[38;2;177;185;249m/desktop\u001b[0m\r\n           \r\n\u001b[0m\u001b[38;2;136;136;136m──────────────────────────────────────────────\u001b[0m\r\n\u001b[0m\u001b[38;2;168;168;168m❯ \u001b[0m\u001b[7m \u001b[0m\r\n\u001b[0m\u001b[38;2;136;136;136m──────────────────────────────────────────────\u001b[0m\r\n  \u001b[0m\u001b[38;2;168;168;168m⏸ manual mode on · esc to interrupt · ← 1…\u001b[0m",
+"truncated": false,
+"scroll": {
+"offset_from_bottom": 0,
+"max_offset_from_bottom": 152,
+"viewport_rows": 34
+},
+"status": "working",
+"rect": {
+"x": 0,
+"y": 0,
+"width": 120,
+"height": 40
+}
+}

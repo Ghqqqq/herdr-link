@@ -1,0 +1,17 @@
+_build/
+bin/
+__pycache__/
+*.pyc
+.DS_Store
+DerivedData/
+xcuserdata/
+.toolchain/
+.lab/
+/release/out/
+# Sketches and pictures of the way here. The decisions are in docs/design/*.md.
+/docs/design/*/
+/docs/design/index.html
+/docs/night-rules.md
+/docs/ui-round2.md
+/docs/ui-round3.md
+/docs/fugato-proposal.md

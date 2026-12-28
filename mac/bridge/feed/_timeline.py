@@ -1,0 +1,523 @@
+"""Reverse pages and forward deltas share the same per-item join rules.
+
+Positions are (file, byte offset, part). The backward iterator retains the next
+page boundary, not the pages read. The forward side retains a bounded set of
+positions for calls which might receive an update.
+"""
+from collections import OrderedDict
+from dataclasses import dataclass
+import json
+
+from ._shared import obj, string
+
+
+SEARCH = 1024 * 1024
+CALLS = 1024
+RECENT = 256
+
+
+def _size(item):
+    return len(json.dumps(item, ensure_ascii=False, separators=(",", ":")).encode("utf-8", "replace"))
+
+
+def remember(cache, key, value, limit=CALLS):
+    cache[key] = value
+    cache.move_to_end(key)
+    if len(cache) > limit:
+        cache.popitem(last=False)
+
+
+def _part(feed, pos, detail=False):
+    event = feed._record(pos[:2], feed._logs[pos[0]].line(pos[1]), detail)
+    if event and pos[2] < len(event.parts):
+        return event.parts[pos[2]]
+
+
+def _shell(feed, pos, part):
+    if part.maybe_shell is None or not feed._workers.is_shell(part):
+        return False
+    # In reverse order a nameless completion can precede the first reference
+    # to its agent. Look for its receipt before classifying it as a shell.
+    if "worker" in part.data:
+        agent = part.data["worker"]["id"]
+        log = feed._logs[pos[0]]
+        for off, raw in log.matching(pos[1], json.dumps(agent).encode(), max(0, pos[1] - SEARCH)):
+            if b'"toolUseResult"' in raw:
+                feed._record((pos[0], off), raw)
+                if not feed._workers.is_shell(part):
+                    return False
+    return True
+
+
+def _called(feed, pos, name):
+    """The full call before a start record. Of several calls in one message, Claude records
+    all first and then starts one after the other."""
+    log = feed._logs[pos[0]]
+    for off, raw in log.matching(pos[1], json.dumps(name, ensure_ascii=False).encode("utf-8", "replace"),
+                                 max(0, pos[1] - SEARCH)):
+        if b'"tool_use"' not in raw:
+            continue
+        event = feed._record((pos[0], off), raw)
+        for n, part in enumerate(event.parts if event and not event.provisional else ()):
+            if part.key == name and not part.result:
+                return pos[0], off, n
+
+
+@dataclass(slots=True)
+class Origin:
+    pos: tuple
+    turn: str
+    patches: tuple = ()
+    cancelled: bool = False
+    provisional: bool = False
+
+
+class Row:
+    __slots__ = ("origin", "key", "data", "detail")
+
+    def __init__(self, feed, pos, part, turn):
+        self.origin = Origin(pos, turn)
+        self.key = ("" if feed._claude else turn, part.key) if part.key else None
+        self.data = part.data.copy()
+        if not feed._claude and self.data["kind"] != "worker":
+            prefix = turn or feed._logs[pos[0]].sid
+            self.data["id"] = f"{prefix}:{part.data['id']}"
+        if turn:
+            self.data["turn"] = turn
+        if feed._claude and self.data["kind"] == "worker":
+            feed._workers.resolve(self.data, part.key)
+        self.detail = pos if self.data.get("more") else None
+        self._answers(part.answers)
+
+    def _answers(self, answers):
+        if answers and self.data.get("questions"):
+            self.data["questions"] = [dict(q, answer=answers[q["title"]])
+                                      if q["title"] in answers else q for q in self.data["questions"]]
+
+    def patch(self, feed, pos, part):
+        if part.maybe_shell is not None and feed._workers.is_shell(part):
+            if self.data.get("tool") == "run" and "state" in part.data:
+                self.data["state"] = part.data["state"]
+        else:
+            data = part.data.copy()
+            if (part.result and not part.target and self.data.get("tool") != "run"
+                    and data.get("kind") != "edit"):
+                data.pop("more", None)
+            data.pop("id", None)
+            if "at" in self.data:
+                data.pop("at", None)
+            if feed._claude and data.get("kind") == "worker":
+                feed._workers.resolve(data, part.key)
+            self.data.update(data)
+            self._answers(part.answers)
+            if data.get("more"):
+                self.detail = pos
+        # A start can be followed by the full call, receipt and background completion.
+        self.origin.patches = (*self.origin.patches[-3:], pos)
+        self.origin.cancelled = False
+        self.origin.provisional = False
+
+    @classmethod
+    def read(cls, feed, origin):
+        part = _part(feed, origin.pos)
+        if not part:
+            return None
+        row = cls(feed, origin.pos, part, origin.turn)
+        for pos in origin.patches:
+            patch = _part(feed, pos)
+            if patch:
+                row.patch(feed, pos, patch)
+        if origin.cancelled:
+            row.cancel()
+        return row
+
+    def cancel(self):
+        self.data["state"] = "cancelled"
+        self.origin.cancelled = True
+
+
+class Starts:
+    """Look behind completed calls for optional earlier start records.
+
+    Search one shared interval per group of calls. Ordinary Codex completions
+    have no item_started, and must not cause a scan per command.
+    """
+    def __init__(self):
+        self.index = self.low = -1
+        self.found = {}
+
+    def get(self, feed, pos, key):
+        index, offset = pos[:2]
+        log = feed._logs[index]
+        if index != self.index or offset < self.low:
+            self.index, self.low = index, max(0, offset - SEARCH)
+            self.found.clear()
+            marker = b'"call-started"' if feed._claude else b'"item_started"'
+            for off, line in log.matching(offset, marker, max(0, self.low - SEARCH)):
+                try:
+                    row = obj(json.loads(line))
+                except (ValueError, RecursionError):
+                    continue
+                if feed._claude:
+                    if (row.get("type") != "call-started" or row.get("sessionId", log.sid) != log.sid
+                            or row.get("isSidechain")):
+                        continue
+                    k = ("", string(row.get("toolUseId")))
+                else:
+                    payload = obj(row.get("payload"))
+                    if row.get("type") != "event_msg" or payload.get("type") != "item_started":
+                        continue
+                    k = (string(payload.get("turn_id")), string(obj(payload.get("item")).get("id")))
+                if k[1]:
+                    self.found[k] = off
+                if len(self.found) >= CALLS:
+                    break
+        start = self.found.get(key)
+        if start is None or not 0 < offset - start <= SEARCH:
+            return None
+        # Some empty FileChange and message starts produce no item at all.
+        # They cannot own the position of a later visible completion.
+        part = _part(feed, (index, start, 0))
+        if not part or part.key != key[1]:
+            return None
+        if feed._claude:
+            # A provisional start from an abandoned turn must not move a later
+            # dispatch ahead of intervening messages from the person.
+            for off, raw in log.matching(offset, b'"user"', start):
+                event = feed._record((index, off), raw)
+                if event and any(p.data.get("kind") == "user" for p in event.parts):
+                    return None
+        return Origin((index, start, 0), key[0])
+
+
+def _older(feed, pos):
+    for i in range(pos[0], -1, -1):
+        log = feed._logs[i]
+        for off, line in log.backwards(pos[1] if i == pos[0] else log.end):
+            yield (i, off), line
+
+
+def _turn_info(feed, pos, turn="", check_authority=False):
+    """Establish the left edge of a fallback run before publishing any of it."""
+    bound = (0, 0)
+    authoritative = False
+    for older, line in _older(feed, pos):
+        if line is None:
+            line = feed._logs[older[0]].line(older[1])
+        if b'"turn_id"' not in line and b'"item_completed"' not in line and b'"item_started"' not in line:
+            continue
+        event = feed._record(older, line)
+        if event is None:
+            continue
+        if turn and event.turn and event.turn != turn:
+            bound = older
+            break
+        turn = turn or event.turn
+        authoritative |= event.authoritative
+        if turn and (not check_authority or authoritative or b'"task_started"' in line):
+            bound = older
+            break
+    return turn, bound, authoritative, check_authority
+
+
+class Timeline:
+    def __init__(self, feed, end):
+        self.end = (len(feed._logs) - 1, end)
+        self.initial = self.end
+        self.floor = (*self.end, 0)
+        self.state = ""
+        self.tip = self.turn = ""
+        self.authoritative = self.fallback = False
+        self.calls = OrderedDict()
+        self.running = OrderedDict()
+        self.provisional = OrderedDict()
+        self.details = OrderedDict()
+        self.jobs = OrderedDict()
+        self.starts = Starts()
+        self.anchor = None
+        self.pages = None
+        self.peek = None
+        self.oldest = self.end
+
+    def keep(self, row, historical=False):
+        if row.key and (not historical or row.key not in self.calls):
+            remember(self.calls, row.key, row.origin)
+            if row.origin.provisional:
+                remember(self.provisional, row.key, True)
+            else:
+                self.provisional.pop(row.key, None)
+            if row.data.get("state") == "running":
+                remember(self.running, row.key, row.origin)
+            else:
+                self.running.pop(row.key, None)
+        if row.detail:
+            remember(self.details, row.data["id"], (row.detail, row.data["kind"] == "edit"), RECENT)
+        if row.data.get("kind") == "worker" and not row.key:
+            remember(self.jobs, row.data["id"], True)
+
+    def backwards(self, feed, seed=False):
+        """Reverse projection holds offsets of results until the call is reached."""
+        want = interrupt = None
+        live = True
+        pending, jobs, called = OrderedDict(), OrderedDict(), OrderedDict()
+        starts = Starts()
+        turn = ""
+        authority = checked = False
+        context = None
+        latest_turn = False
+        for pos, line in _older(feed, self.end):
+            self.oldest = pos
+            if line is None:
+                line = feed._logs[pos[0]].line(pos[1])
+            event = feed._record(pos, line)
+            line = None
+            if not event:
+                continue
+            if feed._claude:
+                if event.uid:
+                    if want is not None and want != event.uid:
+                        continue
+                    want = None if any(p.result for p in event.parts) else event.parent
+                    if seed and not self.tip:
+                        self.tip = event.uid
+                turn = event.turn
+            else:
+                fallback = bool(event.parts and event.parts[0].fallback)
+                current = event.turn
+                if not current:
+                    if context is None or pos <= context[1]:
+                        context = _turn_info(feed, pos, check_authority=fallback)
+                    current = context[0]
+                    # A trimmed rollout may start with the call wrapper
+                    # before the first turn id, on the item it wraps.
+                    if not current and authority and fallback and event.parts[0].key:
+                        continue
+                if current != turn or not latest_turn:
+                    turn, authority, checked = current, False, False
+                if not latest_turn:
+                    if seed:
+                        self.turn = turn
+                    latest_turn = True
+                authority |= event.authoritative
+                if fallback and not authority and not checked:
+                    if not event.turn and context and context[3]:
+                        authority = context[2]
+                    else:
+                        authority = _turn_info(feed, pos, turn, True)[2]
+                    checked = True
+                if seed and turn == self.turn:
+                    self.authoritative |= authority
+                    self.fallback |= fallback and not authority
+                if fallback and authority:
+                    continue
+            if seed and not self.state and event.state:
+                self.state = "final" if event.final else event.state
+            if event.interrupt:
+                interrupt = pos
+            if event.state == "idle" or (not event.steer and any(
+                    p.data.get("kind") == "user" for p in event.parts)):
+                live = False
+            for i in reversed(range(len(event.parts))):
+                part = event.parts[i]
+                loc = (*pos, i)
+                if part.target:
+                    remember(pending, part.target[0], (loc,))
+                    continue
+                shell = _shell(feed, pos, part)
+                name = part.maybe_shell if shell else part.key
+                key = ("" if feed._claude else turn, name)
+                if part.result or shell or (name and not event.provisional and starts.get(feed, pos, key)):
+                    if name:
+                        remember(pending, key, (*pending.get(key, ())[-3:], loc))
+                        if not part.result and not shell:
+                            remember(called, key, True)
+                    continue
+                if feed._claude and event.provisional and (not live and key not in pending or
+                                                           key not in called and _called(feed, pos, name)):
+                    continue
+                if not name and part.data.get("kind") == "worker":
+                    if part.data["id"] in jobs:
+                        continue
+                    remember(jobs, part.data["id"], True)
+                    if not feed._claude:
+                        key = loc  # a later native FINAL_ANSWER points here
+                row = Row(feed, loc, part, turn)
+                row.origin.provisional = feed._claude and event.provisional
+                for patch_pos in reversed(pending.pop(key, ())):
+                    patch = _part(feed, patch_pos)
+                    if patch:
+                        row.patch(feed, patch_pos, patch)
+                if (interrupt and row.data.get("state") == "running"
+                        and (not row.origin.patches or row.origin.patches[-1][:2] <= interrupt)):
+                    row.cancel()
+                yield row
+
+    def page(self, feed, limit, before=None):
+        seed = before is None
+        if seed or not self.pages or self.anchor != before:
+            self.pages = self.backwards(feed, seed)
+            self.peek = None
+            if before is not None:
+                for row in self.pages:
+                    if row.data["id"] == before:
+                        break
+        items = []
+        while len(items) < limit:
+            row = self.peek or next(self.pages, None)
+            self.peek = None
+            if not row:
+                break
+            self.keep(row, historical=not seed)
+            items.append(row.data)
+            self.anchor = row.data["id"]
+            self.floor = min(self.floor, row.origin.pos)
+        if self.peek is None:
+            self.peek = next(self.pages, None)
+        items.reverse()
+        return items, self.peek is not None
+
+    def close(self):
+        # Break the owner -> generator -> owner cycle immediately on reopen.
+        if self.pages is not None:
+            self.pages.close()
+            self.pages = None
+
+    def detail(self, feed, item_id):
+        info = self.details.get(item_id)
+        if info is None:
+            for row in self.backwards(feed):
+                if row.data["id"] == item_id:
+                    info = row.detail, row.data["kind"] == "edit"
+                    break
+        if info and info[0]:
+            part = _part(feed, info[0], detail=True)
+            if part:
+                return part.body, info[1]
+        return "", False
+
+    def _find(self, feed, pos, key):
+        """A late result can predate the snapshot or the bounded call cache."""
+        needle = json.dumps(key[1], ensure_ascii=False).encode("utf-8", "replace")
+        left = SEARCH
+        candidates = 0
+        for i in range(pos[0], -1, -1):
+            log = feed._logs[i]
+            end = pos[1] if i == pos[0] else log.end
+            for off, raw in log.matching(end, needle, max(0, end - left)):
+                if not any(k in raw for k in (b'"tool_use"', b'"call-started"', b'"function_call"',
+                                               b'"local_shell_call"', b'"item_started"')):
+                    continue
+                candidates += 1
+                if candidates > 64:
+                    return None
+                event = feed._record((i, off), raw)
+                if event is None:
+                    continue
+                turn = event.turn
+                if not feed._claude:
+                    turn = turn or _turn_info(feed, (i, off))[0]
+                    if turn != key[0]:
+                        continue
+                for n, part in enumerate(event.parts):
+                    if part.key == key[1] and not part.result:
+                        if feed._claude and event.provisional and (full := _called(feed, (i, off), key[1])):
+                            return Origin(full, turn)
+                        origin = Origin((i, off, n), turn)
+                        if feed._claude and not event.provisional:
+                            start = Starts().get(feed, (i, off), key)
+                            if start:
+                                start.patches = (origin.pos,)
+                                return start
+                        return origin
+            left -= end
+            if left <= 0:
+                break
+
+    def append(self, feed, events):
+        """Project only the appended parts. None signals a non-append change."""
+        changes = {}
+        size = 0
+        for event in events:
+            if feed._claude:
+                if event.uid:
+                    if (self.tip and event.parent is not None and event.parent != self.tip
+                            and not any(p.result for p in event.parts)):
+                        return None
+                    self.tip = event.uid
+                turn = event.turn
+            else:
+                if event.turn and event.turn != self.turn:
+                    if not self.turn and self.fallback and event.authoritative:
+                        return None  # replace initial unkeyed wrappers
+                    self.turn = event.turn
+                    self.authoritative = self.fallback = False
+                turn = self.turn
+                if event.authoritative:
+                    if self.fallback:
+                        return None
+                    self.authoritative = True
+                if event.parts and event.parts[0].fallback:
+                    if self.authoritative:
+                        continue
+                    self.fallback = True
+            if event.state:
+                self.state = "final" if event.final else event.state
+            for i, part in enumerate(event.parts):
+                loc = (*event.pos, i)
+                shell = _shell(feed, event.pos, part)
+                name = part.maybe_shell if shell else part.key
+                key = ("" if feed._claude else turn, name)
+                if part.target:
+                    origin = Origin(*part.target)
+                else:
+                    origin = (self.running.get(key) or self.calls.get(key)) if name else None
+                if not origin and (part.result or shell):
+                    if not name:
+                        continue
+                    origin = self._find(feed, event.pos, key)
+                    if not origin:
+                        feed.dropped_results += 1
+                        continue
+                elif not origin and name and not event.provisional:
+                    # Only the part of the file predating this live subscription
+                    # is unindexed. New starts enter the call cache immediately.
+                    origin = self.starts.get(feed, self.initial, key)
+                if origin:
+                    row = Row.read(feed, origin)
+                    if not row:
+                        return None
+                    row.patch(feed, loc, part)
+                else:
+                    if not name and part.data.get("kind") == "worker" and part.data["id"] in self.jobs:
+                        continue
+                    row = Row(feed, loc, part, turn)
+                    row.origin.provisional = feed._claude and event.provisional
+                self.keep(row)
+                if row.origin.pos >= self.floor:
+                    # No delta larger than the wire budget can be delivered.
+                    # Stop replay early and reset to a bounded snapshot.
+                    previous = changes.get(row.data["id"])
+                    if previous:
+                        size -= _size(previous.data)
+                    size += _size(row.data)
+                    if size > 2 * 1024 * 1024:
+                        return None
+                    changes[row.data["id"]] = row
+                else:
+                    # A later page must join this patch before exposing the call.
+                    self.pages = self.peek = None
+            if self.provisional and (event.state == "idle" or not event.steer and any(
+                    p.data.get("kind") == "user" for p in event.parts)):
+                return None  # an abandoned provisional start is no longer visible
+            if event.interrupt:
+                self.pages = self.peek = None
+                for key, origin in list(self.running.items()):
+                    if origin.pos >= self.floor:
+                        row = Row.read(feed, origin)
+                        if row:
+                            row.cancel()
+                            self.keep(row)
+                            changes[row.data["id"]] = row
+                self.running.clear()
+        return [row.data for row in sorted(changes.values(), key=lambda r: r.origin.pos)]
+

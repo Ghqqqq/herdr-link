@@ -1,0 +1,19 @@
+#!/opt/homebrew/bin/python3 -I
+import os,tty,termios,signal,sys,re,time
+tty.setraw(0)
+line=lambda s:os.write(1,s.encode())
+top=460
+def draw(*_):
+ cols,rows=os.get_terminal_size(1)
+ line('\033[H'+'\r\n'.join(('data %04d' % (i+top)).ljust(cols) if i<rows-1 else 'Status' for i in range(rows)))
+line('\033[?1049h\033[?1000h\033[?1006h\033[2J')
+draw()
+signal.signal(signal.SIGWINCH,draw)
+try:
+ while True:
+  s=os.read(0,65536)
+  if not s:break
+  for m in re.findall(rb'\033\[<(64|65);\d+;\d+M',s):
+   top=max(0,min(460,top+(-1 if m==b'64' else 1)))
+  draw()
+finally:line('\033[?1000l\033[?1006l\033[?1049l')

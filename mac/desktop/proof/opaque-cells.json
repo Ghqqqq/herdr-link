@@ -1,0 +1,308 @@
+{
+  "v3-idle-OSC": {
+    "start": {
+      "count": 5984,
+      "native": 4968,
+      "explicit": 1016,
+      "explicit_nonblank": 78,
+      "example_rgb_counts": [
+        [
+          "60/59/81",
+          384
+        ],
+        [
+          "55/51/64",
+          157
+        ],
+        [
+          "38/42/61",
+          157
+        ],
+        [
+          "37/43/60",
+          153
+        ],
+        [
+          "39/42/61",
+          153
+        ],
+        [
+          "130/229/201",
+          3
+        ]
+      ],
+      "explicit_art": 1312
+    },
+    "-list": {
+      "count": 5984,
+      "native": 5061,
+      "explicit": 923,
+      "explicit_nonblank": 87,
+      "example_rgb_counts": [
+        [
+          "48/56/82",
+          232
+        ],
+        [
+          "55/51/64",
+          157
+        ],
+        [
+          "38/42/61",
+          157
+        ],
+        [
+          "37/43/60",
+          153
+        ],
+        [
+          "39/42/61",
+          153
+        ],
+        [
+          "38/44/67",
+          43
+        ]
+      ],
+      "explicit_art": 1312
+    },
+    "-return": {
+      "count": 5984,
+      "native": 4968,
+      "explicit": 1016,
+      "explicit_nonblank": 78,
+      "example_rgb_counts": [
+        [
+          "60/59/81",
+          384
+        ],
+        [
+          "55/51/64",
+          157
+        ],
+        [
+          "38/42/61",
+          157
+        ],
+        [
+          "37/43/60",
+          153
+        ],
+        [
+          "39/42/61",
+          153
+        ],
+        [
+          "130/229/201",
+          3
+        ]
+      ],
+      "explicit_art": 1312
+    }
+  },
+  "v3-busy-OSC": {
+    "start": {
+      "count": 5984,
+      "native": 3574,
+      "explicit": 2410,
+      "explicit_nonblank": 375,
+      "example_rgb_counts": [
+        [
+          "35/38/58",
+          824
+        ],
+        [
+          "37/40/62",
+          412
+        ],
+        [
+          "39/41/61",
+          338
+        ],
+        [
+          "66/62/83",
+          204
+        ],
+        [
+          "55/51/64",
+          157
+        ],
+        [
+          "38/42/61",
+          157
+        ]
+      ],
+      "explicit_art": 1312
+    },
+    "-list": {
+      "count": 5984,
+      "native": 5051,
+      "explicit": 933,
+      "explicit_nonblank": 114,
+      "example_rgb_counts": [
+        [
+          "48/56/82",
+          232
+        ],
+        [
+          "55/51/64",
+          157
+        ],
+        [
+          "38/42/61",
+          157
+        ],
+        [
+          "44/55/69",
+          153
+        ],
+        [
+          "50/51/74",
+          153
+        ],
+        [
+          "38/44/67",
+          43
+        ]
+      ],
+      "explicit_art": 1312
+    },
+    "-return": {
+      "count": 5984,
+      "native": 3574,
+      "explicit": 2410,
+      "explicit_nonblank": 375,
+      "example_rgb_counts": [
+        [
+          "35/38/58",
+          824
+        ],
+        [
+          "37/40/62",
+          412
+        ],
+        [
+          "39/41/61",
+          338
+        ],
+        [
+          "66/62/83",
+          204
+        ],
+        [
+          "55/51/64",
+          157
+        ],
+        [
+          "38/42/61",
+          157
+        ]
+      ],
+      "explicit_art": 1312
+    }
+  },
+  "current-idle-OSC": {
+    "start": {
+      "count": 5984,
+      "native": 5984,
+      "explicit": 0,
+      "explicit_nonblank": 0,
+      "example_rgb_counts": [],
+      "explicit_art": 635
+    },
+    "-list": {
+      "count": 5984,
+      "native": 5984,
+      "explicit": 0,
+      "explicit_nonblank": 0,
+      "example_rgb_counts": [],
+      "explicit_art": 635
+    },
+    "-return": {
+      "count": 5984,
+      "native": 5984,
+      "explicit": 0,
+      "explicit_nonblank": 0,
+      "example_rgb_counts": [],
+      "explicit_art": 635
+    }
+  },
+  "current-idle": {
+    "start": {
+      "count": 5984,
+      "native": 5984,
+      "explicit": 0,
+      "explicit_nonblank": 0,
+      "example_rgb_counts": [],
+      "explicit_art": 635
+    },
+    "-list": {
+      "count": 5984,
+      "native": 5984,
+      "explicit": 0,
+      "explicit_nonblank": 0,
+      "example_rgb_counts": [],
+      "explicit_art": 635
+    },
+    "-return": {
+      "count": 5984,
+      "native": 5984,
+      "explicit": 0,
+      "explicit_nonblank": 0,
+      "example_rgb_counts": [],
+      "explicit_art": 635
+    }
+  },
+  "current-busy-OSC": {
+    "start": {
+      "count": 5984,
+      "native": 5984,
+      "explicit": 0,
+      "explicit_nonblank": 0,
+      "example_rgb_counts": [],
+      "explicit_art": 635
+    },
+    "-list": {
+      "count": 5984,
+      "native": 5984,
+      "explicit": 0,
+      "explicit_nonblank": 0,
+      "example_rgb_counts": [],
+      "explicit_art": 635
+    },
+    "-return": {
+      "count": 5984,
+      "native": 5984,
+      "explicit": 0,
+      "explicit_nonblank": 0,
+      "example_rgb_counts": [],
+      "explicit_art": 635
+    }
+  },
+  "current-busy": {
+    "start": {
+      "count": 5984,
+      "native": 5984,
+      "explicit": 0,
+      "explicit_nonblank": 0,
+      "example_rgb_counts": [],
+      "explicit_art": 635
+    },
+    "-list": {
+      "count": 5984,
+      "native": 5984,
+      "explicit": 0,
+      "explicit_nonblank": 0,
+      "example_rgb_counts": [],
+      "explicit_art": 635
+    },
+    "-return": {
+      "count": 5984,
+      "native": 5984,
+      "explicit": 0,
+      "explicit_nonblank": 0,
+      "example_rgb_counts": [],
+      "explicit_art": 635
+    }
+  }
+}

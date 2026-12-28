@@ -1,0 +1,190 @@
+# command 100
+───────────────────────────────────────────────────────────────────────────────────────────────────
+ Bash command
+ Refresh the sample index
+
+╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
+ │ make index
+╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
+
+ Do you want to proceed?
+ ❯ 1. Yes
+   2. Yes, and don’t ask again for: make index *
+   3. Yes, and switch to auto mode · auto mode handles these prompts for you
+   4. No
+
+ tab to amend · esc to cancel
+# command46 46
+──────────────────────────────────────────────
+ Bash command
+ Check a report
+
+╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
+ │ python scripts/publish_report.py --format
+ │  markdown --check
+╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
+
+ Do you want to proceed?
+   1. Yes
+ ❯ 2. Yes, and always allow access to /tmp
+      from this project
+   3. No
+
+ tab to amend · esc to cancel
+# edits 120
+───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+ Edit file
+ src/theme.css
+
+╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
+ 1 -body { color: gray }
+ 1 +body { color: white }
+╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
+
+ Do you want to make this edit to src/theme.css?
+ ❯ 1. Yes
+   2. Yes, and switch to accept edits (auto-approve file edits and common file commands) for this session (shift+tab)
+   3. No
+
+ tab to amend · esc to cancel
+# edits46 46
+──────────────────────────────────────────────
+ Create file
+ docs/new-handbook.md
+
+╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
+  1 Guide to making a release
+╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
+
+ Do you want to create
+ docs/new-handbook.md?
+ ❯ 1. Yes
+   2. No
+ tab to amend · esc to cancel
+# choice 96
+───────────────────────────────────────────────────────────────────────────────────────────────
+  Ask  Output ✔   Palette   Submit
+
+  Which palette works better for print?
+  ❯ 1. Warm gray
+       Reduced ink usage
+    2. Deep blue
+       Higher contrast
+    3. Type something else
+
+  ↑/↓ to navigate · ←/→ to switch · enter to select · esc to cancel
+# choice46 46
+──────────────────────────────────────────────
+  Ask · Target
+
+  │ Which destination should we use for the
+  │ nightly build?
+    1. Staging
+       Test distribution only
+  ❯ 2. Sandbox
+       Local users only
+    3. Type something else
+
+  enter to select · esc to cancel
+# multi 100
+───────────────────────────────────────────────────────────────────────────────────────────────────
+  Ask · Checks
+
+  Which tests should run?
+  ❯ 1. [✔] Lint
+           Check formatting
+    2. [ ] Unit
+           Check the API
+    3. [ ] Type something else
+       Submit
+
+  ↑/↓ to navigate · space to toggle · esc to cancel
+# multi46 46
+──────────────────────────────────────────────
+  Ask · Checks
+
+  │ Which checks should we include in the
+  │ release build?
+    1. [✔] Lint
+           Check formatting
+  ❯ 2. [ ] Unit
+           Check the API
+    3. [ ] Type something else
+       Submit
+
+  space to toggle · esc to cancel
+# review 84
+───────────────────────────────────────────────────────────────────────────────────
+  Ask  Output ✔   Checks ✔   Submit
+
+  Output:  CSV
+  Checks:  Lint, Unit
+
+  ❯ 1. Submit answers
+    2. Cancel
+
+  ↑/↓ to navigate · ←/→ to switch · enter to select · esc to cancel
+# text 90
+─────────────────────────────────────────────────────────────────────────────────────────
+  Ask · Label
+
+  What short label should we use?
+    1. Title
+       Primary
+    2. Name
+       Secondary
+  ❯ 3. Type something else
+
+  ↑/↓ to navigate · enter to submit · ctrl+g to edit in VS Code · esc to cancel
+# text46 46
+──────────────────────────────────────────────
+  Ask · Label
+
+  │ What short label should we use for the
+  │ detail header?
+    1. Title
+       Primary
+    2. Name
+       Secondary
+  ❯ 3. Type something else
+
+  enter to submit · ctrl+g to edit in VS
+  Code · esc to cancel
+# plan 100
+───────────────────────────────────────────────────────────────────────────────────────────────────
+ Ready to code?
+ Here is Claude's plan:
+
+╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
+ Add a retry button.
+ Test the error state.
+╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
+
+───────────────────────────────────────────────────────────────────────────────────────────────────
+ Would you like to proceed?
+
+ ❯ 1. Yes, auto-accept edits
+   2. Yes, manually approve edits
+   3. Tell Claude what to change
+      shift+tab to approve with this feedback
+
+ ctrl+g to edit in VS Code · ~/.claude/plans/retry.md · esc to cancel
+# plan46 46
+──────────────────────────────────────────────
+ Ready to code?
+ Here is Claude's plan:
+
+╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
+ Save pending changes when the user
+ switches tabs.
+╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
+
+──────────────────────────────────────────────
+ Would you like to proceed?
+   1. Yes, and use auto mode
+ ❯ 2. Yes, manually approve edits
+   3. Tell Claude what to change
+      shift+tab to approve with this feedback
+
+ ctrl+g to edit in VS Code · …save.md ·
+ esc to cancel
