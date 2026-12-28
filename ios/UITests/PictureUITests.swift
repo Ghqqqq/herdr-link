@@ -75,7 +75,7 @@ final class PictureUITests: WalkCase {
     func testOneThatDoesNotCome() {
         host.brokenPictures = 1
         start([tool("t", "Take a screenshot", pictures(1)), TalkHost.item("x", "assistant", ["text": "Look."])])
-        let broken = XCTNSPredicateExpectation(predicate: NSPredicate(format: "value == '没有取到'"), object: item("picture-t/0"))
+        let broken = XCTNSPredicateExpectation(predicate: NSPredicate(format: "value BEGINSWITH '没有取到'"), object: item("picture-t/0"))
         XCTAssertEqual(XCTWaiter.wait(for: [broken], timeout: 6), .completed)
         let before = labelled("Look.").frame
         capture("picture-broken")

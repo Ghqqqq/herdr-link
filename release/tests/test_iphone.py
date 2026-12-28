@@ -50,6 +50,37 @@ class Phone(unittest.TestCase):
                 with self.assertRaises(phone.Failure):
                     phone.profile("dummy", target)
 
+    def leftover(self, attached, later=None):
+        """What is left of a closed app. `later`: the processes seen the second time."""
+        app = [dict(processIdentifier=7, executable="/x/HerdrLink.app/HerdrLink")]
+        ended, looks = [], []
+
+        def invoke(device, group, action, *rest, **more):
+            if action == "terminate":
+                ended.append(rest[-1])
+                return {}
+            looks.append(1)
+            return dict(runningProcesses=[] if ended else app if later is None or len(looks) == 1 else later)
+
+        with patch.object(phone, "invoke", side_effect=invoke), patch.object(phone.time, "sleep"), \
+                patch.object(phone, "attached", side_effect=attached):
+            phone.close_leftover("pinned")
+        return ended
+
+    def test_only_an_unconnected_leftover_process_is_ended(self):
+        self.assertEqual(self.leftover([False, False]), ["7"])
+        self.assertEqual(self.leftover([True]), [])
+        self.assertEqual(self.leftover([False, True]), [], "opened while waiting")
+        other = [dict(processIdentifier=8, executable="/x/HerdrLink.app/HerdrLink")]
+        self.assertEqual(self.leftover([False, False], other), [], "another process, just started")
+
+    def test_unknown_connection_counts_as_connected(self):
+        with patch.object(phone.Path, "read_text", side_effect=OSError):
+            self.assertTrue(phone.attached())
+        for text in ("{}", "no", "[]"):
+            with patch.object(phone.Path, "read_text", return_value=text):
+                self.assertTrue(phone.attached())
+
     def test_generic_does_not_discover_phones_or_update_profile(self):
         with patch.object(phone, "source_hash", return_value="input"), \
                 patch.object(phone, "has_local_profile", return_value=False), \

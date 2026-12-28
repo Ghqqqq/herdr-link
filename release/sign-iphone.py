@@ -254,9 +254,35 @@ def installed_version(device):
     return rows[0].get("version"), str(rows[0].get("bundleVersion"))
 
 
-def running(device):
+def processes(device):
     rows = invoke(device, "info", "processes", "--search", "HerdrLink")["runningProcesses"]
-    return any(str(p.get("executable", "")).endswith("/HerdrLink.app/HerdrLink") for p in rows)
+    return [p.get("processIdentifier") for p in rows if str(p.get("executable", "")).endswith("/HerdrLink.app/HerdrLink")]
+
+
+def running(device):
+    return bool(processes(device))
+
+
+def attached():
+    """Whether the phone is connected to this Mac now. Unknown counts as connected."""
+    try:
+        return bool(json.loads((Path.home() / ".config/herdr/iphone-net/status.json").read_text())["attached"])
+    except (OSError, ValueError, KeyError, TypeError):
+        return True
+
+
+def close_leftover(device, wait=6):
+    """After the app was closed iOS can keep or prepare a process of it that does nothing. One in use is
+    connected, also behind other apps, and is never ended from here. The app saves drafts when it is left."""
+    found = processes(device)
+    if not found or attached():
+        return
+    time.sleep(wait)
+    if attached() or processes(device) != found:
+        return
+    for pid in found:
+        invoke(device, "process", "terminate", "--pid", str(pid))
+    time.sleep(1)
 
 
 def original(target):
@@ -286,6 +312,7 @@ def install(target, restore=False):
     device = phone(target)
     old = installed_version(device)
     require(may_replace(old), "当前版本与本次更新不匹配，停止覆盖。")
+    close_leftover(device)
     require(not running(device), "请先保存草稿，完全退出手机上的 Herdr Link 后再双击。")
     if restore:
         require(old == VERSION, "手机上已是旧版。")
