@@ -44,7 +44,8 @@ out which worker. There is no server in between.
 
 Also: new tasks and old conversations of all three, `/` commands and plugin
 skills, model and effort, files and photos, pages that run on the Mac, and a full
-terminal. Everything works in an offline demo without a Mac.
+terminal. The app can carry its own Tailscale node, so it needs no VPN app beside
+it. Everything works in an offline demo without a Mac.
 
 ## On the Mac
 
@@ -56,7 +57,8 @@ terminal. Everything works in an offline demo without a Mac.
 The home is a page in Herdr. It lists what needs you, what is running and what is
 done, starts assistants in the right folder, shows the weekly limits and looks
 after the phone. The pasture behind it is a wallpaper for Ghostty at night, dusk
-or dawn, and the phone can change it.
+or dawn. It lies behind the pages of the phone as well: choose it on either side,
+or take a picture of your own.
 
 ## The family
 
@@ -110,8 +112,9 @@ flowchart LR
 | [`docs/ui-map.md`](docs/ui-map.md) | How the app is divided and what its tests have taught |
 | [`release/`](release/README.md) | Build, install and roll back |
 
-**Your data stays with you.** The host accepts one phone of one owner and checks
-it with Tailscale on every connection. It opens no port in your local network or
+**Your data stays with you.** The host accepts one phone of one owner, by its
+Tailscale app and by the node in Herdr Link itself, and checks it with Tailscale
+on every connection. It opens no port in your local network or
 on the internet. Conversations are read from the files that the assistants keep
 on the Mac anyway. Whoever can use the paired phone can run commands on the Mac,
 so take its permission back in the home when you lose it.
@@ -135,7 +138,8 @@ release/install-mac.zsh --check
 release/install-mac.zsh --apply
 ```
 
-For an iPhone, choose your own team in Xcode. With a free Apple account the app
+For an iPhone, run `ios/NodeBridge/build.sh` once if you want the built-in
+connection, then choose your own team in Xcode. With a free Apple account the app
 runs for seven days, then it has to be installed again.
 
 ### Next

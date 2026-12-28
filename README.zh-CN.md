@@ -38,7 +38,7 @@ Herdr Link 给 [Herdr](https://herdr.dev)（给 agent 用的终端复用器）�
 </tr>
 </table>
 
-还有：三家的新任务和旧对话、`/` 命令和插件技能、模型和思考深度、文件和照片、Mac 上运行的网页，以及完整的终端。没有 Mac 也能用离线演示体验全部界面。
+还有：三家的新任务和旧对话、`/` 命令和插件技能、模型和思考深度、文件和照片、Mac 上运行的网页，以及完整的终端。App 自己就能接入 Tailscale 网络，不用另开 VPN。没有 Mac 也能用离线演示体验全部界面。
 
 ## Mac 上
 
@@ -47,7 +47,7 @@ Herdr Link 给 [Herdr](https://herdr.dev)（给 agent 用的终端复用器）�
   <img src="docs/assets/mac-home-light.png" alt="终端里的首页：两个会话需要你，三个在运行，下面是站在夕阳前的小动物" width="100%">
 </picture>
 
-首页是 Herdr 里的一页。它列出等你的、在跑的和做完的，在对的文件夹里打开助手，显示每周额度，也管手机连接。背后的牧场是 Ghostty 的壁纸，有夜、黄昏和清晨，手机上也能换。
+首页是 Herdr 里的一页。它列出等你的、在跑的和做完的，在对的文件夹里打开助手，显示每周额度，也管手机连接。背后的牧场是 Ghostty 的壁纸，有夜、黄昏和清晨。手机的页面后面也是同一张：在哪边换都行，也可以用自己的图。
 
 ## 一家人
 
@@ -98,7 +98,7 @@ flowchart LR
 | [`docs/ui-map.md`](docs/ui-map.md) | App 怎么分工，测试教会了我们什么 |
 | [`release/`](release/README.md) | 构建、安装和回滚 |
 
-**数据留在你自己手里。** 主机只接受一个主人的一部手机，每次连接都用 Tailscale 核对身份，不在局域网或公网开端口。对话直接读助手本来就存在 Mac 上的文件。拿到已配对手机的人就能在 Mac 上执行命令，手机丢了请马上在首页撤销授权。
+**数据留在你自己手里。** 主机只接受一个主人的一部手机（它的 Tailscale App，或 Herdr Link 自己的节点），每次连接都用 Tailscale 核对身份，不在局域网或公网开端口。对话直接读助手本来就存在 Mac 上的文件。拿到已配对手机的人就能在 Mac 上执行命令，手机丢了请马上在首页撤销授权。
 
 ## 试一试
 
@@ -117,7 +117,7 @@ release/install-mac.zsh --check
 release/install-mac.zsh --apply
 ```
 
-装到 iPhone 时，在 Xcode 里选自己的开发团队。免费的 Apple 账号每次只能用 7 天，到期要重装。
+装到 iPhone 时，想要内置连接就先运行一次 `ios/NodeBridge/build.sh`，再在 Xcode 里选自己的开发团队。免费的 Apple 账号每次只能用 7 天，到期要重装。
 
 ### 接下来
 
