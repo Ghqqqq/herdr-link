@@ -1690,6 +1690,25 @@ class Phone(Case):
         self.assertFalse(world.link.calls)
         self.assertEqual(world.settle(1).key("y").link.calls, [("close",)])
 
+    def test_the_identity_of_the_app(self):
+        app = dict(id="app", name="herdr-link", online=True)
+        for case in ("hint", "direct", "away", "paused"):
+            self.assertNotIn("内置连接", self.page(case).text())
+            for size in self.PLACES:
+                world = self.page(case, *size, second=app)
+                self.whole(world, (case, size))
+                self.whole(world.key("b"), (case, size))
+            world = self.page(case, second=app).key("b")
+            self.assertIn("移除手机 App 的内置连接？", world.text())
+            self.assertFalse(world.link.calls)
+            self.assertEqual(world.settle(1).key("y").link.calls, [("second.remove", "app")], case)
+        self.assertIn("现在不在线", self.page("hint", second=dict(app, online=False)).text())
+        self.assertFalse(self.page("hint").key("b").link.calls)
+        # Replaced from the phone while the question is on the screen: Y no longer means that one.
+        world = self.page("hint", second=app).key("b").settle(1)
+        world.link.state["second"] = dict(app, id="new")
+        self.assertFalse(world.key("y").link.calls)
+
     def test_another_phone(self):
         world = self.page("hint").key("n")
         self.assertIn("换成哪台手机？", world.text())

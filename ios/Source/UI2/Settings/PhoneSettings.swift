@@ -9,6 +9,15 @@ import SwiftUI
         var scheme: ColorScheme? { self == .system ? nil : self == .dark ? .dark : .light }
     }
 
+    @ObservationIgnored var wayChanged: (() -> Void)?
+    var connectionWay: ConnectionWay {
+        didSet {
+            guard oldValue != connectionWay else { return }
+            defaults.set(connectionWay.rawValue, forKey: "connectionWay")
+            wayChanged?()
+        }
+    }
+
     var look: Look { didSet { defaults.set(look.rawValue, forKey: "look") } }
     var sky: SceneModel.Choice { didSet { defaults.set(sky.rawValue, forKey: "sky") } }
     var paper: Wallpaper.Choice { didSet { defaults.set(paper.rawValue, forKey: "paper") } }
@@ -19,6 +28,7 @@ import SwiftUI
 
     init(defaults: UserDefaults = .standard) {
         self.defaults = defaults
+        connectionWay = defaults.string(forKey: "connectionWay").flatMap(ConnectionWay.init(rawValue:)) ?? .external
         look = defaults.string(forKey: "look").flatMap(Look.init(rawValue:)) ?? .system
         sky = defaults.string(forKey: "sky").flatMap(SceneModel.Choice.init(rawValue:)) ?? .sessions
         paper = defaults.string(forKey: "paper").flatMap(Wallpaper.Choice.init(rawValue:)) ?? .mac

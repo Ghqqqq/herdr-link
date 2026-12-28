@@ -4,7 +4,7 @@ import Network
 /// One file on its way to the Mac, over the tunnel of docs/web.md. Everything runs on one queue.
 final class FilePipe: @unchecked Sendable {
     private let queue = DispatchQueue(label: "HerdrLink.file", qos: .userInitiated)
-    private let link: NWConnection
+    private let link: TunnelConnection
     private let file: FileHandle
     private let size: Int
     private var left: Int
@@ -17,7 +17,7 @@ final class FilePipe: @unchecked Sendable {
 
     /// nil: the file cannot be read. `moved` tells how much has left the phone. That it has arrived, the Mac says itself.
     init?(_ url: URL, size: Int, token: String, over lease: LocalTunnel.Lease, moved: @escaping @MainActor (Double) -> Void, failed: @escaping @MainActor () -> Void) {
-        guard let file = try? FileHandle(forReadingFrom: url), let port = NWEndpoint.Port(rawValue: lease.port) else { return nil }
+        guard let file = try? FileHandle(forReadingFrom: url), lease.port >= 1024 else { return nil }
         self.file = file
         self.size = size
         self.moved = moved
@@ -28,13 +28,18 @@ final class FilePipe: @unchecked Sendable {
         options.connectionTimeout = 10
         let parameters = NWParameters(tls: nil, tcp: options)
         parameters.preferNoProxies = true
-        link = NWConnection(host: NWEndpoint.Host(lease.host), port: port, using: parameters)
+        link = lease.dial(using: parameters)
         link.stateUpdateHandler = { [weak self] state in
             switch state {
             case .failed, .waiting: self?.fail()
             default: break
             }
         }
+        queue.async { [weak self] in self?.begin(lease: lease, token: token) }
+    }
+
+    private func begin(lease: LocalTunnel.Lease, token: String) {
+        guard !isOver else { return }
         link.start(queue: queue)
         write(Data("HL1 \(lease.ticket) put:\(token)\n".utf8), isLast: false)
         // `+`, and later the end of the connection. `-`: it does not take the file.

@@ -117,8 +117,24 @@ def verify(app, target, expected):
     return expiry
 
 
+NODE = "ios/_build/Node"                 # the built-in connection, made by ios/NodeBridge/build.sh
+
+
+def node(base):
+    """A delivery always has it. Builds it again when its source is newer."""
+    made, source = base / NODE / "HerdrNode.xcframework/Info.plist", base / "ios/NodeBridge"
+    newest = max(p.stat().st_mtime for p in source.iterdir() if p.suffix in (".go", ".mod", ".sum", ".py", ".sh"))
+    if not made.is_file() or made.stat().st_mtime < newest:
+        say("正在构建内置连接，需要几分钟…")
+        done = subprocess.run(["/bin/bash", source / "build.sh"], cwd=base, capture_output=True, timeout=900)
+        require(done.returncode == 0 and made.is_file(), "内置连接构建失败，请运行 ios/NodeBridge/build.sh 查看原因。")
+        os.utime(made)
+    for part in ("ios-arm64/libHerdrNode.a", "ios-arm64/Headers/module.modulemap"):
+        require((base / NODE / "HerdrNode.xcframework" / part).is_file(), "内置连接不完整，请重新运行 ios/NodeBridge/build.sh。")
+
+
 def source_hash(base):
-    parts = ("ios/project.yml", "ios/Source", "ios/Resources", "assets")
+    parts = ("ios/project.yml", "ios/Source", "ios/Resources", "ios/NodeBridge", NODE, "assets")
     return sha("".join(digest(base / part) for part in parts).encode())
 
 
@@ -139,6 +155,7 @@ def cached(target, source=None, installed=False, version=VERSION):
 
 
 def build(target, *, generic):
+    node(ROOT)
     source = source_hash(ROOT)
     if generic:
         require(has_local_profile(target), "没有与原手机匹配的有效本地描述文件。此次不会向 Apple 请求新签名。")
@@ -151,7 +168,8 @@ def build(target, *, generic):
     work = scratch()
     project = work / "ios"
     project.mkdir()
-    for name in ("Source", "Resources", "Tests", "UITests"):
+    for name in ("Source", "Resources", "Tests", "UITests", "NodeBridge", "_build/Node"):
+        (project / name).parent.mkdir(exist_ok=True)
         copy(ROOT / "ios" / name, project / name)
     copy(ROOT / "assets", work / "assets")
     shutil.copy2(ROOT / "ios/project.yml", project)
@@ -177,6 +195,7 @@ def build(target, *, generic):
         raise Failure("Xcode 构建失败，退出码 " + str(result.returncode) + "。请检查项目和开发签名。")
     built = work / "DerivedData" / PRODUCT
     verify(built, target, VERSION)
+    require((built / "HerdrLink").stat().st_size > 15_000_000, "签出的 App 里没有内置连接。")
     dest = OUT / stamp()
     dest.mkdir(parents=True)
     app = dest / APP

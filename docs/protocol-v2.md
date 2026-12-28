@@ -511,3 +511,38 @@ session row and head:  "engine":{"model":"opus","label":"Opus 5.6","effort":"hig
 - `key` is one of these four or `<kind>.model`, `<kind>.effort`, `<kind>.access`; an empty value means 跟随助手. Everything else is `rejected`, `invalid`. A repeated nonce changes nothing twice.
 - Everything goes through `look.py` of the installed home, so that `Z` on the home takes it back. Ghostty 1.2 or later is told with SIGUSR2, which needs no permission; an older one with a script, which macOS may refuse. `reload` is true when it is saved but Ghostty has not taken it by itself: 按 ⌘⇧, 生效. The phone’s own sky can follow `wallpaper`: `night`, `dusk` and `dawn` are its three lights.
 - A `launch` without `model`, `effort` or `access` uses `defaults`. What the phone names wins.
+- **Changed on the Mac.** Once the phone has asked with `look.get`, the worker looks every two seconds whether one of the files behind the look has changed, and then sends the same `look` without a `nonce`. So a wallpaper that is chosen on the home, or by hand in Ghostty's config, is also the one of the phone.
+
+`look.picture` in `welcome.features`: the wallpaper itself, for the pages of the phone.
+
+```json
+→ {"type":"look.picture","nonce":"…","id":"lake.png","stamp":"23f8…"}
+← {"type":"look.picture","nonce":"…","id":"lake.png","stamp":"a9c1…","jpeg":"<base64>"}
+```
+
+- `id` is a choice of `wallpaper` in the list that the worker would give now, otherwise `error`, `gone`. `plain` has no picture.
+- `stamp` belongs to one state of one file. When it is still the same the answer has no `jpeg`. The phone keeps the last picture with its stamp, so it comes over the network once.
+- At most 1200 rows and 700 kB before base64. The answer is bulk traffic.
+- The three pastures (`night`, `dusk`, `dawn`) are in the app, each drawn for its dark and its light look (`mac/desktop/wallpaper/make.py --phone`). It does not ask for them.
+
+## 15. A second identity of the same phone
+
+The Mac can retain the phone selected on the Mac (the primary) and one other Tailscale StableID of the same user (the secondary). Both use the existing `/v2/live` path. They share one current connection, one worker, the primary's file identity and the §7 ledger. SSH remains available to the primary only.
+
+Only the current authenticated primary receives `node.allow` in `welcome.features`. The Go host adds or removes that feature for each socket and handles all `node.*` messages locally. It discards worker-supplied `node.*` messages. The feature expires on disconnect.
+
+```json
+→ {"type":"node.allow","nonce":"grant_01","stableID":"nSecond"}
+← {"type":"node.allowed","nonce":"grant_01","stableID":"nSecond"}
+← {"type":"node.error","nonce":"grant_01","stableID":"nSecond","code":"notVisible"}
+```
+
+The request contains exactly those three members. Use a fresh §2 nonce. `stableID` is the case-sensitive StableNodeID from the running embedded node's LocalAPI self record, matching `[A-Za-z0-9_-]{1,128}`. Duplicate members, extra fields and malformed values receive the usual `error` with `invalid`, without echoing input. A well-formed request receives one priority reply on the same current socket. A refusal gives only `notVisible`, `ineligible`, `forbidden`, `busy`, `changed` or `storage`. A disconnected socket gets no later reply.
+
+Keep the primary connected. Ask the user to confirm access for this candidate, including replacement of any previous secondary. Recheck the candidate, connection and feature before sending. Match the reply by connection, pending nonce and exact ID for up to 12 seconds. Ignore late or unsolicited replies. Keep the original path on refusal, disconnect or timeout when possible. Each new attempt needs confirmation. Never queue, automatically retry or ask the worker for an outcome. After success, or a manual check for an existing grant, close the primary and dial the embedded path. Require a valid §3 welcome or inbox before treating it as ready. A saved preference alone grants no access.
+
+The host limits attempts and permits one outstanding lookup. It snapshots the session and grant under the hub lock. Within five seconds, outside that lock, it checks fresh Status and WhoIs records for the actual source address and a Tailscale address of the unique matching candidate. Each address must belong directly to that node as a host prefix. The Mac, primary and requester cannot be candidates. Both peers must be eligible iOS or iPhoneOS devices, with matching IDs, the same nonzero owner across Self, peer, node and user profile, no sharing or tags and no expiry. Upgrades and periodic checks apply the same rules to the connected identity. The primary can be offline when the secondary connects.
+
+Before committing, the host rechecks the current primary connection, grant generation, owner, enabled state and peer evidence under the lock. It saves the secondary with the primary by private atomic replacement before acknowledging. A failed save keeps the old grant. A lost acknowledgement leaves a successful save in force. A fresh request for the same ID still requires all checks. Used nonces cannot restore an older grant. A grant change fences pending upgrades. Switching drains the old connection, tickets, uploads and spare tunnels before the new lease. Each tunnel must authenticate as the issuing socket's peer. Connection numbering and reconnect behaviour follow §3.
+
+The Mac can review and remove the secondary independently. Pause disables both identities. Revoking or replacing the primary or changing owner clears both. This trusts the primary to choose a device of the same account. The StableID and reported OS cannot establish that both identities are on one physical phone or that the app is genuine. Without an authorised primary connection, a new phone needs approval on the Mac.

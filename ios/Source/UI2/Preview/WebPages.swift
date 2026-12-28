@@ -310,7 +310,7 @@ import WebKit
         #if DEBUG && targetEnvironment(simulator)
         if let fixtureHost { host = fixtureHost }
         #endif
-        return LocalTunnel.Lease(host: host, port: lease.port, ticket: lease.ticket)
+        return LocalTunnel.Lease(host: host, port: lease.port, ticket: lease.ticket, route: lease.route)
     }
 
     #if DEBUG && targetEnvironment(simulator)

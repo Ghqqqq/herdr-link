@@ -154,6 +154,10 @@ def main():
         subprocess.run(["rsync", "-a", "--delete", "--exclude", "_build", "--exclude", "*.xcodeproj",
                         IOS, os.path.join(HERE, "assets"), TREE], check=True)
         source = os.path.join(TREE, "ios")
+        node = os.path.join(IOS, "_build", "Node")          # the built-in connection, as in the app that is delivered
+        if os.path.isdir(node):
+            os.makedirs(os.path.join(source, "_build"), exist_ok=True)
+            subprocess.run(["rsync", "-a", "--delete", node, os.path.join(source, "_build")], check=True)
         subprocess.run(["xcodegen", "generate", "--quiet"], cwd=source, stdin=subprocess.DEVNULL, check=True)
         with open(os.path.join(folder, "build.log"), "w") as f:
             code = subprocess.run(["nice", "-n", "5", "/usr/bin/xcodebuild", "build-for-testing", "-project", "HerdrLink.xcodeproj", "-scheme", "HerdrLink",

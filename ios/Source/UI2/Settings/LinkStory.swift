@@ -23,7 +23,7 @@ struct LinkStory: Equatable {
         self.steps = steps
     }
 
-    init(link: AppStore.Link, waitingReason: String? = nil, phone: PhoneNetwork, isDemo: Bool = false, isFirst: Bool = false) {
+    init(link: AppStore.Link, waitingReason: String? = nil, phone: PhoneNetwork, isDemo: Bool = false, isFirst: Bool = false, embedded: Bool = false) {
         switch link {
         case .online where isDemo:
             self.init(.demo, "这是演示", "内容都是假的，也不会执行任何命令。")
@@ -43,6 +43,8 @@ struct LinkStory: Equatable {
             switch phone {
             case .offline:
                 self.init(.phoneOffline, "手机没有联网", "连上无线局域网或蜂窝网络后，这里会自己恢复。")
+            case .noTailscale where embedded:
+                self.init(.unreachable, "内置连接还没连上 Mac", "请检查内置设备的登录和授权，确认 Mac 在线。")
             case .noTailscale:
                 self.init(.tailscaleOff, "Tailscale 没有连接", "手机上的 Tailscale 还没有打开，要经过它才能找到 Mac。",
                           ["打开 Tailscale，把开关打开", "用和 Mac 一样的账号登录", "回到这里，会自己连上"])
@@ -99,7 +101,7 @@ struct LinkGuide<Content: View>: View {
 
     var body: some View {
         let store = app.store
-        let story = LinkStory(link: store.link, waitingReason: store.waitingReason, phone: phone, isDemo: store.isDemo, isFirst: isFirst)
+        let story = LinkStory(link: store.link, waitingReason: store.waitingReason, phone: phone, isDemo: store.isDemo, isFirst: isFirst, embedded: store.attemptingWay == .builtIn)
         content(LinkStory.next(shown, story))
             .onChange(of: story, initial: true) { _, new in shown = LinkStory.next(shown, new) }
             .task {

@@ -62,7 +62,7 @@ final class LinkTimer {
     private let clock: LinkClock
     private let path: LinkPath
     private let jitter: () -> Double
-    private var create: (() -> LiveSocket)?
+    private var create: (() -> LiveSocket?)?
     private var socket: LiveSocket?
     private var foreground = true
     private var online = false
@@ -86,8 +86,15 @@ final class LinkTimer {
     /// waits for them still goes out when the phone was locked right after it.
     var carries: () -> Bool = { false }
 
+    var pathChanged: (() -> Void)?
+    var handshakeLimit: () -> TimeInterval = { 12 }
+    /// Called only after detaching the previous transport. True consumes a refusal
+    /// when a different, authorized transport can be tried.
+    var lost: ((Int?) -> Bool)?
+    var tunnelRoute: TunnelRoute? { socket?.tunnelRoute }
     var hello: () -> FeedRequest? = { nil }
     var changed: ((AppStore.Link) -> Void)?
+    var established: (() -> Void)?
     var connected: (() -> Void)?
     var disconnected: (() -> Void)?
     var received: ((HostMessage) -> Void)?
@@ -100,10 +107,10 @@ final class LinkTimer {
         self.jitter = jitter
     }
 
-    func start(monitor: Bool, create: @escaping () -> LiveSocket) {
+    func start(monitor: Bool, create: @escaping () -> LiveSocket?) {
         stop()
         self.create = create
-        if monitor { path.start { [weak self] in self?.restart() } }
+        if monitor { path.start { [weak self] in self?.pathChanged?(); self?.restart() } }
         restart()
     }
 
@@ -170,7 +177,11 @@ final class LinkTimer {
     private func connect() {
         guard foreground, !refused, let create, socket == nil else { return }
         showConnecting()
-        let channel = create()
+        let candidate = create()
+        handshake = clock.after(handshakeLimit()) { [weak self] in self?.failed(nil) }
+        // Waiting for the node (or a usable external tunnel) costs part of the
+        // same handshake budget. A missing dialer never selects a default route.
+        guard let channel = candidate else { return }
         socket = channel
         channel.opened = { [weak self, weak channel] in
             guard let self, let channel, self.socket === channel else { return }
@@ -184,7 +195,6 @@ final class LinkTimer {
             guard let self, let channel, self.socket === channel else { return }
             self.failed(status)
         }
-        handshake = clock.after(12) { [weak self] in self?.failed(nil) }
         channel.start()
     }
 
@@ -204,6 +214,7 @@ final class LinkTimer {
             }
             let first = !online
             online = true
+            if first { established?() }
             handshake = nil
             resetRetry()
             if let start = herdrStaleSince { changed?(.waiting(since: start)) }
@@ -229,6 +240,7 @@ final class LinkTimer {
     @discardableResult func send(_ command: PhoneMessage, ping: Bool = false) -> Bool {
         // Pages of the Mac do not need Herdr.
         let isFree = command.type == "term.close" || command.type.hasPrefix("web.")
+            || (command.type == "node.allow" && foreground && foregroundProbe == nil)
         guard writable || (online && isFree), socket?.offer(command) == true else { return false }
         if ping { probe() }
         return true
@@ -274,7 +286,8 @@ final class LinkTimer {
 
     private func failed(_ status: Int?) {
         detach()
-        if status == 403 {
+        let switched = lost?(status) == true
+        if status == 403 && !switched {
             resetRetry()
             refused = true
             changed?(.refused("这部设备未获授权，请在 Mac 上重新允许连接"))

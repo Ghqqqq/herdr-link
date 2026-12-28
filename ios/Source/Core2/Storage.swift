@@ -186,6 +186,7 @@ struct ReturnedDraft: Codable {
 }
 
 struct PhoneRecord: Codable {
+    var embeddedID: String?
     var address: String
     var focus: SessionID?
     var drafts: [SessionID: String] = [:]

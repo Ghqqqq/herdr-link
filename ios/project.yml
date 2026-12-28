@@ -24,6 +24,9 @@ settings:
 targets:
   HerdrLink:
     type: application
+    configFiles:
+      Debug: Source/Core2/Node/Optional.xcconfig
+      Release: Source/Core2/Node/Optional.xcconfig
     platform: iOS
     sources:
       - Source
@@ -36,6 +39,8 @@ targets:
       - path: Resources/Paper
         buildPhase: resources
       - path: Resources/Icons.ttf
+        buildPhase: resources
+      - path: Resources/Node-LICENSE.txt
         buildPhase: resources
       - path: Resources/Icons-LICENSE.txt
         buildPhase: resources
@@ -53,6 +58,9 @@ targets:
           "INFOPLIST_FILE[sdk=iphonesimulator*]": Resources/SimulatorDebug.plist
   HerdrLinkTests:
     type: bundle.unit-test
+    configFiles:
+      Debug: Source/Core2/Node/Optional.xcconfig
+      Release: Source/Core2/Node/Optional.xcconfig
     platform: iOS
     sources: [Tests]
     settings:

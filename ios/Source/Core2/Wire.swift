@@ -66,6 +66,7 @@ struct PhoneMessage: Encodable, Equatable {
     var file: FilePut?
     /// The picture that the phone has already.
     var stamp: String?
+    var stableID: String?
 
     func encoded() -> String? {
         guard let data = try? file.map({ try JSONEncoder().encode($0) }) ?? JSONEncoder().encode(self), data.count <= 100 * 1024 else { return nil }
@@ -153,6 +154,7 @@ struct HostMessage: Decodable {
     // The wallpaper of the Mac. Without `jpeg` it is still the one with this stamp.
     var stamp: String?
     var jpeg: String?
+    var stableID: String?
 
     static func decode(_ text: String) -> Self? {
         guard text.utf8.count <= 2 * 1024 * 1024 else { return nil }
@@ -200,6 +202,7 @@ private extension KeyedDecodingContainer {
     var opened: (() -> Void)? { get set }
     var received: ((HostMessage) -> Void)? { get set }
     var closed: ((Int?) -> Void)? { get set }
+    var tunnelRoute: TunnelRoute { get }
     func start()
     func write(_ command: PhoneMessage)
     func offer(_ command: PhoneMessage) -> Bool
@@ -207,6 +210,7 @@ private extension KeyedDecodingContainer {
 }
 
 extension LiveSocket {
+    var tunnelRoute: TunnelRoute { .external }
     func offer(_ command: PhoneMessage) -> Bool {
         write(command)
         return true

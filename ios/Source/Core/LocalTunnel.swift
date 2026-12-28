@@ -10,6 +10,7 @@ final class LocalTunnel: @unchecked Sendable {
         var host: String
         var port: UInt16
         var ticket: String
+        var route: TunnelRoute = .external
     }
 
     enum Goal: Hashable, Sendable {
@@ -63,7 +64,7 @@ final class LocalTunnel: @unchecked Sendable {
     private var doors: [UInt16: Door] = [:]
     private var pipes: [ObjectIdentifier: Pipe] = [:]
     private struct Spare {
-        var link: NWConnection
+        var link: TunnelConnection
         var born = DispatchTime.now()
         /// The one that stands ready. The others belong to a page that is loading.
         var stands = false
@@ -95,6 +96,7 @@ final class LocalTunnel: @unchecked Sendable {
     func use(_ lease: Lease?) {
         queue.async { [self] in
             guard lease != self.lease else { return }
+            for pipe in pipes.values where pipe.far != nil { end(pipe) }
             self.lease = lease
             dropSpares()
             guard lease != nil else { return }
@@ -316,8 +318,8 @@ final class LocalTunnel: @unchecked Sendable {
 
     // MARK: To the Mac
 
-    private func dial(_ lease: Lease) -> NWConnection {
-        let link = NWConnection(host: NWEndpoint.Host(lease.host), port: NWEndpoint.Port(rawValue: lease.port) ?? .any, using: Self.parameters())
+    private func dial(_ lease: Lease) -> TunnelConnection {
+        let link = lease.dial(using: Self.parameters())
         link.start(queue: queue)
         return link
     }
@@ -341,7 +343,7 @@ final class LocalTunnel: @unchecked Sendable {
     }
 
     /// Whichever has its handshake behind it comes first.
-    private func take(_ lease: Lease) -> (link: NWConnection, isSpare: Bool) {
+    private func take(_ lease: Lease) -> (link: TunnelConnection, isSpare: Bool) {
         sweep()
         defer { if keeps { queue.async { [weak self] in self?.tend() } } }
         guard !spares.isEmpty else { return (dial(lease), false) }
@@ -360,8 +362,8 @@ final class LocalTunnel: @unchecked Sendable {
 
     private final class Pipe {
         let port: UInt16
-        let near: NWConnection
-        var far: NWConnection?
+        let near: TunnelConnection
+        var far: TunnelConnection?
         /// What the browser said before the Mac was asked.
         var head: Data?
         /// The browser has nothing more to say.
@@ -421,8 +423,8 @@ final class LocalTunnel: @unchecked Sendable {
         let (far, isSpare) = take(lease)
         pipe.far = far
         pipe.isUnproven = isSpare
-        far.stateUpdateHandler = { [weak self, weak pipe] state in
-            guard let self, let pipe, pipe.far === far else { return }
+        far.stateUpdateHandler = { [weak self, weak pipe, weak far] state in
+            guard let self, let pipe, let far, pipe.far === far else { return }
             switch state {
             case .failed, .waiting: self.lost(pipe)
             default: break
@@ -482,7 +484,7 @@ final class LocalTunnel: @unchecked Sendable {
     }
 
     /// `isLast` closes this direction only. The other one goes on.
-    private func write(_ data: Data, to link: NWConnection, isLast: Bool, _ pipe: Pipe, then next: @escaping () -> Void) {
+    private func write(_ data: Data, to link: TunnelConnection, isLast: Bool, _ pipe: Pipe, then next: @escaping () -> Void) {
         link.send(content: data.isEmpty ? nil : data, contentContext: isLast ? .finalMessage : .defaultMessage, isComplete: isLast,
                   completion: .contentProcessed { [weak self, weak pipe] error in
             guard let self, let pipe, link === pipe.near || link === pipe.far else { return }

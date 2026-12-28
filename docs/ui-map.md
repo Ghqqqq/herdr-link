@@ -22,7 +22,7 @@ Shared, change only after asking the coordinator:
 | Folder | Content |
 |---|---|
 | `Theme/` | Colours, text roles, metrics, motion, haptics, buttons, surfaces, panel, state marks, words |
-| `Scene/` | Sky and animals. `SceneModel` and `HerdLayout` are pure. `ScenePainter` draws, `Sky` moves the sun, `SkyView`, `AnimalView`, `FlockView`. `SceneGallery` for a look by eye |
+| `Scene/` | Sky and animals. `SceneModel` and `HerdLayout` are pure. `ScenePainter` draws, `Sky` moves the sun, `SkyView`, `AnimalView`, `FlockView`. `SceneGallery` for a look by eye. `Wallpaper` says what lies behind the pages and keeps a picture of the user, `PageGround` draws it |
 | `Shell/` | `RootView`, `Return` (where the app starts), `ShellHost` (the four columns in UIKit), `Arrangement` (pure), `Pane`, `Rail`, `Router`, `AppModel`, `Actions` (stop, rename, close), `ClosePanel` with `CloseNote` (what closing does, pure), `LinkStrip` with `LinkCaption`, `Toaster`, `LaunchOptions`, `TapMeter` and `ReadingOrder` for tests |
 
 ## Parts to reuse
@@ -179,6 +179,10 @@ xcrun simctl launch <id> local.herdr.handheld --demo --latency 600 --screen inbo
 
 **What a start goes by.** The screen always says what is sent. `access` is one choice for all three on this phone. Without one, or after tapping back to it, the default of the Mac counts (`MacLook.start`), and it is sent as it was shown. Model and effort are kept for each assistant and only sent when chosen here. One that the Mac does not offer any more counts as not chosen. An old conversation goes on with its own model: the list has no room to say another one.
 - On a screen lower than 720 points the panel of a new task is packed closer, so that the start key stays above the keyboard with the line for the model.
+
+**The wallpaper.** `ColumnRoot` gives every page except the terminal the same ground: `PageGround`, the wallpaper of the Mac or one for this phone alone. It is one picture for the whole window, so two columns fit together. `Wallpaper.opacity` lowers it until quiet words have 4.5:1 where the picture comes closest to them, whatever picture it is. With increased contrast or reduced transparency there is none. A new page needs no background of its own; one that covers another page takes `Tone.surface`.
+
+**The built-in connection.** `Core2/Node` has the Tailscale node of the app, `NodeSignIn` its setup in three steps. The library is made by `NodeBridge/build.sh` into `_build/Node`; without it the app builds as before and hides the choice. `store.phone.connectionWay` is what the user wants, `store.usingWay` what is in use.
 
 **The sky.** `SceneModel.Choice`: the sessions decide by default. With another choice the exclamation marks still say who waits, the sun does not.
 

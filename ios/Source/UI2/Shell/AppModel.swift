@@ -10,7 +10,7 @@ import SwiftUI
     let actions: Actions
     let launches: Launches
     let history: History
-    let phone = PhoneSettings()
+    var phone: PhoneSettings { store.phone }
     let mac: MacSettings
     let wallpaper: Wallpaper
     let tuning: SessionEngines
@@ -35,7 +35,7 @@ import SwiftUI
         launches = Launches(store: store)
         history = History(store: store)
         mac = MacSettings(store: store)
-        wallpaper = Wallpaper(store: store, phone: phone)
+        wallpaper = Wallpaper(store: store, phone: store.phone)
         tuning = SessionEngines(store: store, toaster: toaster)
         terminals = TerminalRack(store: store)
         router.terminalLeft = { [terminals] in terminals.rest($0) }

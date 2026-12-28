@@ -45,6 +45,9 @@ struct RootView: View {
             app.router.restore(ReturnPoint.load())
         }
         .onChange(of: app.store.steadyLink) { old, new in linkChanged(old, new) }
+        .onChange(of: app.store.fallingBack) { _, fallback in
+            if fallback { app.toaster.show("当前通过 Tailscale App 连接", in: .inbox) }
+        }
         .task(id: notice) { await app.link.follow(notice) }
         .task(id: app.wallpaper.wish) { await app.wallpaper.follow(app.wallpaper.wish) }
         .onChange(of: app.store.sessions) { old, new in sessionsChanged(old, new) }

@@ -124,7 +124,7 @@ def code_rows(text, dx):
     return rows, n
 
 
-KEYS = {"esc", "enter", "up", "down", "tab", "left", "right", "y", "confirm", "c", "f", "p", "t", "n", "v", "l", "x"}
+KEYS = {"esc", "enter", "up", "down", "tab", "left", "right", "y", "confirm", "c", "f", "p", "t", "n", "b", "v", "l", "x"}
 
 
 class PhonePage:
@@ -176,7 +176,7 @@ class PhonePage:
             self.browse(url)
         if self.stage == "confirm" and self.consent() is None or self.stage == "pick" and not self.facts.get("phones"):
             self.stage, self.ask = "main", None
-        if self.d.msg in ("正在允许", "正在暂停", "正在继续", "正在撤销", "正在退出", "正在关闭"):
+        if self.d.msg in ("正在允许", "正在暂停", "正在继续", "正在撤销", "正在移除", "正在退出", "正在关闭"):
             self.d.msg = ""
 
     # ---------- what a key does ----------
@@ -242,6 +242,7 @@ class PhonePage:
         phone = self.phone(ident) if action == "allow" else self.phone()
         if action == "allow" and (not phone or ident == self.facts.get("chosen")) \
                 or action == "revoke" and not self.facts.get("chosen") \
+                or action == "second" and (self.facts.get("second") or {}).get("id") != ident \
                 or action == "logout" and self.facts.get("state") != "Running":
             return None
         return ("phone", action, ident, phone and (phone["id"], phone["name"], phone["ip"]), self.facts.get("address"))
@@ -250,6 +251,7 @@ class PhonePage:
         action, ident = self.ask
         self.stage, self.ask = "main", None
         text, act = dict(allow=("正在允许", lambda: self.link.allow(ident)), revoke=("正在撤销", self.link.revoke),
+                         second=("正在移除", lambda: self.link.drop_second(ident)),
                          logout=("正在退出", self.link.logout), close=("正在关闭", self.link.close_service))[action]
         self.go(text, act)
 
@@ -317,6 +319,8 @@ class PhonePage:
                 self.sign_in(True)
             else:
                 self.stage, self.line = "pick", self.facts.get("chosen", "")
+        elif low == "b":
+            self.question("second", self.facts["second"]["id"])
         elif low == "x" and not self.facts.get("attached"):
             self.go("正在关闭", self.link.close_service)
         else:
@@ -342,6 +346,8 @@ class PhonePage:
         if facts.get("chosen") and any(p["id"] != facts["chosen"] for p in facts.get("phones", ())):
             items.append(("N", "换一台", "n"))
         if facts.get("chosen"):
+            if facts.get("second"):
+                items.append(("B", "移除内置连接", "b"))
             items.append(("V", "撤销授权", "v"))
         if facts.get("state") == "Running" and facts.get("address"):
             items.append(("L", "退出 Tailscale", "l"))
@@ -407,6 +413,8 @@ class PhonePage:
             rows += words(clean(facts["info"]), room, BAD)
         if facts and not facts.get("available"):
             rows += words("Herdr 现在没有回应，手机打开后看不到会话。", room, BAD)
+        if facts.get("second") and self.now().key in ("ready", "away", "attached"):
+            rows += words("手机 App 的内置连接也允许了。" if facts["second"]["online"] else "手机 App 的内置连接也允许了，现在不在线。", room, QUIET)
         if self.now().key in ("ready", "attached"):
             said = " ".join(clean(facts.get("check", "")).replace(" ms", " 毫秒").split())
             rows += words(said, room, QUIET) if said else []
@@ -527,6 +535,8 @@ class PhonePage:
                                 "先打开手机上的 Tailscale，核对上面的地址。只允许你自己的设备。", "以后随时可以暂停或撤销。"], "允许这台手机"),
             revoke=("撤销这台手机的授权？",
                     ["它会马上断开，也不能再连进来。", "要再用它，得重新允许一次。"], "撤销授权"),
+            second=("移除手机 App 的内置连接？",
+                    ["它是 Herdr Link 在手机上自己登录的身份，正在用的话会马上断开。", "手机上 Tailscale App 那条路照旧能用。要再用内置连接，在手机的连接页里重新设一次。"], "移除"),
             logout=("让这台 Mac 退出 Tailscale？", ["手机会断开，授权也会撤销。", "要再用手机，得重新登录，再允许一次手机。"], "退出 Tailscale"),
             close=("关闭手机接入？", ["手机现在连着，会马上断开。", "以后只能在这台 Mac 上再打开。"], "关闭接入"))[self.ask[0]]
 

@@ -10,12 +10,12 @@ struct SettingsPanel: View {
     @State private var editsPhrases = false
 
     var body: some View {
-        let story = LinkStory(link: app.store.steadyLink, waitingReason: app.store.waitingReason, phone: .now, isDemo: app.store.isDemo)
+        let story = LinkStory(link: app.store.steadyLink, waitingReason: app.store.waitingReason, phone: .now, isDemo: app.store.isDemo, embedded: app.store.attemptingWay == .builtIn)
         ScrollView {
             VStack(alignment: .leading, spacing: Space.xxl) {
                 phone
                 VStack(spacing: 0) {
-                    WayRow(name: "连接", value: story.title, id: "settingsLink", act: link)
+                    WayRow(name: "连接", value: app.store.usingWay?.label ?? story.title, id: "settingsLink", act: link)
                     WayRow(name: "额度", id: "settingsUsage", act: usage)
                     if !app.store.isDemo { WayRow(name: "忘记这台 Mac", id: "settingsForget", act: forget) }
                 }

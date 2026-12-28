@@ -33,7 +33,7 @@ class FakeLink:
             address="100.64.1.18" if ready else "",
             url="https://login.tailscale.com/a/example" if case == "login_url" else "",
             phones=[first, second] if ready and case != "no_phone" else [],
-            chosen="one" if chosen else "", enabled=enabled, attached=attached,
+            chosen="one" if chosen else "", second=None, enabled=enabled, attached=attached,
             keys=["ED25519  SHA256:example", "ECDSA  SHA256:example", "RSA  SHA256:example"] if ready else [],
             available=case != "unreachable", webReady=enabled,
             webKind=("ios" if case == "direct" else "safari") if attached else "",
@@ -87,6 +87,9 @@ class FakeLink:
 
     def revoke(self):
         self.calls.append(("revoke",))
+
+    def drop_second(self, id):
+        self.calls.append(("second.remove", id))
 
     def check(self):
         self.calls.append(("check",))

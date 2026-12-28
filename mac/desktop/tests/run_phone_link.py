@@ -118,17 +118,28 @@ class Client(unittest.TestCase):
         link.pause()
         link.go_on()
         link.revoke()
+        link.drop_second("app")
         link.check()
         link.logout()
         link.close_service()
         link.start_app()
         for action, id in [("login", ""), ("allow", "two"), ("pause", ""), ("allow", "one"),
-                           ("revoke", ""), ("check", ""), ("logout", ""), ("close", "")]:
+                           ("revoke", ""), ("second.remove", "app"), ("check", ""), ("logout", ""), ("close", "")]:
             self.assertEqual(json.loads(stream.readline()), dict(action=action, id=id))
         link.close()
         self.assertEqual(stream.readline(), b"")
         self.launch.assert_not_called()
         self.assertFalse(self.marker.exists())
+
+    def test_the_identity_of_the_app_is_no_other_phone(self):
+        state = FakeLink("direct").state
+        state["phones"] = state["phones"]+[dict(id="app", name="herdr-link", ip="100.64.1.22", online=True)]
+        state["second"] = dict(id="app", name="herdr-link", online=True, more="ignored")
+        seen = _snapshot(line(state))
+        self.assertEqual([p["id"] for p in seen["phones"]], ["one", "two"])
+        self.assertEqual(seen["second"], dict(id="app", name="herdr-link", online=True))
+        del state["second"]
+        self.assertIsNone(_snapshot(line(state))["second"], "an older host does not know it")
 
     def test_input_validation_and_fixtures(self):
         for case in FakeLink.cases:
@@ -142,6 +153,7 @@ class Client(unittest.TestCase):
                     "https://login.tailscale.com", "https://login.tailscale.com/\\host", 1, None):
             self.assertEqual(_snapshot(line(dict(data, url=url)))["url"], "")
         for extra in (dict(type="inbox"), dict(enabled=1), dict(address="not-an-address"), dict(state=[]),
+                      dict(second={}), dict(second="app"), dict(second=dict(id="app", name="a", online=1)), dict(second=dict(id="app", name="a\x1bb", online=True)),
                       dict(phones=[{}]), dict(phones=[dict(id="1", name="a\x1bb", online=True, ip="")]),
                       dict(network=dict(minMs="1")), dict(network=[]), dict(rtt=-1), dict(cols=True),
                       dict(keys=[True]), dict(check="\x1b]52;"), dict(chosen="\r")):

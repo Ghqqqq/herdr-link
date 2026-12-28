@@ -36,6 +36,7 @@ struct ConnectionPanel: View {
                     Button("现在再试一次") { app.reconnect() }.buttonStyle(.pill(.ink)).accessibilityIdentifier("retryLink")
                 }
                 facts
+                if !app.store.isDemo { NodeSignIn(store: app.store) }
                 if app.store.isDemo { demo } else { real }
                 Text("Herdr Link \(Self.version)").role(.note).foregroundStyle(Tone.quiet).frame(maxWidth: .infinity)
             }

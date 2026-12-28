@@ -85,6 +85,16 @@ import SwiftUI
         }
     }
 
+    let phone: PhoneSettings
+    let node: NodeOwner
+    private(set) var usingWay: ConnectionWay?
+    private(set) var attemptingWay: ConnectionWay = .external
+    var fallingBack: Bool { usingWay == .external && phone.connectionWay == .builtIn }
+    @ObservationIgnored private var preferOld = false
+    @ObservationIgnored private var tryGranted = false
+    @ObservationIgnored private var nodeDeadline: Date?
+    private let externalAvailable: () -> Bool
+    private let makeEmbedded: @MainActor (PrivateMac, UInt64) -> LiveSocket
     let clock: LinkClock
     private let disk: CoreDisk
     private let connection: Connection
@@ -124,10 +134,21 @@ import SwiftUI
     @ObservationIgnored private var pendingPair: PrivateMac?
 
     init(clock: LinkClock? = nil, path: LinkPath? = nil, disk: CoreDisk? = nil,
+         phone: PhoneSettings? = nil, driver: NodeDriver? = nil,
+         externalAvailable: @escaping () -> Bool = {
+             if case .ready = PhoneNetwork.now { return true }
+             return false
+         },
+         makeEmbedded: @escaping @MainActor (PrivateMac, UInt64) -> LiveSocket = { EmbeddedSocket($0, owner: $1) },
          jitter: @escaping () -> Double = { Double.random(in: -1.5...1.5) },
          factory: ((PrivateMac) -> LiveSocket)? = nil) {
         let clock = clock ?? SystemLinkClock()
         self.clock = clock
+        self.phone = phone ?? PhoneSettings()
+        self.externalAvailable = factory != nil && driver == nil ? { true } : externalAvailable
+        self.makeEmbedded = makeEmbedded
+        // Fixtures and rehearsals with an injected transport never start a real node.
+        node = NodeOwner(clock: clock, driver: driver ?? (factory == nil ? NativeNode() : DisabledNode()))
         self.disk = disk ?? ProtectedDisk()
         self.factory = factory ?? { PrivateSocket($0) }
         connection = Connection(clock: clock, path: path ?? SystemLinkPath(), jitter: jitter)
@@ -144,10 +165,29 @@ import SwiftUI
             if case .online(var route) = link { route.rtt = 0; steady = .online(route) }
             if self.steadyLink != steady { self.steadyLink = steady }
         }
+        connection.established = { [weak self] in self?.established() }
         connection.connected = { [weak self] in self?.connected() }
         connection.disconnected = { [weak self] in self?.disconnected() }
         connection.received = { [weak self] event in self?.receive(event) }
         connection.carries = { [weak self] in self?.carriesFiles == true }
+        connection.pathChanged = { [weak self] in
+            self?.preferOld = false
+            self?.nodeDeadline = nil
+            self?.node.pathChanged()
+        }
+        connection.handshakeLimit = { [weak self] in
+            guard let self, self.attemptingWay == .builtIn, let end = self.nodeDeadline else { return 12 }
+            return max(0, end.timeIntervalSince(self.clock.now))
+        }
+        connection.lost = { [weak self] status in self?.lostWay(status) ?? false }
+        self.phone.wayChanged = { [weak self] in self?.selectWay() }
+        node.changed = { [weak self] in self?.nodeChanged() }
+        node.approved = { [weak self] in self?.preferOld = false }
+        node.remember = { [weak self] id in
+            guard let self, self.pairedAddress != nil, !self.isDemo else { return }
+            self.record.embeddedID = id
+            self.persist()
+        }
         restore()
     }
 
@@ -261,7 +301,89 @@ import SwiftUI
     }
 
     private func connect(_ mac: PrivateMac) {
-        connection.start(monitor: true) { [factory] in factory(mac) }
+        preferOld = false
+        tryGranted = false
+        nodeDeadline = nil
+        if prefersNode { node.start(grant: record.embeddedID) }
+        connection.start(monitor: true) { [weak self] in self?.makeSocket(mac) }
+    }
+
+    private var prefersNode: Bool { phone.connectionWay == .builtIn && node.available && !isDemo }
+
+    private func selectWay() {
+        guard !isDemo, let address = pairedAddress, let mac = PrivateMac(address) else { return }
+        if prefersNode, usingWay == .external, record.embeddedID == nil {
+            // Keep the authenticated primary in place for enrollment.
+            node.start(grant: nil)
+            return
+        }
+        connection.stop()
+        if !prefersNode { node.stop() }
+        connect(mac)
+    }
+
+    private func makeSocket(_ mac: PrivateMac) -> LiveSocket? {
+        let waiting = record.embeddedID != nil && node.state == .starting
+        if prefersNode, !preferOld, node.usable || tryGranted || waiting {
+            attemptingWay = .builtIn
+            if nodeDeadline == nil { nodeDeadline = clock.now.addingTimeInterval(8) }
+            guard let owner = node.owner, node.identity != nil else { return nil }
+            return makeEmbedded(mac, owner)
+        }
+        nodeDeadline = nil
+        attemptingWay = .external
+        // A previous embedded preference can survive an external-only update.
+        // Gate automatic fallback even when this binary has no native module.
+        guard phone.connectionWay == .external || externalAvailable() else { return nil }
+        return factory(mac)
+    }
+
+    private func established() {
+        guard !isDemo else { return }
+        nodeDeadline = nil
+        usingWay = attemptingWay
+        if attemptingWay == .builtIn, let id = node.identity {
+            tryGranted = false
+            if !node.usable { node.accept(id) }
+        }
+    }
+
+    private func lostWay(_ status: Int?) -> Bool {
+        nodeDeadline = nil
+        guard prefersNode else { return false }
+        if attemptingWay == .builtIn {
+            tryGranted = false
+            if status == 403 { node.refused() }
+            preferOld = externalAvailable()
+            return preferOld
+        }
+        // Failure of both paths uses Connection's existing retry backoff.
+        preferOld = false
+        return node.usable
+    }
+
+    private func nodeChanged() {
+        guard prefersNode, pairedAddress != nil else { return }
+        tryGranted = false
+        if node.usable {
+            guard usingWay != .builtIn, !preferOld else { return }
+        } else {
+            guard attemptingWay == .builtIn else { return }
+        }
+        connection.restart()
+    }
+
+    func confirmNode(_ candidate: NodeOwner.Confirmation) {
+        guard prefersNode, usingWay == .external else { return }
+        node.confirm(candidate) { [weak self] in self?.write($0) == true }
+    }
+
+    func tryNode() {
+        guard prefersNode, node.identity != nil, let address = pairedAddress, let mac = PrivateMac(address) else { return }
+        preferOld = false
+        tryGranted = true
+        nodeDeadline = nil
+        connection.start(monitor: true) { [weak self] in self?.makeSocket(mac) }
     }
 
     func forget() {
@@ -277,6 +399,9 @@ import SwiftUI
         leftovers = []
         incarnation = UUID()
         connection.stop()
+        node.stop()
+        attemptingWay = .external
+        nodeDeadline = nil
         for pending in actions.values { pending.settle(.unknown) }
         actions.removeAll()
         launchHandles.removeAll()
@@ -345,9 +470,10 @@ import SwiftUI
     func simulateDemoDisconnect() { demo?.disconnect() }
     func simulateDemoStale(_ stale: Bool = true) { demo?.setStale(stale) }
 
-    func refresh() { connection.restart() }
+    func refresh() { preferOld = false; nodeDeadline = nil; connection.restart() }
 
     func scene(_ phase: ScenePhase) {
+        if phase != .inactive { node.foreground(phase == .active) }
         connection.scene(phase)
         stayForFiles(phase)
         if phase == .background { flush() }
@@ -495,6 +621,8 @@ import SwiftUI
     }
 
     private func disconnected() {
+        usingWay = nil
+        node.detached()
         incarnation = UUID()
         subscribedID = nil
         peekPending = false
@@ -618,7 +746,10 @@ import SwiftUI
             surface?.receive(event)
         case "commands": receivedCommands(event)
         case "file.ready", "file.done", "file.error": desk.receive(event)
+        case "node.allowed", "node.error":
+            if usingWay == .external { node.answer(event) }
         case "welcome":
+            node.welcome(offersPermission: usingWay == .external && event.features?.contains("node.allow") == true)
             greetCommands(event)
             greetFiles(event)
             hasWeb = event.features?.contains("web") == true
@@ -1910,10 +2041,11 @@ extension AppStore {
 
 // MARK: - Web pages of the Mac
 
-struct WebLease: Equatable {
+struct WebLease: Equatable, Sendable {
     var address: String
     var port: UInt16
     var ticket: String
+    var route: TunnelRoute = .external
 }
 
 /// Files that the Mac serves for one page. The path is ready for an address.
@@ -1986,7 +2118,12 @@ extension AppStore {
             webRequest = nil
             webTimer = nil
             if let port = event.port, (1024...65535).contains(port), let ticket = event.ticket, Self.isKey(ticket, 48) {
-                webLease = WebLease(address: address, port: UInt16(port), ticket: ticket)
+                guard let route = connection.tunnelRoute else { return }
+                switch (usingWay, route) {
+                case (.builtIn, .builtIn), (.external, .external): break
+                default: return
+                }
+                webLease = WebLease(address: address, port: UInt16(port), ticket: ticket, route: route)
                 webHosts = (event.hosts ?? []).prefix(32).filter { !$0.isEmpty && $0.utf8.count <= 253 }
             }
             webChanged?()

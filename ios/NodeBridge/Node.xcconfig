@@ -1,0 +1,6 @@
+HL_NODE_DIR = $(SRCROOT)/_build/Node/HerdrNode.xcframework/ios-arm64
+HL_NODE_DIR[sdk=iphonesimulator*] = $(SRCROOT)/_build/Node/HerdrNode.xcframework/ios-arm64-simulator
+SWIFT_INCLUDE_PATHS = $(inherited) "$(HL_NODE_DIR)/Headers"
+LIBRARY_SEARCH_PATHS = $(inherited) "$(HL_NODE_DIR)"
+SWIFT_ACTIVE_COMPILATION_CONDITIONS = $(inherited) HERDR_NODE
+EXCLUDED_ARCHS[sdk=iphonesimulator*] = $(inherited) x86_64

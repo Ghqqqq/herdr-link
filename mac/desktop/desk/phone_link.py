@@ -83,6 +83,13 @@ def _snapshot(raw):
             return None
         result["phones"].append({k: phone[k] for k in ("id", "name", "ip", "online")})
         seen.add(phone["id"])
+    second = obj.get("second")              # the identity of the app itself, on the same phone
+    if second is not None and (not isinstance(second, dict) or not second.get("id")
+                               or not all(_text(second.get(k)) for k in ("id", "name")) or type(second.get("online")) is not bool):
+        return None
+    result["second"] = second and {k: second[k] for k in ("id", "name", "online")}
+    if second:                              # it is no other phone that could be chosen
+        result["phones"] = [p for p in result["phones"] if p["id"] != second["id"]]
     facts = obj.get("network", {})
     if not isinstance(facts, dict):
         return None
@@ -171,6 +178,9 @@ class PhoneLink:
 
     def revoke(self):
         self._action("revoke")
+
+    def drop_second(self, id):
+        self._action("second.remove", id)
 
     def check(self):
         self._action("check")

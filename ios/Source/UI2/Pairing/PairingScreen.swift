@@ -70,6 +70,8 @@ struct PairingScreen: View {
                     }
                     .buttonStyle(.pill(.raised)).accessibilityIdentifier("changeAddress")
                 }
+                // Somebody new begins with the app that Tailscale itself offers.
+                if !app.store.isDemo, app.store.phone.connectionWay == .builtIn { NodeSignIn(store: app.store) }
                 Text("地址 \(app.store.pairedAddress ?? "")").role(.note).monospacedDigit().foregroundStyle(Tone.quiet)
                     .frame(maxWidth: .infinity)
             }

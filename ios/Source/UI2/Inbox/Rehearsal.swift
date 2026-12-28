@@ -8,6 +8,11 @@ import Foundation
 @MainActor final class Rehearsal {
     enum Mac: String { case crowd, few, leftover, lost = "crowd-lost", asleep, refused, later = "allowed-later", silent, new }
 
+    static func unitStore() -> AppStore {
+        let silent = Rehearsal(["--rehearse", "asleep"])!
+        return AppStore(disk: MemoryDisk(), driver: DisabledNode(), factory: { _ in RehearsalSocket(silent) })
+    }
+
     static let current = Rehearsal(ProcessInfo.processInfo.arguments)
     nonisolated static var phone: PhoneNetwork? {
         let words = ProcessInfo.processInfo.arguments

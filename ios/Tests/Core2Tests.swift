@@ -71,6 +71,7 @@ import SwiftUI
 }
 
 @MainActor final class TestChannel: LiveSocket {
+    var tunnelRoute = TunnelRoute.external
     var opened: (() -> Void)?
     var received: ((HostMessage) -> Void)?
     var closed: ((Int?) -> Void)?

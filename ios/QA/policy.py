@@ -12,6 +12,16 @@ if bundle.parent.name=='Debug-iphonesimulator':expected['127.0.0.1']={'NSExcepti
 assert data['NSAppTransportSecurity']=={'NSAllowsArbitraryLoadsInWebContent':True,'NSExceptionDomains':expected},data['NSAppTransportSecurity']
 if bundle!=base/'Resources' and data.get('DTPlatformName')=='iphoneos':
     binary=(bundle/data['CFBundleExecutable']).read_bytes()
-    assert b'127.0.0.1:' not in binary and b'--fixture-port' not in binary
+    assert b'--fixture-port' not in binary and b'ws://127.0.0.1:' not in binary
+    if b'HLNodeStart' in binary:
+        # Four packed Go string-table entries in the pinned arm64 archive.
+        # Remove each exactly once. A new occurrence or changed context must
+        # be reviewed on toolchain or module upgrades, even inside Go.
+        assert (bundle/'Node-LICENSE.txt').is_file()
+        for packed in (b'Weekday(127.0.0.1:127.3.3.40', b'no messages127.0.0.1:0object name',
+                       b'multipathtcp127.0.0.1:53pointtopoint', b'X-Forwarded-Protohttp://127.0.0.1:only POST allowed'):
+            assert binary.count(packed)==1
+            binary=binary.replace(packed,b'',1)
+    assert b'127.0.0.1:' not in binary
 assert (bundle/'Icons.ttf').is_file() and (bundle/'Icons-LICENSE.txt').is_file()
 print('Transport policy and resources verified:',bundle.name)
