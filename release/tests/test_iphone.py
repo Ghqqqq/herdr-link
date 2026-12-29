@@ -2,6 +2,8 @@
 from datetime import datetime, timedelta, timezone
 import importlib.util
 from pathlib import Path
+import shutil
+import subprocess
 import sys
 import unittest
 from unittest.mock import patch
@@ -68,11 +70,23 @@ class Phone(unittest.TestCase):
         return ended
 
     def test_only_an_unconnected_leftover_process_is_ended(self):
-        self.assertEqual(self.leftover([False, False]), ["7"])
+        self.assertEqual(self.leftover([False, False]), [], "can be connected to another Mac")
         self.assertEqual(self.leftover([True]), [])
         self.assertEqual(self.leftover([False, True]), [], "opened while waiting")
         other = [dict(processIdentifier=8, executable="/x/HerdrLink.app/HerdrLink")]
         self.assertEqual(self.leftover([False, False], other), [], "another process, just started")
+
+    def test_running_on_another_mac_with_no_backup(self):
+        app = dict(processIdentifier=7, executable="/x/HerdrLink.app/HerdrLink")
+        with patch.object(phone, "phone", return_value="pinned"), \
+                patch.object(phone, "installed_version", return_value=("3.0.0", "10")), \
+                patch.object(phone, "invoke", return_value=dict(runningProcesses=[app])) as invoke, \
+                patch.object(phone, "attached", return_value=False), patch.object(phone.time, "sleep"), \
+                patch.object(phone, "build", return_value=(Path("new"), None)), \
+                patch.object(phone, "cached", return_value=None):
+            with self.assertRaises(phone.Failure):
+                phone.install(TARGET)
+            self.assertTrue(all(call.args[1:3] == ("info", "processes") for call in invoke.call_args_list))
 
     def test_unknown_connection_counts_as_connected(self):
         with patch.object(phone.Path, "read_text", side_effect=OSError):
@@ -83,16 +97,55 @@ class Phone(unittest.TestCase):
 
     def test_generic_does_not_discover_phones_or_update_profile(self):
         with patch.object(phone, "source_hash", return_value="input"), \
+                patch.object(phone, "node", side_effect=AssertionError), \
                 patch.object(phone, "has_local_profile", return_value=False), \
                 patch.object(phone, "device_result", side_effect=AssertionError), \
                 patch.object(phone.subprocess, "run", side_effect=AssertionError):
             with self.assertRaisesRegex(phone.Failure, "有效本地描述文件"):
                 phone.build(TARGET, generic=True)
 
+    def test_empty_node_cache_explains_how_to_fill_it(self):
+        work = phone.scratch()
+        script = work / "ios/NodeBridge/build.sh"
+        script.parent.mkdir(parents=True)
+        shutil.copy2(HERE.parent / "ios/NodeBridge/build.sh", script)
+        go = work / ".toolchain/go/bin/go"
+        go.parent.mkdir(parents=True)
+        go.write_text("#!/bin/sh\nexit 1\n")
+        go.chmod(0o700)
+        result = subprocess.run(["/bin/bash", script, "mac"], env=dict(HOME=str(work), PATH="/usr/bin:/bin"),
+                                capture_output=True, text=True, timeout=5)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("go mod download", result.stderr)
+
     def test_install_or_recover_without_uninstall(self):
-        for fail in ("", "install", "launch", "runtime", "verification", "disconnect", "stale"):
+        for fail in ("", "install", "launch", "no process", "runtime", "verification", "disconnect", "stale"):
             with self.subTest(fail=fail):
                 self.flow(fail)
+
+    def test_review_recheck_before_fallback(self):
+        for changed in ("running", "device"):
+            with self.subTest(changed=changed):
+                old = ("3.0.0", "10")
+                current = old
+                attempts = []
+                def deploy(device, app, expected):
+                    nonlocal current
+                    attempts.append(expected)
+                    current = expected
+                    if expected == phone.VERSION:
+                        raise phone.Failure("version query interrupted after launch")
+                last = "other" if changed == "device" else "pinned"
+                with patch.object(phone, "phone", side_effect=["pinned"] * 3 + [last]), \
+                        patch.object(phone, "installed_version", side_effect=lambda device: current), \
+                        patch.object(phone, "running", side_effect=lambda device: changed == "running" and current == phone.VERSION), \
+                        patch.object(phone, "build", return_value=(Path("new"), None)), \
+                        patch.object(phone, "cached", return_value=(Path("old"), None)), \
+                        patch.object(phone, "deploy", side_effect=deploy), patch.object(phone, "verify"), \
+                        patch.object(phone, "say"):
+                    with self.assertRaisesRegex(phone.Failure, "未能确认回退"):
+                        phone.install(TARGET)
+                    self.assertEqual(attempts, [phone.VERSION])
 
     def flow(self, fail):
         work = phone.scratch()
@@ -135,6 +188,8 @@ class Phone(unittest.TestCase):
                 current = phone.OLD if which == old else phone.VERSION
                 return {}
             if cmd == ("process", "launch"):
+                if current == phone.VERSION and fail == "no process":
+                    raise phone.Failure("failed before launch")
                 launches.append(current)
                 if current == phone.VERSION and fail in ("launch", "disconnect"):
                     raise phone.Failure("failed")
@@ -148,8 +203,10 @@ class Phone(unittest.TestCase):
             if fail:
                 with self.assertRaises(phone.Failure) as error:
                     phone.install(TARGET)
-                if fail == "disconnect":
+                if fail in ("disconnect", "launch"):
                     self.assertIn("未能确认回退", str(error.exception))
+                    self.assertEqual(current, phone.VERSION)
+                    self.assertEqual(installs, [new])
                 elif fail == "stale":
                     self.assertEqual(installs, [])
                 else:

@@ -1,4 +1,5 @@
 """Patch shipped settings in place. Never serialize an entire user TOML document."""
+from difflib import SequenceMatcher
 import json
 from pathlib import Path
 import re
@@ -145,22 +146,26 @@ def commands(data):
     return rows
 
 
-def merge(original, template):
+def merge(original, template, *, first=False):
     text = original.decode()
     shipped = template.decode().replace("\r\n", "\n")
     expected = tomllib.loads(text)
     target = tomllib.loads(shipped)
-    text, replaced, kept = update_appearance(text, shipped, expected, target)
+    replaced = kept = 0
+    if not first:
+        text, replaced, kept = update_appearance(text, shipped, expected, target)
     rows = commands(expected)
     added = conflicts = 0
     newline = "\r\n" if "\r\n" in text else "\n"
     for item in commands(target):
         cmd = item.get("command", "")
-        if not re.search(r'/desk/(?:desk\.py" (home|claude|codex|agy|remote|accounts)|live_window\.py" toggle)$', cmd):
+        if not re.search(r'/desk/(?:desk\.py" (home|claude|codex|agy|remote|accounts)|live_window\.py" toggle'
+                         r'|shown_file\.py" (open|copy))$', cmd):
             continue
         if any(r.get("command") == cmd for r in rows):
             continue  # Includes the user's own binding for this action.
-        if any(r.get("key") == item["key"] for r in rows):
+        if (any(r.get("key") == item["key"] for r in rows)
+                or '/desk/shown_file.py"' in cmd and item["key"] in table(expected, "keys").values()):
             conflicts += 1
             continue
         entry = {k: item[k] for k in ("key", "type", "description", "command")}
@@ -172,3 +177,60 @@ def merge(original, template):
         expected.setdefault("keys", {})["command"] = rows
     require(tomllib.loads(text) == expected, "配置合并校验失败。")
     return text.encode(), added, conflicts, replaced, kept
+
+
+def undo_merge(original, installed, current):
+    """Reverse only whole installer edits that are still unchanged in the user's file."""
+    def split(data):
+        settings = tomllib.loads(data.decode())
+        rows = table(settings, "keys").pop("command", [])
+        if settings.get("keys") == {}:
+            del settings["keys"]
+        return settings, rows
+
+    # Adjacent shortcuts form one diff hunk. A change to one must not keep all its neighbours.
+    try:
+        existing = commands(tomllib.loads(original.decode())) if original is not None else []
+        added = commands(tomllib.loads(installed.decode()))[len(existing):]
+        settings, rows = split(current)
+        if not isinstance(rows, list):
+            return current
+    except (UnicodeError, tomllib.TOMLDecodeError):
+        return current
+    newline = b"\r\n" if b"\r\n" in installed else b"\n"
+    for item in reversed(added):
+        installed, separator, tail = installed.rpartition(newline + b"[[keys.command]]" + newline)
+        if not separator:
+            return current
+        # Both the shipped file and merge() write four fields per binding.
+        block = separator + b"".join(tail.splitlines(keepends=True)[:4])
+        if rows.count(item) != 1 or current.count(block) != 1:
+            continue
+        left, _, right = current.partition(block)
+        if left and right and not left.endswith(b"\n") and not right.startswith(newline):
+            left += newline
+        candidate = left + right
+        remaining = [row for row in rows if row != item]
+        try:
+            if split(candidate) == (settings, remaining):
+                current, rows = candidate, remaining
+        except tomllib.TOMLDecodeError:
+            pass
+    if original is None:
+        return current
+    before, base, edited = (data.splitlines(keepends=True) for data in (original, installed, current))
+    unchanged = SequenceMatcher(None, base, edited, autojunk=False).get_matching_blocks()
+    changes = SequenceMatcher(None, base, before, autojunk=False).get_opcodes()
+    for action, start, end, a, b in reversed(changes):
+        if action == "equal":
+            continue
+        for i, j, length in unchanged:
+            if i <= start and end <= i + length:
+                edited[start+j-i:end+j-i] = before[a:b]
+                break
+    result = b"".join(edited)
+    try:
+        tomllib.loads(result.decode())
+    except (UnicodeError, tomllib.TOMLDecodeError):
+        return current
+    return result

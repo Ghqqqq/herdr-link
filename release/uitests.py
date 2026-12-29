@@ -4,21 +4,22 @@
 
 Every device kind gets lanes, each lane its own simulator. The tests are dealt
 out by the time they took before, so the lanes end together. Tests that measure
-time run afterwards, on a quiet Mac. What fails runs once more, alone: passing
+time run afterwards, on a quiet Mac. A reported failure runs once more, alone: passing
 then makes it "only passed alone", which is reported and still ends with 1, a
-second failure "failed". Without names: every class in USUAL.
+second failure "failed". A missing test, lost lane or unexplained nonzero exit
+also ends with 1. Without names: every class in USUAL.
 Simulators start one after another, each only when the Mac is calm: five at once
 drove its load to 800. One that another run uses is left alone. They stay on for
 the next run; --off shuts those down that this run started.
 """
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 import re
 import signal
 import subprocess
 import sys
-import threading
 import time
 
 HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -33,8 +34,10 @@ BUILT, TREE = (os.path.join(CACHE, k+os.path.basename(HERE)) for k in ("ui-", "t
 KINDS = {"17": ("iPhone-17", "iPhone-17-Pro"), "duo": ("iPhone-Duo",)}
 FIRST = {"17": "HL-Foundation-17", "duo": "HL-Foundation-Duo"}      # these run what must run alone
 USUAL = ("InboxUITests", "AccessUITests", "CloseUITests", "ClearCrewUITests", "ShellUITests", "Shell2UITests", "Shell3UITests",
-         "WalkUITests", "WebUITests", "MacsUITests", "AwakeUITests", "PictureUITests")
-ALONE = ("WalkUITests/", "InboxUITests/testAnsweredCardWaitsForTheFinger", "InboxUITests/testShortOutageMovesNothing")
+         "WalkUITests", "WebUITests", "MacsUITests", "AwakeUITests", "PictureUITests", "AskUITests", "DailyUITests",
+         "DrawerUITests", "EngineUITests", "FileUITests", "HistoryUITests", "SettingsUITests", "TalkUITests", "TermUITests",
+         "RealDayUITests", "TalkLook")
+ALONE = ("WalkUITests/", "WebUITests/testHowLongItTakes", "InboxUITests/testAnsweredCardWaitsForTheFinger", "InboxUITests/testShortOutageMovesNothing")
 DONE = re.compile(r"Test Case '-\[\w+\.(\w+) (\w+)\]' (passed|failed|skipped) \(([\d.]+)")
 WRONG = re.compile(r"error: -\[\w+\.(\w+) (\w+)\] : (.*)")
 
@@ -55,7 +58,9 @@ def tests():
     for name in sorted(os.listdir(folder)):
         if name.endswith(".swift"):
             now = None
-            for line in open(os.path.join(folder, name), encoding="utf-8"):
+            with open(os.path.join(folder, name), encoding="utf-8") as f:
+                lines = f.readlines()
+            for line in lines:
                 m = re.match(r"\s*(?:final |@MainActor )*(?:class|extension)\s+(\w+)", line)
                 now = m[1] if m else now
                 m = re.match(r"\s*(?:@MainActor )?func (test\w+)\(", line)
@@ -102,8 +107,8 @@ def deal(todo, lanes, cost):
     return [p for p in piles if p]
 
 
-def run(folder, name, sim, todo, plan, results, lock):
-    """One lane. What never reported counts as failed."""
+def run(folder, name, sim, todo, plan):
+    """One lane. Return only the tests that reported."""
     # A run that was stopped leaves its settings behind, and the next one trips over them.
     subprocess.run(["xcrun", "simctl", "uninstall", sim["udid"], "local.herdr.handheld"], capture_output=True)
     log = os.path.join(folder, name+".log")
@@ -113,8 +118,7 @@ def run(folder, name, sim, todo, plan, results, lock):
         lane = subprocess.Popen(call, stdout=f, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, start_new_session=True)
         LIVE.append(lane)
         # Apple's test service can stop for good in the middle of a test, with app and
-        # runner idle. A lane that says nothing for five minutes is ended, and what it
-        # did not get to is repeated like a failure.
+        # runner idle. A lane that says nothing for five minutes is ended.
         while lane.poll() is None:
             time.sleep(2)
             if time.time()-os.path.getmtime(log) > 300:
@@ -124,15 +128,17 @@ def run(folder, name, sim, todo, plan, results, lock):
                 except subprocess.TimeoutExpired:
                     os.killpg(lane.pid, signal.SIGKILL)
                     lane.wait()
-    text = open(log, encoding="utf-8", errors="replace").read()
+    with open(log, encoding="utf-8", errors="replace") as f:
+        text = f.read()
     why = {}
     for a, b, said in WRONG.findall(text):
         why.setdefault(f"{a}/{b}", said[:220])
-    ended = {f"{a}/{b}": (how, float(s)) for a, b, how, s in DONE.findall(text)}
-    with lock:
-        for t in todo:
-            how, took = ended.get(t, ("failed", 0))
-            results[t] = (how, took, why.get(t, "" if t in ended else "It never reported, see "+log))
+    ended = {}
+    for a, b, how, s in DONE.findall(text):
+        test = f"{a}/{b}"
+        if test not in ended or how == "failed":
+            ended[test] = (how, float(s), why.get(test, ""))
+    return ended, lane.returncode
 
 
 def main():
@@ -174,17 +180,32 @@ def main():
     if unknown:
         sys.exit("No such test: "+", ".join(unknown))
     todo = [t for t in every if any(t == n or t.startswith(n+"/") for n in wanted)]
-    times = json.load(open(TIMES)) if os.path.exists(TIMES) else {}
+    times = {}
+    if os.path.exists(TIMES):
+        with open(TIMES) as f:
+            times = json.load(f)
     lanes = {k: int(n) for k, n in (part.split("=") for part in a.lanes.split(","))}
-    kinds, lock = a.on.split(","), threading.Lock()
+    kinds, errors = a.on.split(","), []
     results, sims, booted, busy = {k: {} for k in kinds}, {}, [], taken()
 
     def together(jobs):
-        threads = [threading.Thread(target=run, args=(folder, *job, plan, results[kind], lock)) for kind, *job in jobs]
-        for t in threads:
-            t.start()
-        for t in threads:
-            t.join()
+        if not jobs:
+            return
+        with ThreadPoolExecutor(max_workers=len(jobs)) as pool:
+            lanes = [pool.submit(run, folder, *job, plan) for kind, *job in jobs]
+            for (kind, name, _, expected), lane in zip(jobs, lanes):
+                try:
+                    ended, code = lane.result()
+                except (Exception, SystemExit) as e:
+                    errors.append(f"{name} crashed: {e!r}")
+                    ended, code = {}, None
+                # xcodebuild exits with 65 for an ordinary test failure.
+                if code and not (code == 65 and any(t in ended and ended[t][0] == "failed" for t in expected)):
+                    errors.append(f"{name}: xcodebuild exited with {code}, see {name}.log")
+                for t in expected:
+                    if t not in ended:
+                        errors.append(f"{name}: {t} never reported, see {name}.log")
+                    results[kind][t] = ended.get(t, ("missing", 0, "It never reported"))
 
     jobs = []
     for k in kinds:
@@ -225,8 +246,13 @@ def main():
         json.dump(times, f, indent=1, sort_keys=True)
 
     for k in kinds:
+        for t in todo:
+            if t not in results[k]:
+                errors.append(f"{k}: {t} never reported")
         n = [r[0] for r in results[k].values()]
-        print(f"{k}: {n.count('passed')} passed, {n.count('skipped')} skipped, {n.count('failed')} failed")
+        print(f"{k}: {n.count('passed')} passed, {n.count('skipped')} skipped, {n.count('failed')} failed, {n.count('missing')} missing")
+    for error in errors:
+        print(f"error: {error}")
     for title, rows in (("only passed alone", shaky), ("failed", broken)):
         for k, t, said in rows:
             print(f"{title}: {k} {t}: {said}")
@@ -234,7 +260,7 @@ def main():
         for udid in booted:
             subprocess.run(["xcrun", "simctl", "shutdown", udid], capture_output=True)
     print(f"{time.time()-began:.0f} s, logs in {folder}")
-    sys.exit(1 if shaky or broken else 0)
+    sys.exit(1 if errors or shaky or broken else 0)
 
 
 if __name__ == "__main__":

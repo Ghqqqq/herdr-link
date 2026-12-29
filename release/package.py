@@ -2,6 +2,7 @@
 from datetime import datetime
 import hashlib
 import json
+import os
 from pathlib import Path
 import plistlib
 import shutil
@@ -13,12 +14,13 @@ from probe import PYTHON, require, scratch
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent
 APP = "Herdr Link.app"
+PANEL = "HerdrPanel.app"
 VERSION = "3.0"
 BUNDLE = "local.ghostty.herdr-link"
 DESK_VERSION = "Herdr 首页 3.0"
 DESK_FILES = ("VERSION", ".zshenv", "desk.py", "bridge_client.py", "asks.py", "frame.py", "sky.py",
               "live-boot/.zshenv", "live_window.py", "live.py", "live_app.py", "live_page.py",
-              "phone_page.py", "phone_link.py", "qr.py",
+              "phone_page.py", "phone_link.py", "qr.py", "shown_file.py",
               "gate.py", "keys.py", "hands.py", "glyphs.py",
               "layout.py", "runtime.py", "paint.py", "accounts.py", "mobile.py", "remote.py",
               "look.py", "settings_page.py", "wallpaper/Ghostty.icns", "wallpaper/herdr-pasture.png",
@@ -64,7 +66,20 @@ def verify(app):
 
 
 def manifest(folder):
-    return {entry: digest(folder / entry) for entry in (APP, "desk", "config.toml")}
+    entries = (APP, "desk", "config.toml") + ((PANEL,) if (folder / PANEL).exists() else ())
+    return {entry: digest(folder / entry) for entry in entries}
+
+
+def verify_panel(app, fake=False):
+    info = app / "Contents/Info.plist"
+    binary = app / "Contents/MacOS/HerdrPanel"
+    require(info.is_file() and binary.is_file() and os.access(binary, os.X_OK),
+            "控制面板不完整，请重新构建。")
+    data = plistlib.loads(info.read_bytes())
+    require(data.get("CFBundleIdentifier") == "local.ghostty.herdr-panel" and
+            data.get("CFBundleExecutable") == "HerdrPanel", "控制面板标识不符。")
+    if not fake:
+        verify(app)
 
 
 def validate_runtime(folder):
@@ -117,5 +132,6 @@ def validate(folder, fake=False, *, preview=False):
     # the 3.0 dashboard landed. Never let --apply install it as a 3.0 release.
     if preview and (desk / "VERSION").read_text().strip() == "Herdr Dusk 2.4.1 · Afterglow":
         return False
+    verify_panel(folder / PANEL, fake)
     validate_desk(desk)
     return True

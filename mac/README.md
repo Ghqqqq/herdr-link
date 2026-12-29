@@ -1,16 +1,16 @@
-# Herdr Link 2.3  ·  Mac 与 Safari
+# Herdr Link 3.0  ·  Mac 与 Safari
 
-本机已安装，不需要再次运行安装命令。这个源码包没有登录信息、私网身份、设备授权、SSH 密钥或个人用量缓存。原生 iOS 工程单独提供。
+要一起安装主机、首页和控制面板，见[项目首页](../README.zh-CN.md#试一试)。
 
 ## 构建
 
-在配备 Xcode、Go 1.27.5 的 Apple 芯片 Mac 上，从源码包根目录执行以下命令。
+单独构建菜单栏应用时，在 Apple 芯片 Mac 上装好 Xcode，把 Go 1.27.5 加到 PATH，从仓库根目录运行
 
 ```sh
-/bin/zsh phone/build.zsh
+/bin/zsh mac/phone/build.zsh
 ```
 
-产物位于 `phone/bin/Herdr Link.app`，本机使用临时签名。启动需已配置 Herdr 0.9.5、Homebrew Python 3、本机首页和同一用户的授权信息。代码固定使用 `/opt/homebrew/bin/herdr` 和 `/opt/homebrew/bin/python3`。没有安装守护任务。保留 `ts_omit_peerapiserver` 编译选项，避免在 macOS 内核中启用额外的 PeerAPI 监听。Swift 和 Go 的控制通道只使用父子进程的管道。
+产物位于 `mac/phone/bin/Herdr Link.app`，使用临时签名。主机使用 `/opt/homebrew/bin/herdr` 和 `/opt/homebrew/bin/python3`。保留 `ts_omit_peerapiserver` 编译选项，避免在 macOS 内核中启用额外的 PeerAPI 监听。菜单栏应用通过父子进程管道控制主机，首页通过本地套接字接入。
 
 ## 私网边界
 
@@ -19,6 +19,8 @@ SSH 和触屏服务分别使用 tsnet 虚拟网络的 TCP 22 和 80。原生 App
 `desk/phone_api.py` 通过父进程提供的管道处理消息。它对操作、目标和尺寸做检查，使用 Herdr 提供的单终端控制流，不调用强制接管。会话输出不落盘。用量页只返回匿名的 Codex 额度，不提供凭据或账号操作。Termius 继续用独立手机首页。
 
 ## 复核
+
+以下命令在 `mac/` 目录里运行。
 
 `python3 -I qa/legacy.py` 检查 SGR、X10 触控和 UTF-8 拆包。Go 测试覆盖权限、设备范围、暂停和页面资源。xterm.js 6.0.0 已打包，许可随源码提供。
 

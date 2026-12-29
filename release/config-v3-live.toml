@@ -1,0 +1,140 @@
+# Herdr TUI · Ghostty / macOS
+# ⌘⇧H 打开控制面板。Ctrl+B 后按 ? 帮助、s 设置、q 分离。
+onboarding = false
+
+[theme]
+name = "catppuccin"
+
+[theme.custom]
+panel_bg = "reset"
+# 颜色与首页一致，见 docs/design/mac-look.md。暖色只给等你决定的事。
+sidebar_bg = "reset"
+active_row_bg = "#2d3154"
+selection_bg = "#3b3e5c"
+surface0 = "reset"
+surface1 = "#2d3154"
+surface_dim = "#1e1f35"
+overlay0 = "#989cb6"
+overlay1 = "#b0b3c8"
+text = "#f1f1f7"
+subtext0 = "#b0b3c8"
+accent = "#8b91c9"
+yellow = "#b1baff"
+red = "#ffc673"
+teal = "#b0b3c8"
+green = "#989cb6"
+mauve = "#989cb6"
+
+[terminal]
+default_shell = "/bin/zsh"
+shell_mode = "login"
+new_cwd = "follow"
+kitty_graphics = true
+
+[ui]
+sidebar_width = 24
+sidebar_max_width = 27
+agent_panel_sort = "priority"
+status_indicators = "dots"
+show_agent_labels_on_pane_borders = true
+pane_borders = "auto"
+pane_outer_borders = false
+pane_gaps = false
+mouse_capture = true
+hide_tab_bar_when_single_tab = false
+tab_bar_right = [{type="zoom"}, {type="text",text="⌘⇧H 面板  ·  ^B q 分离"}]
+prompt_new_tab_name = false
+confirm_close = true
+window_title = "Herdr · {workspace} / {tab}"
+
+[ui.sidebar.agents]
+row_gap = 1
+rows = [
+  ["state_icon", {token="$hd_folder", fg="#f1f1f7"}],
+  ["machine", {token="$hd_kind",fg="#989cb6"}, {token="state_text", fg="#989cb6", rules=[{equals="等你确认",fg="#ffc673"},{equals="问你",fg="#ffc673"}]}],
+  [{token="$hd_tip", fg="#b0b3c8"}]
+]
+
+[ui.sidebar.spaces]
+row_gap = 1
+rows = [
+  ["state_icon", "workspace"],
+  [{token="$hd_alert",fg="#ffc673"}],
+  [{token="$hd_line",fg="#989cb6"}],
+  [{token="branch",fg="#989cb6"}, "git_status"],
+  [{token="$hd_home_hint",fg="#989cb6"}]
+]
+
+[ui.toast]
+delivery = "terminal"
+delay_seconds = 1
+
+[ui.sound]
+enabled = false
+
+[session]
+resume_agents_on_restore = true
+
+[experimental]
+reveal_hidden_cursor_for_cjk_ime = true
+cjk_ime_agents = ["codex", "claude", "agy"]
+cjk_ime_cursor_shape = "steady_bar"
+
+[keys]
+focus_agent = "prefix+alt+1..9"
+
+# 复用 Ghostty 的 ⌘⇧H (CSI 24;8~)。不抢占普通终端、编辑器的常用键。
+[[keys.command]]
+key = "ctrl+alt+shift+f12"
+type = "shell"
+description = "Herdr 控制面板"
+command = 'exec /usr/bin/open -n "$HOME/.config/herdr/HerdrPanel.app" --args "$HERDR_SOCKET_PATH"'
+
+[[keys.command]]
+key = "prefix+space"
+type = "shell"
+description = "Herdr 控制面板"
+command = 'exec /usr/bin/open -n "$HOME/.config/herdr/HerdrPanel.app" --args "$HERDR_SOCKET_PATH"'
+
+[[keys.command]]
+key = "prefix+enter"
+type = "shell"
+description = "工作台首页"
+command = 'exec /opt/homebrew/bin/python3 -I "$HOME/.config/herdr/desk/desk.py" home'
+
+[[keys.command]]
+key = "prefix+shift+c"
+type = "shell"
+description = "切换或启动 Codex"
+command = 'exec /opt/homebrew/bin/python3 -I "$HOME/.config/herdr/desk/desk.py" codex'
+
+[[keys.command]]
+key = "prefix+shift+a"
+type = "shell"
+description = "切换或启动 Claude Code"
+command = 'exec /opt/homebrew/bin/python3 -I "$HOME/.config/herdr/desk/desk.py" claude'
+
+# Ctrl+B 后按 Ctrl+G。原本的 Shift+G 继续用于 Git 工作树。
+[[keys.command]]
+key = "prefix+ctrl+g"
+type = "shell"
+description = "切换或启动 Antigravity"
+command = 'exec /opt/homebrew/bin/python3 -I "$HOME/.config/herdr/desk/desk.py" agy'
+
+[[keys.command]]
+key = "prefix+shift+m"
+type = "shell"
+description = "远程控制"
+command = 'exec /opt/homebrew/bin/python3 -I "$HOME/.config/herdr/desk/desk.py" remote'
+
+[[keys.command]]
+key = "prefix+shift+u"
+type = "shell"
+description = "账号与用量"
+command = 'exec /opt/homebrew/bin/python3 -I "$HOME/.config/herdr/desk/desk.py" accounts'
+
+[[keys.command]]
+key = "prefix+f"
+type = "shell"
+description = "Fugato Live"
+command = 'exec /opt/homebrew/bin/python3 -I -B "$HOME/.config/herdr/desk/live_window.py" toggle'

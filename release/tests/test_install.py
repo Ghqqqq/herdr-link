@@ -3,6 +3,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 import hashlib
 import json
+import os
 from pathlib import Path
 import plistlib
 import signal
@@ -11,14 +12,16 @@ import subprocess
 import sys
 import threading
 import unittest
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from install_mac import APP, KEEP, STEPS, digest, merge, state_hash
+from install_mac import APP, KEEP, STEPS, Installer, digest, legacy_template, merge, state_hash, swap
 from package import BUNDLE, DESK_FILES, DESK_VERSION, HERE, manifest
-from probe import scratch
+from probe import Failure, scratch
 
 CLI = HERE / "install-mac.zsh"
 MARK = "Herdr · 首页"
+PANEL = "HerdrPanel.app"
 CONFIG = b'# preserved exactly\n[ui]\nsidebar_width = 42\n[[keys.command]]\nkey = "prefix+shift+a"\ncommand = "my own"\ntype = "shell"\n'
 MENU = """#!/bin/zsh -f
 set -eu
@@ -28,6 +31,7 @@ case $1 in
  running) cat "$d/running" ;;
  quit) echo 0 >"$d/running"; echo '{}' >"$s"; echo 1 ;;
  start)
+    mkdir -p "${s:h}"
     v=$(cat "$HOME/Applications/Herdr Link.app/id")
     if [[ $v == 3.0 && -f $d/fail-start ]]; then exit 5; fi
     if [[ $v == 3.0 && -f $d/fail-health ]]; then v=0; fi
@@ -70,6 +74,12 @@ def app(folder, ver):
     put(folder / "Contents/Resources/Phone/phone_api.py")
 
 
+def panel(folder, content):
+    put(folder / PANEL / "Contents/Info.plist", plistlib.dumps(dict(
+        CFBundleIdentifier="local.ghostty.herdr-panel", CFBundleExecutable="HerdrPanel")))
+    put(folder / PANEL / "Contents/MacOS/HerdrPanel", content, 0o700)
+
+
 def pane(key, home):
     return dict(pane_id=key, tab_id="tab_" + key, workspace_id="w", terminal_id="term_" + key,
                 tokens={"hd_home": "1"} if home else {}, label=MARK if home else "leave alone",
@@ -83,9 +93,26 @@ class Handler(socketserver.StreamRequestHandler):
         self.wfile.write(json.dumps(dict(result=value)).encode() + b"\n")
 
 
+@contextmanager
+def control(f, state="Running", info=""):
+    class State(socketserver.StreamRequestHandler):
+        def handle(self):
+            report = dict(type="state", version="3.0", state=state, enabled=False, info=info)
+            self.wfile.write(json.dumps(report).encode() + b"\n")
+
+    with socketserver.UnixStreamServer(str(f.net / "control.sock"), State) as server:
+        thread = threading.Thread(target=server.serve_forever, args=(0.025,), daemon=True)
+        thread.start()
+        try:
+            yield
+        finally:
+            server.shutdown()
+            thread.join(2)
+
+
 class Double:
     def __init__(self, missing=False):
-        self.top = scratch()
+        self.top = scratch(socket_suffix="home/.config/herdr/iphone-net/control.sock")
         self.home = self.top / "home"
         self.root = self.home / ".config/herdr"
         self.net = self.root / "iphone-net"
@@ -98,6 +125,7 @@ class Double:
         self.bad = False
         self.screens = []
         self.views = []
+        self.foreign = set()
         if not missing:
             self.panes["old"] = pane("old", True)
         (self.top / "work").mkdir()
@@ -118,6 +146,7 @@ class Double:
             put(self.root / "desk" / n, "preserve " + n)
         app(self.home / "Applications" / APP, "2.3")
         app(self.out / APP, "3.0")
+        panel(self.out, "new panel")
         for name in DESK_FILES:
             put(self.out / "desk" / name)
         put(self.out / "desk/VERSION", DESK_VERSION)
@@ -142,11 +171,20 @@ class Double:
                         tabs=[dict(tab_id=p["tab_id"], label=self.labels.get(p["tab_id"], "首页"))
                               for p in self.panes.values()]))
         if method == "tab.create":
+            self.launch_env = params["env"]
             self.next += 1
             key = f"h{self.next}"
             p = self.panes[key] = pane(key, True)
             self.labels[p["tab_id"]] = params["label"]
             return dict(root_pane=p, tab=dict(tab_id=p["tab_id"]))
+        if method == "pane.process_info":
+            desk = self.root / "desk"
+            leader = dict(pid=7, name="Python", argv=["Python", "-I", str(desk / "desk.py"), "page"])
+            worker = dict(pid=8, name="Python", argv=["Python", "-I", "-B", str(desk / "bridge/worker.py")])
+            if key in self.foreign:
+                leader = dict(pid=7, name="vim", argv=["vim", "draft"])
+            return dict(process_info=dict(shell_pid=7, foreground_process_group_id=7,
+                                          foreground_processes=[leader, worker]))
         if method == "pane.read":
             if (self.root / "desk/VERSION").read_text() == DESK_VERSION:
                 text = "Traceback" if self.bad else "需要你  进行中  最近   新开"
@@ -176,8 +214,16 @@ class Double:
 
 
 @contextmanager
-def fake(missing=False):
+def fake(missing=False, *, fresh=False):
     f = Double(missing)
+    if fresh:
+        f.home.rename(f.top / "unused")
+        f.root.mkdir(parents=True)
+        f.panes.pop("old", None)
+        put(f.top / "running", "0")
+        put(f.top / "3.0", json.dumps(dict(version="3.0", enabled=False, state="NeedsLogin",
+                                           webReady=False, attached=False, herdrAvailable=True)))
+        f.before = f.tree()
     with socketserver.UnixStreamServer(str(f.root / "herdr.sock"), Handler) as server:
         server.double = f
         t = threading.Thread(target=server.serve_forever, args=(0.025,), daemon=True)
@@ -200,6 +246,567 @@ class Install(unittest.TestCase):
         self.assertEqual(f.panes["keep"], pane("keep", False))
         self.assertFalse(any(k == "keep" for m, k in f.events))
         self.assertEqual(len(f.panes), 2)
+
+    def test_review_stopped_in_memory_never_reloads_saved_grant(self):
+        for action in ("--check", "--apply", "--rollback", "interrupted"):
+            with self.subTest(action=action), fake() as f:
+                app(f.home / "Applications" / APP, "3.0")
+                status = f.net / "status.json"
+                put(status, (f.top / "3.0").read_bytes())
+                if action == "--rollback":
+                    self.ok(f.run("--apply"))
+                if action == "interrupted":
+                    self.assertEqual(f.run("--apply", crash="新菜单已启动").returncode, -signal.SIGKILL)
+                # The same write failure left both the grant and the summary enabled.
+                before = f.tree()
+                grant = (f.net / "access.json").read_bytes()
+                with control(f, info="本次访问已停止，但重启后授权可能恢复。"):
+                    if action in ("--check", "--apply"):
+                        result = f.run(action)
+                        self.assertNotEqual(result.returncode, 0)
+                        self.assertIn("授权", result.stderr)
+                        self.assertEqual(f.tree(), before)
+                        self.assertEqual((f.top / "running").read_text().strip(), "1")
+                    else:
+                        result = f.run("--rollback", f.backup())
+                        self.ok(result)
+                        self.assertTrue((f.backup() / "restored").exists())
+                        self.assertEqual((f.root / "config.toml").read_bytes(), CONFIG)
+                        self.assertEqual((f.root / "desk/desk.py").read_text(), "old code")
+                        self.assertEqual((f.top / "running").read_text().strip(), "0")
+                        self.assertTrue((f.net / "closed").exists())
+                        self.assertIn("打开接入", result.stdout)
+                self.assertEqual((f.net / "access.json").read_bytes(), grant)
+
+    def test_startup_failure_restores_files_and_restarts_previous_host(self):
+        for state in ("Starting", "NeedsLogin", "Running"):
+            for manual in (False, True):
+                with self.subTest(state=state, manual=manual), fake() as f, control(f, state):
+                    healthy = (f.top / "3.0").read_bytes()
+                    report = dict(json.loads(healthy), state=state, enabled=False, webReady=False, eligiblePhones=0)
+                    put(f.top / "3.0", json.dumps(report))
+                    if manual:
+                        self.assertEqual(f.run("--apply", crash="配置已重新加载").returncode, -signal.SIGKILL)
+                        result = f.run("--rollback", f.backup())
+                        self.ok(result)
+                    else:
+                        result = f.run("--apply")
+                        self.assertNotEqual(result.returncode, 0)
+                        self.assertIn("未就绪", result.stderr)
+                    self.assertIn("回滚完成", result.stdout)
+                    self.assertTrue((f.backup() / "restored").exists())
+                    self.unchanged(f)
+                    put(f.top / "3.0", healthy)
+                    self.ok(f.run("--check"))
+
+    def test_unreadable_grant_does_not_block_file_recovery(self):
+        with fake() as f:
+            self.ok(f.run("--apply"))
+            put(f.net / "access.json", "{")
+            (f.net / "access.json").chmod(0)
+            folder = f.backup()
+            result = f.run("--rollback", folder)
+            (f.net / "access.json").chmod(0o600)
+            self.ok(result)
+            self.assertTrue((folder / "restored").exists())
+            self.assertEqual((f.home / "Applications" / APP / "id").read_text(), "2.3")
+            self.assertEqual((f.root / "config.toml").read_bytes(), CONFIG)
+            self.assertEqual((f.root / "desk/desk.py").read_text(), "old code")
+            self.assertEqual((f.net / "access.json").read_text(), "{")
+            self.assertEqual((f.top / "running").read_text().strip(), "0")
+            self.assertTrue((f.net / "closed").exists())
+            self.assertIn("打开接入", result.stdout)
+            self.ok(f.run("--check"))
+
+    def test_failed_host_summary_does_not_block_file_recovery(self):
+        with fake() as f:
+            self.ok(f.run("--apply"))
+            put(f.net / "status.json", "{")
+            self.ok(f.run("--rollback", f.backup()))
+            self.unchanged(f)
+
+    def test_rollback_keeps_unsaved_stop_across_interruption(self):
+        with fake() as f:
+            self.ok(f.run("--apply"))
+            folder = f.backup()
+            with control(f, info="本次访问已停止，但重启后授权可能恢复。"):
+                result = f.run("--rollback", folder, crash="新菜单已退出")
+            self.assertEqual(result.returncode, -signal.SIGKILL)
+            self.assertTrue((f.net / "closed").exists())
+            self.ok(f.run("--rollback", folder))
+            self.assertEqual((f.top / "running").read_text().strip(), "0")
+            self.assertEqual((f.root / "config.toml").read_bytes(), CONFIG)
+
+    def test_menu_failure_does_not_block_file_recovery(self):
+        for action in ("quit", "start"):
+            with self.subTest(action=action), fake() as f:
+                self.ok(f.run("--apply"))
+                folder = f.backup()
+                put(f.top / "bin/menu", MENU.replace("case $1 in", f"[[ $1 != {action} ]] || exit 6\ncase $1 in"))
+                result = f.run("--rollback", folder)
+                self.ok(result)
+                self.assertIn("菜单" if action == "quit" else "主机", result.stdout)
+                self.assertTrue((folder / "restored").exists())
+                self.assertEqual((f.home / "Applications" / APP / "id").read_text(), "2.3")
+                self.assertEqual((f.root / "config.toml").read_bytes(), CONFIG)
+                self.assertEqual((f.root / "desk/desk.py").read_text(), "old code")
+
+    def test_reinstall_with_retained_grant_persists_closed_marker(self):
+        with fake(fresh=True) as f:
+            put(f.net / "access.json", json.dumps(dict(owner=12, device="saved", enabled=True)))
+            put(f.net / "tailscaled.state", "retained")
+            grant = (f.net / "access.json").read_bytes()
+            self.ok(f.run("--check"))
+            marker = f.net / "closed"
+            self.assertFalse(marker.exists())
+            first = f.run("--apply")
+            self.ok(first)
+            self.assertTrue(marker.exists())
+            self.assertEqual(marker.read_bytes(), b"")
+            self.assertEqual(marker.stat().st_mode & 0o777, 0o600)
+            self.assertIn("打开接入", first.stdout)
+            self.ok(f.run("--apply"))
+            self.ok(f.run("--rollback", f.backup()))
+            self.assertTrue(marker.exists())
+            self.assertEqual((f.net / "access.json").read_bytes(), grant)
+            self.assertEqual((f.top / "running").read_text().strip(), "0")
+
+    def test_review_closed_reinstall_and_update(self):
+        for fresh in (True, False):
+            with self.subTest(fresh=fresh), fake(fresh=fresh) as f:
+                if not fresh:
+                    app(f.home / "Applications" / APP, "3.0")
+                    put(f.root / "desk/VERSION", DESK_VERSION)
+                put(f.top / "running", "0")
+                put(f.net / "status.json", "{}")
+                put(f.net / "closed")
+                before = state_hash(f.net)
+                for _ in range(2):
+                    self.ok(f.run("--check"))
+                    result = f.run("--apply")
+                    self.ok(result)
+                    self.assertIn("关闭", result.stdout)
+                    self.assertTrue(f.views)
+                    self.assertEqual((f.top / "running").read_text().strip(), "0")
+                    self.assertEqual(state_hash(f.net), before)
+                self.ok(f.run("--rollback", f.backup()))
+                self.assertEqual((f.top / "running").read_text().strip(), "0")
+                self.assertEqual(state_hash(f.net), before)
+
+    def test_review_atomic_editor_save_at_swap(self):
+        with fake() as f:
+            path = f.root / "config.toml"
+            edit = CONFIG.replace(b"42", b"41 # editor")
+            def race(one, two, **kwargs):
+                if one == path and path.read_bytes() == CONFIG:
+                    put(f.top / "edit", edit)
+                    (f.top / "edit").replace(path)
+                swap(one, two, **kwargs)
+            with patch.dict(os.environ, HOME=str(f.home), HERDR_TEST_ROOT=str(f.top)), \
+                    patch("install_mac.swap", side_effect=race), patch("builtins.print"):
+                with self.assertRaisesRegex(Failure, "交换时配置"):
+                    Installer(False).apply()
+            self.assertEqual(path.read_bytes(), edit)
+            self.assertTrue((f.backup() / "restored").exists())
+            self.ok(f.run("--rollback", f.backup()))
+            self.ok(f.run("--apply"))
+            self.assertTrue(path.read_bytes().startswith(edit))
+
+    def test_review_interrupted_undo_rebuilds_draft_after_save(self):
+        for atomic in (True, False):
+            with self.subTest(atomic=atomic), fake() as f:
+                path = f.root / "config.toml"
+                self.ok(f.run("--apply"))
+                folder = f.backup()
+                put(path, path.read_bytes() + b"\n# first\n")
+                with patch.dict(os.environ, HOME=str(f.home), HERDR_TEST_ROOT=str(f.top)), \
+                        patch("install_mac.swap", side_effect=KeyboardInterrupt), patch("builtins.print"):
+                    with self.assertRaises(KeyboardInterrupt):
+                        Installer(False).rollback(folder)
+                self.assertTrue((folder / "undo.json").exists())
+                saved = f.top / "editor" if atomic else path
+                put(saved, path.read_bytes().replace(b"42", b"41 # second"))
+                if atomic:
+                    saved.replace(path)
+                self.ok(f.run("--rollback", folder))
+                self.assertEqual(path.read_bytes(), CONFIG.replace(b"42", b"41 # second") + b"\n# first\n")
+                self.ok(f.run("--apply"))
+
+    def test_review_killed_during_rollback_swap_after_editor_save(self):
+        for draft in (True, False):
+            with self.subTest(draft=draft), fake() as f:
+                path = f.root / "config.toml"
+                self.ok(f.run("--apply"))
+                folder = f.backup()
+                extra = b"\n# first\n" if draft else b""
+                put(path, path.read_bytes() + extra)
+                def race(one, two):
+                    self.assertEqual(one, path)
+                    self.assertEqual(two.name, "undo.toml" if draft else "config.toml")
+                    put(path, path.read_bytes().replace(b"42", b"41 # late"))
+                    swap(one, two)
+                    raise KeyboardInterrupt
+                with patch.dict(os.environ, HOME=str(f.home), HERDR_TEST_ROOT=str(f.top)), \
+                        patch("install_mac.swap", side_effect=race), patch("builtins.print"):
+                    with self.assertRaises(KeyboardInterrupt):
+                        Installer(False).rollback(folder)
+                self.ok(f.run("--rollback", folder))
+                self.assertEqual(path.read_bytes(), CONFIG.replace(b"42", b"41 # late") + extra)
+
+    def test_review_surviving_original_on_subpage(self):
+        for page in ("手机", "账号与用量", "设置"):
+            with self.subTest(page=page), fake() as f:
+                app(f.home / "Applications" / APP, "3.0")
+                put(f.net / "status.json", (f.top / "3.0").read_bytes())
+                put(f.root / "desk/VERSION", DESK_VERSION)
+                self.assertEqual(f.run("--apply", crash="新首页已创建").returncode, -signal.SIGKILL)
+                f.screens = [page + "   ‹ Q 返回"]
+                self.ok(f.run("--rollback", f.backup()))
+                self.assertNotIn(("pane.read", "old"), f.events)
+                self.assertEqual(set(f.panes), {"keep", "old"})
+                self.ok(f.run("--check"))
+
+    def test_review_legacy_shortcuts_without_live(self):
+        template = legacy_template(live=False)
+        # The exact template from 0887840, before Live.
+        self.assertEqual(hashlib.sha256(template).hexdigest(),
+                         "c3c21fdeac50ba53b0646f80a403773df59e034a8a719e161dc056171e1ba018")
+        custom = b"[ui]\nsidebar_width = 42\n"
+        all_keys = merge(custom, template)[0]
+        for source in (custom, all_keys.rsplit(b"\n[[keys.command]]", 1)[0], (HERE / "config-v3.toml").read_bytes()):
+            with self.subTest(size=len(source)), fake() as f:
+                path = f.root / "config.toml"
+                app(f.home / "Applications" / APP, "3.0")
+                put(f.net / "status.json", (f.top / "3.0").read_bytes())
+                put(f.root / "desk/VERSION", DESK_VERSION)
+                put(path, source)
+                self.ok(f.run("--apply"))
+                folder = f.backup()
+                record = json.loads((folder / "record.json").read_bytes())
+                record.pop("merged")
+                record["config"] = digest(folder / "config.toml")
+                put(folder / "record.json", json.dumps(record))
+                (f.root / "desk/live_window.py").rename(f.top / "unused-live")
+                previous = merge(source, template)[0] + b"\n# later\n"
+                put(path, previous)
+                if source == custom:
+                    self.ok(f.run("--apply"))
+                    self.assertIn(b"live_window.py", path.read_bytes())
+                    self.ok(f.run("--rollback", f.backup()))
+                    self.assertEqual(path.read_bytes(), previous)
+                self.ok(f.run("--rollback", folder))
+                self.assertEqual(path.read_bytes(), source + b"\n# later\n")
+
+    def test_legacy_live_keeps_later_shortcuts(self):
+        with fake() as f:
+            self.ok(f.run("--apply"))
+            folder = f.backup()
+            record = json.loads((folder / "record.json").read_bytes())
+            record.pop("merged")
+            put(folder / "record.json", json.dumps(record))
+            # The user added the two file shortcuts after the Live release.
+            (f.root / "desk/shown_file.py").rename(f.top / "unused-shown-file")
+            path = f.root / "config.toml"
+            live = merge(CONFIG, legacy_template(live=True))[0]
+            header = b"\n[[keys.command]]"
+            later = b"".join(header + row for row in path.read_bytes().split(header)[1:] if b"shown_file.py" in row)
+            self.assertEqual(later.count(b"shown_file.py"), 2)
+            put(path, live + later)
+            self.ok(f.run("--rollback", folder))
+            self.assertEqual(path.read_bytes(), CONFIG + later)
+
+    def test_existing_30_panel_needs_only_a_backup(self):
+        with fake() as f:
+            app(f.home / "Applications" / APP, "3.0")
+            put(f.net / "status.json", (f.top / "3.0").read_bytes())
+            put(f.root / PANEL / "Contents/MacOS/HerdrPanel", "older panel")
+            f.before = f.tree()
+            self.ok(f.run("--check"))
+            self.ok(f.run("--apply"))
+            self.assertEqual((f.backup() / PANEL / "Contents/MacOS/HerdrPanel").read_text(), "older panel")
+            self.ok(f.run("--rollback", f.backup()))
+            self.unchanged(f)
+
+    def test_review_bootstrap_with_custom_zshenv(self):
+        with fake(fresh=True) as f:
+            desk = f.root / "desk"
+            put(desk / ".zshenv", "# custom\nexit 77\n")
+            put(f.out / "desk/desk.py", "import sys; print(sys.flags.isolated, *sys.argv)")
+            put(f.out / "ready.json", json.dumps(manifest(f.out)))
+            self.ok(f.run("--apply"))
+            env = dict(f.launch_env, HOME=str(f.home), HERDR_PANE_ID="new", HERDR_SOCKET_PATH=str(f.root / "herdr.sock"))
+            output = subprocess.check_output(["/bin/zsh", "-lc", "exit 71"], env=env, text=True, timeout=5)
+            self.assertEqual(output.strip(), "1 " + str(desk / "desk.py") + " page")
+            self.assertEqual((desk / ".zshenv").read_text(), "# custom\nexit 77\n")
+
+    def test_review_user_settings_survive_repeated_updates(self):
+        with fake(fresh=True) as f:
+            path = f.root / "config.toml"
+            source = b'[ui]\nstatus_indicators = "symbols"\n'
+            put(path, source)
+            for _ in range(3):
+                self.ok(f.run("--apply"))
+                self.assertTrue(path.read_bytes().startswith(source))
+            self.ok(f.run("--rollback", f.backup()))
+            self.ok(f.run("--apply"))
+            self.assertTrue(path.read_bytes().startswith(source))
+
+    def test_review_first_install_undo_managed_shortcuts(self):
+        for edited in (False, True):
+            with self.subTest(edited=edited), fake(fresh=True) as f:
+                path = f.root / "config.toml"
+                self.ok(f.run("--apply"))
+                data = path.read_bytes()
+                self.assertEqual(data.count(b"[[keys.command]]"), 11)
+                if edited:
+                    data = data.replace(b"prefix+enter", b"prefix+custom")
+                put(path, data + b"\n# my comment\n")
+                self.ok(f.run("--rollback", f.backup()))
+                remaining = path.read_bytes()
+                self.assertEqual(remaining.count(b"[[keys.command]]"), int(edited))
+                self.assertEqual(b"prefix+custom" in remaining, edited)
+                self.assertIn(b"# my comment", remaining)
+
+    def test_first_install_and_repeat_before_login(self):
+        for prior in (None, CONFIG):
+            with self.subTest(config=bool(prior)), fake(fresh=True) as f:
+                path = f.root / "config.toml"
+                if prior:
+                    put(path, prior)
+                    put(f.root / "desk/.zshenv", "# custom")
+                before = f.tree()
+                checked = f.run("--check")
+                self.ok(checked)
+                self.assertIn("首次安装", checked.stdout)
+                self.assertEqual(f.tree(), before)
+                self.assertFalse(f.events or (f.root / "backups").exists())
+                result = f.run("--apply")
+                self.ok(result)
+                self.assertIn("登录 Tailscale", result.stdout)
+                self.assertIn("「手机」", result.stdout)
+                self.assertIn("允许", result.stdout)
+                self.assertNotIn("主机授权通过", result.stdout)
+                first = f.backup()
+                self.assertEqual((f.top / "running").read_text().strip(), "1")
+                self.assertEqual(json.loads((f.net / "status.json").read_bytes())["state"], "NeedsLogin")
+                self.assertTrue(f.views and MARK == f.panes["h1"]["label"])
+                self.assertEqual(f.panes["keep"], pane("keep", False))
+                if prior:
+                    self.assertEqual((first / "config.toml").read_bytes(), prior)
+                    self.assertTrue(path.read_bytes().startswith(prior))
+                    self.assertEqual((f.root / "desk/.zshenv").read_text(), "# custom")
+                else:
+                    self.assertEqual(path.read_bytes(), (f.out / "config.toml").read_bytes())
+                put(path, path.read_bytes() + b"\n# mine\n")
+                put(f.net / "network.json", '{"policy":"mixed"}')
+                user = f.tree()
+                self.ok(f.run("--check"))
+                self.ok(f.run("--apply"))
+                self.assertEqual(f.tree(), user)
+                self.assertFalse((f.net / "access.json").exists() or (f.net / "tailscaled.state").exists())
+                self.ok(f.run("--rollback", f.backup()))
+                self.assertEqual(f.tree(), user)
+                self.ok(f.run("--rollback", first))
+                self.assertEqual((f.top / "running").read_text().strip(), "0")
+                self.assertFalse((f.home / "Applications" / APP).exists())
+                self.assertIn(b"# mine", path.read_bytes())
+                self.assertEqual(list(f.panes), ["keep"])
+
+    def test_panel_backup_install_verify_and_rollback(self):
+        for existing in (False, True):
+            with self.subTest(existing=existing), fake() as f:
+                if existing:
+                    panel(f.root, "original")
+                f.before = f.tree()
+                self.ok(f.run("--apply"))
+                self.assertEqual((f.root / PANEL / "Contents/MacOS/HerdrPanel").read_text(), "new panel")
+                self.ok(f.run("--rollback", f.backup()))
+                self.unchanged(f)
+                panel(f.out, "changed")
+                self.assertNotEqual(f.run("--check").returncode, 0)
+                self.unchanged(f)
+
+    def test_editor_save_during_preflight(self):
+        with fake() as f:
+            path = f.root / "config.toml"
+            previous = f.reply
+            def reply(method, **params):
+                if method == "session.snapshot":
+                    f.reply = previous
+                    put(path, CONFIG.replace(b"42", b"41"))
+                return previous(method, **params)
+            f.reply = reply
+            self.assertNotEqual(f.run("--apply").returncode, 0)
+            self.assertEqual(path.read_bytes(), CONFIG.replace(b"42", b"41"))
+            self.assertEqual((f.home / "Applications" / APP / "id").read_text(), "2.3")
+            self.ok(f.run("--apply"))
+            self.assertIn(b"width = 41", path.read_bytes())
+
+    def test_editor_save_after_install(self):
+        for atomic in (True, False):
+            with self.subTest(atomic=atomic), fake() as f:
+                path = f.root / "config.toml"
+                self.ok(f.run("--apply"))
+                edited = path.read_bytes().replace(b"42", b"41 # changed")
+                saved = f.root / "editor" if atomic else path
+                put(saved, edited)
+                if atomic:
+                    saved.replace(path)
+                self.ok(f.run("--rollback", f.backup()))
+                self.assertEqual(path.read_bytes(), CONFIG.replace(b"42", b"41 # changed"))
+                self.ok(f.run("--apply"))
+                self.assertIn(b"41 # changed", path.read_bytes())
+
+    def test_editor_save_during_exchange(self):
+        for restore in (False, True):
+            with self.subTest(restore=restore), fake() as f:
+                path = f.root / "config.toml"
+                if restore:
+                    self.ok(f.run("--apply"))
+                saved = path.read_bytes().replace(b"42", b"41 # last moment")
+                def race(one, two, **kwargs):
+                    if one == path and b"42" in path.read_bytes():
+                        put(path, saved)
+                    swap(one, two, **kwargs)
+                with patch.dict(os.environ, HOME=str(f.home), HERDR_TEST_ROOT=str(f.top)), \
+                        patch("install_mac.swap", side_effect=race), patch("builtins.print"):
+                    installer = Installer(False)
+                    if restore:
+                        installer.rollback(f.backup())
+                    else:
+                        with self.assertRaises(Failure):
+                            installer.apply()
+                self.assertEqual(path.read_bytes(), CONFIG.replace(b"42", b"41 # last moment"))
+                self.assertTrue((f.backup() / "restored").exists())
+
+    def test_interrupted_first_install(self):
+        def interrupt(step):
+            with fake(fresh=True) as f:
+                if step == "主机授权通过":
+                    step = "主机已启动，接入未启用"
+                crash = f.run("--apply", crash=step)
+                self.assertEqual(crash.returncode, -signal.SIGKILL, step + crash.stderr)
+                self.ok(f.run("--rollback", f.backup()))
+                self.assertFalse(any(p.exists() for p in (f.home / "Applications" / APP, f.root / PANEL,
+                                                          f.root / "desk", f.root / "config.toml")))
+                self.assertEqual(list(f.panes), ["keep"])
+                self.assertEqual((f.top / "running").read_text().strip(), "0")
+                self.ok(f.run("--check"))
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            list(pool.map(interrupt, STEPS))
+
+    def test_foreign_process_in_pending_home_is_never_closed(self):
+        for marked in (True, False):
+            with self.subTest(marked=marked), fake() as f:
+                self.assertEqual(f.run("--apply", crash="新首页已创建").returncode, -signal.SIGKILL)
+                if not marked:
+                    f.panes["h1"].update(tokens={}, label="editor")
+                f.foreign.add("h1")
+                f.run("--rollback", f.backup())
+                self.assertIn(("pane.process_info", "h1"), f.events)
+                self.assertNotIn(("pane.close", "h1"), f.events)
+                self.assertIn("h1", f.panes)
+
+    def test_retry_must_finish_drawing_restored_home(self):
+        with fake() as f:
+            put(f.root / "desk/VERSION", DESK_VERSION)
+            self.ok(f.run("--apply"))
+            folder = f.backup()
+            self.assertEqual(f.run("--rollback", folder, crash="恢复首页已创建").returncode, -signal.SIGKILL)
+            f.bad = True
+            before = len(f.views)
+            self.assertNotEqual(f.run("--rollback", folder).returncode, 0)
+            self.assertGreater(len(f.views), before)
+            self.assertIn("h1", f.panes)
+            self.assertFalse((folder / "restored").exists())
+            f.bad = False
+            self.ok(f.run("--rollback", folder))
+            self.assertEqual(set(f.panes), {"keep", "h2"})
+            self.assertEqual(f.labels["tab_h2"], "首页")
+            self.assertIn(("tab.move", None), f.events)
+
+    def test_interrupted_private_change_and_paused_rollback(self):
+        for paused in (False, True, "status only"):
+            with self.subTest(paused=paused), fake() as f:
+                if paused:
+                    self.ok(f.run("--apply"))
+                    if paused is True:
+                        access = f.net / "access.json"
+                        put(access, json.dumps(dict(json.loads(access.read_bytes()), enabled=False)))
+                    reports = [f.net / "status.json"]
+                    if paused is True:
+                        reports.extend((f.top / "3.0", f.top / "2.3"))
+                    for file in reports:
+                        put(file, json.dumps(dict(json.loads(file.read_bytes()), enabled=False, webReady=False)))
+                else:
+                    self.assertEqual(f.run("--apply", crash="新菜单已启动").returncode, -signal.SIGKILL)
+                put(f.net / "network.json", '{"policy":"mixed"}')
+                private = state_hash(f.net)
+                folder = f.backup()
+                recovered = f.run("--rollback", folder)
+                self.ok(recovered)
+                self.assertEqual((f.top / "running").read_text().strip(), "1")
+                self.assertIn("私网", recovered.stdout)
+                self.assertTrue((folder / "restored").exists())
+                self.assertEqual((f.root / "config.toml").read_bytes(), CONFIG)
+                self.assertEqual((f.home / "Applications" / APP / "id").read_text(), "2.3")
+                self.assertEqual(state_hash(f.net), private)
+                self.ok(f.run("--apply"))
+                self.assertEqual(state_hash(f.net), private)
+
+    def test_rollback_does_not_reopen_closed_access(self):
+        with fake() as f:
+            self.ok(f.run("--apply"))
+            put(f.top / "running", "0")
+            put(f.net / "status.json", "{}")
+            put(f.net / "closed")
+            self.ok(f.run("--rollback", f.backup()))
+            self.assertEqual((f.top / "running").read_text().strip(), "0")
+            self.assertTrue((f.net / "closed").exists())
+            self.assertEqual((f.home / "Applications" / APP / "id").read_text(), "2.3")
+
+    def test_check_and_rollback_refuse_attached_phone(self):
+        with fake() as f:
+            self.ok(f.run("--apply"))
+            path = f.net / "status.json"
+            put(path, json.dumps(dict(json.loads(path.read_bytes()), attached=True)))
+            before = f.tree()
+            f.events.clear()
+            for args in (("--check",), ("--apply",), ("--rollback", f.backup())):
+                result = f.run(*args)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("断开", result.stderr)
+                self.assertEqual(f.tree(), before)
+                self.assertFalse(f.events)
+
+    def test_check_tools_space_and_path(self):
+        with fake() as f:
+            tool = f.top / "bin/herdr"
+            tool.chmod(0o600)
+            for flag in ("--check", "--apply"):
+                result = f.run(flag)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("Herdr", result.stderr)
+                self.unchanged(f)
+            tool.chmod(0o700)
+            with patch.dict(os.environ, HOME=str(f.home), HERDR_TEST_ROOT=str(f.top)):
+                installer = Installer(True)
+                with patch("install_mac.shutil.disk_usage") as disk:
+                    disk.return_value.free = 1
+                    with self.assertRaisesRegex(Failure, "空间"):
+                        installer.preflight(True)
+                installer.page.sock = f.root / ("长"*36 + ".sock")
+                with self.assertRaisesRegex(Failure, "路径过长"):
+                    installer.preflight(True)
+            self.assertFalse(f.events)
+
+    def test_compact_home_and_traceback_title(self):
+        for view in (" HERDR  ~/example  / 搜索\n C Codex   A Claude   G Agy    T 终端\n 会话 1\n 1 Traceback in loader",
+                     "进行中  1\n  ❯ 1  ●  Traceback in loader  Codex\n 新开  C Codex  T 终端"):
+            with self.subTest(view=view), fake() as f:
+                f.screens = [view]
+                self.ok(f.run("--apply"))
+                self.assertEqual(f.views[-1], view)
 
     def test_live_boot_on_preserved_330_and_custom_zshenv(self):
         source = HERE.parent / "mac/desktop/desk"
@@ -268,6 +875,35 @@ class Install(unittest.TestCase):
             self.assertTrue((f.root / "desk/phone_link.py").is_file())
             self.assertFalse((f.net / "closed").exists())
             self.ok(f.run("--rollback", f.backup()))
+            self.unchanged(f)
+
+    def test_list_names_oldest_mac_and_legacy_record_rolls_back(self):
+        with fake() as f:
+            template = legacy_template(live=True)
+            self.assertEqual(hashlib.sha256(template).hexdigest(),
+                             "ae401f4fd5f40edd917dccaf42e0b0dd047e4a1c122e5a033d8f8e44d3544227")
+            put(f.out / "config.toml", template)
+            put(f.out / "ready.json", json.dumps(manifest(f.out)))
+            app(f.home / "Applications" / APP, "3.0")
+            put(f.net / "status.json", (f.top / "3.0").read_bytes())
+            panel(f.root, "previous")
+            f.before = f.tree()
+            self.ok(f.run("--apply"))
+            folder = f.backup()
+            record = json.loads((folder / "record.json").read_bytes())
+            for key in ("enabled", "merged"):
+                record.pop(key)
+            record["config"] = digest(folder / "config.toml")
+            record["pairs"].pop(PANEL)
+            (folder / "merged.toml").rename(f.top / "unused")
+            (f.root / PANEL).rename(f.top / PANEL)
+            (folder / "swap" / PANEL).rename(f.root / PANEL)
+            put(folder / "record.json", json.dumps(record))
+            listing = subprocess.run([HERE / "back-to-2.3.command", "--list"], capture_output=True, text=True,
+                                     env=dict(HOME=str(f.home), HERDR_TEST_ROOT=str(f.top)))
+            self.ok(listing)
+            self.assertIn("3.0", listing.stdout)
+            self.ok(f.run("--rollback", folder))
             self.unchanged(f)
 
     def test_second_apply_then_reverse_both(self):

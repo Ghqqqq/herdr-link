@@ -12,15 +12,15 @@ It only reads. A question of a worker is answered by the main conversation, so t
 
 ## Opening and closing
 
-- `Ctrl+B F` opens and closes it beside the conversation that has the focus, for every assistant. Pressed inside the page it closes the page. `Q` and `Esc` do the same.
+- `Ctrl+B F` opens the page beside the conversation that has the focus, for every assistant. Pressed again, or inside the page, it asks the page to exit. If an older page cannot take the request or there is no answer within two seconds, use `Q` or `Esc` in the page.
 - It opens by itself beside a Codex or Antigravity session, once for each conversation, when workers start there while the session is in view and there is room at its right: the conversation keeps at least 80 columns. The focus stays where it was. Closed once, it stays closed for that conversation. The page 设置 of the home switches this off. Claude Code has a pane of its own, there only the key opens this one.
 - It ends with its conversation. When another conversation begins in the pane, it shows that one.
-- It is not a session: the home, the phone, the control panel and the sidebar leave it out. Its mark is the token `hd_live`, which only counts for the terminal in `hd_live_own`. `hd_live_for` names the pane it belongs to.
+- The home, the phone, the control panel and the sidebar leave the page out while its mark is fresh. The page checks that it runs alone in the foreground and renews `hd_live` and `hd_live_at` every minute for the terminal in `hd_live_own`. The mark expires after 75 seconds. Older marks without a timestamp also need the terminal title `Fugato Live` and expire when Herdr restarts or a day after the update, whichever comes first. `hd_live_for` and `hd_live_tid` name the conversation's pane and terminal.
 
 ## The page
 
 - Three lines for each one at work, with its animal; one line for everything that has ended. In a low window everybody gets one line, and the open one stays in view.
-- The one that waits is shown first, until the user has chosen another one with `↑` `↓` or a click.
+- The one that waits is shown first, unless the user is reading further up or has chosen another one with `↑` `↓` or a click.
 - Three or more commands in a row that worked become one line, `5 条命令：rg ×2、sed ×2、git`. One that failed keeps its line, with the last lines it wrote. `E` or a click unfolds.
 - Whoever scrolls up is not pulled down by news: what is read stays where it is. The bottom line says how much has come and `G` goes there.
 - `g`, or a click on the goal, shows the goal and all criteria in the place of the conversation.

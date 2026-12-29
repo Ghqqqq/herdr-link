@@ -47,8 +47,8 @@ skills, model and effort, files and photos, pages that run on the Mac, and a ful
 terminal. While something runs the app stays connected behind other apps and says
 when somebody waits for you, again without a server in the middle. Several Macs can
 be connected at once: their sessions stand in one list, and each says where it runs.
-The app can carry its own Tailscale node, so it needs no VPN app beside it.
-Everything works in an offline demo without a Mac.
+After pairing, the app can use its own Tailscale node. The offline demo uses
+sample data. Opening pages hosted on a Mac needs a connection to it.
 
 ## On the Mac
 
@@ -62,6 +62,11 @@ done, starts assistants in the right folder, shows the weekly limits and looks
 after the phone. The pasture behind it is a wallpaper for Ghostty at night, dusk
 or dawn. It lies behind the pages of the phone as well: choose it on either side,
 or take a picture of your own.
+
+| In any assistant pane | Action |
+| --- | --- |
+| `Ctrl+B` then `Shift+O` | Open the file on screen in its default Mac app, even if Codex can’t preview it. |
+| `Ctrl+B` then `Y` | Copy the file’s full path. |
 
 ## The family
 
@@ -134,31 +139,42 @@ so take its permission back in the home when you lose it.
 
 ## Try it
 
-The demo needs Xcode and nothing else (tested with 27.3):
+For the demo, install Xcode and an iOS 17 or newer simulator runtime.
 
 ```sh
 git clone https://github.com/Ghqqqq/herdr-link.git
-open herdr-link/ios/HerdrLink.xcodeproj      # scheme HerdrLink, any simulator, then “体验离线演示”
+cd herdr-link
+open ios/HerdrLink.xcodeproj
 ```
 
-To build the Mac side you need an Apple silicon Mac with Herdr 0.9.5, Python 3.14
-from Homebrew, Xcode, XcodeGen and Go 1.27.5 in `.toolchain/go`. Ghostty 1.2 or
-later is recommended. The build runs all tests of host, bridge and home first:
+Run HerdrLink on the simulator and tap “先看演示”.
+
+On an Apple silicon Mac with macOS 14 or later, open Xcode once and select its
+command line tools. Use Herdr 0.9.5 and Python 3.14 or later in
+`/opt/homebrew/bin` (`brew install python`). Extract the Go 1.27.5 darwin-arm64
+archive into `.toolchain/` so `.toolchain/go/bin/go version` works.
+Ghostty 1.2 or later is optional.
+
+Open a Herdr workspace with a zsh login shell. Sign in to the assistants you use.
+For an update, leave the menu app running and disconnect the phone first.
+From the repository root in a separate Terminal window, run
 
 ```sh
-release/build-mac.zsh
-release/install-mac.zsh --check
-release/install-mac.zsh --apply
+release/build-mac.zsh && release/install-mac.zsh --apply
 ```
 
-For an iPhone, run `ios/NodeBridge/build.sh` once if you want the built-in
-connection, then choose your own team in Xcode. With a free Apple account the app
-runs for seven days, then it has to be installed again.
+The build runs the Mac tests. On another Mac, `--quick` skips them.
+Use `release/install-mac.zsh --check` to preview an install after building.
+Keep the [backup for rollback](release/README.md).
+
+For an iPhone, choose your Personal Team in Xcode. A free profile usually lasts
+seven days. Sign in to the same Tailscale account in the Mac menu and the
+Tailscale app on the phone. In the Herdr home, open 手机, allow the phone and
+enter the Mac’s Tailscale IP address shown there in Herdr Link. See the [iPhone notes](ios/README.md)
+for the optional built-in connection.
 
 ### Next
 
-- A guided first installation. Today `install-mac.zsh` updates a Herdr Link that is
-  already paired, and the build checks itself against a separate Herdr in `.lab/`.
 - An interface in English beside the Chinese one.
 - The iPhone app without Xcode.
 

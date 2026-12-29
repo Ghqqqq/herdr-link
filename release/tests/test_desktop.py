@@ -6,7 +6,7 @@ import unittest
 from unittest.mock import Mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from config_merge import BASELINE, SETTINGS, SHIPPED, merge
+from config_merge import BASELINE, SETTINGS, SHIPPED, merge, undo_merge
 from home import Home, healthy_screen
 from package import ROOT, RUNTIME, copy, package_desk, validate_desk
 from probe import Failure, expected_terminals, scratch
@@ -16,11 +16,25 @@ OLD = BASELINE.encode()
 
 
 class Appearance(unittest.TestCase):
+    def test_undo_one_binding_at_a_time_preserving_later_settings(self):
+        source = b'[ui]\nsidebar_width = 42'
+        installed = merge(source, NEW)[0]
+        added = b'[mine]\nname = "personal"\n'
+        result = undo_merge(source, installed, installed + added)
+        self.assertEqual(result, source + b"\n" + added)
+        changed = installed.replace(b"prefix+enter", b"prefix+custom") + b"# later\n"
+        result = undo_merge(source, installed, changed)
+        self.assertEqual(result.count(b"[[keys.command]]"), 1)
+        self.assertIn(b"prefix+custom", result)
+        self.assertIn(b"# later", result)
+        for latest in (b'keys = "custom"\n', b'[keys]\ncommand = "mine"\n', b"[unfinished"):
+            self.assertEqual(undo_merge(source, installed, latest), latest)
+
     def test_every_earlier_release_and_idempotence(self):
         for source, changed in zip(SHIPPED, (20, 19), strict=True):
             source = source.encode()
             updated, *counts = merge(source, NEW)
-            self.assertEqual(counts, [1, 0, changed, len(SETTINGS)-changed])
+            self.assertEqual(counts, [3, 0, changed, len(SETTINGS)-changed])
             self.assertEqual(tomllib.loads(updated.decode()), tomllib.loads(NEW.decode()))
             self.assertEqual([s for s in updated.splitlines() if s.startswith(b"#")],
                              [s for s in source.splitlines() if s.startswith(b"#")])
@@ -31,7 +45,7 @@ class Appearance(unittest.TestCase):
             with self.subTest(modified=modified):
                 source = OLD.replace(b'["machine", {token=', modified)
                 updated, *counts = merge(source, NEW)
-                self.assertEqual(counts, [1, 0, 19, 1])
+                self.assertEqual(counts, [3, 0, 19, 1])
                 def group(data):
                     return data.split(b"[ui.sidebar.agents]")[1].split(b"[ui.sidebar.spaces]")[0]
                 self.assertEqual(group(updated), group(source))
@@ -40,8 +54,8 @@ class Appearance(unittest.TestCase):
     def test_a_comment_on_a_row_that_goes_away_keeps_the_rows(self):
         source = OLD.replace(b'"$hd_home_hint",fg="#a8c7ff"}]', b'"$hd_home_hint",fg="#a8c7ff"}] # mine')
         updated, *counts = merge(source, NEW)
-        self.assertEqual(counts, [1, 0, 19, 1])
-        self.assertEqual(updated.rsplit(b"\n[[keys.command]]", 1)[0].split(b"[ui.sidebar.spaces]")[1],
+        self.assertEqual(counts, [3, 0, 19, 1])
+        self.assertEqual(updated.rsplit(b"\n[[keys.command]]", 3)[0].split(b"[ui.sidebar.spaces]")[1],
                          source.split(b"[ui.sidebar.spaces]")[1])
 
     def test_comments_whitespace_and_crlf_survive(self):
@@ -50,19 +64,19 @@ class Appearance(unittest.TestCase):
         source = source.replace(b'#a8b4ce"}],', b'#a8b4ce"}], # keep')
         source = source.replace(b"\n", b"\r\n").rstrip()
         updated, *counts = merge(source, NEW)
-        self.assertEqual(counts, [1, 0, 20, 0])
+        self.assertEqual(counts, [3, 0, 20, 0])
         self.assertIn(b"  green  =  '#989cb6'   # note\r\n", updated)
         self.assertIn(b'  # own comment\r\n\t["machine", {token="$hd_kind",fg="#989cb6"}, ', updated)
         self.assertIn(b'"#ffc673"}]}], # keep\r\n', updated)
         self.assertNotIn(b"\n", updated.replace(b"\r\n", b""))
-        self.assertFalse(updated.rsplit(b"\r\n[[keys.command]]", 1)[0].endswith(b"\r\n"))
+        self.assertFalse(updated.rsplit(b"\r\n[[keys.command]]", 3)[0].endswith(b"\r\n"))
 
     def test_old_line_in_a_multiline_string_is_never_changed(self):
         source = OLD.replace(b'green = "#8de0ca"', b'green = """#8de0ca"""')
         source += b'\n[extra]\nexample = """\ngreen = "#8de0ca"\n"""\n'
         updated, *counts = merge(source, NEW)
-        self.assertEqual(counts, [1, 0, 19, 1])
-        self.assertEqual(updated.rsplit(b"\n[[keys.command]]", 1)[0].split(b"[extra]")[1], source.split(b"[extra]")[1])
+        self.assertEqual(counts, [3, 0, 19, 1])
+        self.assertEqual(updated.rsplit(b"\n[[keys.command]]", 3)[0].split(b"[extra]")[1], source.split(b"[extra]")[1])
         self.assertIn(b'green = """#8de0ca"""', updated)
 
     def test_nothing_is_added_to_a_palette_of_the_users_own(self):
@@ -87,6 +101,19 @@ class Appearance(unittest.TestCase):
 
 
 class Payload(unittest.TestCase):
+    def test_review_demo_command_and_address(self):
+        for name in ("README.md", "README.zh-CN.md"):
+            text = (ROOT / name).read_text()
+            self.assertIn("\nopen ios/HerdrLink.xcodeproj\n", text)
+            self.assertIn("先看演示", text)
+        self.assertIn("Mac’s Tailscale IP address", (ROOT / "README.md").read_text())
+
+    def test_review_compact_warning_and_session_title(self):
+        body = "\n C Codex   A Claude   G Agy    T 终端\n 会话 1\n 1 Codex\n 正在重新连接"
+        self.assertTrue(healthy_screen(" HERDR  ~/example  / 搜索" + body, True))
+        for warning in ("正在重新连接", "连不上 Herdr", "暂时读不到请求的内容", "暂时只能看到基本状态"):
+            self.assertFalse(healthy_screen(" " + warning + "   / 搜索" + body, True))
+
     def test_packaged_home_draws_without_source_fallback(self):
         work = scratch()
         copy(ROOT / "mac/desktop/desk", work / "mac/desktop/desk")
@@ -148,7 +175,7 @@ class Payload(unittest.TestCase):
     def test_live_preserves_a_custom_binding(self):
         existing = b'[[keys.command]]\nkey="prefix+f"\ncommand="other"\n'
         merged, added, conflicts, *_ = merge(OLD + existing, NEW)
-        self.assertEqual((added, conflicts), (0, 1))
+        self.assertEqual((added, conflicts), (2, 1))
         self.assertIn(existing, merged)
         self.assertNotIn(b"live_window.py", merged)
 

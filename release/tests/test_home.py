@@ -23,11 +23,13 @@ class HomeIntegration(unittest.TestCase):
         config = root / "config.toml"
         config.write_text('onboarding = false\n[terminal]\ndefault_shell = "/bin/zsh"\n'
                           'shell_mode = "login"\n[update]\nversion_check = false\nmanifest_check = false\n')
+        page = Home(root, False, lambda _: None)
+        if len(bytes(page.sock)) >= 104:
+            page.sock = scratch(socket_suffix="herdr.sock") / "herdr.sock"
         env = dict(HOME=str(work), SHELL="/bin/zsh", TERM="xterm-256color", LANG="en_US.UTF-8",
                    PATH="/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin", XDG_CONFIG_HOME=str(root.parent),
-                   HERDR_CONFIG_PATH=str(config), HERDR_SOCKET_PATH=str(root / "herdr.sock"))
+                   HERDR_CONFIG_PATH=str(config), HERDR_SOCKET_PATH=str(page.sock))
         herdr = "/opt/homebrew/bin/herdr"
-        page = Home(root, False, lambda _: None)
         child = subprocess.Popen([herdr, "server"], env=env, cwd=work,
                                  stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         try:

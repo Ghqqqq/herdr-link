@@ -21,7 +21,7 @@ from probe import Failure, require, scratch
 PREVIOUS = Path.home() / "Documents/Codex/2026-12-26/he/work/ios-install"
 OUT = HERE / "out/iphone"
 BUNDLE = "local.herdr.handheld"
-VERSION = ("3.3.0", "13")           # a new build number for every delivery, iOS skips an equal one
+VERSION = ("3.4.0", "14")           # a new build number for every delivery, iOS skips an equal one
 OLD = ("1.2.0", "3")
 APP = "HerdrLink.app"
 PRODUCT = "Build/Products/Release-iphoneos/" + APP
@@ -155,11 +155,11 @@ def cached(target, source=None, installed=False, version=VERSION):
 
 
 def build(target, *, generic):
-    node(ROOT)
-    source = source_hash(ROOT)
     if generic:
         require(has_local_profile(target), "没有与原手机匹配的有效本地描述文件。此次不会向 Apple 请求新签名。")
-    else:
+    node(ROOT)
+    source = source_hash(ROOT)
+    if not generic:
         existing = cached(target, source)
         if existing and existing[1] > now() + timedelta(hours=2):
             say("已核对源码，复用签名仍有效的构建。")
@@ -272,17 +272,9 @@ def attached():
 
 
 def close_leftover(device, wait=6):
-    """After the app was closed iOS can keep or prepare a process of it that does nothing. One in use is
-    connected, also behind other apps, and is never ended from here. The app saves drafts when it is left."""
-    found = processes(device)
-    if not found or attached():
-        return
-    time.sleep(wait)
-    if attached() or processes(device) != found:
-        return
-    for pid in found:
-        invoke(device, "process", "terminate", "--pid", str(pid))
-    time.sleep(1)
+    """Give iOS time to finish closing. A running process may be serving another Mac."""
+    if running(device) and not attached():
+        time.sleep(wait)
 
 
 def original(target):
@@ -326,9 +318,9 @@ def install(target, restore=False):
         # An interrupted update may have reached the phone but missed its final receipt.
         fallback = cached(target)
     require(fallback or old == expected, "没有可验证的原版本备份，停止覆盖。")
+    verify(app, target, expected)
     require(phone(target) == device and installed_version(device) == old and not running(device),
             "安装前手机状态有变化，请解锁、退出应用后重试。")
-    verify(app, target, expected)
     say("已核对原手机、原个人团队和应用标识。正在覆盖安装并启动，不会卸载应用。")
     try:
         deploy(device, app, expected)
@@ -341,6 +333,8 @@ def install(target, restore=False):
                 raise OriginalKept
             require(current == expected and fallback, "没有可用备份。")
             verify(fallback[0], target, old)
+            require(phone(target) == device and installed_version(device) == expected and not running(device),
+                    "回退前手机状态有变化。")
             deploy(device, fallback[0], old)
         except OriginalKept:
             raise Failure(msg + " 已核对手机，旧版仍在。") from None

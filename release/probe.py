@@ -34,8 +34,11 @@ def rpc(path, method, **params):
     return msg["result"]
 
 
-def scratch():
+def scratch(*, socket_suffix=""):
     parent = LAB / "tmp"
+    if socket_suffix and len(os.fsencode(parent / "XXXXXX" / socket_suffix)) >= 104:
+        # Darwin's sockaddr_un has 104 bytes, including the final NUL.
+        parent = Path("/private/tmp")
     parent.mkdir(parents=True, exist_ok=True)
     return Path(subprocess.check_output(["/usr/bin/mktemp", "-d", parent / "XXXXXX"], text=True).strip())
 

@@ -12,7 +12,7 @@ import subprocess
 import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from package import APP, HERE, ROOT, RUNTIME, VERSION, copy, manifest, package_desk, stamp, validate
+from package import APP, HERE, PANEL, ROOT, RUNTIME, VERSION, copy, manifest, package_desk, stamp, validate
 from probe import Failure, LAB_SOCKET, PYTHON, require, scratch
 
 
@@ -61,7 +61,7 @@ def build():
     # For another Mac: what was tested and pushed here only has to be built there.
     quick = sys.argv[1:] == ["--quick"]
     require((not sys.argv[1:] or desk_only or quick) and sys.version_info >= (3, 14), "请使用项目的构建脚本及 Python 3.14。")
-    work = scratch()
+    work = scratch(socket_suffix="sim1234567890/.config/herdr/herdr.sock")
     (work / ".lab/tmp").mkdir(parents=True)  # Worker tests use their own disposable socket directories here.
     for name in list(os.environ):
         if name.startswith(("HERDR_", "HD_", "XDG_", "GOWORK_")):
@@ -77,7 +77,7 @@ def build():
                 result.result()
         output = work / "stage"
         package_desk(work, output, mac / "bridge")
-        print("首页独立检查通过，未生成最终应用。", output.relative_to(ROOT))
+        print("首页独立检查通过，未生成最终应用。", output.relative_to(ROOT) if output.is_relative_to(ROOT) else output)
         return
 
     source = mac / "phone/source"
@@ -133,6 +133,9 @@ def build():
     copy(mac / "desk", resources / "Phone", RUNTIME)
     copy(mac / "bridge", resources / "Bridge", RUNTIME)
     package_desk(work, output, resources / "Bridge")
+    panel = mac / "desktop/panel"
+    run("/bin/zsh", panel / "build.zsh")
+    copy(panel / "build" / PANEL, output / PANEL)
     name = signer()
     for entry in (binaries / "HerdrPeer", app):
         subprocess.run(["/usr/bin/codesign", "-s", name, "--force", "--timestamp=none", entry], check=True, timeout=60, env=own_home())

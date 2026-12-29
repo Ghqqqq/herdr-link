@@ -38,7 +38,7 @@ Herdr Link 给 [Herdr](https://herdr.dev)（给 agent 用的终端复用器）�
 </tr>
 </table>
 
-还有：三家的新任务和旧对话、`/` 命令和插件技能、模型和思考深度、文件和照片、Mac 上运行的网页，以及完整的终端。有活在跑时，切到别的 App 也一直连着，有人等你会弹出通知，中间同样没有服务器。几台 Mac 可以同时连着，会话排在同一个首页，每条都写着来自哪台。App 自己就能接入 Tailscale 网络，不用另开 VPN。没有 Mac 也能用离线演示体验全部界面。
+还有：三家的新任务和旧对话、`/` 命令和插件技能、模型和思考深度、文件和照片、Mac 上运行的网页，以及完整的终端。有活在跑时，切到别的 App 也一直连着，有人等你会弹出通知，中间同样没有服务器。几台 Mac 可以同时连着，会话排在同一个首页，每条都写着来自哪台。配对后可以用 App 内置的 Tailscale 连接。离线演示用的是示例数据，打开 Mac 上的网页要先连上 Mac。
 
 ## Mac 上
 
@@ -48,6 +48,11 @@ Herdr Link 给 [Herdr](https://herdr.dev)（给 agent 用的终端复用器）�
 </picture>
 
 首页是 Herdr 里的一页。它列出等你的、在跑的和做完的，在对的文件夹里打开助手，显示每周额度，也管手机连接。背后的牧场是 Ghostty 的壁纸，有夜、黄昏和清晨。手机的页面后面也是同一张：在哪边换都行，也可以用自己的图。
+
+| 在任一助手窗格里 | 操作 |
+| --- | --- |
+| `Ctrl+B` 后按 `Shift+O` | 用 Mac 默认程序打开这里显示的文件，Codex 预览不了也能打开。 |
+| `Ctrl+B` 后按 `Y` | 拷贝文件的完整路径。 |
 
 ## 一家人
 
@@ -110,28 +115,30 @@ flowchart LR
 
 ## 试一试
 
-离线演示只需要 Xcode（用 27.3 测试过）：
+离线演示需要 Xcode 和 iOS 17 或更新的模拟器运行时。
 
 ```sh
 git clone https://github.com/Ghqqqq/herdr-link.git
-open herdr-link/ios/HerdrLink.xcodeproj      # 选 HerdrLink 和任意模拟器，打开后点“体验离线演示”
+cd herdr-link
+open ios/HerdrLink.xcodeproj
 ```
 
-构建 Mac 端需要 Apple 芯片的 Mac、Herdr 0.9.5、Homebrew 的 Python 3.14、Xcode、XcodeGen，以及放在 `.toolchain/go` 的 Go 1.27.5，推荐 Ghostty 1.2 以上。构建前会先跑完主机、桥接和首页的全部测试：
+选 HerdrLink 和模拟器，运行后点「先看演示」。
+
+Mac 端用 Apple 芯片、macOS 14 或以上。先打开一次 Xcode，选好命令行工具。在 `/opt/homebrew/bin` 装好 Herdr 0.9.5 和 Python 3.14 或以上（`brew install python`）。把 Go 1.27.5 的 darwin-arm64 压缩包解到 `.toolchain/`，用 `.toolchain/go/bin/go version` 核对。Ghostty 1.2 以上可选。
+
+在 Herdr 打开一个工作区，用 zsh 登录 shell，登录要用的助手。更新时保持菜单栏应用运行，先断开手机远控。在独立的终端窗口里，从项目根目录运行
 
 ```sh
-release/build-mac.zsh
-release/install-mac.zsh --check
-release/install-mac.zsh --apply
+release/build-mac.zsh && release/install-mac.zsh --apply
 ```
 
-更新另一台 Mac 时，构建可以加 `--quick`，跳过测试，只要一两分钟。
+构建会先跑 Mac 端测试。更新另一台 Mac 时，构建可以加 `--quick` 跳过测试。构建后可用 `release/install-mac.zsh --check` 预览。请留好[回滚用的备份](release/README.md)。
 
-装到 iPhone 时，想要内置连接就先运行一次 `ios/NodeBridge/build.sh`，再在 Xcode 里选自己的开发团队。免费的 Apple 账号每次只能用 7 天，到期要重装。
+装到 iPhone 时，在 Xcode 里选自己的个人团队。免费描述文件通常从签发起有效 7 天。在 Mac 菜单栏和手机的 Tailscale App 里登录同一个账号。打开 Herdr 首页的「手机」，允许这台手机，再把 Mac 的 Tailscale IP 地址填进 Herdr Link。内置连接的做法见 [iPhone 说明](ios/README.md)。
 
 ### 接下来
 
-- 从零安装的向导。目前 `install-mac.zsh` 更新的是已经配对过的 Herdr Link，构建时会用到 `.lab/` 里单独的 Herdr。
 - 英文界面。
 - 不用 Xcode 就能装的 iPhone 版本。
 
