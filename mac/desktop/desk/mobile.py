@@ -86,9 +86,12 @@ def phone_layout(c,d):
     return c.w<60 or c.h<20 or mobile_size(c,d)
 
 def duo_controls(c,d,cut):
-    c.put(1,0,"HERDR",LILAC,bold=True)
-    c.put(8,0,fit(clean(compact(project(d.ref()))),cut-10,True),DIM)
-    c.put(cut+2,0,route(d),MINT,bold=True,n=c.w-cut-13)
+    if d.trouble:
+        c.put(1,0,fit(d.trouble,c.w-13),QUIET)
+    else:
+        c.put(1,0,"HERDR",LILAC,bold=True)
+        c.put(8,0,fit(clean(compact(project(d.ref()))),cut-10,True),DIM)
+        c.put(cut+2,0,route(d),MINT,bold=True,n=c.w-cut-13)
     end(c,0," D 单栏 ","duo",BLUE)
     depth=2 if c.h>=11 else 1
     for i,(k,kind) in enumerate(KEYS.items()):
@@ -108,6 +111,10 @@ def duo_controls(c,d,cut):
             if kind and width_i>=11:c.button(x+width_i-2,2," +","force:"+k,tone,bg)
     return 1+depth
 
+def compact_usage(c,d,x,y,w):
+    hint="刷新 " if w>=34 else ""
+    c.key(x,y,"F",fit(hint+d.manager.summary(w-2-width(hint)),w-2),"refresh",tone=MINT)
+
 def duo(c,d,cut):
     w,h=c.w,c.h
     for y in range(h):c.put(cut,y,"│",RULE)
@@ -118,6 +125,7 @@ def duo(c,d,cut):
     at=c.put(left,y,"会话 "+str(n),INK,bold=True)+2
     c.button(cut-9,y," / 搜索 ","find",BLUE,SEL)
     access(c,d,at,y,cut-10-at)
+    heading=y
     c.put(rx,y,"任务详情" if n else "项目概览",INK,bold=True)
     if rw>32 and w>=66 and h>=18:c.button(w-12,y," V 看板 ","toggle",BLUE,CARD)
     y+=1
@@ -160,16 +168,20 @@ def duo(c,d,cut):
         r+=2
     else:
         c.put(rx,y,fit("选择上方助手或新建终端",rw),DIM);r=y+2
-    if bottom-r>=2:
+    rows=sorted(d.manager.weekly(),key=lambda row:not row[0]["active"])
+    if bottom-r>=1+max(1,sum(a["active"] for a,_,_ in rows)):
         c.put(rx,r,"本周额度",MINT,bold=True,n=rw)
-        c.hit(rx,r,rw,1,"accounts")
-        for i,account in enumerate(d.manager.items('codex')[:max(0,bottom-r-1)]):
-            remain=number(account['usage'].get("remainingPercent"))
-            name=("● " if account['active'] else "○ ")+str(i+1)
-            c.put(rx,r+1+i,name,MINT if account["active"] else DIM)
-            c.put(rx+5,r+1+i,pct(remain),INK)
-            meter(c,rx+12,r+1+i,rw-13,remain)
+        c.hit(rx,r,rw,1,"refresh")
+        c.key(rx+rw-6,r,"F","刷新","refresh")
+        if not rows and d.manager.refreshing:c.put(rx,r+1,"正在刷新",DIM)
+        for i,(account,name,remain) in enumerate(rows[:bottom-r-1]):
+            at=c.right(rx+rw,r+1+i,d.manager.updated(account),DIM)
+            at=c.right(at-1,r+1+i,pct(remain) if remain is not None else "—",INK)
+            end_at=c.put(rx,r+1+i,name,MINT if account["active"] else DIM,n=at-rx-1)
+            meter(c,end_at+1,r+1+i,at-end_at-2,remain)
             c.hit(rx,r+1+i,rw,1,"usage:"+account["key"])
+    else:
+        compact_usage(c,d,rx,r if r<bottom else heading,rw)
     if h>=20:c.put(1,h-2,"─"*(w-2),RULE)
     for lo,hi,menu in [(1,cut-1,[("U 账号","accounts",MINT),("M 远控","remote",LILAC)]),(cut+2,w-1,[("O 项目","folders",BLUE),*[(", 设置","settings",DIM)]*(w-cut>=26),("? 帮助","help",DIM)])]:
         for j,(label,k,tone) in enumerate(menu):
@@ -180,10 +192,13 @@ def duo(c,d,cut):
 
 def home(c,d):
     w,h=c.w,c.h
-    c.put(1,0,"HERDR",LILAC,bold=True)
-    hasroute=bool(d.connection.get("attached")) and w>=45
-    c.put(8,0,fit(clean(compact(project(d.ref()))),w-23-(14 if hasroute else 0),True),DIM)
-    if hasroute:c.put(w-26,0,fit(route(d),14),MINT)
+    if d.trouble:
+        c.put(1,0,fit(d.trouble,w-13),QUIET)
+    else:
+        c.put(1,0,"HERDR",LILAC,bold=True)
+        hasroute=bool(d.connection.get("attached")) and w>=45
+        c.put(8,0,fit(clean(compact(project(d.ref()))),w-23-(14 if hasroute else 0),True),DIM)
+        if hasroute:c.put(w-26,0,fit(route(d),14),MINT)
     if w>=54:
         c.button(w-12,0," D ","duo",LILAC,CARD)
     if d.find or d.renaming or d.only_alert or d.filter_kind or d.lane is not None:end(c,0," ‹ 返回 ","esc")
@@ -208,7 +223,7 @@ def home(c,d):
     y=1+size
     if d.renaming:
         text(c,y,"命名 "+fit(d.draft,w-19)+"▏",MINT);end(c,y," ↵ 保存 ","save")
-        text(c,y+2,"输入名称后回车 · Esc 取消" if d.row(d.renaming) else "这个会话已经关闭 · Esc 结束",DIM)
+        text(c,y+2,"输入名称后回车 · Esc 取消" if d.rename_target() else "这个会话已经关闭 · Esc 结束",DIM)
         end(c,h-1," Esc 取消 ","esc")
         return
     if d.find or d.only_alert or d.filter_kind or d.lane is not None:
@@ -221,6 +236,11 @@ def home(c,d):
     y+=1
     items=d.filtered()
     bottom=warnings(c,d,h-1)
+    if bottom-y>=2:
+        bottom-=1
+        show_dir=w>=54 and not d.find
+        compact_usage(c,d,1,bottom,w-2-(10 if show_dir else 0))
+        if show_dir:end(c,bottom," 目录 › ","folders",BLUE)
     count=max(1,bottom-y)
     idx=next((i for i,p in enumerate(items) if p["pane_id"]==d.picked),0)
     d.first=max(0,min(idx,len(items)-count,max(d.first,idx-count+1)))
@@ -235,10 +255,7 @@ def home(c,d):
         c.put(w-11,sy,MARKS[st]+" "+word(p),tone,bg)
     if not items:
         text(c,y,"没有匹配的会话" if d.find else "点上方助手或按字母启动",DIM)
-    if bottom-y-len(items)>=2 and w>=41 and bottom==h-1:
-        text(c,h-3,d.manager.summary(),MINT);c.hit(1,h-3,w-2,1,"accounts")
-        if w>=54 and not d.find:end(c,h-3," 目录 › ","folders",BLUE)
-    if bottom-y-len(items)>=5 and not d.find and bottom==h-1:
+    if bottom-y-len(items)>=4 and not d.find and bottom==h-2:
         text(c,h-5,"数字切回 · Ctrl+B 后按回车返回首页" if w>=40 else "Ctrl+B 回车返回首页",QUIET)
     buttons(c,h-1,[("U 账号","accounts",MINT),("M 远控","remote",LILAC),("O 项目","folders",BLUE),*[(", 设置","settings",DIM)]*(w>=37),("? 帮助","help",DIM)])
 def quota(c,page):
@@ -255,9 +272,13 @@ def quota(c,page):
         end(c,h-1," ↵ 请求本机确认 ","local_prompt")
         c.wants=page.consent();return
     rows=page.items()
-    if not rows:text(c,3,"未找到账号",DIM);return
-    if not page.chosen():page.select_active()
-    cur=page.chosen()
+    if not rows:
+        text(c,3,"正在刷新" if ("codex","agy")[page.kind] in page.m.refreshing else "未找到账号",DIM)
+        end(c,h-1," F 刷新 ","refresh");return
+    cur=next((r for r in rows if r["key"]==page.selected),None)
+    if not cur:
+        cur=next((r for r in rows if r["active"]),rows[0])
+        page.selected=cur["key"]
     allweek=all(weekly_only(r) for r in rows)
     text(c,2,"账号",DIM)
     c.put(w-21,2,"剩余",DIM)
@@ -279,7 +300,7 @@ def quota(c,page):
     if h-y>=3:
         label,remain,when=windows(cur)[0]
         msg="仅周额度" if weekly_only(cur) else label
-        text(c,y,fit(msg+"  ·  重置 "+reset_text(when),w-2),DIM)
+        text(c,y,fit(page.m.updated(cur)+"  "+msg+"  ·  重置 "+reset_text(when),w-2),DIM)
     if h-y>=4:
         text(c,y+1,"Mac 确认中…" if page.m.worker else page.m.note or "↑↓ 选择   S 切换，需在 Mac 确认",DIM)
     buttons(c,h-1,[("↑","up",BLUE),("↓","down",BLUE),("F 刷新","refresh",DIM),("S 切换","switch",MINT)])

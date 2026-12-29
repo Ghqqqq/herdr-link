@@ -14,7 +14,7 @@ CLICK = .1          # a click arrives within this time, or it is dropped
 LIMIT = 256
 
 NAMES = {"\r": "enter", "\n": "enter", "\x7f": "back", "\b": "back", "\t": "tab", "\x15": "clearline", "\x03": "esc"}
-ARROWS = {"A": "up", "B": "down", "C": "right", "D": "left"}
+ARROWS = {"A": "up", "B": "down", "C": "right", "D": "left", "H": "home", "F": "end"}
 MOUSE = re.compile(r"<(\d{1,4});(\d{1,5});(\d{1,5})")
 END = b"\x1b[201~"
 
@@ -41,11 +41,11 @@ class Decoder:
     @property
     def pending(self):
         """Whether time alone will decide something."""
-        return self.state == "escape" or self.state == "paste" and (self.rescue or not self.told)
+        return self.state in ("escape", "close") or self.state == "paste" and (self.rescue or not self.told)
 
     @property
     def deadline(self):
-        return self.heard+(ALONE if self.state == "escape" else RESCUE if self.rescue else STUCK)
+        return self.heard+(ALONE if self.state in ("escape", "close") else RESCUE if self.rescue else STUCK)
 
     def expire(self):
         if not self.pending or self.clock() < self.deadline:
@@ -53,9 +53,13 @@ class Decoder:
         if self.state == "paste" and not self.rescue:
             self.told = True
             return [("stuck", None)]
+        self.left = self.clock()
+        if self.state == "close":
+            # An Escape gets us out of a cut-off reply. It may still be half of its end mark.
+            self.state = "keys"
+            return []
         broken = self.state == "paste"      # what it still sends will look like keys
         self.end_paste()
-        self.left = self.clock()
         return [("broken", None)]*broken+[("key", "esc")]
 
     def end_paste(self):
@@ -71,9 +75,12 @@ class Decoder:
             self.told = False
         elif self.state == "keys" and self.left is not None:
             # The rest of a sequence whose Escape was already given out. These characters mean nothing else
-            # here, however late they come. O and X are keys, unless they follow faster than a hand can type.
+            # here, however late they come. A lone P, O or X after a pause can also be a key.
             since = now-self.left
-            if raw[:1] in (b"[", b"]", b"_", b"^", b"P") or since < .1 and raw[:1] in (b"O", b"X") \
+            if raw[:1] == b"\\":          # the end of a terminal reply split after its Escape
+                self.state = "close"
+            elif raw[:1] in (b"[", b"]", b"_", b"^") or raw[:1] == b"P" and (since < .1 or len(raw) > 1) \
+                    or since < .1 and raw[:1] in (b"O", b"X") \
                     or since < 1 and re.match(rb"O[A-DFHP-S]", raw):
                 self.state = "escape"
         self.left = None
@@ -164,6 +171,8 @@ class Decoder:
                 self.state = "paste"
             elif args in ("5", "6"):
                 out.append(("key", "pageup" if args == "5" else "pagedown"))
+            elif args in ("1", "4", "7", "8"):
+                out.append(("key", "home" if args in ("1", "7") else "end"))
         elif final in "Mm":
             found = MOUSE.fullmatch(args)
             at, frame = self.began

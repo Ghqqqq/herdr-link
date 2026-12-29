@@ -1,6 +1,5 @@
 """Fugato Live in a terminal: reads in one thread, draws in the other. It never writes to a record, a worker or a pane."""
 import os
-import queue
 import select
 import signal
 import termios
@@ -30,8 +29,9 @@ class Reader(threading.Thread):
         self.lock = threading.Lock()
         self.turn = 0                       # goes up with every other conversation
         self.snapshot, self.logs, self.outputs = None, {}, {}
-        self.chosen, self.asked = None, queue.SimpleQueue()
-        self.cursors, self.tried = {}, set()
+        self.chosen, self.asked = None, {}
+        self.retries = {}
+        self.cursors, self.pending = {}, None
         self.live, self.ended, self.problem = None, False, ""
         self.nudge = threading.Event()
 
@@ -41,7 +41,13 @@ class Reader(threading.Thread):
             self.nudge.set()
 
     def ask(self, worker, entry):
-        self.asked.put((self.turn, worker, entry))
+        with self.lock:
+            key = worker, entry
+            if key in self.asked or key in self.outputs:
+                return
+            self.asked[key] = None
+            if len(self.asked) > KEPT:
+                del self.asked[next(iter(self.asked))]
         self.nudge.set()
 
     def stop(self):
@@ -51,7 +57,7 @@ class Reader(threading.Thread):
     def run(self):
         while not self.ended:
             try:
-                news = self.look()
+                news = self.look() or bool(self.problem)
                 self.problem = ""
             except Exception as exc:        # a record that is half written, or a folder that is busy. The next look tries again
                 news, self.problem = bool(not self.problem), type(exc).__name__
@@ -74,7 +80,9 @@ class Reader(threading.Thread):
         with self.lock:
             self.turn += 1
             self.snapshot, self.logs, self.outputs = None, {}, {}
-        self.cursors, self.tried, self.chosen = {}, set(), None
+            self.asked.clear()
+            self.retries.clear()
+        self.cursors, self.pending, self.chosen = {}, None, None
         self.ended = self.ended or live is None
         self.wake()
         return False
@@ -86,37 +94,77 @@ class Reader(threading.Thread):
             return True
         news, live = False, self.live
         began = time.monotonic()
-        snapshot = live.poll()
-        if time.monotonic()-began > SLOW and not self.current():
-            self.nudge.set()
+
+        def moved():
+            nonlocal began
+            if time.monotonic()-began <= SLOW:
+                return False
+            if hasattr(self.source, "check_at"):
+                self.source.check_at = 0
+            if not self.current():
+                self.nudge.set()
+                return True
+            began = time.monotonic()
+            return False
+
+        # poll sends each change only once. Keep it across a failed second
+        # check, until current() confirms this handle or throws it away.
+        if self.pending is None:
+            self.pending = live.poll()
+        if moved():
             return True
+        snapshot, self.pending = self.pending, None
         if snapshot is not None:
             with self.lock:
                 self.snapshot = snapshot
-            self.forget({w["id"] for w in snapshot["workers"]} | {r["id"] for r in snapshot.get("rooms") or ()})
             news = True
         if self.snapshot is None:
             return news
+        self.forget({w["id"] for w in self.snapshot["workers"]} | {r["id"] for r in self.snapshot.get("rooms") or ()})
         chosen = self.chosen
+        requests = []
         if any(r["id"] == chosen for r in self.snapshot.get("rooms") or ()):
-            news |= self.add(chosen, live.room(chosen, self.cursors.get(chosen)), "posts", "number")
+            got = live.room(chosen, self.cursors.get(chosen))
+            if moved():
+                return True
+            news |= self.add(chosen, got, "posts", "number")
         elif any(w["id"] == chosen for w in self.snapshot["workers"]):
-            news |= self.add(chosen, live.log(chosen, self.cursors.get(chosen)), "entries", "id")
+            got = live.log(chosen, self.cursors.get(chosen))
+            if moved():
+                return True
+            news |= self.add(chosen, got, "entries", "id")
             failed = [e for e in self.logs.get(chosen, ()) if e["kind"] == "command" and e.get("state") == "failed" and e.get("more")]
-            for e in failed[-OUTPUTS:]:
-                if (chosen, e["id"]) not in self.tried:
-                    self.asked.put((self.turn, chosen, e["id"]))
-        while not self.asked.empty():
-            turn, worker, entry = self.asked.get()
-            if turn != self.turn or (worker, entry) in self.tried or all(e.get("id") != entry for e in self.logs.get(worker, ())):
+            requests = [(chosen, e["id"]) for e in failed[-OUTPUTS:]]
+        with self.lock:
+            requests.extend(self.asked)
+        requests = dict.fromkeys(requests)
+        self.retries = {k: v for k, v in self.retries.items() if k in requests}
+        for worker, entry in requests:
+            key = worker, entry
+            if key in self.outputs or worker != chosen or not any(e.get("id") == entry and e.get("more") for e in self.logs.get(worker, ())):
+                with self.lock:
+                    self.asked.pop(key, None)
                 continue
-            self.tried.add((worker, entry))
-            text = live.output(worker, entry).get("text") or ""
+            after, delay = self.retries.get(key, (0, 0))
+            if time.monotonic() < after:
+                continue
+            # Try the next ordinary read once, then leave a growing pause.
+            self.retries[key] = time.monotonic()+delay, min(60, max(2*REST, 2*delay))
+            result = live.output(worker, entry)
+            if moved():
+                return True
+            # Older readers also return an empty string when the file moved.
+            if not result or not result.get("text") and not result.get("available"):
+                continue
+            del self.retries[key]
+            text = result.get("text") or ""
+            if result.get("truncated") and text:
+                text = "…\n"+text
             with self.lock:
-                self.outputs[worker, entry] = text
+                self.asked.pop(key, None)
+                self.outputs[key] = text
                 while len(self.outputs) > KEPT:
-                    self.tried.discard(gone := next(iter(self.outputs)))
-                    del self.outputs[gone]
+                    del self.outputs[next(iter(self.outputs))]
             news = True
         return news
 
@@ -129,9 +177,9 @@ class Reader(threading.Thread):
                 self.drop(lambda worker, _, one=one: worker == one)
 
     def drop(self, gone):
-        for key in [k for k in self.outputs if gone(*k)]:
-            del self.outputs[key]
-        self.tried = {k for k in self.tried if not gone(*k)}
+        for cache in (self.outputs, self.retries):
+            for key in [k for k in cache if gone(*k)]:
+                del cache[key]
 
     def add(self, chosen, got, field, name):
         self.cursors[chosen] = got.get("cursor")
@@ -145,15 +193,11 @@ class Reader(threading.Thread):
             known.update((e[name], e) for e in fresh)
             self.logs[chosen] = list(known.values())
             # What a command wrote belongs to this command and to this end of it.
-            same = lambda e: before.get(e[name]) and all(before[e[name]].get(k) == e.get(k) for k in ("text", "state", "exit", "ms"))
-            stay = {k for k, e in known.items() if same(e)}
+            stay = {k for k, e in known.items() if e.get("more") and (
+                e.get("revision") and e["revision"] == before.get(k, {}).get("revision")
+                or not got.get("reset") and before.get(k) == e)}
             self.drop(lambda worker, entry: worker == chosen and entry not in stay)
         return True
-
-    def now(self, chosen):
-        with self.lock:
-            return self.turn, self.snapshot, self.logs.get(chosen), dict(self.outputs)
-
 
 class App:
     def __init__(self, source, size=None, clock=time.time, calm=False):
@@ -183,30 +227,39 @@ class App:
 
     def frame(self):
         w, h = self.size()
-        turn, snapshot, _, _ = self.reader.now(None)
-        if turn != self.turn:
-            # Another conversation. Nothing of where the person was means anything there.
-            self.turn, calm = turn, self.view.calm
-            self.view = View()
-            self.view.calm = calm
-        if snapshot is None:
-            snapshot = dict(host="", workers=[], rooms=[], run=None, tokens=None, reading=True)
-        chosen = live_page.pick(snapshot, self.view)
-        if chosen != self.view.chosen:
-            # The other one has a conversation of its own, and it is shown from its end.
-            self.view.chosen = chosen
-            self.view.follow()
-        self.reader.want(chosen)
-        _, _, log, self.view.outputs = self.reader.now(chosen)
+        with self.reader.lock:
+            if self.reader.turn != self.turn:
+                # Another conversation. Nothing of where the person was means anything there.
+                self.turn, calm = self.reader.turn, self.view.calm
+                self.view = View()
+                self.view.calm = calm
+            snapshot = self.reader.snapshot or dict(host="", workers=[], rooms=[], run=None, tokens=None, reading=True)
+            chosen = live_page.pick(snapshot, self.view)
+            if chosen != self.view.chosen:
+                self.view.chosen = chosen
+                self.view.follow()
+                self.view.open.clear()
+            self.reader.want(chosen)
+            log, self.view.outputs = self.reader.logs.get(chosen), dict(self.reader.outputs)
+            self.view.problem = self.reader.problem
         self.view.reading = log is None
         self.snapshot, self.log = snapshot, log or []
         try:
-            page, self.fault = live_page.compose(snapshot, self.log, self.view, w, h, int(self.clock()*1000)), ""
+            page, self.fault = live_page.compose(snapshot, self.log, self.view, w, h, int(self.clock()*1000), picked=True), ""
         except Exception as exc:            # a record of a shape that nobody has seen yet must not end the page
             self.fault = repr(exc)
             page = live_page.sorry(w, h)
         self.hits = page
+        self.visible_outputs()
         return page
+
+    def visible_outputs(self):
+        if self.view.open and self.hits and not self.view.goal:
+            visible = {act[5:] for *_, act in self.hits.hits if act.startswith("open:")}
+            visible &= self.view.open
+            ids = [e["id"] for e in self.log if e.get("more") and e.get("id") in visible]
+            for entry in ids[-(KEPT-OUTPUTS):]:
+                self.reader.ask(self.view.chosen, entry)
 
     # ---------- keys and clicks ----------
 
@@ -220,6 +273,7 @@ class App:
             if one != self.view.chosen:
                 self.view.chosen = one
                 self.view.follow()
+                self.view.open.clear()
 
     def step(self, by):
         ids = self.ids()
@@ -232,6 +286,7 @@ class App:
         if not self.view.back and by > 0 and self.log:
             self.view.seen = self.log[-1].get("id", self.log[-1].get("number"))
         self.view.back, self.view.anchor = max(0, self.view.back+by), None
+        self.view.beginning = None
         if not self.view.back:
             self.view.follow()
 
@@ -251,7 +306,7 @@ class App:
             if self.view.goal:
                 self.view.back = 10**6      # it is read from its beginning
         elif act == "clear":
-            self.view.cleared |= {one["id"] for one in live_page.listed(self.snapshot, self.view)[1]}
+            self.view.cleared |= {live_page.result(one) for one in live_page.listed(self.snapshot, self.view)[1]}
         elif act == "past":
             self.view.past = not self.view.past
         elif act == "all":
@@ -259,6 +314,7 @@ class App:
                 self.view.open.clear()
             else:
                 self.view.open |= {e["id"] for e in self.log if "id" in e} | {"run:"+e["id"] for e in self.log if e.get("kind") in ("command", "tool")}
+                self.visible_outputs()
         elif act and act.startswith("pick:"):
             self.choose(act[5:])
         elif act and act.startswith("open:"):
@@ -277,7 +333,7 @@ class App:
                  "end": lambda: self.act("end"), "G": lambda: self.act("end"), "home": lambda: self.scroll(10**6),
                  "g": lambda: self.act("goal"), "c": lambda: self.act("clear"), "e": lambda: self.act("all"),
                  "q": lambda: self.act("quit"), "esc": lambda: self.act("quit"), "enter": lambda: self.act("all")}
-        moves.get(k, lambda: None)()
+        moves.get(k.lower() if k in ("E", "C", "Q") else k, lambda: None)()
 
     def take(self, events):
         for kind, value, *_ in events:
@@ -317,7 +373,7 @@ class App:
         self.last = shown
         return out.text
 
-    def run(self):
+    def run(self, events=None, closing=None):
         saved = termios.tcgetattr(0)
         decoder = Decoder()
         old = signal.set_wakeup_fd(self.pipe[1], warn_on_full_buffer=False)
@@ -329,10 +385,19 @@ class App:
             put(self.draw())
             due = self.beat(time.monotonic())
             size = self.size()
+            inputs = [0, self.pipe[0]]+([events] if events else [])
+            if closing and closing():
+                return
             while not self.done and not self.reader.ended:
                 waits = [t for t in (due, decoder.deadline if decoder.pending else None) if t is not None]
                 left = max(.001, min(waits)-time.monotonic()) if waits else None
-                ready, _, _ = select.select([0, self.pipe[0]], [], [], left)
+                ready, _, _ = select.select(inputs, [], [], left)
+                if events in ready:
+                    events.control(None, 1, 0)
+                    if closing():
+                        break
+                    if len(ready) == 1:
+                        continue
                 if self.pipe[0] in ready:
                     os.read(self.pipe[0], 4096)
                 if 0 in ready:

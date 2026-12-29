@@ -9,6 +9,7 @@ import re
 import secrets
 import socket
 import subprocess
+import threading
 import time
 import unicodedata as ud
 
@@ -66,17 +67,30 @@ def api(method,**params):
         raise DeskError(obj["error"].get("code","failed"))
     return obj["result"]
 
-def live(p):
+def live(p,agent=None):
     tokens=p.get("tokens") or {}
-    return tokens.get("hd_live")=="1" and bool(p.get("terminal_id")) and tokens.get("hd_live_own")==p["terminal_id"]
+    agent=agent or {}
+    if (p.get("agent") or p.get("launch_pending") or agent.get("agent") or agent.get("launch_pending")
+            or tokens.get("hd_live")!="1" or not p.get("terminal_id") or tokens.get("hd_live_own")!=p["terminal_id"]):
+        return False
+    if "hd_live_at" not in tokens:
+        if (p.get("terminal_title_stripped") or p.get("terminal_title"))!="Fugato Live":return False
+        try:
+            installed=(Path(SOCK).parent/"desk/live.py").stat().st_ctime
+            return os.stat(SOCK).st_birthtime<installed and 0<=time.time()-installed<86400
+        except OSError:return False
+    stamp=tokens["hd_live_at"]
+    return isinstance(stamp,str) and bool(re.fullmatch("[0-9]{1,12}",stamp)) and 0<=int(time.time())-int(stamp)<75
 
 def _companions(s):
     panes=s["panes"]
-    s["panes"]=[p for p in panes if not live(p)]
+    agents={a["pane_id"]:a for a in s.get("agents",[])}
+    pages={p["pane_id"] for p in panes if live(p,agents.get(p["pane_id"]))}
+    s["panes"]=[p for p in panes if p["pane_id"] not in pages]
     owners={p["pane_id"]:p.get("terminal_id") for p in s["panes"]}
     s["companions"]={}
     for p in panes:
-        if live(p):
+        if p["pane_id"] in pages:
             owner=p["tokens"].get("hd_live_for")
             if owners.get(owner) and owners[owner]==p["tokens"].get("hd_live_tid"):
                 s["companions"][p["pane_id"]]=owner
@@ -162,13 +176,18 @@ def launch(ref,kind,force=False):
                 if str(e)!="agent_pane_busy":raise
         raise DeskError("shell_timeout")
 
-def task_state(p):
+def quick_state(p):
     key=norm(p.get("agent"))
     if not key:return "shell"
     state=p.get("agent_status","unknown")
     if state not in LABELS:state="unknown"
     if p.get("launch_pending"):return "booting"
-    if key not in NAMES:return state
+    return state
+
+def task_state(p):
+    key=norm(p.get("agent"))
+    state=quick_state(p)
+    if key not in NAMES or state=="booting":return state
     try:
         info=api("pane.process_info",pane_id=p["pane_id"])["process_info"]
         sh=info.get("shell_pid")
@@ -190,17 +209,51 @@ def task_state(p):
     except (DeskError,OSError,subprocess.SubprocessError,ValueError,AttributeError):pass
     return state
 
-def collect(s):
+class Processes:
+    """One background scan per client. Only a later snapshot can use its results."""
+    def __init__(self):
+        self.worker=None
+        self.cache={}
+    def update(self,rows):
+        fresh={}
+        batch=[]
+        busy=self.worker and self.worker.is_alive()
+        for p in rows:
+            if p["kind"] not in NAMES or p.get("launch_pending") or not p.get("terminal_id"):continue
+            session=p.get("agent_session")
+            if isinstance(session,dict):session=session.get("kind"),session.get("value")
+            key=(p["pane_id"],p["terminal_id"],p["kind"],p.get("agent_name"),session,
+                 p["state"],p.get("state_change_seq"))
+            # A new slot after a state change cannot inherit a late result, even on A -> B -> A.
+            slot=fresh[key]=self.cache.get(key,[])
+            if slot:p["state"]=slot[0]
+            elif not busy and len(batch)<64:batch.append((key,slot,p.copy()))
+        self.cache=fresh
+        if not batch:return
+        def scan():
+            for key,slot,pane in batch:
+                if self.cache.get(key) is slot:slot.append(task_state(pane))
+        self.worker=threading.Thread(target=scan,daemon=True)
+        self.worker.start()
+
+def collect(s,processes=None):
     groups={w["workspace_id"]:w["label"] for w in s["workspaces"]}
     tabs={t["tab_id"]:t["label"] for t in s["tabs"]}
     agents={a["pane_id"]:a for a in s.get("agents",[])}
     out=[]
     for p in s["panes"]:
         pid=p["pane_id"]
-        if home(p) or live(p) or pid==PANE:continue
+        if home(p) or live(p,agents.get(pid)) or pid==PANE:continue
+        agent=agents.get(pid,{})
+        if agent.get("terminal_id",p.get("terminal_id"))==p.get("terminal_id"):
+            p["agent"]=p.get("agent") or agent.get("agent")
+            p["agent_name"]=agent.get("name",p.get("agent_name"))
+            p["agent_session"]=agent.get("agent_session") or p.get("agent_session")
+            p["agent_status"]=agent.get("agent_status",p.get("agent_status","unknown"))
+            p["state_change_seq"]=agent.get("state_change_seq",p.get("state_change_seq"))
+            p["launch_pending"]=agent.get("launch_pending",p.get("launch_pending"))
         key=norm(p.get("agent"))
-        if pid in agents:p["launch_pending"]=agents[pid].get("launch_pending")
-        p["state"]=task_state(p)
+        p["state"]=quick_state(p)
         p["kind"]=key
         tab=clean(tabs.get(p["tab_id"],""))
         title=clean(p.get("label") or "")
@@ -210,6 +263,7 @@ def collect(s):
         p["space"]=clean(groups.get(p["workspace_id"],""))
         p["tab_label"]=tab
         out.append(p)
+    if processes:processes.update(out)
     return sorted(out,key=lambda p:RANK.index(p["state"]))
 
 def report(s,items,cache,ref=None):

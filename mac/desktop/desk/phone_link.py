@@ -7,6 +7,7 @@ from pathlib import Path
 import queue
 import select
 import socket
+import stat
 import subprocess
 import threading
 import time
@@ -37,14 +38,37 @@ def _number(value):
     return type(value) is int and 0 <= value <= 2**31 - 1
 
 
+def _quit_this_session(path):
+    try:
+        saved = path.read_bytes()
+    except FileNotFoundError:
+        return False
+    # Match the menu's login session. Session numbers can recur after reboot.
+    import ctypes
+    session = ctypes.c_uint32()
+    boot = ctypes.create_string_buffer(64)
+    size = ctypes.c_size_t(len(boot))
+    security = ctypes.CDLL("/System/Library/Frameworks/Security.framework/Security")
+    if (not saved or security.SessionGetInfo(-1, ctypes.byref(session), None)
+            or ctypes.CDLL(None).sysctlbyname(b"kern.bootsessionuuid", boot, ctypes.byref(size), None, 0)):
+        return True
+    return saved == str(session.value).encode() + b" " + boot.value
+
+
 def _snapshot(raw):
     try:
         obj = json.loads(raw.decode("utf-8"))
     except (ValueError, RecursionError):
         return None
+    if obj == {"type": "quit"}:
+        return obj
     if not isinstance(obj, dict) or obj.get("type") != "state" or not obj.get("state"):
         return None
     result = {}
+    if _number(obj.get("progress")):
+        result["progress"] = obj["progress"]
+        if _text(obj.get("generation")):
+            result["generation"] = obj["generation"]
     for key in ("type", "version", "build", "state", "address", "url", "chosen", "webKind",
                 "inputCheck", "hint", "info", "check", "route"):
         value = obj.get(key, "")
@@ -120,6 +144,8 @@ class PhoneLink:
         self._can_start = not testing and not root and not app
         self._requested = False
         self._conn = 0
+        self._progress = None
+        self._deadline = 0
         self.online = self.closed = self.installed = False
         self.state = {}
         self._latest = (0, {}, False, False)
@@ -154,11 +180,14 @@ class PhoneLink:
         if self._thread is None:
             self._io.close()
 
-    def _action(self, action, id=""):
+    def _action(self, action, id="", expected=""):
         if self._stopped or not self.online:
             return
+        command = dict(action=action, id=id)
+        if expected:
+            command["expected"] = expected
         try:
-            self._commands.put_nowait((self._conn, action, id))
+            self._commands.put_nowait((self._conn, command))
         except queue.Full:
             return
         _wake(self._ui)
@@ -171,13 +200,17 @@ class PhoneLink:
             self._action("allow", id)
 
     def pause(self):
-        self._action("pause")
+        if chosen := self.state.get("chosen"):
+            self._action("pause", expected=chosen)
 
     def go_on(self):
-        self.allow(self.state.get("chosen"))
+        chosen = self.state.get("chosen")
+        if chosen and any(p["id"] == chosen for p in self.state.get("phones", ())):
+            self._action("allow", chosen, expected=chosen)
 
     def revoke(self):
-        self._action("revoke")
+        if chosen := self.state.get("chosen"):
+            self._action("revoke", expected=chosen)
 
     def drop_second(self, id):
         self._action("second.remove", id)
@@ -189,11 +222,26 @@ class PhoneLink:
         self._action("logout")
 
     def close_service(self):
+        if self._stopped or not self.online:
+            return
+        # Commit before queueing. A lost socket must not turn Close into crash recovery.
+        marker = self._root / "closed"
+        try:
+            try:
+                marker.touch(mode=0o600, exist_ok=False)
+            except FileExistsError:
+                saved = marker.lstat()
+                if (not stat.S_ISREG(saved.st_mode) or saved.st_uid != os.getuid()
+                        or stat.S_IMODE(saved.st_mode) != 0o600 or saved.st_size):
+                    raise
+        except OSError:
+            return "未能保存关闭状态，请检查文件权限。"
+        self._requested = False
         self._action("close")
 
     def start_app(self):
         if self._can_start and not self._stopped and not self.online:
-            self._requested = True
+            self._requested = time.time()
             _wake(self._ui)
 
     def _publish(self, conn=0, state=None):
@@ -205,11 +253,11 @@ class PhoneLink:
     def _drain(self, conn=0, sock=None):
         while True:
             try:
-                source, action, id = self._commands.get_nowait()
+                source, command = self._commands.get_nowait()
             except queue.Empty:
                 return
             if source == conn and sock is not None:
-                raw = json.dumps(dict(action=action, id=id)).encode()
+                raw = json.dumps(command).encode()
                 if len(raw) <= 4096:
                     sock.sendall(raw + b"\n")
 
@@ -234,16 +282,40 @@ class PhoneLink:
                     state = _snapshot(incoming[:end])
                     del incoming[:end+1]
                     if state is not None:
+                        if state["type"] == "quit":
+                            return True
+                        tick = state.pop("progress", None)
+                        progress = state.pop("generation", ""), tick
+                        now = time.monotonic()
+                        if tick is None or progress != self._progress:
+                            self._progress = progress
+                            self._deadline = now + 35
+                        deadline = self._deadline
+                        if now >= deadline:
+                            continue  # Ignore a replay, but still read a trailing quit.
                         self._requested = False
                         self._publish(conn, state)
-                        deadline = time.monotonic() + 35
                 if len(incoming) > 1024 * 1024:
                     break
 
     def _open(self, initial):
         requested, self._requested = self._requested, False
         if not self._can_start or not self._latest[3] or not (requested or initial and not self._latest[2]):
-            return
+            return False
+        # The installer holds this directory exclusively while stopping and replacing the app.
+        try:
+            parent = os.open(self._root.parent, os.O_RDONLY | os.O_DIRECTORY)
+        except OSError:
+            return False
+        try:
+            fcntl.flock(parent, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            return self._launch(requested)
+        except OSError:
+            return False
+        finally:
+            os.close(parent)
+
+    def _launch(self, requested):
         # A replacement home can overlap its predecessor during an upgrade.
         # Keep the throttle with the desk, outside the host's private files.
         try:
@@ -251,39 +323,53 @@ class PhoneLink:
             fd = os.open(self._stamp, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
             with os.fdopen(fd, "r+b") as stamp:
                 fcntl.flock(stamp, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                if self._stopped or (not requested and ((self._root / "closed").exists()
+                                      or _quit_this_session(self._stamp.with_name("phone-quit")))):
+                    return False
                 stat = os.fstat(fd)
                 if stat.st_size and 0 <= time.time() - stat.st_mtime < 60:
-                    return
-                if self._stopped or (not requested and (self._root / "closed").exists()):
-                    return
+                    return True
                 stamp.write(b"1")
-            subprocess.run(["/usr/bin/open", "-g", "-j", str(self._app)], timeout=5,
+            args = ["--requested", str(requested)] if requested else ["--automatic"]
+            subprocess.run(["/usr/bin/open", "-g", "-j", str(self._app), "--args", *args], timeout=5,
                            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         except (OSError, subprocess.TimeoutExpired):
             pass
+        return True  # Only a connection confirms that the host came back.
 
     def _supervise(self):
         delay = .2
         conn = 0
         initial = True
+        recover = False
         try:
             while not self._stopped:
                 conn += 1
+                quitting = False
                 try:
                     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
                         sock.settimeout(1)
                         sock.connect(str(self._root / "control.sock"))
-                        self._serve(sock, conn)
+                        quitting = self._serve(sock, conn)
                 except OSError:
                     pass
                 if self._stopped:
                     break
-                if self._latest[0]:
+                lost = bool(self._latest[0])
+                if lost:
                     delay = .2
                     initial = False
+                    recover = not quitting
                 self._publish()
                 self._drain()
-                self._open(initial)
+                if self._latest[2] or not self._latest[3] or quitting:
+                    recover = False
+                # Try the socket again first. A dropped client need not mean the app exited.
+                if quitting:
+                    self._requested = False
+                elif not lost:
+                    pending = self._open(initial or recover)
+                    recover = recover and pending
                 initial = False
                 if select.select([self._io], [], [], delay)[0]:
                     if not self._io.recv(65536):

@@ -311,8 +311,10 @@ def quota(c,page):
         end(c,h-1," ↵ 请求本机确认 ","local_prompt");return
     rows=page.items()
     if not rows:text(c,3,"未找到账号",DIM);return
-    if not page.chosen():page.select_active()
-    cur=page.chosen()
+    cur=next((r for r in rows if r["key"]==page.selected),None)
+    if not cur:
+        cur=next((r for r in rows if r["active"]),rows[0])
+        page.selected=cur["key"]
     allweek=all(weekly_only(r) for r in rows)
     text(c,2,"账号",DIM)
     c.put(w-21,2,"剩余",DIM)

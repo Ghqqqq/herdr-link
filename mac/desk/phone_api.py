@@ -77,6 +77,7 @@ class Terminal(Channel):
 class Client:
     def __init__(self):
         self.reader=Reader(emit)
+        self.processes=rt.Processes()
         self.ch=None;self.due=0;self.last=None;self.ui=Manager();self.seen=collections.deque(maxlen=256)
         self.last_term=None;self.msgbuf=b'';self.offline=False
     def state(self,force=False):
@@ -84,7 +85,7 @@ class Client:
         self.due=now+(4 if self.ch else 1.15)
         s=snapshot()
         self.ui.poll()
-        items=collect(s)
+        items=collect(s,self.processes)
         data=link_status()
         rows=[]
         for p in items:

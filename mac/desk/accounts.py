@@ -21,7 +21,21 @@ WEEK_ONLY={"pro","promax","pro_max","business_premium"}
 def weekly_only(row):
     return (row.get("provider")=="codex" and row.get("plan") in WEEK_ONLY and
             number(row["usage"].get("remainingPercent")) is not None and
-            number(row["usage"].get("fiveHourRemainingPercent")) is None)
+            not row.get("short_expired") and number(row["usage"].get("fiveHourRemainingPercent")) is None)
+
+def presented(row,now):
+    # Keep the original cache intact. A reset or a subscription can come due between reads.
+    if row.get("plan_until") and now>=row["plan_until"]:row=dict(row,plan="")
+    usage=row["usage"]
+    week=stamp(usage.get("resetsAt"))
+    short=stamp(usage.get("fiveHourResetsAt"))
+    if week and week<=now or short and short<=now:
+        usage=usage.copy()
+        if week and week<=now:usage.pop("remainingPercent",None)
+        expired=bool(short and short<=now and number(usage.get("fiveHourRemainingPercent")) is not None)
+        if expired:usage.pop("fiveHourRemainingPercent")
+        row=dict(row,usage=usage,short_expired=expired)
+    return row
 
 def reset_text(value,compact=False):
     n=stamp(value)
@@ -44,9 +58,12 @@ def number(x):
     return None
 
 def stamp(value):
+    """Seconds since 1970, or 0. Milliseconds are understood, anything outside this century is not a time."""
     try:
-        if isinstance(value,str):return dt.datetime.fromisoformat(value.replace("Z","+00:00")).timestamp()
-        if isinstance(value,(float,int)) and math.isfinite(value):return float(value)
+        if isinstance(value,str):value=dt.datetime.fromisoformat(value.replace("Z","+00:00")).timestamp()
+        if isinstance(value,(float,int)) and not isinstance(value,bool) and math.isfinite(value):
+            if value>1e11:value/=1000
+            if 946684800<=value<4102444800:return float(value)
     except (TypeError,ValueError,OSError,OverflowError):pass
     return 0
 
@@ -123,9 +140,11 @@ class Manager:
             k=identity(sub.get("profileID"))
             val=sub["value"]
             if not k or val.get("isActive") is False:continue
-            if stamp(val.get("activeUntil")) and stamp(val.get("activeUntil"))<time.time():continue
-            if stamp(val.get("fetchedAt")) and stamp(val.get("fetchedAt"))<time.time()-2*86400:continue
-            by_profile[k]=(str(val.get("planType") or "").lower(),sub.get("accountID"))
+            end=stamp(val.get("activeUntil"))
+            fetched=stamp(val.get("fetchedAt"))
+            until=min(filter(None,(end,fetched+2*86400 if fetched else 0)),default=0)
+            if until and until<=time.time():continue
+            by_profile[k]=(str(val.get("planType") or "").lower(),sub.get("accountID"),until)
         rows=[]
         for r in info["accounts"]:
             if not isinstance(r,dict):continue
@@ -135,22 +154,24 @@ class Manager:
             which="activeAccountID" if kind=="codex" else "activeAntigravityAccountID"
             item=entries.get(key,{})
             usage=item.get("usage")
-            plan,native=by_profile.get(key,("",None))
+            plan,native,until=by_profile.get(key,("",None,0))
             if (native and r.get("accountID") and native!=r.get("accountID")) or kind!="codex":plan=""
-            rows.append(dict(key=key,provider=kind,plan=plan,name=alias(r),active=key==identity(info.get(which)),
+            rows.append(dict(key=key,provider=kind,plan=plan,plan_until=until,name=alias(r),active=key==identity(info.get(which)),
                              fetched=stamp(item.get("fetchedAt")),usage=usage if isinstance(usage,dict) else {}))
         self.error=""
         self.rows=rows
 
-    def items(self,kind):return [r for r in self.rows if r["provider"]==kind]
+    def items(self,kind):
+        now=time.time()
+        return [presented(r,now) for r in self.rows if r["provider"]==kind]
     def current(self,kind="codex"):return next((p for p in self.items(kind) if p["active"]),None)
     def summary(self):
         a=self.current()
         if not a:return "U 账号"
         left=number(a["usage"].get("remainingPercent"))
-        if left is None:return "U Codex 账号"
         when=stamp(a["usage"].get("resetsAt"))
         if when and time.time()>=when:return "U 账号 · 额度待更新"
+        if left is None:return "U Codex 账号"
         caution="旧值 " if not a["fetched"] or time.time()-a["fetched"]>900 else ""
         return "U 账号 · 每周剩余 "+caution+str(left)+"%"
 
@@ -297,11 +318,13 @@ class Accounts:
         if not rows:
             c.put(x,y,fit(self.m.error or "该分组暂无账号。",w),DIM)
             return
-        if not self.chosen():self.select_active()
-        cur=self.chosen()
+        cur=next((r for r in rows if r["key"]==self.selected),None)
+        if not cur:
+            cur=next((r for r in rows if r["active"]),rows[0])
+            self.selected=cur["key"]
         base=["每周","主额度"][self.kind]
         compact_week=self.kind==0 and all(weekly_only(row) for row in rows)
-        has_short=any(number(row["usage"].get("fiveHourRemainingPercent")) is not None for row in rows)
+        has_short=any(row.get("short_expired") or number(row["usage"].get("fiveHourRemainingPercent")) is not None for row in rows)
         variant="周额度重置" if compact_week else ("5 小时剩余" if has_short else "重置时间")
         wide=w>=76
         leftcol=min(26,w//4)
@@ -333,6 +356,7 @@ class Accounts:
             expired=bool(stamp(reset) and stamp(reset)<=time.time())
             primary="待更新" if expired else pct(weekly) if weekly is not None else "待同步"
             if not has_short:extra=reset_text(reset,not wide)
+            elif obj.get("short_expired"):extra="待更新"
             elif short is None:extra="仅周额度" if weekly_only(obj) else "—"
             else:extra=pct(short)
             if wide:
@@ -362,13 +386,14 @@ class Accounts:
         elif provider_plan(cur):info.append(provider_plan(cur))
         for label,remain,when in windows(cur):
             used=pct(None if remain is None else 100-remain)
-            if remain is None:
+            if stamp(when) and stamp(when)<=time.time():
+                desc=label+"   已过重置点，等待更新"
+            elif remain is None:
                 if self.kind and label=="5 小时":continue
                 desc=label+"   这次同步未返回对应额度"
             else:
                 desc=label+"   已用 "+used+"  ·  剩余 "+pct(remain)
                 if stamp(when):desc+="  ·  重置 "+shortdate(when)
-                if stamp(when) and stamp(when)<time.time():desc+="  ·  已过重置点，等待更新"
             info.extend(wrap(desc,w))
             if tall and c.h>=36:info.append("")
         info.extend(wrap("数据来自 Codex Account Switcher   ·   "+age(cur["fetched"]),w))

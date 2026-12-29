@@ -138,3 +138,15 @@ key = "prefix+f"
 type = "shell"
 description = "Fugato Live"
 command = 'exec /opt/homebrew/bin/python3 -I -B "$HOME/.config/herdr/desk/live_window.py" toggle'
+
+[[keys.command]]
+key = "prefix+shift+o"
+type = "shell"
+description = "打开这里显示的文件"
+command = 'exec /opt/homebrew/bin/python3 -I -B "$HOME/.config/herdr/desk/shown_file.py" open'
+
+[[keys.command]]
+key = "prefix+y"
+type = "shell"
+description = "拷贝它的路径"
+command = 'exec /opt/homebrew/bin/python3 -I -B "$HOME/.config/herdr/desk/shown_file.py" copy'

@@ -70,7 +70,7 @@ class Ask:
         self._diff(sent.get("diff", []), title, made)
         if self.kind == "plan":
             self.lines += more
-        if {key: raw+text for key, raw, _, text, _ in self.lines+self.own} != \
+        if p.get("more") or {key: raw+text for key, raw, _, text, _ in self.lines+self.own} != \
                 {(k, i): s for k in sent for i, s in enumerate(sent[k])}:
             self.elsewhere = "请求在会话里，看过再回答"      # something would be left out
 

@@ -281,7 +281,7 @@ struct Controls:View {
                     Launch(kind:"claude",label:"Claude Code",key:"A"){m.tab("claude")}
                     Launch(kind:"agy",label:"Antigravity",key:"G"){m.tab("agy")}
                     Launch(kind:"",label:"终端",key:"T"){m.tab("")}
-                }.disabled(m.data.focused==nil)
+                }.disabled(m.data.context==nil)
                 HStack(spacing:0){
                     LineAction(icon:"rectangle.split.2x1",text:"左右分屏",key:"V"){m.split("right")}
                     LineAction(icon:"rectangle.split.1x2",text:"上下分屏",key:"H"){m.split("down")}

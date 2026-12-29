@@ -9,12 +9,11 @@ from functools import lru_cache
 import time
 from typing import NamedTuple
 
-from accounts import number as percent, stamp
 from asks import hint_of, label, options, read, refusal, seal, spelled, verb
 from frame import ACCESS, access, hints, meter, page
 import mobile
 from phone_page import standing
-from glyphs import faithful
+from glyphs import clusters, faithful
 from paint import (ACCENT, ADD, BAD, BG, CARD, DIM, FILL, HERE, INK, LAMP, MARKS, MORE, ON, PICK, QUIET, ROUND,
                    SEL, Canvas, exact, fit, fold, mix, width)
 from runtime import KEYS, NAMES, clean, compact
@@ -181,7 +180,7 @@ def request(d, row, w, on, level, num, cap=None):
     ask = read(seal(prompt)) if prompt else None
     rows, who = head(d, row, w, left, on, num, flow and flow["phase"], on and prompt and not flow)
     block.rows += rows
-    if on and d.renaming == row["pane_id"]:
+    if on and d.renaming == row["pane_id"] and d.rename_target():
         draft = fit(d.draft, w-left-4)
         block.rows[0][3:] = [Piece(left, draft, INK, True)]
         block.cursor = left+width(draft)
@@ -546,6 +545,37 @@ def hue(row):
     return ACCENT if row["state"] == "working" else INK if row["unread"] else QUIET
 
 
+def same_titles(c, rows, w, side):
+    """Where two names look alike, keep the folder, or the tab if even the folders look alike."""
+    c.names = 24 if w >= 96 else 22 if w >= 70 else max(14, w*2//5)
+    c.titles = {}
+    groups, labels = {}, {}
+    for row in rows:
+        # Only measure a long title in full if its beginning could still fit.
+        title = row["title"]
+        if len(title) > 100 and width(title[:100]) > c.names+2:
+            title = title[:100]
+        shown = c.titles[row["pane_id"]] = fit(title, c.names)
+        groups.setdefault(clusters(shown), []).append(row)
+    for group in groups.values():
+        if len(group) < 2:
+            continue
+        room = side if w >= 70 else w-23-c.names
+        places = {}
+        for row in group:
+            place = fit(where(row, w < 96), room) if w >= 70 else fit(row["folder"], room, True)
+            places.setdefault(clusters(place), []).append(row)
+            labels[row["pane_id"]] = place
+        for same in places.values():
+            if len(same) < 2:
+                continue
+            for row in same:
+                spot = row["spot"] if width(row["spot"]) <= room else "窗格 "+row["pane_id"]
+                both = row["folder"]+"  "+spot
+                labels[row["pane_id"]] = both if width(both) <= room else fit(spot, room, True)
+    return labels
+
+
 def session(c, d, row, x, y, w, on, side):
     """One session, one row. side: width of the column that says where."""
     bg = SEL if on else BG
@@ -559,17 +589,16 @@ def session(c, d, row, x, y, w, on, side):
     if row["state"] == "working" and row["live"]:
         c.spin(x+6, y)
     end = x+w-2
-    if d.renaming == pid:
+    if d.renaming == pid and d.rename_target():
         at = c.put(x+9, y, d.draft, INK, bg, True, n=w-14, under=True)
         c.cursor = (at, y)
         return
     c.right(end, y, timing(row, d.now), QUIET, bg)
     strong = tone(row) == INK
-    names = 24 if w >= 96 else 22 if w >= 70 else max(14, w*2//5)
-    c.put(x+9, y, row["title"], tone(row), bg, strong, n=names)
-    at = x+9+names+2
+    c.put(x+9, y, c.titles[pid], tone(row), bg, strong)
+    at = x+9+c.names+2
     edge = end-9
-    place = where(row, w < 96)
+    place = c.locations.get(pid) or where(row, w < 96)
     line = ("新结果，" if row["unread"] and row["line"] else "新结果" if row["unread"] else "")+row["line"]
     if w >= 70:
         size = min(side, width(place))
@@ -581,9 +610,9 @@ def session(c, d, row, x, y, w, on, side):
             stop = edge-size-2
     else:
         stop = edge-1
-        line = line or place
+        line = place if pid in c.locations else line or place
     c.put(at, y, line, DIM, bg, n=stop-at)
-    if row["crew"]:
+    if row["crew"] and not (w < 70 and pid in c.locations):
         # The count opens the list of workers, the rest of the row opens the session.
         c.hit(at, y, min(width(line), stop-at), 1, "pickrow:"+pid)
 
@@ -764,6 +793,7 @@ def sessions(c, d, x, y, w, bottom):
         return y+bool(work or rest)
     side = min(28, max([12]+[width(where(r, w < 96)) for r in work+rest]))
     side = min(side, w//4 if w < 96 else w*27//100)
+    c.locations = same_titles(c, work+rest, w, side)
     if work:
         heading(c, d, x, y, w, GROUPS[1], len(work), 1)
         y += 1+level["air"]
@@ -854,13 +884,7 @@ def listed(c, d, rows, x, y, w, room, side, crew, lines):
 # ---------- start something new ----------
 
 def quota(d):
-    rows = []
-    for i, a in enumerate(d.manager.items("codex"), 1):
-        left = percent(a["usage"].get("remainingPercent"))
-        due = stamp(a["usage"].get("resetsAt"))
-        old = not a["fetched"] or time.time()-a["fetched"] > 900 or (due and due < time.time())
-        rows.append((a, f"账号 {i}", None if old else left))
-    return rows
+    return d.manager.weekly()
 
 
 def column(c, d, x, y, w, bottom):
@@ -894,24 +918,24 @@ def column(c, d, x, y, w, bottom):
     c.key(x+w-6, y, "O", "浏览", "folders")
     y += 2
     accounts = quota(d)
-    kept = 3+3+(2+min(3, len(accounts))+1 if accounts else 3)
+    shown = sorted(accounts, key=lambda r: not r[0]["active"])[:max(3, min(5, bottom-y-9))]
+    kept = 3+3+(2+len(shown)+1 if shown else 3)
     for i, (name, path) in enumerate(d.places()[:max(1, min(5, bottom-y-kept))]):
         here = str(path) == d.place()
         c.put(x, y, HERE if here else " ", ACCENT, bold=True)
         c.put(x+3, y, fit(place_name(path), w-3, True), INK if here else DIM, bold=here)
+        c.paths.append(path)
         c.hit(x, y, w, 1, f"place:{i}")
         y += 1
     y += 1
     c.put(x, y, "本周额度", INK, bold=True)
+    c.hit(x, y, 8, 1, "refresh")
+    c.key(x+w-15, y, "F", "刷新", "refresh")
     c.key(x+w-6, y, "U", "账号", "accounts")
     y += 2
     if not accounts:
-        c.put(x, y, "还没有用量数据", QUIET)
+        c.put(x, y, "正在刷新" if d.manager.refreshing else "还没有用量数据", QUIET)
         y += 1
-    active = [r for r in accounts if r[0]["active"]]
-    shown = accounts[:3]
-    if active and active[0] not in shown:
-        shown[-1] = active[0]
     for a, name, left in shown:
         low = left is not None and left < 15
         many = len(accounts) > 1
@@ -919,9 +943,9 @@ def column(c, d, x, y, w, bottom):
             c.put(x, y, HERE, ACCENT, bold=True)
         end = c.put(x+2*many, y, name, INK if a["active"] else DIM)
         text = "待更新" if left is None else f"{left}%"
-        c.right(x+w, y, text, BAD if low else INK if left is not None else QUIET, bold=left is not None)
-        size = w-(end-x)-10
-        meter(c, end+2, y, size, left)
+        at = c.right(x+w, y, d.manager.updated(a), QUIET)
+        at = c.right(at-2, y, text, BAD if low else INK if left is not None else QUIET, bold=left is not None)
+        meter(c, end+2, y, at-end-4, left)
         c.hit(x, y, w, 1, "usage:"+a["key"])
         y += 1
     y += 1
@@ -950,24 +974,22 @@ def strip(c, d, x, y, w, rows):
         at += gap
     access(c, d, at, y, x+w-at)
     phone = standing(d.link, d.connection)
-    accounts = [r for r in quota(d) if r[0]["active"]]
-    left = accounts[0][2] if accounts else None
-    items = [("U", "额度"+(f" {left}%" if left is not None else ""), "accounts"),
-             ("M", "远控", "remote"), ("I", "手机"+phone.short, "iphone")]
-    if w < 70:
-        items[2] = ("I", "手机", "iphone")
-    x2 = x+4+gap
-    used = sum(width(a)+width(b)+1+gap for a, b, _ in items)
-    place = fit(place_name(d.place()), max(8, w-(x2-x)-used-2), True)
-    at = x2
-    for key, text, act in [("O", place, "folders"), *items]:
-        at = c.key(at, y+1, key, text, act, tone=LAMP if act == "iphone" and phone.warm else DIM)+gap
-    if left is not None and left < 15:
-        c.put(x2+2+width(place)+gap+2, y+1, items[0][1], BAD)
+    low = any(a["active"] and left is not None and left < 15 for a, _, left in quota(d))
+    gap = 1 if w < 66 else 2 if w < 85 else 3
+    at = x if w < 85 else x+4+gap
+    handset = "手机"+(phone.short if w >= 70 else "")
+    room = x+w-at-18-4*gap-width(handset)  # O, U 账号, F, M 远控, I and the phone status
+    hint = "刷新 " if room >= 35 else ""
+    summary = hint+d.manager.summary(room-4-width(hint))
+    place = fit(place_name(d.place()), room-width(summary), True)
+    for key, text, act in (("O", place, "folders"), ("U", "账号", "accounts"), ("F", summary, "refresh"),
+                           ("M", "远控", "remote"), ("I", handset, "iphone")):
+        tone = BAD if act == "refresh" and low else LAMP if act == "iphone" and phone.warm else DIM
+        at = c.key(at, y+1, key, text, act, tone=tone)+gap
 
 
 def footer(c, d, x, y, w):
-    if d.renaming and not d.row(d.renaming):
+    if d.renaming and not d.rename_target():
         # A name that is being typed is never cut off, or its letters would be taken for keys.
         at = c.put(x, y, "这个会话已经关闭", INK, bold=True)
         at = c.put(at+2, y, d.draft, DIM, n=w-30, under=True)
@@ -1060,7 +1082,7 @@ def board(c, d, x, y, w, bottom):
             if row["state"] == "working" and row["live"]:
                 c.spin(cx+4, cy)
             when = timing(row, d.now) if size >= 34 else ""
-            if d.renaming == pid:
+            if d.renaming == pid and d.rename_target():
                 at = c.put(cx+6, cy, d.draft, INK, bg, True, n=size-9, under=True)
                 c.cursor = (at, cy)
             else:
@@ -1196,10 +1218,11 @@ KEYLIST = (
     ("新开", (("C  A  G", "Codex、Claude Code、Antigravity。这个目录里已有的会话会直接打开"),
             ("Shift+字母", "另开一个"), ("T", "终端"), ("O", "换一个目录"),
             ("P", "新会话完全放行，还是每次询问。已经开着的不变"))),
-    ("其他", (("U", "账号与用量"), ("M", "远程控制"), ("I", "手机"), (",", "设置：壁纸、图标、新会话用什么模型"),
+    ("其他", (("U", "账号与用量"), ("F", "刷新额度"), ("M", "远程控制"), ("I", "手机"), (",", "设置：壁纸、图标、新会话用什么模型"),
              ("D", "手机上切换单栏和双栏"), ("Q  Esc", "返回"))),
     ("在任何标签页", (("Ctrl+B  ↵", "回到首页"), ("Ctrl+B  Shift+C / A", "打开 Codex、Claude Code"),
                 ("Ctrl+B  Ctrl+G", "打开 Antigravity"), ("Ctrl+B  Shift+M / U", "远程控制、账号与用量"),
+                ("Ctrl+B  Shift+O / y", "打开这里显示的文件、拷贝它的路径"),
                 ("Ctrl+B  v / -", "左右分屏、上下分屏"), ("Ctrl+B  q", "离开，会话继续运行"),
                 ("⌘⇧H", "控制面板"), ("Ctrl+B  F", "Fugato Live，看 worker 在做什么"), ("Ctrl+B  ?", "Herdr 的全部按键"))),
 )
@@ -1217,6 +1240,8 @@ def guide(c, d):
             rows.append(("", ""))
         rows.append((name, None))
         for key, text in group:
+            if key == "退格" and (not d.previous or c.known.get(d.previous[0]) != d.previous):
+                continue
             for i, line in enumerate(fold(text, w-split)):
                 rows.append(("" if i else key, line))
     room = max(1, c.h-y-3)
@@ -1285,6 +1310,7 @@ def simple(d, cols, rows):
 
 def compose(d, cols, rows):
     c = Canvas(cols, rows)
+    c.previous = d.previous
     c.pad, c.troubled, c.proof, c.told, c.hinted = 1, False, None, False, False
     c.aim, c.known = d.aimed(), {row["pane_id"]: row["who"] for row in d.rows}
     if not d.s:

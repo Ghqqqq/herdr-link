@@ -28,15 +28,27 @@ class PhoneDecoder(Decoder):
     Parse binary coordinates before UTF-8 decoding. Their bytes can resemble a
     normal accelerator (e.g. the letter A); never fall through as menu input.
     """
-    def __init__(self):
+    def __init__(self,view=None):
         super().__init__()
         self.partial=b''
+        self.late=False
+        self.view=view
+        self.began=None
     @property
-    def pending(self):return bool(self.partial) or super().pending
+    def pending(self):return not self.late and (bool(self.partial) or super().pending)
     def expire(self):
-        if time.monotonic()>=self.deadline:self.partial=b''
+        if time.monotonic()>=self.deadline and (self.partial or self.buf.startswith("\x1b[<")):
+            # Consume the tail as coordinates even after the tap itself has expired.
+            self.late=True;self.began=()
+            return []
         return super().expire()
     def feed(self,raw):
+        self.late=False
+        frame=None if self.left and not raw.startswith(b'[') else self.began
+        if self.view and frame is None:frame=self.view() or ()
+        if self.stuck and raw==b'\x03':return super().feed(raw)
+        if self.left and raw.startswith(b'['):
+            raw=b'\x1b'+raw;self.left=False;self.recovered=True
         if self.partial:
             raw=self.partial+raw;self.partial=b''
         if self.captured is None and self.buf in ('\x1b','\x1b['):
@@ -51,6 +63,7 @@ class PhoneDecoder(Decoder):
             raw=raw[i:]
             if self.captured is not None:
                 out.extend(super().feed(raw[:3]));raw=raw[3:];continue
+            self.recovered=False
             if len(raw)<6:
                 self.partial=raw;self.deadline=time.monotonic()+.25
                 break
@@ -58,8 +71,12 @@ class PhoneDecoder(Decoder):
             raw=raw[6:]
             if b in (0,64,65) and min(x,y)>=0:
                 out.append(("mouse",(b,x,y)))
-        if self.buf.startswith("\x1b[<") or self.buf=="\x1b[":
+        if self.buf.startswith("\x1b[<"):
             self.deadline=time.monotonic()+.25
+        self.began=frame if self.pending else None
+        if frame==():return [event for event in out if event[0]!="mouse"]
+        if self.view:
+            return [("tap",(frame,data)) if op=="mouse" else (op,data) for op,data in out]
         return out
 
 class Handheld(Desk):
@@ -71,7 +88,7 @@ class Handheld(Desk):
         self.done=False
         self.size=os.get_terminal_size(0)
         self.changing=False
-        self.decoder=PhoneDecoder()
+        self.decoder=PhoneDecoder(self.tap_view)
 
         self.first_load=True
         self.new_mode=False
@@ -95,7 +112,7 @@ class Handheld(Desk):
         self.manager.poll()
         self.connection=dict(link_status(),attached=True,cols=self.size.columns,rows=self.size.lines)
         self.s=s
-        self.rows=collect(s)
+        self.rows=collect(s,self.processes)
         if self.first_load:
             focused=current(s)
             if focused and not home(focused):
@@ -103,8 +120,6 @@ class Handheld(Desk):
             self.first_load=False
         if not self.lastref or not current(s,self.lastref):
             self.lastref=self.rows[0]['pane_id'] if self.rows else ''
-        if self.renaming and not current(s,self.renaming):
-            self.renaming='';self.notify("窗格已关闭")
         self.validate_selection()
         self.stale=False;self.error_count=0
         self.next=time.monotonic()+(1.2 if self.rows else 2)
@@ -120,7 +135,7 @@ class Handheld(Desk):
             self.channel.close()
             self.channel=None
         self.clear()
-        self.last=None;self.decoder=PhoneDecoder();self.next=0;self.handoff=0
+        self.last=None;self.decoder=PhoneDecoder(self.tap_view);self.next=0;self.handoff=0
         self.dirty=True
         write_all(REPAINT.encode())
         if message:self.notify(message)
@@ -135,7 +150,7 @@ class Handheld(Desk):
         self.clear()
         self.channel=Channel(item,*self.size)
         self.last_term=item["terminal_id"]
-        self.dirty=False;self.last=None;self.decoder=PhoneDecoder()
+        self.dirty=False;self.last=None;self.decoder=PhoneDecoder(self.tap_view)
         self.changing=False
         write_all((REPAINT+ESC+"2;2H"+style(MINT,BG,True)+"正在接回终端…").encode()+self.channel.footer(True))
     def choose(self,pid):
@@ -244,10 +259,19 @@ class Handheld(Desk):
         if self.msg and time.monotonic()<self.msg_until and h>=4:
             y=h-3 if h>=16 else h-2;c.bar(0,y,w,1,CARD);c.put(1,y,fit(self.msg,w-2),GOLD,CARD,True)
         c.paint(self.last)
+        c.targets=tuple((p["pane_id"],p.get("terminal_id")) for p in self.rows)
         self.last=c;self.dirty=False
+    def tap_view(self):
+        if self.last and not self.changing and not self.stale and not self.dirty:
+            return self.size,self.last.hits,self.last.targets
     def menu_input(self,events):
         for op,value in events:
             if self.channel or self.done:break
+            if op=="tap":
+                frame,value=value
+                if not frame or frame!=self.tap_view():continue
+                op="mouse"
+            if op in ("stuck","cancel_paste"):self.event((op,value));continue
             if self.view=="diagnose":
                 if op=="key" and value in ("q","Q","0","esc","enter"):
                     self.clear();continue
@@ -259,7 +283,7 @@ class Handheld(Desk):
                 continue
             if op=='paste' and not self.renaming and not self.find and self.subpage is None and not self.view:
                 # Some input methods present a single key as a paste. Never execute a pasted command.
-                short=value.strip()
+                short=value
                 if len(short)==1 and short.lower() in '0123456789uq?/bdicagtmnorv':self.act(short)
                 else:self.notify("首页用数字选择会话；进入后再输入文字",2)
                 continue

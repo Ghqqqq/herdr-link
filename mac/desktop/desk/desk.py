@@ -22,6 +22,7 @@ import tty
 # The launcher uses python -I. Load helpers only from the private installation.
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from accounts import Accounts, Manager
+import usage_live
 from asks import follows, options, read, refusal, said, seal, sound, toggles
 from frame import ACCESS
 from gate import LIFT, Gate
@@ -56,9 +57,10 @@ GRACE = 12          # seconds during which the last known cards stay, marked as 
 HOLD = 1.0          # how long a delivered answer stays on screen
 SMALL = (30, 7)     # below this nothing can be read, so only leaving works
 ANSWERS = {"y", "Y", "n", "N", "w", "W", "enter", "yes", "widen", "no", "confirm", "local_prompt"}  # what can decide something
-MOVES = {"up", "down", "left", "right", "tab", "pageup", "pagedown"}    # a hand on the keyboard, not a pasted letter
+MOVES = {"up", "down", "left", "right", "pageup", "pagedown"}    # a tab can be part of pasted text
 AGAIN = "松开一秒再按"
 UNENDED = "粘贴没有结束，按 Esc 继续"
+INTERRUPTED = "刚才的粘贴中断了，停一秒，按 ↑ 或 ↓"
 MEMORY = 2000       # answered requests that are remembered after they are gone
 
 
@@ -135,6 +137,8 @@ class Desk:
         self.aim = None         # the session that was selected on the screen when nothing was waiting
         self.numbers = []       # and the sessions behind the digits
         self.known = {}         # and which conversation every pane held
+        self.back = None        # the last visit at the time of that frame
+        self.paths = []         # the folders shown in the side column
         self.read = ()          # the failed answers on the last page that was in view
         self.quiet = None       # the silence before the deciding key that is worked on
         self.settled = False    # what is read now was typed for the frame in view
@@ -162,6 +166,7 @@ class Desk:
         self.arrivals = 0
         self.crews = {}         # terminal id -> (conversation, when, workers)
         self.accompanied = None # the sessions that have had Fugato Live, or need none. None: not looked yet
+        self.live_recheck = {}
         self.early = set()      # terminals whose conversation was not clear at that first look
         self.beside_at = 0      # not again before this time, when it did not work out
         self.rows = []
@@ -170,6 +175,7 @@ class Desk:
         self.steered = False    # the user moved the selection by hand
         self.place_ = None
         self.lastref = ""
+        self.previous = None    # the last visit, never the fallback for launches
         self.flows = []         # answers on their way
         self.outcomes = []      # answers that did not arrive, or perhaps did not, each with a number n
         self.told_of = 0
@@ -188,6 +194,7 @@ class Desk:
         self.filter_kind = ""
         self.draft = ""
         self.renaming = ""
+        self.rename_for = None
         self.folder = BASE
         self.dirs = []
         self.loading = False
@@ -211,6 +218,9 @@ class Desk:
         self.watch = None
         self.watch_retry = 0
         self.manager = Manager()
+        # Neither CLI may hold up snapshots, keys or the other service.
+        self.usage_hands = {kind: Hands() for kind in usage_live.PERIOD} if hands is None else {}
+        self.usage_schedule = usage_live.Schedule()
         self.subpage = None
         self.duo = "auto"
         self.connection = {}
@@ -292,6 +302,8 @@ class Desk:
         self.error_count = 0
         self.opened(s.get("focused_pane_id"))
         self.build()
+        if not self.active and (row := self.row(s.get("focused_pane_id"))):
+            self.previous = row["who"]
         message = ((current(s, PANE) or {}).get("tokens") or {}).get("hd_page_request", "")
         if self.active and isinstance(message, str) and message and message != self.last_action:
             self.last_action = message
@@ -321,6 +333,7 @@ class Desk:
             if self.lastref != pid:
                 self.place_ = None
             self.lastref = pid
+            self.previous = here.get("who")     # a fresh snapshot gets its identities in build
             if was:
                 self.clear()
         if self.active and not was:
@@ -343,6 +356,24 @@ class Desk:
             busy = self.manager.worker or self.hands.busy("switch")
             self.files_at = time.monotonic()+(.5 if busy else 5 if self.active else 30)
             self.hands.ask("files", work, self.manager, then=then, failed=lambda _: None, again=now)
+
+    def refresh_usage(self, kind=None, age=10):
+        if kind is None:
+            for service in usage_live.PERIOD:
+                self.refresh_usage(service, age)
+            return
+
+        def finished(fetched):
+            self.manager.refreshing.discard(kind)
+            self.usage_schedule.observed(kind, fetched)
+            self.read_files(True)
+            self.dirty = True
+
+        hand = self.usage_hands.get(kind)
+        if hand and hand.ask("usage", usage_live.refresh, kind, age, then=finished, again=age == 10,
+                             failed=lambda _: finished(0), limit=usage_live.LIMIT[kind]+2):
+            self.manager.refreshing.add(kind)
+            self.dirty = True
 
     def connect(self):
         """What is known about the phone: from the host itself, or from its file."""
@@ -449,6 +480,7 @@ class Desk:
         """Rows for the screen: Herdr's panes, with what the bridge knows about them."""
         s = self.s
         self.take()
+        working = {r["who"] for r in self.rows if r["card"].get("turn", r["state"]) == "working"}
         rows = collect(s, self.state_of)
         for p in rows:
             before = p["state"], p["raw"], p["desk_title"], p["folder"]
@@ -472,6 +504,9 @@ class Desk:
             if not old or old[0] != p["state"]:
                 self.arrivals += 1
                 self.queue[p["pane_id"]] = (p["state"], self.arrivals)
+        for r in rows:
+            if r["who"] in working and r["card"].get("turn", r["state"]) in ("idle", "done"):
+                self.usage_schedule.ended(r["kind"], time.monotonic())
         self.rows = rows
         alive = {p["pane_id"] for p in rows}
         if not self.lastref or self.lastref not in alive:
@@ -497,34 +532,68 @@ class Desk:
     def accompany(self):
         """Fugato Live opens once beside a Codex or Antigravity session in view, when workers start there. Claude Code shows
         its own. What was already running when the home came opens nothing, and what was closed stays closed."""
-        if not self.live or self.stale:
+        if self.stale:
             return
+        focused = next((p for p in self.s["panes"] if p["pane_id"] == self.s.get("focused_pane_id")), {})
+        now = time.monotonic()
+        self.live_recheck = {k: t for k, t in self.live_recheck.items() if t > now}
+
+        def recover(action, *args):
+            # Don't repeat a stalled check on every home refresh. A new ticket can try at once.
+            if args not in self.live_recheck and self.hands.ask("live-"+action, live_window.change, action, *args):
+                self.live_recheck[args] = now+live_window.RENEW
+
+        for pid in self.s.get("live_cleanup", ()):
+            recover("clean", pid)
+        for pid, ticket in self.s.get("live_restore", {}).items():
+            if pid in self.s.get("live_auto", ()):
+                p = next((p for p in self.rows if p["pane_id"] == pid), None)
+                if (not p or p["unsure"] or self.settings["fugato"] != "on"
+                        or p["tab_id"] != focused.get("tab_id") or not self.has_room(p)):
+                    continue
+            recover("restore", pid, ticket)
+        if not self.live:
+            return
+
+        def active(p):
+            crew = p["crew"] or {}
+            return crew.get("running", 0)+crew.get("waiting", 0)
+
+        def conversation(p):
+            ref = p.get("agent_session")
+            if isinstance(ref, dict) and isinstance(ref.get("value"), str) and ref["value"]:
+                return p["kind"], ref["value"]
+            return p["who"]
+
         if self.accompanied is None:
-            self.accompanied, self.early = {p["who"] for p in self.rows if p["crew"]}, {p["terminal_id"] for p in self.rows if p["unsure"]}
-        owners = self.s.get("companions", {}).values()
+            self.accompanied = {conversation(p) for p in self.rows if not p["unsure"] and active(p)}
+            self.failed_beside = set()
+            self.early = {p["terminal_id"] for p in self.rows if p["unsure"]}
+        owners = set(self.s.get("companions", {}).values()) | set(self.s.get("live_closed", ()))
         for p in self.rows:
             if p["pane_id"] in owners:
-                self.accompanied.add(p["who"])
+                self.accompanied.add(conversation(p))
             if p["terminal_id"] in self.early and not p["unsure"]:
                 self.early.discard(p["terminal_id"])
-                if p["crew"]:
-                    self.accompanied.add(p["who"])
-        self.accompanied &= {p["who"] for p in self.rows}
-        focused = next((p for p in self.s["panes"] if p["pane_id"] == self.s.get("focused_pane_id")), {})
+                if active(p):
+                    self.accompanied.add(conversation(p))
         for p in self.rows:
-            crew = p["crew"] or {}
-            if (p["who"] in self.accompanied or p["kind"] not in ("codex", "agy") or p["unsure"] or self.settings["fugato"] != "on"
-                    or not crew.get("running", 0)+crew.get("waiting", 0) or p["tab_id"] != focused.get("tab_id")
+            who = conversation(p)
+            if (who in self.accompanied or p["kind"] not in ("codex", "agy") or p["unsure"] or self.settings["fugato"] != "on"
+                    or who in self.failed_beside or p["pane_id"] in self.s.get("live_restore", {})
+                    or not active(p) or p["tab_id"] != focused.get("tab_id")
                     or time.monotonic() < self.beside_at or not self.has_room(p)):
                 continue
 
-            def then(done, who=p["who"]):
-                if done in ("opened", "there"):
+            def then(done, who=who):
+                if done in ("opened", "there", "closed"):
                     self.accompanied.add(who)
+                elif done == "failed_boot":
+                    self.failed_beside.add(who)
                 else:
-                    self.beside_at = time.monotonic()+3
+                    self.beside_at = time.monotonic()+(4 if done == "starting" else 3)
             self.hands.ask("beside", live_window.beside, p["pane_id"], p["terminal_id"], p["kind"], (p.get("agent_session") or {}).get("value"),
-                           then=then, failed=lambda _: then("failed"))
+                           then=then, failed=lambda _, then=then: then("failed"))
 
     def has_room(self, p):
         for page in self.s.get("layouts") or []:
@@ -724,6 +793,9 @@ class Desk:
                 continue
             if near is not None and p["pane_id"] not in near:
                 continue
+            if not terms:
+                yield p
+                continue
             text = " ".join([p["title"], p["line"], p["asks"], compact(project(p)), p["space"], p["kind"], p["other"],
                              p["tab_label"], LABELS[p["state"]], NAMES.get(p["kind"], "终端")]).casefold()
             if all(t in text for t in terms):
@@ -834,7 +906,7 @@ class Desk:
     def answering(self, row):
         """Whether this request can be answered from here, or why not."""
         prompt = row["prompt"]
-        if not self.answers or not options(prompt):
+        if not self.answers or prompt.get("more") or not options(prompt):
             return "elsewhere"
         if self.find or self.renaming:
             return "typing"
@@ -892,7 +964,7 @@ class Desk:
             self.notify("正在打开，请稍等", 2)
             return False
         if self.barred:
-            self.notify("刚才的粘贴中断了，停一秒，按 ↑ 或 ↓", 4)
+            self.notify(INTERRUPTED)
             return False
         mark = self.current_consent()
         if self.landing is None and mark is not None and mark == page.consent and \
@@ -1113,15 +1185,24 @@ class Desk:
         self.clear()
         self.steered = True
         self.picked = self.renaming = pid
+        self.rename_for = p.get("terminal_id"), p["who"]
         self.draft = clean(p.get("label") or "")
         self.validate_selection()
+
+    def rename_target(self):
+        row = self.row(self.renaming)
+        if row and row.get("terminal_id") and (row["terminal_id"], row["who"]) == self.rename_for:
+            return row
 
     def save_name(self):
         name, pid = self.draft.strip(), self.renaming
         if not name:
             self.notify("名称不能是空的，按 Esc 取消")
             return
-        row = self.row(pid)
+        if self.stale or pid in self.doubts or None in self.doubts:
+            self.notify(AGAIN, 2)
+            return
+        row = self.rename_target()
         self.renaming = self.draft = ""
         if not row:
             self.notify("这个会话已经关闭，名称没有保存")
@@ -1155,6 +1236,8 @@ class Desk:
                 self.steered = True
                 self.picked, self.spot = "", 0
                 self.validate_selection()
+                if self.picked != (self.aim[0] if self.aim else ""):
+                    self.aim, self.face, self.swapped = self.aimed(), None, None
         self.dirty = True
         return True
 
@@ -1346,6 +1429,8 @@ class Desk:
             for _ in range(5):
                 self.move("up" if k == "pageup" else "down")
         elif k.startswith("pickrow:"):
+            if not self.shown(self.known.get(k[8:])):
+                return
             if k[8:] != self.picked:
                 self.shut()
             self.picked, self.steered = k[8:], True
@@ -1361,6 +1446,10 @@ class Desk:
         elif k.startswith("usage:"):
             self.show("accounts")
             self.subpage.selected = k.split(":", 1)[1]
+            if any(a["key"] == self.subpage.selected for a in self.manager.items("antigravity")):
+                self.subpage.kind = 1
+        elif low in ("f", "refresh"):
+            self.refresh_usage()
         elif low in ("p", "access"):
             self.switch_access()
         elif low in ("i", "iphone"):
@@ -1374,9 +1463,10 @@ class Desk:
         elif low in ("o", "folders"):
             self.folders(self.place())
         elif k.startswith("place:"):
-            places = self.places()
-            if int(k[6:]) < len(places):
-                self.place_ = str(places[int(k[6:])][1])
+            i = int(k[6:])
+            if i >= len(self.paths) or not any(path == self.paths[i] for _, path in self.places()):
+                return False
+            self.place_ = str(self.paths[i])
         elif k in ("?", "help"):
             self.clear()
             self.view = "help"
@@ -1396,13 +1486,20 @@ class Desk:
             if row:
                 self.begin_rename(row["pane_id"])
         elif k.startswith("edit:"):
-            self.begin_rename(k[5:])
+            row = self.shown(self.known.get(k[5:]))
+            if row:
+                self.begin_rename(row["pane_id"])
         elif k.startswith(("open:", "force:")):
             self.start(k[-1], k.startswith("force:"))
         elif len(k) == 1 and low in KEYS:
             self.start(low, k.isupper())
-        elif k in ("back", "prev") and self.row(self.lastref):
-            self.choose(self.lastref)
+        elif k in ("back", "prev"):
+            if not self.back:
+                self.notify("还没有去过别的会话")
+            elif not self.row(self.back[0]):
+                self.notify("刚才的会话已关闭")
+            else:
+                self.open_shown(self.back)
         elif len(k) == 1 and k in "123456789" and int(k) <= len(self.numbers):
             self.open_shown(self.known.get(self.numbers[int(k)-1]))
         else:
@@ -1477,7 +1574,8 @@ class Desk:
             page = page.turn(self.frame)
             if page.consent and not intact(page):
                 page.consent = None
-        if not self.last or (page.hits, page.consent) != (self.last.hits, self.last.consent):
+        if not self.last or (page.hits, page.consent, page.paths, page.known) != \
+                (self.last.hits, self.last.consent, self.last.paths, self.last.known):
             self.frames += 1    # a click may mean something else than before
         page.paint(self.last, self.out)
         self.last = self.landing = page
@@ -1508,6 +1606,7 @@ class Desk:
         if self.last and self.landing is None:
             self.seen, self.aim = self.frames, self.last.aim
             self.numbers, self.known = self.last.numbers, self.last.known
+            self.back, self.paths = self.last.previous, self.last.paths
 
     def view_now(self):
         """The number of the frame on the screen. None while another one is on its way, or was drawn with
@@ -1566,14 +1665,19 @@ class Desk:
         if op == "mouse":
             button, x, y, frame = data
             # A click means what was under it when it began.
-            seen = frame is not None and frame == self.view_now()
-            data = "up" if button == 64 else "down" if button == 65 else self.last.click(x, y) if button == 0 and seen else None
+            if frame is None or frame != self.view_now() or not (0 <= x < self.last.w and 0 <= y < self.last.h):
+                return
+            data = "up" if button == 64 else "down" if button == 65 else self.last.click(x, y) if button == 0 else None
         self.clicked = op == "mouse"
         if op in ("key", "alt", "mouse") and data and (data in ANSWERS or data.startswith("pick:")):
             self.quiet = self.gate.press(time.monotonic(), alone and settled)
-        elif (op == "mouse" and data or op == "key" and data in MOVES) and alone and self.silent:
+        elif op in ("key", "mouse") and data in MOVES and alone and self.silent:
             self.barred = False         # a hand is at work again
         if op == "alt" or time.monotonic() < self.handoff:
+            return
+        if self.barred and data and data != "esc":
+            if self.msg != INTERRUPTED:
+                self.notify(INTERRUPTED)
             return
         if op == "paste":
             if isinstance(self.subpage, Remote) and self.subpage.stage == "manual":
@@ -1639,6 +1743,12 @@ class Desk:
             self.watch_retry = now+5
             self.hands.ask("watch", Watch, then=self.watching, failed=lambda _: None, drop=lambda watch: watch.close())
         self.read_files()
+        for hand in self.usage_hands.values():
+            if hand.holds("usage"):
+                hand.take()
+        visible = self.visible() and self.view in ("", "accounts")
+        for kind, age in self.usage_schedule.due(visible, now).items():
+            self.refresh_usage(kind, age)
         self.inspect(now)
 
     def wake(self, now, moving, turning):
@@ -1696,11 +1806,14 @@ class Desk:
             self.next = min(self.next, time.monotonic())
         elif news:
             self.soon(.1)
-        known = {p["pane_id"]: p.get("said", {}) for p in self.s.get("panes", [])}
+        known = {p["pane_id"]: p for p in self.s.get("panes", [])}
         for p in panes:
             # A word about a pane that says the same as the snapshot, like a new line in its title, changes nothing.
             pid = p and p.get("pane_id")
-            if p is None or pid not in known or "terminal_id" not in p or any(known[pid].get(k) != p.get(k) for k in SAID):
+            old = known.get(pid)
+            if not old or "terminal_id" not in p or any(old["said"].get(k) != p.get(k) for k in SAID) or \
+                    (old.get("kind") == "codex" and not named(old) and
+                     old.get("terminal_title_stripped") != p.get("terminal_title_stripped")):
                 self.doubt(pid)
 
     def guarded(self, step):
@@ -1736,7 +1849,7 @@ class Desk:
                     wake = min(wake, decoder.deadline)
                 if not select.select([0], [], [], 0)[0]:
                     self.hush(time.monotonic())
-                sources = [0, wake_r, self.hands]+[x for x in (self.client, self.watch, self.link) if x is not None]
+                sources = [0, wake_r, self.hands, *self.usage_hands.values()]+[x for x in (self.client, self.watch, self.link) if x is not None]
                 ready, writable, _ = select.select(sources, [1] if self.out.left else [], [],
                                                    max(.001, wake-time.monotonic()))
                 now = time.monotonic()
@@ -1782,6 +1895,8 @@ class Desk:
     def close(self):
         """The end. Nothing that was asked for starts any more."""
         self.hands.close()
+        for hand in self.usage_hands.values():
+            hand.close()
         if self.watch is not None:
             self.watch.close()
             self.watch = None

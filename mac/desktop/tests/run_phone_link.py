@@ -10,6 +10,7 @@ import sys
 import tempfile
 import threading
 import time
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -17,6 +18,7 @@ HERE = Path(__file__).resolve().parent
 sys.path[:0] = [str(HERE), str(HERE.parent / "desk")]
 from fake_phone_link import FakeLink
 from phone_link import PhoneLink, _snapshot
+from phone_page import PhonePage
 from qr import qr
 
 
@@ -125,11 +127,63 @@ class Client(unittest.TestCase):
         link.start_app()
         for action, id in [("login", ""), ("allow", "two"), ("pause", ""), ("allow", "one"),
                            ("revoke", ""), ("second.remove", "app"), ("check", ""), ("logout", ""), ("close", "")]:
-            self.assertEqual(json.loads(stream.readline()), dict(action=action, id=id))
+            command = dict(action=action, id=id)
+            if action in ("pause", "revoke") or (action, id) == ("allow", "one"):
+                command["expected"] = "one"
+            self.assertEqual(json.loads(stream.readline()), command)
         link.close()
         self.assertEqual(stream.readline(), b"")
         self.launch.assert_not_called()
-        self.assertFalse(self.marker.exists())
+        self.assertEqual(self.marker.read_bytes(), b"")
+        self.assertEqual(self.marker.stat().st_mode & 0o777, 0o600)
+
+    def test_cannot_save_close(self):
+        with patch.dict(os.environ, HERDR_DESK_STATE=str(self.home)):
+            link = self.client()
+        link.online = True
+        link._conn = 1
+        self.marker.mkdir()
+        for case in ("away", "direct"):
+            with self.subTest(case=case):
+                link.state = FakeLink(case).state
+                notices = []
+                desk = SimpleNamespace(link=link, connection={}, decide=lambda: True,
+                                       notify=lambda text, seconds: notices.append(text))
+                page = PhonePage(desk)
+                page.handle("x")
+                if case == "direct":
+                    self.assertEqual(notices, [])
+                    page.handle("y")
+                self.assertIn("未能保存关闭状态", notices[-1])
+                self.assertTrue(link._commands.empty())
+
+    def test_queued_grant_actions_keep_the_original_selection(self):
+        with patch.dict(os.environ, HERDR_DESK_STATE=str(self.home)):
+            link = self.client()
+        link.online = True
+        link._conn = 1
+        client, host = socket.socketpair()
+        self.enterContext(client)
+        self.enterContext(host)
+        host.settimeout(1)
+        stream = self.enterContext(host.makefile("rb"))
+        for changed in ("", "two"):
+            link.state = FakeLink("paused").state
+            link.go_on()
+            link.pause()
+            link.revoke()
+            link.state = dict(link.state, chosen=changed)
+            link.allow("two")
+            link._drain(1, client)
+            self.assertEqual(json.loads(stream.readline()), dict(action="allow", id="one", expected="one"))
+            self.assertEqual(json.loads(stream.readline()), dict(action="pause", id="", expected="one"))
+            self.assertEqual(json.loads(stream.readline()), dict(action="revoke", id="", expected="one"))
+            self.assertEqual(json.loads(stream.readline()), dict(action="allow", id="two"))
+        link.state = {}
+        link.go_on()
+        link.pause()
+        link.revoke()
+        self.assertTrue(link._commands.empty())
 
     def test_the_identity_of_the_app_is_no_other_phone(self):
         state = FakeLink("direct").state
@@ -171,8 +225,8 @@ class Client(unittest.TestCase):
         self.launch.side_effect = lambda *args, **kwargs: release.wait(3)
         link = self.client()
         self.addCleanup(release.set)
-        wait(link, lambda: self.launch.called)
-        self.assertEqual(self.launch.call_args.args[0], ["/usr/bin/open", "-g", "-j", str(self.app)])
+        wait(link, lambda: self.launch.called and link.installed)
+        self.assertEqual(self.launch.call_args.args[0], ["/usr/bin/open", "-g", "-j", str(self.app), "--args", "--automatic"])
         self.assertTrue(link.installed)
         start = time.monotonic()
         link.start_app()

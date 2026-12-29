@@ -104,11 +104,12 @@ class Channel:
     def drain(self):
         # Bounded read batches keep keyboard events responsive during fast output.
         pending=0
+        eof=False
         while pending<384*1024:
             try:chunk=os.read(self.fd,65536)
             except BlockingIOError:break
             if not chunk:
-                if not self.buf:raise DeskError('closed' if self.ready else 'busy')
+                eof=True
                 break
             self.buf+=chunk;pending+=len(chunk)
         if len(self.buf)>12*1024*1024:raise DeskError('badframe')
@@ -135,6 +136,7 @@ class Channel:
                 out.append(self.footer(True))
             self.generation+=1
         if out:write_all(b''.join(out))
+        if eof:raise DeskError('badframe' if self.buf else 'closed' if self.ready else 'busy')
         if self.ready and self.waiting:
             self.input(self.waiting)
             self.waiting.clear()

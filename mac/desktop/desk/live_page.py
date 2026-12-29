@@ -45,6 +45,7 @@ class View:
         self.chosen = None      # worker or room
         self.steered = False    # chosen by hand. Before that the page goes to whoever needs a look
         self.back = 0           # rows above the end. 0 follows
+        self.beginning = None   # first row when the reader has gone all the way up
         self.anchor = None      # the last row in view, as (entry, row of it), while the person reads further up
         self.seen = None        # the last entry when the person left the end
         self.open = set()       # what is unfolded
@@ -55,20 +56,29 @@ class View:
         self.frame = 0          # of the animals
         self.calm = False       # less motion
         self.reading = False    # the conversation of the chosen one is on its way
+        self.problem = ""
+        self.layout = None
+        self.wrapped = {}
 
     def follow(self):
         self.back, self.seen, self.anchor = 0, None, None
+        self.beginning = None
+
+
+def result(one):
+    return one["id"], one.get("round"), one.get("roundAt"), one.get("endedAt")
 
 
 def listed(snapshot, view):
     """(at work, over), workers and rooms. Waiting first, then running; of what is over the newest first."""
-    rank = dict(waiting=0, running=1)
+    rank = dict(waiting=0, running=1, open=1, paused=2)
     everyone = [*snapshot["workers"], *(snapshot.get("rooms") or ())]
     # Those at work stay in the order of their start, so that nothing jumps under a finger.
-    live = sorted((one for one in everyone if one.get("state") in ACTIVE),
-                  key=lambda one: ("backend" not in one, rank[one["state"]], one.get("startedAt") or 0))
-    past = sorted((one for one in everyone if one.get("state") not in ACTIVE and one["id"] not in view.cleared),
-                  key=lambda one: -(one.get("endedAt") or one.get("startedAt") or 0))
+    live = sorted((one for one in everyone if one.get("state") in rank),
+                  key=lambda one: ("backend" not in one, rank[one["state"]], one.get("startedAt") or 0, one["id"]))
+    past = sorted((one for one in everyone if one.get("state") not in rank
+                   and one["id"] not in view.cleared and result(one) not in view.cleared),
+                  key=lambda one: (-(one.get("endedAt") or one.get("startedAt") or 0), one["id"]))
     return live, past
 
 
@@ -78,21 +88,21 @@ def order(snapshot, view):
 
 def pick(snapshot, view):
     """The one that is shown below. By itself it is whoever waits, else who has begun last."""
-    ids = [one["id"] for one in order(snapshot, view)]
-    if view.chosen in ids and view.steered:
+    live, past = listed(snapshot, view)
+    ids = [one["id"] for one in live+past]
+    if view.chosen in ids and (view.steered or view.back or view.goal):
         return view.chosen
-    if view.chosen in ids and any(w["id"] == view.chosen and w["state"] in ACTIVE for w in snapshot["workers"]):
-        waits = next((w["id"] for w in snapshot["workers"] if w["state"] == "waiting"), None)
-        return waits or view.chosen
-    live = [w for w in snapshot["workers"] if w["state"] in ACTIVE]
-    if live:
-        return max(live, key=lambda w: (w["state"] == "waiting", w.get("roundAt") or w.get("startedAt") or 0))["id"]
+    workers = [w["id"] for w in live if "backend" in w]
+    if workers:
+        if live[0]["state"] == "waiting":
+            return workers[0]
+        return view.chosen if view.chosen in workers else workers[-1]
     return view.chosen if view.chosen in ids else ids[0] if ids else None
 
 
 # ---------- text with a little style ----------
 
-MARK = re.compile(r"\*\*(?P<bold>[^*\n]+)\*\*|`(?P<code>[^`\n]+)`|\[(?P<name>[^\]\n]+)\]\((?P<to>[^)\s]+)\)")
+MARK = re.compile(r"\*\*(?P<bold>[^*\n]+)\*\*|`(?P<code>[^`\n]+)`|\[(?P<name>[^\[\]\n]+)\]\((?P<to>[^)\s\[]+)\)")
 
 
 def styled(text, tone):
@@ -157,6 +167,9 @@ def headline(c, snapshot, view, now):
     workers = snapshot["workers"]
     waits, runs = (sum(w["state"] == s for w in workers) for s in ("waiting", "running"))
     x = c.put(2, 0, "Fugato", INK, bold=True)+2
+    if view.problem:
+        c.put(x, 0, "读取失败，正在重试…", LAMP)
+        return 1
     if waits:
         x = c.put(x, 0, f"{waits} 个在等", LAMP, bold=True)
         x = c.put(x, 0, "，" if runs else "", DIM)
@@ -179,6 +192,9 @@ def goal(c, snapshot, view, y):
     if not run or not run.get("goal"):
         return y
     w, tests = c.w-4, run.get("criteria") or []
+    total = tests if isinstance(tests, int) else len(tests)
+    if isinstance(tests, int):
+        tests = []
     passed, failed = (sum(t.get("state") == s for t in tests) for s in ("passed", "failed"))
     lines = fold(run["goal"].strip(), w)
     c.put(2, y, fit(lines[0].rstrip("，。、；：")+"……", w) if len(lines) > 1 else lines[0], INK)
@@ -190,6 +206,9 @@ def goal(c, snapshot, view, y):
         words = f"{passed}/{len(tests)} 条验收通过"+(f"，{failed} 条没过" if failed else "")
         c.put(x+1, y, words, DIM, n=c.w-x-3)
         y += 1
+    elif total:
+        c.put(2, y, f"{total} 条验收", DIM)
+        y += 1
     c.hit(0, 1, c.w, y-1, "goal")
     return y
 
@@ -197,7 +216,8 @@ def goal(c, snapshot, view, y):
 def purpose(run, w):
     """The goal and its criteria in full, in the place of the conversation."""
     out = prose(run["goal"].strip(), w)
-    for t in run.get("criteria") or []:
+    tests = run.get("criteria") or []
+    for t in tests if isinstance(tests, list) else []:
         sign, tone = PROOF.get(t.get("state"), ("○", QUIET))
         rows = prose((t.get("text") or "").strip(), w-2, DIM if t.get("state") == "passed" else INK)
         for n, r in enumerate(rows):
@@ -425,7 +445,13 @@ def command(e, w, view, worker, now):
     lines = [Line((CHECK.get(state, "$") if state != "ok" else "$", tone, False), (" ", None, False), (shown[:cut], INK, False), (shown[cut:], DIM, False),
                   right=(right, BAD if state == "failed" else tone if state == "running" else QUIET) if right else None,
                   act="open:"+e["id"] if e.get("more") else None, spin=state == "running")]
-    output = view.outputs.get((worker, e["id"]))
+    return lines
+
+
+def output_lines(e, w, view, worker):
+    lines = []
+    state = e.get("state")
+    output = view.outputs.get((worker, e["id"])) if e.get("more") else None
     if output is not None and (e["id"] in view.open or state == "failed"):
         rows = [r for r in output.rstrip("\n").split("\n") if r.strip() or e["id"] in view.open]
         most = 40 if e["id"] in view.open else 4
@@ -435,12 +461,74 @@ def command(e, w, view, worker, now):
     return lines
 
 
+class Rows:
+    """Index the entries and wrap long messages in small pieces. Only the
+    piece being drawn needs a Line for each row of a many-line message."""
+    def __init__(self, w):
+        self.w, self.rows, self.starts, self.ids = w, [], [], []
+        self.last, self.piece = None, None
+
+    def begin(self, ident):
+        self.starts.append(len(self.rows))
+        self.ids.append(ident)
+
+    def append(self, line):
+        self.rows.append(line)
+
+    def __iadd__(self, lines):
+        self.rows.extend(lines)
+        return self
+
+    def __len__(self):
+        return len(self.rows)
+
+    def __getitem__(self, at):
+        if isinstance(at, slice):
+            return [self[i] for i in range(*at.indices(len(self)))]
+        if at < 0:
+            at += len(self)
+        line = self.rows[at]
+        if not isinstance(line, Line):
+            first, text = line
+            if self.last != first:
+                self.piece = prose(text, self.w)
+                self.last = first
+            line = self.piece[at-first]
+        entry = bisect(self.starts, at)-1
+        line.of = self.ids[entry], at-self.starts[entry]
+        return line
+
+    def message(self, text, wrapped):
+        if text.count("\n") < 64:
+            self.rows.extend(prose(text, self.w))
+            return
+        if text not in wrapped:
+            parts, fence = [], False
+            raw = text.split("\n")
+            for i in range(0, len(raw), 64):
+                lines = raw[i:i+64]
+                piece = ("```\n" if fence else "")+"\n".join(lines)
+                fence ^= bool(sum(s.lstrip().startswith("```") for s in lines) % 2)
+                parts.append((piece, len(prose(piece, self.w))))
+            wrapped[text] = parts
+        for piece, count in wrapped[text]:
+            self.rows.extend([(len(self.rows), piece)]*count)
+
+
 def entries(log, w, view, worker, now):
     """The conversation of a worker as rows."""
-    out = []
+    clock = now//1000 if any(e.get("expiresAt") or e.get("state") == "running" and e.get("at") for e in log) else None
+    key = worker, w, clock, frozenset(view.open), dict(view.outputs)
+    if view.layout and view.layout[0] == key and view.layout[1] == log:
+        return view.layout[2]
+    if not view.layout or view.layout[0][:2] != key[:2]:
+        view.wrapped = {}
+    elif view.wrapped:
+        here = {e["text"].strip() for e in log if e["kind"] in ("message", "report")}
+        view.wrapped = {k: v for k, v in view.wrapped.items() if k in here}
+    out = Rows(w)
     many = max((e.get("round") or 1 for e in log), default=1) > 1
     last, i, whole = None, 0, 0         # whole: up to here a row of steps was unfolded
-    starts = []
 
     def gap():
         if out and out[-1].pieces and any(p[0].strip() for p in out[-1].pieces):
@@ -449,12 +537,12 @@ def entries(log, w, view, worker, now):
         e = log[i]
         kind = e["kind"]
         turn = e.get("round") or 1
-        starts.append((len(out), e["id"]))
+        out.begin(e["id"])
         if many and turn != last:
             gap()
             out.append(Line((f"第 {turn} 轮", QUIET, True)))
         last = turn
-        if kind == "tool" and e["text"].split(".")[-1].startswith("ask_parent"):
+        if kind == "tool" and not e.get("more") and e["text"].split(".")[-1].startswith("ask_parent"):
             i += 1              # the question stands there itself
             continue
         if i >= whole and quiet(e) and e["id"] not in view.open:
@@ -482,7 +570,7 @@ def entries(log, w, view, worker, now):
             out.append(Line())
         elif kind == "message":
             gap()
-            out += prose(e["text"].strip(), w)
+            out.message(e["text"].strip(), view.wrapped)
             out.append(Line())
         elif kind == "command":
             out += command(e, w, view, worker, now)
@@ -504,7 +592,7 @@ def entries(log, w, view, worker, now):
             out.append(Line())
         elif kind == "question":
             gap()
-            left = (e["expiresAt"]-now)//60000 if e.get("expiresAt") and e.get("state") == "running" else None
+            left = (e["expiresAt"]-now)//60000 if e.get("expiresAt", 0) and e["expiresAt"] > now and e.get("state") in ("running", "pending", "open", "waiting") else None
             left = None if left is None else "快过期了" if left < 1 else f"还剩 {left} 分钟"
             out.append(Line(("◆ 问主对话", LAMP, True), right=(left, QUIET) if left else None))
             out += prose(e["text"].strip(), w, INK, 2)
@@ -523,7 +611,7 @@ def entries(log, w, view, worker, now):
             verdict = VERDICTS.get(e.get("verdict"))
             out.append(Line(("✓ 交回的报告" if e.get("state") != "failed" else "✗ 没做完", INK if e.get("state") != "failed" else BAD, True),
                             right=(verdict, ADD if e.get("verdict") == "accepted" else LAMP) if verdict else None))
-            out += prose(e["text"].strip(), w)
+            out.message(e["text"].strip(), view.wrapped)
             out.append(Line())
         elif kind == "tool":
             state = e.get("state")
@@ -532,12 +620,12 @@ def entries(log, w, view, worker, now):
                             spin=state == "running"))
         else:
             out.append(Line((fit(e["text"], w), QUIET, False)))
+        if kind in ("command", "tool", "edit") and e.get("more"):
+            out += output_lines(e, w, view, worker)
         i += 1
-    for (first, ident), (after, _) in zip(starts, starts[1:]+[(len(out), None)]):
-        for n, line in enumerate(out[first:after]):
-            line.of = ident, n
     while out and not any(p[0].strip() for p in out[-1].pieces):
-        out.pop()
+        out.rows.pop()
+    view.layout = key, [e.copy() for e in log], out
     return out
 
 
@@ -560,6 +648,12 @@ def posts(room, log, w):
 
 def locate(lines, anchor):
     """Where the row is that was at the lower edge. When its entry was folded, the nearest one of it."""
+    if isinstance(lines, Rows):
+        if anchor[0] not in lines.ids:
+            return None
+        i = lines.ids.index(anchor[0])
+        end = lines.starts[i+1] if i+1 < len(lines.ids) else len(lines)
+        return min(lines.starts[i]+anchor[1], end-1) if end > lines.starts[i] else None
     best = None
     for i, line in enumerate(lines):
         if line.of and line.of[0] == anchor[0] and (best is None or line.of[1] <= anchor[1]):
@@ -572,7 +666,8 @@ def title(c, snapshot, view, y, now):
     c.put(1, y, "─"*(c.w-2), RULE)
     if view.goal:
         tests = snapshot["run"].get("criteria") or []
-        c.put(2, y+1, "目标"+(f"和 {len(tests)} 条验收" if tests else ""), INK, bold=True)
+        total = tests if isinstance(tests, int) else len(tests)
+        c.put(2, y+1, "目标"+(f"和 {total} 条验收" if total else ""), INK, bold=True)
         return y+2
     w = next((x for x in snapshot["workers"] if x["id"] == view.chosen), None)
     if not w:
@@ -624,21 +719,22 @@ def keys(c, snapshot, view, y, behind):
         x = c.key(x, y+1, key, label, act)+3
 
 
-def compose(snapshot, log, view, w, h, now):
+def compose(snapshot, log, view, w, h, now, *, picked=False):
     """The whole page. `log`: entries of the chosen worker, or posts of the chosen room."""
     c = Canvas(w, h)
-    if w < 24 or h < 8:
+    if w < 20 or h < 8:
         c.put(1, 0, "太窄了", DIM)
         return c
-    view.chosen = pick(snapshot, view)
+    if not picked:
+        view.chosen = pick(snapshot, view)
     view.goal = view.goal and bool((snapshot.get("run") or {}).get("goal"))
     y = headline(c, snapshot, view, now)
     y = goal(c, snapshot, view, y)
-    if not snapshot["workers"] and not snapshot.get("rooms"):
+    if not view.goal and not snapshot["workers"] and not snapshot.get("rooms"):
         nobody(c, snapshot, y)
         return c
     y += 1
-    if not order(snapshot, view):
+    if not view.goal and not order(snapshot, view):
         c.put(2, y, "做完的都清掉了，有新的会出现在这里。", QUIET)
         keys(c, snapshot, view, h-2, 0)
         return c
@@ -651,9 +747,12 @@ def compose(snapshot, log, view, w, h, now):
     log = [e for e in log if ("number" if room else "id") in e]
     lines = purpose(snapshot["run"], w-4) if view.goal else posts(room, log, w-4) if room else entries(log, w-4, view, view.chosen, now)
     space = max(1, bottom-top)
-    if view.back and view.anchor and (at := locate(lines, view.anchor)) is not None:
+    if view.back and view.anchor and view.beginning and (first := locate(lines, view.beginning)) is not None:
+        view.back = len(lines)-space-first
+    elif view.back and view.anchor and (at := locate(lines, view.anchor)) is not None:
         view.back = len(lines)-1-at         # what is read stays where it is, whatever comes below it
     view.back = max(0, min(view.back, len(lines)-space))
+    view.beginning = lines[0].of if view.back and view.back == len(lines)-space else None
     end = len(lines)-view.back
     view.anchor = lines[end-1].of if view.back else None
     if not lines and not view.reading:
@@ -694,7 +793,8 @@ def nobody(c, snapshot, y):
     x, top = max(2, (c.w-26)//2), max(y+2, c.h//2-4)
     if all(animals):
         for i, animal in enumerate(animals):
-            c.pixels(x+i*9, top, animal)
+            left = x+i*9
+            c.pixels(left, top, [row[:max(0, c.w-left)] for row in animal])
     text = "还没有派出子 agent"
     c.put(max(2, (c.w-width(text))//2), top+5, text, INK)
     text = "主对话一派活，这里就会出现"

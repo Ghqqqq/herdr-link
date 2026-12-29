@@ -178,7 +178,88 @@ class Case(unittest.TestCase):
             self.assertTrue(0 <= x < w and 0 <= y < h, note)
 
 
+class LiveUsage(Case):
+    def test_quota_all_sizes_and_click(self):
+        world = self.world(quiet())
+        manager = world.desk.manager
+        groups = manager.current("antigravity")["usage"]
+        groups["secondaryGroups"] = [dict(name="Claude 和 GPT", remainingPercent=28)]
+        for size in SIZES+ODD+[(40, 16), (30, 7), (80, 15), (54, 9)]:
+            world.resize(*size)
+            for value in ("72%", "55%", "28%"):
+                self.assertIn(value, world.text(), size)
+            self.whole(world, size)
+            self.assertTrue(world.desk.page.offers("refresh"), size)
+        world.resize(132, 40)
+        self.assertIn("Gemini", world.text())
+        self.assertIn("Claude 和 GPT", world.text())
+        x,y = next((x,y) for x,y,w,h,act in world.desk.page.hits if act=="refresh" and w==8)
+        self.assertEqual(world.desk.page.click(x+2,y), "refresh")
+        for item in manager.rows:
+            item["usage"]["remainingPercent"] = 100
+        groups["secondaryGroups"][0]["remainingPercent"] = 99
+        manager.refreshing.update(("codex", "agy"))
+        for size in ((30, 7), (60, 20)):
+            text = world.resize(*size).text()
+            self.assertIn("正在刷新", text)
+            self.assertIn("99%", text)
+            self.assertEqual(text.count("100%"), 2)
+            self.whole(world, size)
+        manager.refreshing.clear()
+        groups["secondaryGroups"][0]["remainingPercent"] = 100
+        self.assertNotIn("Claude 和 GPT", world.resize(160, 44).text())
+        with patch.object(world.desk, "refresh_usage") as refresh:
+            world.click("refresh").key("f")
+            self.assertEqual(refresh.call_count, 2)
+        world.click("usage:"+manager.current("antigravity")["key"])
+        self.assertEqual(world.desk.subpage.kind, 1)
+
+    def test_refresh_is_background_only_while_visible_and_after_a_turn(self):
+        world = self.world([session("job", "codex", "任务", "app", "working", 3)], focused="w1:job")
+        d = world.desk
+        d.usage_hands = {kind: fakes.Inline() for kind in ("codex", "agy")}
+        with patch.object(desk_module.usage_live, "refresh", return_value=0) as refresh:
+            world.settle(900)
+            refresh.assert_not_called()
+            world.focused = "w1:home"
+            world.settle(1)
+            self.assertCountEqual([c.args for c in refresh.call_args_list], [("codex", 300), ("agy", 300)])
+            refresh.reset_mock()
+            world.news(state="done")
+            world.settle(19)
+            refresh.assert_not_called()
+            world.settle(2)
+            refresh.assert_called_once_with("codex", 120)
+            for hand in d.usage_hands.values():
+                hand.stuck = True
+            world.key("F")
+            self.assertIn("正在刷新", world.text())
+            self.assertIn("正在刷新", world.resize(60, 20).text())
+            for hand in d.usage_hands.values():
+                hand.release()
+            world.settle()
+            self.assertNotIn("正在刷新", world.text())
+            self.assertCountEqual([c.args for c in refresh.call_args_list[1:]], [("codex", 10), ("agy", 10)])
+
+
 class Layout(Case):
+    def test_review_compact_connection_warning(self):
+        for w, h in ((55, 23), (40, 16), (80, 15)):
+            with self.subTest(size=(w, h)):
+                d = self.world(quiet(), w, h).settle(6).desk
+                def heading():
+                    return layout.compose(d, w, h).text()[0].strip()
+                healthy = heading()
+                self.assertTrue(healthy.startswith("HERDR"))
+                d.stale = True
+                self.assertTrue(heading().startswith("连不上 Herdr"))
+                d.stale, d.live = False, False
+                self.assertTrue(heading().startswith("正在重新连接"))
+                d.live, d.told = None, True
+                self.assertTrue(heading().startswith("暂时"))
+                d.live = True
+                self.assertEqual(heading(), healthy)
+
     def test_every_scene_at_every_size(self):
         for name, make in SCENES.items():
             for size in SIZES+(ODD if name in ("pile", "crowd") else []):
@@ -474,6 +555,140 @@ class Reach(Case):
         alone = self.world(client=False).settle(4)
         alone.key("r", "x", "enter")
         self.assertEqual(alone.calls[-1][0], "pane.rename")
+
+    def test_a_rename_stays_with_its_terminal(self):
+        world = self.world(quiet()).key("r", "甲")
+        world.news(key="another").settle(.5).key("T", "enter")
+        self.assertFalse(world.calls or world.client.sent)
+        for client in (True, False):
+            world = self.world([session("old", "claude", "原来", "app", "idle")], client=client).key("r", "甲")
+            world.sessions[0].update(id="term_new", key="another", title="后来")
+
+            def replaced(snapshot=world.snapshot):
+                s = snapshot()
+                s["panes"][1]["pane_id"] = "w1:old"
+                return s
+
+            world.snapshot = replaced
+            world.settle(.5).key("T")
+            self.assertEqual(world.desk.draft, "甲T")
+            self.assertIn("这个会话已经关闭", world.text())
+            world.key("enter")
+            self.assertFalse(world.calls or client and world.client.sent)
+            self.assertIn("名称没有保存", world.text())
+            self.assertFalse(world.desk.renaming)
+
+    def test_rename_waits_for_a_doubtful_pane(self):
+        world = self.world(quiet(), client=False).listen().key("r", "甲")
+        pid = world.desk.renaming
+        world.tell(pid, terminal_id="another").turn(b"\r")
+        self.assertFalse(world.calls)
+        self.assertEqual(world.desk.draft, "甲")
+        world.settle(.5).key("enter")
+        self.assertEqual(world.calls, [("pane.rename", dict(pane_id=pid, label="甲"))])
+
+    def test_enter_after_a_pasted_search(self):
+        for query, want in (("title3", [("focus", "w1:3")]), ("absent", [])):
+            for together in (False, True):
+                rows = [session(str(i), "claude", "title"+str(i), "app", "idle", i) for i in range(4)]
+                world = self.world(rows).key("/")
+                paste = b"\x1b[200~"+query.encode()+b"\x1b[201~"
+                if together:
+                    world.turn(paste+b"\r")
+                else:
+                    world.turn(paste).key("enter")
+                self.assertEqual(world.calls, want, (query, together))
+
+    def test_answer_letters_are_text_while_searching(self):
+        for raw in (b"y", b"\x1b[200~y\x1b[201~"):
+            rows = [session("a", "claude", "one", "app", "idle"), session("b", "claude", "yes", "app", "idle", 1)]
+            world = self.world(rows).key("/")
+            world.turn(raw+b"\r")
+            self.assertEqual(world.calls, [("focus", "w1:b")])
+
+    def test_a_folder_click_uses_the_path_on_screen(self):
+        for gone in (True, False):
+            rows = [session(str(i), "claude", "title", "app"+str(i), "idle", i) for i in range(4)]
+            world = self.world(rows).listen()
+            d = world.desk
+            x, y = next((x+1, y+1) for x, y, w, h, act in d.last.hits if act == "place:1")
+            path = d.places()[1][1]
+            if gone:
+                rows.pop(1)
+            else:
+                rows[1], rows[2] = rows[2], rows[1]
+            d.next = 0
+            world.turn(more=True).turn(f"\x1b[<0;{x};{y}M".encode(), more=True).turn()
+            self.assertEqual(d.place_, None if gone else str(path))
+            world.key("T")
+            self.assertEqual(world.calls[-1][-1], str(fakes.HOME/"Projects/app0" if gone else path))
+
+    def test_back_uses_the_visit_on_screen(self):
+        for gone in (True, False):
+            world = self.world(quiet(), focused="w1:dep").listen()
+            world.focused = "w1:home"
+            world.settle(.5)
+            if gone:
+                world.sessions.pop(1)
+            else:
+                world.sessions[1].update(key="another")
+            world.desk.next = 0
+            world.turn(more=True).turn(BYTES["back"], more=True).turn()
+            self.assertFalse(world.calls)
+            self.assertIn("刚才的会话已关闭" if gone else "已经换了", world.text())
+            self.assertFalse(world.key("back").calls)
+
+    def test_back_needs_a_visit(self):
+        world = self.world(quiet()).key("back")
+        self.assertFalse(world.calls)
+        self.assertIn("还没有去过别的会话", world.text())
+        self.assertNotIn("回到刚才的会话", world.key("?").text())
+        world.key("esc")
+        world.focused = "w1:dep"
+        world.settle(.5)
+        world.focused = "w1:home"
+        world.settle(.5)
+        self.assertIn("回到刚才的会话", world.key("?").text())
+        self.assertEqual(world.key("esc", "back").calls, [("focus", "w1:dep")])
+
+    def test_the_same_visible_title_in_a_background_tab(self):
+        for size in (SIZES[0], SIZES[-1]):
+            for how in ("digit", "search", "title", "back"):
+                name = "同一个项目的两个不同会话都在这里"
+                rows = [session("old", "claude", name+"甲", "app", "idle", 2, preview="进度")]
+                world = self.world(rows, *size, focused="w1:old")
+                world.focused = "w1:home"
+                world.settle(.5)
+                rows.append(session("new", "claude", name+"乙", "app", "idle", preview="进度"))
+                world.news().settle(.5)
+                self.assertFalse(world.calls)
+                self.assertEqual(world.desk.picked, "w1:old")
+                for row in world.desk.rows:
+                    line = next(y for x, y, w, h, act in world.desk.last.hits if act == "go:"+row["pane_id"])
+                    self.assertIn(row["spot"], world.desk.last.text()[line], size)
+                if how == "digit":
+                    world.key(str(world.desk.last.numbers.index("w1:new")+1))
+                elif how == "search":
+                    world.key("/", "乙", "enter")
+                elif how == "title":
+                    x, y = next((x+9, y) for x, y, w, h, act in world.desk.last.hits if act == "go:w1:new")
+                    self.assertEqual(world.screen.cells[y][x][0], "同")
+                    world.turn(f"\x1b[<0;{x+1};{y+1}M".encode())
+                else:
+                    rows.pop(0)
+                    world.news().settle(.5).key("back")
+                    self.assertFalse(world.calls)
+                    self.assertIn("刚才的会话已关闭", world.text())
+                    continue
+                self.assertEqual(world.calls, [("focus", "w1:new")], (size, how))
+
+    def test_same_title_keeps_distinct_folders_in_a_narrow_window(self):
+        rows = [session("a", "claude", "同名 é", "app", "idle", preview="进度"),
+                session("b", "claude", "同名 e\u0301", "api", "idle", preview="进度")]
+        world = self.world(rows, 60, 20)
+        for row in world.desk.rows:
+            y = next(y for x, y, w, h, act in world.desk.last.hits if act == "go:"+row["pane_id"])
+            self.assertIn(row["folder"], world.desk.last.text()[y])
 
     def test_typing_never_answers(self):
         world = self.world().key("/", "y", "n")
@@ -867,6 +1082,24 @@ class Answers(Case):
 class Complete(Case):
     """A request is answered only when all of it is on the screen."""
 
+    def test_cropped_questions_open_in_the_session(self):
+        import run_prompts
+        from prompts import parse
+        for agent, screen, first in (("claude", "long-1", "  ❯ 1."), ("codex", "1-open", "  › 1."), ("agy", "long-1", "> 1.")):
+            view = run_prompts.AskScreens.view(agent, screen)
+            lines = view.text.splitlines()
+            start = next(i for i, line in enumerate(lines) if line.startswith(first))
+            part = parse(agent, run_prompts.frame("\n".join(lines[start:])))
+            # The bridge offers no answers to it any more. One of the version before says "more".
+            self.assertTrue(part is None or part.preview and part.prompt["more"])
+            prompt = part.prompt if part else dict(parse(agent, view).prompt, more=True)
+            world = self.world([session("a", agent, "问题", "app", "needs_you", prompt=dict(prompt, id="p0"))])
+            page = world.desk.last
+            self.assertFalse(page.consent or page.offers("yes") or page.offers("no") or page.offers("pick:1"), agent)
+            self.assertEqual(world.desk.answering(world.desk.rows[0]), "elsewhere")
+            self.assertFalse(world.key("y", "n").answers())
+            self.assertEqual(world.key("enter").calls, [("focus", "w1:a")])
+
     def test_real_prompts(self):
         """Every prompt that the bridge reads from the lab's saved screens, in the smallest, the largest and one other window."""
         found = real_prompts()
@@ -1160,6 +1393,73 @@ class Input(Case):
         now[0] = .02
         self.assertEqual(decoder.expire(), [("key", "esc")])
         self.assertEqual(decoder.feed(b"\x1b\x1b[A"), [("key", "esc"), ("key", "up")])
+
+    def test_p_after_leaving_help(self):
+        world = self.world(quiet()).key("?", "esc")
+        self.assertFalse(world.desk.view)
+        with patch.object(world.desk, "switch_access") as access:
+            world.key("P", wait=3)
+            access.assert_called_once()
+        world.key("j", "enter")
+        self.assertEqual(world.calls, [("focus", "w1:dep")])
+
+    def test_unfinished_terminal_text(self):
+        for start in (b"]", b"P", b"^", b"_", b"X"):
+            world = self.one()
+            world.turn(b"\x1b"+start+b"1;")
+            later(3)
+            world.turn().turn(b"CyT\r")
+            self.assertFalse(world.calls or world.answers())
+            world.key("esc")
+            self.assertEqual(world.decoder.state, "keys", start)
+            world.key("j", "enter")
+            self.assertEqual(world.calls, [("focus", world.desk.last.numbers[1])])
+        world = self.one().key("?", "esc")
+        later(3)
+        world.turn(b"P1$ryCT\r\x1b\\")
+        self.assertFalse(world.calls or world.answers())
+        world.key("r").turn(b"\x1b]0;reply\x1b")
+        later(.5)
+        world.turn().turn(b"\\T")
+        self.assertEqual(world.desk.draft, "T")
+        self.assertFalse(world.calls)
+
+    def test_a_wheel_report_belongs_to_the_window(self):
+        world = self.world(quiet())
+        before = world.desk.picked
+        world.turn(b"\x1b[<65;999;999M")
+        self.assertEqual(world.desk.picked, before)
+        world.turn(b"\x1b[<65;1;1M")
+        self.assertNotEqual(world.desk.picked, before)
+
+    def test_no_shortcuts_from_a_broken_paste(self):
+        start, end = b"\x1b[200~", b"\x1b[201~"
+        for marker in (start, end):
+            for cut in range(1, len(marker)):
+                world = self.one()
+                if marker == start:
+                    world.turn(start[:cut])
+                    later(.55)
+                    world.turn().turn(start[cut:])
+                else:
+                    world.turn(start)
+                world.turn(b"abc")
+                later(2.5)
+                world.turn().turn(b"\x1b")
+                later(.55)
+                world.turn()
+                for key in (b"\t", b"C", b"T", b"\r", b"1", b"y", b"n"):
+                    later(1.1)
+                    world.turn(key).turn()
+                if marker == end:
+                    world.turn(end[:cut])
+                    later(.55)
+                    world.turn().turn(end[cut:])
+                else:
+                    world.turn(end)
+                self.assertFalse(world.calls or world.client.sent, (marker, cut))
+                world.key("down", "up", wait=1.1).key("T")
+                self.assertEqual([call[0] for call in world.calls], ["launch"])
 
 
 class Confirmations(Case):
@@ -1469,8 +1769,8 @@ class Herdr(Case):
 
     def test_no_way_to_close_tabs(self):
         files = {p.name: p.read_text() for p in (Path(runtime.__file__).parent).glob("*.py")}
-        # Fugato Live closes its own pane, and only by its mark: run_live_window.py.
-        self.assertEqual(len(re.findall(r"(?:tab|pane|workspace)\.close\b", files.pop("live_window.py"))), 1)
+        # Fugato Live exits on its own. A pane id can already belong to a shell.
+        self.assertNotRegex(files.pop("live_window.py"), r"(?:tab|pane|workspace)\.close\b")
         self.assertNotRegex("".join(files.values()), r"(tab|pane|workspace)\.close\b|renew")
 
 
@@ -2981,6 +3281,11 @@ class ThirdLook(Case):
     def test_nothing_is_answered_while_leaving(self):
         for key in ("c", "enter", "3", "back"):
             world = self.one()
+            if key == "back":
+                world.focused = "w1:dep"
+                world.settle(.5)
+                world.focused = "w1:home"
+                world.settle(.5)
             world.hands.stuck = True
             world.key(key)
             later(.72)
@@ -3541,6 +3846,31 @@ class Unnamed(Case):
         later(3)
         world.turn().turn().turn()
         self.assertIn("make new", world.text(), "without anybody asking for it")
+
+    def test_a_title_event_arrives_with_y(self):
+        world = self.world_of().listen()
+        world.client.rows[0].update(state="needs_you", prompt=approve("make old", tag="old"))
+        world.client.changed = True
+        world.settle(3)
+        self.assertTrue(world.desk.last.offers("yes"))
+        later(1)
+        world.title = "别的事 | atlas"
+        world.tell("w1:srch")
+        # A pane_updated by itself does not ask for a snapshot.
+        world.stream.read = lambda: (set(), [world.stream.panes.pop(0)], None)
+        world.turn(b"y")
+        self.assertFalse(world.answers())
+        self.assertIn("w1:srch", world.desk.doubts)
+        later(.3)
+        world.turn().turn()
+        self.assertNotIn("make old", world.text())
+        world.client.rows[0].update(key="key-new", title="别的事", prompt=approve("make new", tag="new"))
+        world.client.changed = True
+        world.turn()
+        later(3)
+        world.turn().turn().turn()
+        self.assertIn("make new", world.text())
+        self.assertEqual([a[2] for a in world.key("y").answers()], ["pnew"])
 
     def test_another_conversation_is_another_one(self):
         world = self.world_of()

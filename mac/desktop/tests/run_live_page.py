@@ -1,7 +1,11 @@
 """The page of Fugato Live, with invented workers. No terminal, no Herdr, no records."""
+import json
+import os
 from pathlib import Path
 import random
+import statistics
 import sys
+import tempfile
 import threading
 import time
 import unittest
@@ -45,6 +49,37 @@ def text(page):
 
 
 class Page(unittest.TestCase):
+    def test_narrow_animals(self):
+        for w in range(20, 46):
+            for snapshot in (snap(), snap(one("a"))):
+                page = compose(snapshot, FULL, View(), w, 30, NOW)
+                self.check(page)
+                self.assertIn("Fugato", text(page))
+
+    def test_unfinished_links(self):
+        times = []
+        for n in (4000, 8000, 16000):
+            message = "partial "+"["*n
+            start = time.process_time()
+            rows = live_page.entries([said("1", text=message)], 70, View(), "a", NOW)
+            times.append(time.process_time()-start)
+            self.assertEqual("".join(p[0] for r in rows for p in r.pieces).count("["), n)
+        self.assertLess(times[-1], times[0]*7+.01)
+        self.assertEqual(live_page.first("[a](https://here) and [b](there)"), "a and b")
+
+    def test_two_waiters_and_equal_starts(self):
+        older, newer = one("a", "waiting", ago=9), one("b", "waiting")
+        self.assertEqual(live_page.pick(snap(newer, older), View()), "a")
+        a, b = one("a"), one("b", roundAt=NOW)
+        self.assertEqual(order(snap(a, b), View()), order(snap(b, a), View()))
+
+    def test_pending_question(self):
+        question = said("q", "question", "Which?", state="pending", expiresAt=NOW+3*MIN, options=["One", "Two"])
+        for state in ("pending", "answered", "expired"):
+            page = compose(snap(one("a", "waiting")), [dict(question, state=state)], View(), 60, 40, NOW)
+            self.assertEqual("还剩 3 分钟" in text(page), state == "pending")
+            self.assertIn("2. Two", text(page))
+
     def check(self, page):
         for line in page.cells:
             self.assertEqual(len(line), page.w)
@@ -287,6 +322,280 @@ class Application(unittest.TestCase):
         app.reader.look()
         self.assertIn(("b", None), live.calls)
 
+    def test_post_poll_failure_and_replacement(self):
+        for replace in (False, True):
+            first = FakeLive(snap(one("a")))
+            later = FakeLive(snap(one("z"))) if replace else first
+            reader = live_app.Reader(lambda: later, lambda: None)
+            with patch.object(reader, "source", side_effect=[first, OSError()]), patch.object(live_app, "SLOW", -1):
+                with self.assertRaises(OSError):
+                    reader.look()
+            self.assertIsNone(reader.snapshot)
+            reader.look()
+            self.assertEqual(reader.snapshot["workers"][0]["id"], "z" if replace else "a")
+
+    def test_slow_detail_crossing_a_change(self):
+        for field in ("log", "room", "output"):
+            first, second = FakeLive(snap(one("a"), rooms=[dict(id="r", state="open")])), FakeLive(snap(one("z")))
+            app = self.app(first)
+            reader = app.reader
+            reader.want("r" if field == "room" else "a")
+            if field == "output":
+                reader.ask("a", "2")
+            original = getattr(first, field)
+            def slow(*args):
+                reader.source = lambda: second
+                time.sleep(.01)
+                return original(*args)
+            with patch.object(first, field, slow), patch.object(live_app, "SLOW", .005):
+                reader.look()
+            self.assertEqual((reader.snapshot, reader.logs, reader.outputs), (None, {}, {}), field)
+
+    def test_home_end_and_uppercase(self):
+        live = FakeLive(snap(one("a"), one("b", "done")))
+        live.entries = [said("start", text="begin\n"+"middle\n"*60), said("cmd", "command", "date", state="ok", more=True)]
+        app = self.app(live)
+        decoder = live_app.Decoder()
+        for home, end in ((b"[H", b"[F"), (b"OH", b"OF"), (b"[1~", b"[4~"), (b"[7~", b"[8~")):
+            app.take(decoder.feed(b"\x1b")+decoder.feed(home))
+            self.assertIn("begin", text(app.frame()))
+            app.take(decoder.feed(b"\x1b"+end))
+            self.assertIn("date", text(app.frame()))
+        app.take(decoder.feed(b"EC"))
+        app.reader.look()
+        self.assertIn("kaputt", text(app.frame()))
+        self.assertNotIn("b", app.ids())
+        app.take(decoder.feed(b"Q"))
+        self.assertTrue(app.done)
+
+    def test_click_tool_retry_and_revision(self):
+        live = FakeLive(snap(one("a")))
+        entry = said("x", "tool", "read_file", state="ok", more=True, revision="first")
+        live.entries = [entry]
+        app = self.app(live)
+        x, y, *_ = next(h for h in app.hits.hits if h[4] == "open:x")
+        app.take([("mouse", (0, x, y, 0))])
+        with patch.object(live, "output", side_effect=OSError()), self.assertRaises(OSError):
+            app.reader.look()
+        app.reader.look()
+        self.assertIn("kaputt", text(app.frame()))
+        live.output = lambda *_: dict(text="corrected")
+        live.entries.append(dict(entry, revision="second"))
+        app.reader.look()
+        self.assertNotIn("kaputt", text(app.frame()))
+        app.reader.look()
+        self.assertIn("corrected", text(app.frame()))
+        live.entries.append(dict(entry, revision="second", more=False))
+        app.reader.look()
+        self.assertNotIn("corrected", text(app.frame()))
+        self.assertFalse(app.reader.outputs)
+
+    def test_output_reset_with_no_revision(self):
+        live = FakeLive(snap(one("a")))
+        entry = said("x", "command", "date", state="failed", more=True)
+        live.entries = [entry]
+        app = self.app(live)
+        self.assertIn("kaputt", text(app.frame()))
+        live.output = lambda *_: dict(text="corrected")
+        live.entries.append(entry)
+        live.reset = True
+        app.reader.look()
+        self.assertIn("corrected", text(app.frame()))
+
+    def test_correction_and_removal_of_failed_command_output(self):
+        live = FakeLive(snap(one("a")))
+        entry = said("cmd", "command", "date", state="failed", exit=1, more=True, revision="one")
+        live.entries = [entry]
+        app = self.app(live)
+        self.assertIn("kaputt", text(app.frame()))
+        live.entries.append(dict(entry, revision="two"))
+        live.output = lambda *_: dict(text="last error", truncated=True)
+        app.reader.look()
+        page = text(app.frame())
+        self.assertIn("last error", page)
+        self.assertNotIn("kaputt", page)
+        live.entries.append(dict(entry, revision="two", more=False))
+        app.reader.look()
+        self.assertNotIn("last error", text(app.frame()))
+
+    def test_missing_output_retries_without_a_new_delta(self):
+        for missing in (dict(text="", truncated=False), {}, None):
+            for state in ("ok", "failed"):
+                with self.subTest(state=state, missing=missing):
+                    live = FakeLive(snap(one("a")))
+                    live.entries = [said("cmd", "command", "date", state=state, more=True, revision="one")]
+                    with patch.object(live, "output", side_effect=[missing, dict(text="arrived")]) as read:
+                        app = self.app(live)
+                        if state == "ok":
+                            app.key("e")
+                            app.reader.look()
+                        self.assertNotIn(("a", "cmd"), app.reader.outputs)
+                        self.assertEqual(read.call_count, 1)
+                        app.reader.look()
+                        self.assertIn("arrived", text(app.frame()))
+                        app.reader.look()
+                        self.assertEqual(read.call_count, 2)
+
+    def test_filtered_job_is_read_once_per_output_revision(self):
+        from live import Live
+        import crew
+        from feed import Roots
+
+        for count in (3, 40):
+            with self.subTest(count=count), tempfile.TemporaryDirectory() as directory:
+                home = Path(directory)
+                job = home/"duet/state/garden/jobs/leaf.json"
+                job.parent.mkdir(parents=True)
+                rows = [dict(type="commandExecution", command=f"make {i}", seq=i+1, callId=str(i),
+                             exitCode=1, stdout="password=filtered") for i in range(count)]
+                def write():
+                    job.write_text(json.dumps(dict(id="leaf", sessionId="orchard", createdAt=NOW,
+                        status="failed", completedAt=NOW+1, activity=rows)))
+                write()
+                with patch.dict(os.environ, HERDR_LINK_FUGATO=str(home/"duet")):
+                    live = Live("claude", "orchard", Roots([home/"cc"], [home/"cx"], [home/"agy"], home))
+                self.addCleanup(live.close)
+                reader = live_app.Reader(lambda: live, lambda: None)
+                reader.look()
+                worker, = reader.snapshot["workers"]
+                key = worker["id"]
+                reader.want(key)
+                entries = live.log(key)["entries"]
+                self.assertEqual(len(entries), count)
+                if count == 40:
+                    for entry in entries:
+                        reader.ask(key, entry["id"])
+                with patch.object(crew._Files, "json", autospec=True, side_effect=crew._Files.json) as read:
+                    for _ in range(24):
+                        reader.look()
+                    self.assertEqual(read.call_count, count)
+                    self.assertEqual(list(reader.outputs.values()), [""]*count)
+                    rows[-1]["stdout"] = "corrected"
+                    write()
+                    reader.look()
+                    self.assertEqual(reader.outputs[key, entries[-1]["id"]], "corrected")
+                    self.assertFalse(live.output(key, "absent").get("available"))
+
+    def test_misses_back_off_and_a_new_revision_tries_at_once(self):
+        live = FakeLive(snap(one("a", "failed")))
+        entry = said("cmd", "command", "make", state="failed", more=True, revision="one")
+        live.entries = [entry]
+        with (patch.object(live_app.time, "monotonic", return_value=0) as clock,
+              patch.object(live, "output", return_value=dict(text="")) as read):
+            app = self.app(live)
+            attempts = [0]
+            for tick in range(1, 24):
+                clock.return_value = tick*live_app.REST
+                app.reader.look()
+                if read.call_count > len(attempts):
+                    attempts.append(tick)
+            self.assertEqual(attempts[:2], [0, 1])
+            self.assertLessEqual(read.call_count, 7)
+            self.assertGreater(len(attempts), 3)
+            self.assertGreater(attempts[-1]-attempts[-2], attempts[1]-attempts[0])
+            live.entries.append(dict(entry, revision="two"))
+            read.return_value = dict(text="found")
+            app.reader.look()
+            self.assertEqual(app.reader.outputs["a", "cmd"], "found")
+
+    def test_empty_output_survives_a_metadata_change_with_the_same_revision(self):
+        live = FakeLive(snap(one("a", "failed")))
+        entry = said("cmd", "command", "make", state="failed", more=True, revision="one")
+        live.entries = [entry]
+        with patch.object(live, "output", return_value=dict(available=True, text="")) as read:
+            app = self.app(live)
+            live.entries.append(dict(entry, ms=40))
+            app.reader.look()
+            self.assertEqual(read.call_count, 1)
+            self.assertEqual(app.reader.outputs["a", "cmd"], "")
+
+    def test_first_visible_message_survives_an_earlier_insert(self):
+        live = FakeLive(snap(one("a")))
+        live.entries = [said(str(i), text=f"message {i}") for i in range(60)]
+        app = self.app(live)
+        app.key("home")
+        app.frame()
+        anchor = app.view.anchor
+        live.entries.extend([said("earlier", text="earlier")]+live.entries)
+        live.reset = True
+        app.reader.look()
+        self.assertNotIn("earlier", text(app.frame()))
+        self.assertEqual(app.view.anchor, anchor)
+
+    def test_all_follows_the_visible_output(self):
+        live = FakeLive(snap(one("a")))
+        live.entries = [said(str(i), "command", "date", state="ok", more=True) for i in range(100)]
+        app = self.app(live)
+        app.key("e")
+        app.frame()
+        app.reader.look()
+        self.assertIn("kaputt", text(app.frame()))
+        self.assertLessEqual(len(app.reader.outputs), live_app.KEPT)
+        app.key("home")
+        app.frame()
+        app.reader.look()
+        self.assertIn(("a", "0"), app.reader.outputs)
+
+    def test_goal_without_workers(self):
+        for crew in ([], [one("b", "done")]):
+            live = FakeLive(snap(*crew, run=dict(goal="Aim", criteria=[dict(text="Reach it")])))
+            app = self.app(live)
+            app.key("C")
+            app.frame()
+            app.key("g")
+            self.assertIn("Reach it", text(app.frame()))
+        app = self.app(FakeLive(snap(run=dict(goal="Aim", criteria=7))))
+        app.key("g")
+        self.assertIn("目标和 7 条验收", text(app.frame()))
+
+    def test_reading_pins_the_worker(self):
+        live = FakeLive(snap(one("a"), one("b", ago=9)))
+        live.entries = [said(str(i), text=f"message {i}") for i in range(60)]
+        app = self.app(live)
+        app.scroll(10)
+        app.frame()
+        anchor = app.view.anchor
+        live.steps = [snap(one("a"), one("b", "waiting", ago=9))]
+        live.entries.append(said("61"))
+        app.reader.look()
+        app.frame()
+        self.assertEqual((app.view.chosen, app.view.anchor), ("a", anchor))
+        self.assertIn("1 条新的", text(app.hits))
+        app.key("end")
+        app.frame()
+        self.assertEqual(app.view.chosen, "b")
+
+    def test_clear_one_result_and_keep_active_rooms(self):
+        rooms = [dict(id=k, state=k) for k in ("open", "paused", "closed")]
+        live = FakeLive(snap(one("a", "done"), rooms=rooms))
+        app = self.app(live)
+        app.key("c")
+        app.frame()
+        self.assertCountEqual(app.ids(), ["open", "paused"])
+        for state in ("running", "done"):
+            live.steps = [snap(one("a", state, round=2), rooms=rooms)]
+            app.reader.look()
+            app.frame()
+            self.assertIn("a", app.ids())
+
+    def test_many_short_lines_redraw_and_scroll(self):
+        live = FakeLive(snap(one("a")))
+        live.entries = [said(str(i), text=f"part {i}\n"+"z\n"*9990) for i in range(3)]+[said("end", text="x"*342)]
+        app = self.app(live)
+        app.draw()
+        times = []
+        for _ in range(9):
+            start = time.process_time()
+            self.assertEqual(app.draw(), "")
+            times.append(time.process_time()-start)
+        self.assertLess(statistics.median(times), .005)
+        app.key("home")
+        self.assertIn("part 0", text(app.frame()))
+        app.size = lambda: (40, 30)
+        self.assertIn("part 0", text(app.frame()))
+        app.key("end")
+        self.assertIn("xxxx", text(app.frame()))
+
     def test_another_conversation_and_the_end(self):
         first, second = FakeLive(snap(one("a"))), FakeLive(snap(one("z")))
         now = [first]
@@ -357,6 +666,16 @@ class Application(unittest.TestCase):
         app.reader.look()
         self.assertLessEqual(set(app.reader.logs), {"w0"})
 
+    def test_browsing_a_static_roster_has_the_same_limit(self):
+        live = FakeLive(snap(*(one(str(i), "done") for i in range(65))))
+        app = self.app(live)
+        for worker in app.ids():
+            app.choose(worker)
+            app.frame()
+            app.reader.look()
+        self.assertLessEqual(len(app.reader.logs), live_app.LOGS+1)
+        self.assertEqual(app.reader.logs.keys(), app.reader.cursors.keys())
+
     def test_a_page_that_cannot_be_drawn_is_no_end(self):
         app = self.app(FakeLive(snap(one("a"))))
         with patch.object(live_page, "compose", side_effect=KeyError("x")):
@@ -372,6 +691,7 @@ class Application(unittest.TestCase):
         thread.start()
         time.sleep(.1)
         self.assertEqual(app.reader.problem, "ZeroDivisionError")
+        self.assertIn("重试", text(app.frame()))
         self.assertIn("a", [w["id"] for w in app.reader.snapshot["workers"]])
         app.reader.stop()
         thread.join(3)

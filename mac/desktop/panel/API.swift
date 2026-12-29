@@ -2,7 +2,6 @@ import Foundation
 import Darwin
 
 let launcherNames=["codex":"Codex","claude":"Claude Code","agy":"Antigravity"]
-struct ShellStarting:Error {}
 struct Failure: LocalizedError {
     let message: String
     var errorDescription: String? { message }
@@ -12,6 +11,7 @@ struct PanelItem: Identifiable, Equatable {
     let id: String
     let workspace, tab, title, detail, path, kind, state: String
     let current: Bool
+    var terminal = ""
     var status: String {
         switch state {
         case "stopped": return "已暂停"
@@ -49,7 +49,7 @@ struct Herdr {
         let fd=socket(AF_UNIX,SOCK_STREAM,0)
         guard fd>=0 else { throw missing }
         defer { Darwin.close(fd) }
-        var timeout=timeval(tv_sec:method=="agent.start" ? 12:3,tv_usec:0)
+        var timeout=timeval(tv_sec:3,tv_usec:0)
         var yes:Int32=1
         setsockopt(fd,SOL_SOCKET,SO_NOSIGPIPE,&yes,socklen_t(MemoryLayout<Int32>.size))
         for opt in [SO_RCVTIMEO,SO_SNDTIMEO] {
@@ -80,18 +80,34 @@ struct Herdr {
         guard let object=try JSONSerialization.jsonObject(with:data) as? Dict else { throw missing }
         if let err=object["error"] as? Dict {
             let code=err["code"] as? String ?? "unknown"
-            if method=="agent.start" && code=="agent_pane_busy" {throw ShellStarting()}
-            if method=="agent.start" { throw Failure("新标签页已打开，请查看终端中的启动提示（"+code+"）。") }
             throw Failure("Herdr 暂时无法执行此操作（"+code+"）。")
         }
         guard let answer=object["result"] as? Dict else { throw missing }
         return answer
+    }
+    private func live(_ pane:Dict, _ tokens:Dict) -> Bool {
+        guard tokens["hd_live"] as? String=="1", let own=pane["terminal_id"] as? String,
+              !own.isEmpty, tokens["hd_live_own"] as? String==own else { return false }
+        if tokens["hd_live_at"] == nil {
+            let title=pane["terminal_title_stripped"] as? String ?? ""
+            guard (title.isEmpty ? pane["terminal_title"] as? String : title)=="Fugato Live" else {return false}
+            let file=URL(fileURLWithPath:path).deletingLastPathComponent().appendingPathComponent("desk/live.py")
+            var server=stat(), page=stat()
+            guard stat(path,&server)==0, stat(file.path,&page)==0 else {return false}
+            let born=server.st_birthtimespec, installed=page.st_ctimespec
+            return (born.tv_sec,born.tv_nsec)<(installed.tv_sec,installed.tv_nsec)
+                && (0..<86400).contains(time(nil)-installed.tv_sec)
+        }
+        guard let stamp=tokens["hd_live_at"] as? String, stamp.utf8.count<=12,
+              stamp.utf8.allSatisfy({ (48...57).contains($0) }), let at=Int(stamp) else {return false}
+        return (0..<75).contains(Int(Date().timeIntervalSince1970)-at)
     }
     func snapshot() throws -> Snapshot {
         let response=try request("session.snapshot")
         guard let raw=response["snapshot"] as? Dict, let panes=raw["panes"] as? [Dict],
               let spaces=raw["workspaces"] as? [Dict], let tabs=raw["tabs"] as? [Dict] else { throw Failure("无法读取 Herdr 工作区。") }
         let f=raw["focused_pane_id"] as? String
+        let agents=Dictionary(grouping:raw["agents"] as? [Dict] ?? []) { $0["pane_id"] as? String }
         let z=(raw["layouts"] as? [Dict])?.first(where: { ($0["focused_pane_id"] as? String)==f })?["zoomed"] as? Bool ?? false
         var items:[PanelItem]=[]
         var reference:String?
@@ -100,27 +116,33 @@ struct Herdr {
             let space=spaces.first{($0["workspace_id"] as? String)==wid}?["label"] as? String ?? wid
             let tab=tabs.first{($0["tab_id"] as? String)==tid}?["label"] as? String ?? tid
             let tokens=pane["tokens"] as? Dict ?? [:]
-            if tokens["hd_live"] as? String=="1", let own=pane["terminal_id"] as? String,
-               !own.isEmpty, tokens["hd_live_own"] as? String==own {
+            if agents[id] == nil, (pane["agent"] as? String ?? "").isEmpty,
+               pane["launch_pending"] as? Bool != true, live(pane,tokens) {
                 if id==f, let owner=tokens["hd_live_for"] as? String, let terminal=tokens["hd_live_tid"] as? String,
                    !terminal.isEmpty, panes.contains(where: {
                        $0["pane_id"] as? String==owner && $0["terminal_id"] as? String==terminal
                    }) { reference=owner }
                 continue
             }
-            let isHome=tokens["hd_home"] as? String=="1" || (pane["label"] as? String=="Herdr · 首页" && pane["agent"] as? String == nil)
+            let terminal=pane["terminal_id"] as? String ?? ""
+            let record=agents[id]?.last(where:{ $0["terminal_id"] == nil || $0["terminal_id"] as? String == terminal })
+            let name=pane["agent"] as? String ?? ""
+            let rawAgent=(name.isEmpty ? record?["agent"] as? String ?? "" : name).lowercased()
+            let isHome=tokens["hd_home"] as? String=="1" || (pane["label"] as? String=="Herdr · 首页" && rawAgent.isEmpty)
             if isHome && f==id {reference=tokens["hd_ref"] as? String}
-            let rawAgent=(pane["agent"] as? String ?? "").lowercased()
-            let agent=isHome ? "home":(["agy","antigravity-cli","antigravity_cli","antigravity"].contains(rawAgent) ? "agy" : rawAgent)
+            let aliases=["antigravity-cli":"agy","antigravity_cli":"agy","antigravity":"agy","claude-code":"claude"]
+            let agent=isHome ? "home":aliases[rawAgent] ?? rawAgent
             let path=pane["foreground_cwd"] as? String ?? pane["cwd"] as? String ?? ""
             let label=pane["label"] as? String ?? ""
             let appName=launcherNames[agent.lowercased()] ?? (pane["display_agent"] as? String ?? agent)
-            let state=isHome ? "home":(tokens["hd_state"] as? String ?? pane["agent_status"] as? String ?? "unknown")
+            let pending=record?["launch_pending"] as? Bool ?? pane["launch_pending"] as? Bool ?? false
+            let status=record?["agent_status"] as? String ?? tokens["hd_state"] as? String ?? pane["agent_status"] as? String ?? "unknown"
+            let state=isHome ? "home":pending ? "booting":status
             let tabName=Int(tab) != nil ? "标签 "+tab : tab
             let title = isHome ? "Herdr 首页":(!label.isEmpty ? label : (!appName.isEmpty ? appName : (Int(tab) == nil ? tab : "终端")))
             let project = space=="~" ? "主目录" : space
             let detail=project+"  /  "+tabName+"  ·  "+(id.split(separator:":").last.map(String.init) ?? id)
-            items.append(PanelItem(id:id,workspace:wid,tab:tid,title:title,detail:detail,path:path,kind:agent.lowercased(),state:state,current:id==f))
+            items.append(PanelItem(id:id,workspace:wid,tab:tid,title:title,detail:detail,path:path,kind:agent.lowercased(),state:state,current:id==f,terminal:terminal))
         }
         return Snapshot(items:items.sorted{$0.order<$1.order},spaces:spaces.count,zoomed:z,reference:reference)
     }
@@ -135,26 +157,32 @@ struct Herdr {
         if task.terminationStatus != 0 {throw Failure("请先在 Ghostty 中打开 Herdr 首页")}
     }
     func newTab(_ item:PanelItem, _ kind:String) throws {
-        var params:Dict=["workspace_id":item.workspace,"focus":true]
-        if item.path.hasPrefix("/") { params["cwd"]=item.path }
-        if !kind.isEmpty {
-            guard let name=launcherNames[kind] else {throw Failure("助手名称无效")}
-            params["label"]=name
+        if kind.isEmpty {
+            var params:Dict=["workspace_id":item.workspace,"focus":true]
+            if item.path.hasPrefix("/") { params["cwd"]=item.path }
+            _=try request("tab.create",params)
+            return
         }
-        let response=try request("tab.create",params)
-        if kind.isEmpty {return}
-        guard let newPane=response["root_pane"] as? Dict,let id=newPane["pane_id"] as? String else {throw Failure("未找到新标签页，请在终端中启动助手。")}
-        // Only target the brand new shell. Herdr checks readiness and never sends a prompt here.
-        Thread.sleep(forTimeInterval:0.35)
-        let name=kind+"-"+UUID().uuidString.prefix(6).lowercased()
-        for _ in 0..<10 {
-            do {
-                _=try request("agent.start",["kind":kind,"name":name,"pane_id":id,"timeout_ms":6500])
-                return
-            } catch is ShellStarting {
-                Thread.sleep(forTimeInterval:0.25)
-            }
-        }
-        throw Failure("终端尚未就绪，已保留新标签页。")
+        guard launcherNames[kind] != nil else {throw Failure("助手名称无效")}
+        // The home owns the launch lock, defaults and terminal checks on every retry.
+        let launch="""
+        import sys
+        sys.path.insert(0, sys.argv[1])
+        import look, runtime
+        pid, terminal, kind = sys.argv[2:]
+        ref = runtime.current(runtime.snapshot(), pid)
+        if not terminal or not ref or ref.get("terminal_id") != terminal:
+            sys.exit(2)
+        runtime.launch(ref, kind, force=True, **look.start(kind, look.read()))
+        """
+        let task=Process()
+        task.executableURL=URL(fileURLWithPath:"/opt/homebrew/bin/python3")
+        task.arguments=["-I","-B","-c",launch,NSHomeDirectory()+"/.config/herdr/desk",item.id,item.terminal,kind]
+        task.environment=["HOME":NSHomeDirectory(),"PATH":"/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin","HERDR_SOCKET_PATH":path]
+        task.standardInput=FileHandle.nullDevice
+        task.standardOutput=FileHandle.nullDevice;task.standardError=FileHandle.nullDevice
+        try task.run();task.waitUntilExit()
+        if task.terminationStatus==2 {throw Failure("窗格已更换，请重新选择。")}
+        if task.terminationStatus != 0 {throw Failure("助手未能启动，请查看终端。")}
     }
 }

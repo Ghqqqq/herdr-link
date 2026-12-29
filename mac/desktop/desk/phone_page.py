@@ -193,8 +193,7 @@ class PhonePage:
         self.link.login()
 
     def go(self, text, act, *args):
-        act(*args)
-        self.d.notify(text, 5)
+        self.d.notify(act(*args) or text, 5)
 
     def step(self):
         """The one next step."""

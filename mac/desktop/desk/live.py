@@ -17,7 +17,7 @@ import herdr
 import runtime
 from crew_live import Live
 from live_app import App
-from live_window import mark
+from live_window import RENEW, changes, dismissed, generation, mark, requested
 
 
 class _Waiting:
@@ -36,16 +36,39 @@ class _Waiting:
 
 class Source:
     """Called on the reader thread. The caller closes each replaced handle."""
-    def __init__(self, pane, terminal=None):
+    def __init__(self, pane, terminal=None, child=None, ticket=None):
         self.pane, self.terminal = pane, terminal
+        self.child, self.ticket, self.next_mark = child, ticket, 0
+        self.check_at, self.server = 0, None
         self.sid, self.handle, self.missing = None, _Waiting(), None
 
     def __call__(self):
-        panes = herdr.snapshot()
+        if self.child:
+            now, server = time.monotonic(), generation()
+            if self.sid and server == self.server and now < self.check_at:
+                return self.handle
+        snapshot = runtime.resolve(runtime.api("session.snapshot")["snapshot"])
+        if self.child:
+            if now >= self.next_mark or server != self.server:
+                if not mark(self.child, self.pane, self.terminal, self.ticket, snapshot=snapshot):
+                    return None
+                self.next_mark = now+RENEW
+        panes = herdr._panes(snapshot)
         p = next((p for p in panes.values() if p["pane_id"] == self.pane), None)
         if not p or (self.terminal and self.terminal != p["terminal_id"]):
             return None
         self.terminal = p["terminal_id"]
+        if not p["agent_session"] and p["kind"] in herdr._RESUME and p.get("agent_status") != "stopped":
+            _, p["agent_session"] = herdr._resumed(p)
+            if not p["agent_session"] and p["kind"] == "codex":
+                # Keep named reservations and ties on this title, but only read our owner's screen.
+                sessions = herdr.codex_sessions
+                title = sessions._title(p)
+                peers = {tid: q for tid, q in panes.items() if q["kind"] == "codex" and
+                         (q["agent_session"] or q is p or title and sessions._title(q) == title)}
+                sessions.repair(peers, lambda q: herdr._codex_screen(q) if q is p else "")
+        if self.child:
+            self.check_at, self.server = min(now+15, self.next_mark), server
         sid = crews.session_id(p)
         if p["kind"] == "shell" or p.get("agent_status") == "stopped":
             sid = None
@@ -74,12 +97,23 @@ def calm():
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--pane", required=True)
-    owner = parser.parse_args().pane
-    terminal = os.getenv("HD_LIVE_TID")
+    parser.add_argument("--terminal")
+    parser.add_argument("--ticket")
+    args = parser.parse_args()
+    owner, terminal = args.pane, os.getenv("HD_LIVE_TID")
+    child = os.getenv("HERDR_PANE_ID")
     try:
-        if terminal and os.getenv("HERDR_PANE_ID") and owner == os.getenv("HD_LIVE_FOR"):
-            if not mark(os.environ["HERDR_PANE_ID"], owner, terminal):
-                sys.exit(1)
-        App(Source(owner, terminal), calm=calm()).run()
+        if args.ticket and (not child or not terminal or owner != os.getenv("HD_LIVE_FOR")
+                            or terminal != args.terminal or args.ticket != os.getenv("HD_LIVE_TICKET")):
+            sys.exit(1)
+        source = Source(owner, terminal, child if terminal and owner == os.getenv("HD_LIVE_FOR") else None, args.ticket)
+        app = App(source, calm=calm())
+        if args.ticket:
+            with changes() as events:
+                app.run(events, lambda: requested(args.ticket))
+        else:
+            app.run()
+        if app.done and args.ticket:
+            dismissed(args.ticket)
     except (OSError, herdr.ApiError, runtime.DeskError, ValueError, KeyError):
         sys.exit(1)

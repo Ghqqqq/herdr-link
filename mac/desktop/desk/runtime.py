@@ -46,18 +46,23 @@ def norm(name):
 
 def live(p):
     tokens=p.get("tokens") or {}
-    return tokens.get("hd_live")=="1" and bool(p.get("terminal_id")) and tokens.get("hd_live_own")==p["terminal_id"]
+    if (p.get("agent") or p.get("launch_pending") or tokens.get("hd_live")!="1"
+            or not p.get("terminal_id") or tokens.get("hd_live_own")!=p["terminal_id"]):
+        return False
+    if "hd_live_at" not in tokens:
+        if (p.get("terminal_title_stripped") or p.get("terminal_title"))!="Fugato Live":return False
+        try:
+            # Only the server already running at install can have a pre-update page.
+            installed=(Path(SOCK).parent/"desk/live.py").stat().st_ctime
+            return os.stat(SOCK).st_birthtime<installed and 0<=time.time()-installed<86400
+        except OSError:return False
+    stamp=tokens["hd_live_at"]
+    return isinstance(stamp,str) and bool(re.fullmatch("[0-9]{1,12}",stamp)) and 0<=int(time.time())-int(stamp)<75
 
 def _companions(s):
-    panes=s["panes"]
-    s["panes"]=[p for p in panes if not live(p)]
-    owners={p["pane_id"]:p.get("terminal_id") for p in s["panes"]}
-    s["companions"]={}
-    for p in panes:
-        if live(p):
-            owner=p["tokens"].get("hd_live_for")
-            if owners.get(owner) and owners[owner]==p["tokens"].get("hd_live_tid"):
-                s["companions"][p["pane_id"]]=owner
+    import live_window
+    pages=live_window.scan(resolve(s),live_window.records())
+    s["panes"]=[p for p in s["panes"] if p.get("pane_id") not in pages]
 
 def resolve(s):
     """The agent of every pane, from the pane or from Herdr's list of agents, as mac/bridge/herdr.py finds it.
@@ -331,8 +336,9 @@ def launch(ref,kind,force=False,place=None,access="full",**engine):
         try:fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
         except BlockingIOError:raise DeskError("already_starting")
         s=snapshot()
-        if not current(s,ref["pane_id"]):raise DeskError("pane_gone")
-        ref=current(s,ref["pane_id"])
+        source=current(s,ref["pane_id"])
+        if not source or source.get("terminal_id")!=ref.get("terminal_id"):raise DeskError("pane_gone")
+        ref=source
         if place and project(ref)!=place:
             near=[p for p in s["panes"] if not home(p) and project(p)==place]
             ref=next((p for p in near if p["workspace_id"]==ref["workspace_id"]),near[0] if near else None)
@@ -395,7 +401,7 @@ def collect(s,look=task_state):
     for place,p in enumerate(s["panes"]):
         pid=p["pane_id"]
         p["order"]=place
-        if home(p) or live(p) or pid==PANE:continue
+        if home(p) or pid==PANE or "companions" not in s and live(p):continue
         key=norm(p.get("agent"))
         p["raw"]=look(p)
         p["state"]=STATES[p["raw"]]

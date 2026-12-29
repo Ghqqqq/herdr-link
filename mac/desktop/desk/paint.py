@@ -85,6 +85,8 @@ class Canvas:
         self.crew_of = None   # the session whose workers are listed
         self.aim = None       # the selected session and its conversation
         self.known = {}       # pane id -> the same for every session
+        self.previous = None
+        self.paths = []
         self.notice = False   # a request is announced here that looks like the one before
         self.whose = None     # who asks, and which appearance of the request
         self.face = None      # what of that a user can see

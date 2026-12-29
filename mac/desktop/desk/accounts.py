@@ -1,15 +1,19 @@
-"""Metadata-only usage view. Actual changes go through the native SwitcherCore bridge."""
+"""Quota and account metadata. Actual changes go through the native SwitcherCore bridge."""
 import datetime as dt
 import json
 import math
 from pathlib import Path
 import subprocess
+import sys
 import time
 from uuid import UUID
 
 from frame import hints, meter, page
-from paint import ACCENT, BAD, BG, DIM, FILL, HERE, INK, ON, QUIET, SEL, fold
+from paint import ACCENT, BAD, BG, DIM, FILL, HERE, INK, ON, QUIET, SEL, fold, width
 from runtime import ROOT, BASE, clean
+
+sys.path.insert(0,str(ROOT/"bridge" if (ROOT/"bridge").is_dir() else ROOT.parents[1]/"bridge"))
+import usage as quotas
 
 SUPPORT=BASE/"Library/Application Support/Codex Account Switcher"
 PROVIDERS=("codex","antigravity")
@@ -20,7 +24,21 @@ WEEK_ONLY={"pro","promax","pro_max","business_premium"}
 def weekly_only(row):
     return (row.get("provider")=="codex" and row.get("plan") in WEEK_ONLY and
             number(row["usage"].get("remainingPercent")) is not None and
-            number(row["usage"].get("fiveHourRemainingPercent")) is None)
+            not row.get("short_expired") and number(row["usage"].get("fiveHourRemainingPercent")) is None)
+
+def presented(row,now):
+    # Keep the original cache intact. A reset or a subscription can come due between reads.
+    if row.get("plan_until") and now>=row["plan_until"]:row=dict(row,plan="")
+    usage=row["usage"]
+    week=stamp(usage.get("resetsAt"))
+    short=stamp(usage.get("fiveHourResetsAt"))
+    if week and week<=now or short and short<=now:
+        usage=usage.copy()
+        if week and week<=now:usage.pop("remainingPercent",None)
+        expired=bool(short and short<=now and number(usage.get("fiveHourRemainingPercent")) is not None)
+        if expired:usage.pop("fiveHourRemainingPercent")
+        row=dict(row,usage=usage,short_expired=expired)
+    return row
 
 def reset_text(value,compact=False):
     n=stamp(value)
@@ -92,6 +110,7 @@ class Manager:
     def __init__(self,base=SUPPORT):
         self.base=Path(base)
         self.cache_sig=None;self.rows=[];self.error=""
+        self.refreshing=set()
         self.worker=None;self.note="";self.next=0;self.target=None;self.target_kind="codex"
         # Nothing is read here. Files belong to the background, see Desk.read_files.
     def reload(self,force=False):
@@ -103,21 +122,9 @@ class Manager:
             try:return f.stat().st_mtime_ns
             except OSError:return None
         subs=self.base/"subscription-cache.json"
-        sig=(signature(a),signature(b),signature(subs))
+        sig=(signature(a),signature(b),signature(subs),signature(quotas.store()))
         if not force and self.cache_sig==sig:return
         self.cache_sig=sig
-        info=read_file(a,{})
-        cache=read_file(b,{})
-        if not isinstance(cache,dict):cache={}
-        entries={}
-        for e in cache["entries"] if isinstance(cache.get("entries"),list) else []:
-            if isinstance(e,dict) and identity(e.get("profileID")):
-                k=identity(e["profileID"])
-                if k not in entries or stamp(e.get("fetchedAt"))>=stamp(entries[k].get("fetchedAt")):
-                    entries[k]=e
-        if not isinstance(info,dict) or not isinstance(info.get("accounts"),list):
-            self.error="没有读取到 Codex Account Switcher 的账号清单"
-            self.rows=[];return
         by_profile={}
         subscriptions=read_file(subs,[])
         for sub in subscriptions if isinstance(subscriptions,list) else []:
@@ -125,36 +132,56 @@ class Manager:
             k=identity(sub.get("profileID"))
             val=sub["value"]
             if not k or val.get("isActive") is False:continue
-            if stamp(val.get("activeUntil")) and stamp(val.get("activeUntil"))<time.time():continue
-            if stamp(val.get("fetchedAt")) and stamp(val.get("fetchedAt"))<time.time()-2*86400:continue
-            by_profile[k]=(str(val.get("planType") or "").lower(),sub.get("accountID"))
+            end=stamp(val.get("activeUntil"))
+            fetched=stamp(val.get("fetchedAt"))
+            until=min(filter(None,(end,fetched+2*86400 if fetched else 0)),default=0)
+            if until and until<=time.time():continue
+            by_profile[k]=(str(val.get("planType") or "").lower(),sub.get("accountID"),until)
         rows=[]
-        for r in info["accounts"]:
-            if not isinstance(r,dict):continue
-            key=identity(r.get("id"))
-            kind=r.get("provider","codex")
-            if not key or kind not in PROVIDERS:continue
-            which="activeAccountID" if kind=="codex" else "activeAntigravityAccountID"
-            item=entries.get(key,{})
+        for kind,key,r,active,item in quotas.profiles(self.base):
             usage=item.get("usage")
-            plan,native=by_profile.get(key,("",None))
+            plan,native,until=by_profile.get(key,("",None,0))
             if (native and r.get("accountID") and native!=r.get("accountID")) or kind!="codex":plan=""
-            rows.append(dict(key=key,provider=kind,plan=plan,name=alias(r),active=key==identity(info.get(which)),
+            if isinstance(item.get("plan"),str) and item["plan"] in PLANS:plan,until=item["plan"],0
+            name=alias(r) if r else NAMES[PROVIDERS.index(kind)]
+            rows.append(dict(key=key,provider=kind,plan=plan,plan_until=until,name=name,active=active,
                              fetched=stamp(item.get("fetchedAt")),usage=usage if isinstance(usage,dict) else {}))
         self.error=""
         self.rows=rows
 
-    def items(self,kind):return [r for r in self.rows if r["provider"]==kind]
+    def items(self,kind):
+        now=time.time()
+        return [presented(r,now) for r in self.rows if r["provider"]==kind]
     def current(self,kind="codex"):return next((p for p in self.items(kind) if p["active"]),None)
-    def summary(self):
-        a=self.current()
-        if not a:return "U 账号"
-        left=number(a["usage"].get("remainingPercent"))
-        if left is None:return "U Codex 账号"
-        when=stamp(a["usage"].get("resetsAt"))
-        if when and time.time()>=when:return "U 账号 · 额度待更新"
-        caution="旧值 " if not a["fetched"] or time.time()-a["fetched"]>900 else ""
-        return "U 账号 · 每周剩余 "+caution+str(left)+"%"
+    def updated(self,row):
+        kind="codex" if row["provider"]=="codex" else "agy"
+        return "正在刷新" if row["active"] and kind in self.refreshing else age(row["fetched"])
+    def weekly(self):
+        rows=[]
+        for i,a in enumerate(self.items("codex"),1):
+            name="Codex" if a["key"]=="codex" else f"账号 {i}"
+            rows.append((a,name,number(a["usage"].get("remainingPercent"))))
+        a=self.current("antigravity")
+        if a:
+            for label,group in quotas.groups(a["usage"]):
+                due=stamp(group.get("resetsAt"))
+                left=None if due and due<=time.time() else number(group.get("remainingPercent"))
+                if label=="Gemini" or left is not None and left<100:rows.append((a,label,left))
+        return rows
+    def summary(self,room):
+        rows=[r for r in self.weekly() if r[0]["active"]]
+        if not rows:return "正在刷新" if self.refreshing else "额度"
+        oldest=min(r[0]["fetched"] for r in rows)
+        when="正在刷新" if self.refreshing else age(oldest)
+        parts=[]
+        for a,label,left in rows:
+            name="Codex" if a["provider"]=="codex" else label
+            parts.append((name,"GPT" if name=="Claude 和 GPT" else name[0],pct(left) if left is not None else "—"))
+        short=" ".join(abbr+value for _,abbr,value in parts)
+        full=" ".join(name+" "+value for name,_,value in parts)
+        compact=short.replace("GPT","Claude/GPT")
+        forms=(full+" "+when,compact+" "+when,short+" "+when,short+when.replace(" ",""),full)
+        return next((s for s in forms if width(s)<=room),short)
 
     def poll(self):
         self.reload()
@@ -188,9 +215,10 @@ def pct(value):
     return "未提供" if value is None else str(value)+"%"
 
 def tag(row):
+    if row["key"] in ("codex","agy"):return row["name"]
     return row["name"]+" · "+row["key"][:4].upper()
 
-KEYS={"esc","enter","local_prompt","1","2","left","right","tab","f","refresh","pageup","pagedown","up","down","switch","s"}
+KEYS={"esc","enter","local_prompt","1","2","left","right","tab","f","F","refresh","pageup","pagedown","up","down","switch","s"}
 
 class Accounts:
     def __init__(self,manager,desk):
@@ -221,10 +249,9 @@ class Accounts:
         if k in ("1","2","left","right","tab"):
             self.kind={"1":0,"2":1,"left":0,"right":1}.get(k,1-self.kind)
             self.off=self.scroll=0;self.select_active();return
-        if k in ("f","refresh"):
+        if k in ("f","F","refresh"):
             self.m.note=""
-            self.d.read_files(True)
-            self.d.notify("已重读账号管理器的本地缓存",2);return
+            self.d.refresh_usage(("codex","agy")[self.kind]);return
         if k in ("pageup","pagedown"):
             self.scroll=max(0,self.scroll+(-1 if k=="pageup" else 1));return
         if k in ("up","down") and self.items():
@@ -240,7 +267,7 @@ class Accounts:
             kind=PROVIDERS[self.kind]
             a=self.m.current(kind);b=self.chosen()
             if self.m.worker or self.d.hands.busy("switch"):self.d.notify("请在 Mac 上完成本地确认");return
-            if not a or not b:self.d.notify("请先在管理器中确认当前登录");return
+            if not a or not b or not identity(a["key"]):self.d.notify("请先在管理器中确认当前登录");return
             if a["key"]==b["key"]:self.d.notify("当前已经是这个账号");return
             self.confirm=(a["key"],b["key"],tag(b))
     def consent(self):
@@ -248,7 +275,7 @@ class Accounts:
         return ("account",self.kind,*self.confirm) if self.confirm else None
     def draw(self,c):
         d=self.d
-        x,y,w=page(c,d,"账号与用量","数据来自 Codex Account Switcher")
+        x,y,w=page(c,d,"账号与用量","当前登录的用量可直接刷新")
         at=x
         for i,name in enumerate(NAMES):
             on=self.kind==i
@@ -262,12 +289,15 @@ class Accounts:
         if self.confirm:return self.draw_confirm(c,x,y,w)
         rows=self.items()
         if not rows:
-            c.put(x,y,self.m.error or "这里还没有账号",DIM,n=w)
+            c.put(x,y,"正在刷新" if ("codex","agy")[self.kind] in self.m.refreshing else "这里还没有账号",DIM,n=w)
+            hints(c,d,x,w,[("Tab","换服务","tab"),("F","刷新","refresh")])
             return
-        if not self.chosen():self.select_active()
-        cur=self.chosen()
+        cur=next((r for r in rows if r["key"]==self.selected),None)
+        if not cur:
+            cur=next((r for r in rows if r["active"]),rows[0])
+            self.selected=cur["key"]
         wide=w>=84
-        has_short=any(number(r["usage"].get("fiveHourRemainingPercent")) is not None for r in rows)
+        has_short=any(r.get("short_expired") or number(r["usage"].get("fiveHourRemainingPercent")) is not None for r in rows)
         # Columns from the right: action, age, reset, five hours, percent, bar.
         action=x+w-5
         aged=action-13 if wide else action
@@ -310,10 +340,10 @@ class Accounts:
                   BAD if low else INK if value is not None else QUIET,bg,value is not None)
             if has_short:
                 hours=number(r["usage"].get("fiveHourRemainingPercent"))
-                c.put(short,row,pct(hours) if hours is not None else "不限" if weekly_only(r) else "没有返回",
+                c.put(short,row,"待更新" if r.get("short_expired") else pct(hours) if hours is not None else "不限" if weekly_only(r) else "没有返回",
                       DIM if hours is not None else QUIET,bg)
             c.put(reset,row,reset_text(r["usage"].get("resetsAt")),DIM,bg)
-            if wide:c.put(aged,row,age(r["fetched"]),QUIET,bg,n=12)
+            if wide:c.put(aged,row,self.m.updated(r),QUIET,bg,n=12)
             if r["active"]:c.put(action,row,"当前",QUIET,bg)
             else:c.button(action,row,"切换","activate:"+r["key"],INK,bg)
         y+=min(cap,len(rows))*step+1
@@ -324,19 +354,21 @@ class Accounts:
         if len(detail)>room>0:
             c.key(x+w-13,foot,"PgUp PgDn","翻页","pagedown")
         note=("正在等 Mac 上的确认" if self.m.worker else self.m.note or
-              ("用量超过 15 分钟没有更新，请在账号管理器里刷新" if cur.get("fetched") and time.time()-cur["fetched"]>900 else ""))
+              (self.m.updated(cur) if not wide else ""))
         if note:c.put(x,foot,note,INK if self.m.worker or self.m.note else QUIET,n=w-15)
-        hints(c,d,x,w,[("↑↓","选择","down"),("↵","切到这个账号","switch"),("Tab","换服务","tab"),("F","重新读取","refresh")])
+        hints(c,d,x,w,[("↑↓","选择","down"),("↵","切到这个账号","switch"),("Tab","换服务","tab"),("F","刷新","refresh")])
     def details(self,cur,w):
         out=[]
         if weekly_only(cur):out.append(((provider_plan(cur) or "Codex")+" 只有每周额度，没有 5 小时上限",DIM))
         elif provider_plan(cur):out.append((provider_plan(cur),DIM))
         for label,remain,when in windows(cur):
+            if stamp(when) and stamp(when)<=time.time():
+                out.append((label+"：已过重置时间，等待更新",QUIET));continue
             if remain is None:
                 if self.kind and label=="5 小时":continue
                 out.append((label+"：这次同步没有返回",QUIET));continue
             text=f"{label}：已用 {100-remain}%，剩余 {remain}%"
-            if stamp(when):text+="，已过重置时间，等待更新" if stamp(when)<time.time() else "，"+shortdate(when)+" 重置"
+            if stamp(when):text+="，"+shortdate(when)+" 重置"
             out.append((text,INK))
         return [(line,fg) for text,fg in out for line in fold(text,w-3)]
     def draw_confirm(self,c,x,y,w):

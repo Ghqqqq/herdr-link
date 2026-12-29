@@ -13,7 +13,7 @@ from pathlib import Path
 # The launcher uses python -I. Load helpers only from the private installation.
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from runtime import (
-    PANE, BASE, KEYS, LABELS, NAMES, DeskError, api, clean, collect, compact,
+    PANE, BASE, KEYS, LABELS, NAMES, DeskError, Processes, api, clean, collect, compact,
     current, focus, home, launch, matching, open_home, project, report, snapshot,
 )
 from layout import layout
@@ -34,6 +34,7 @@ ERRORS = {"agent_pane_busy":"终端正在初始化，请稍后再试",
 class Desk:
     def __init__(self):
         self.s={}
+        self.processes=Processes()
         self.rows=[]
         self.picked=""
         self.lastref=""
@@ -87,15 +88,12 @@ class Desk:
             if old_active:
                 self.clear()
         if not old_active and self.active:self.last=None
-        self.rows=collect(s)
+        self.rows=collect(s,self.processes)
         if not self.lastref or not any(p["pane_id"]==self.lastref for p in self.rows):
             anchor=current(s,PANE)
             here=next((p for p in self.rows if anchor and p["workspace_id"]==anchor["workspace_id"]
                        and project(p)==project(anchor)),None)
             self.lastref=(here or (self.rows[0] if self.rows else {})).get("pane_id","")
-        if self.renaming and not current(s,self.renaming):
-            self.renaming=""
-            self.notify("原窗格已关闭")
         self.validate_selection()
         self.stale=False
         self.error_count=0
@@ -249,6 +247,7 @@ class Desk:
         if not p:self.notify("请选择要命名的会话");return
         self.clear()
         self.picked=self.renaming=pid
+        self.rename_term=p.get("terminal_id")
         self.draft=clean(p.get("label") or "")
 
     def edit_text(self,key,typed=None):
@@ -328,6 +327,9 @@ class Desk:
             if k=="enter" or k=="save":
                 if not self.draft.strip():
                     self.notify("请输入名称，Esc 取消");return
+                target=current(snapshot(),self.renaming)
+                if not self.rename_term or not target or home(target) or target.get("terminal_id")!=self.rename_term:
+                    self.notify("原窗格已关闭或更换，按 Esc 取消");return
                 api("pane.rename",pane_id=self.renaming,label=self.draft.strip())
                 self.renaming=self.draft=""
                 self.next=0
@@ -405,6 +407,8 @@ class Desk:
 
     def event(self,event):
         op,data=event
+        if op=="stuck":self.notify("粘贴没有结束，按 Ctrl+C 取消");return
+        if op=="cancel_paste":self.notify("已取消粘贴",1.5);return
         if op=="focus":
             self.next=0
             if data:self.last=None;self.dirty=True
@@ -488,14 +492,28 @@ class Decoder:
         self.buf=""
         self.utf=codecs.getincrementaldecoder("utf-8")("ignore")
         self.captured=None
+        self.left=False
+        self.recovered=False
+        self.stuck=False
         self.deadline=0
     @property
-    def pending(self):return bool(self.buf) and self.captured is None
+    def pending(self):return not self.stuck and (bool(self.buf) or self.captured is not None)
+    def pasting(self):
+        return self.captured is not None or len(self.buf)>=2 and (ESC+"200~").startswith(self.buf)
     def expire(self):
         if time.monotonic()<self.deadline:return []
+        if self.pasting():
+            self.stuck=True
+            return [("stuck",None)]
         lone=self.buf=="\x1b";self.buf=""
+        self.left=lone
         return [("key","esc")] if lone else []
     def feed(self,raw):
+        if self.stuck and raw==b"\x03":
+            self.captured=None;self.buf="";self.stuck=self.recovered=False;self.utf.reset()
+            return [("cancel_paste",None)]
+        if self.left and raw.startswith(b"["):self.buf="\x1b";self.recovered=True
+        self.left=False
         self.buf+=self.utf.decode(raw)
         self.deadline=time.monotonic()+.015
         out=[]
@@ -507,7 +525,9 @@ class Decoder:
                         self.captured=(self.captured+self.buf[:-6])[:256]
                         self.buf=self.buf[-6:]
                     break
-                out.append(("paste",(self.captured+self.buf[:end])[:256]))
+                # The expired Escape may already have dismissed a text editor.
+                if not self.stuck and not self.recovered:out.append(("paste",(self.captured+self.buf[:end])[:256]))
+                self.stuck=self.recovered=False
                 self.buf=self.buf[end+6:];self.captured=None;continue
             if not self.buf.startswith("\x1b"):
                 k,self.buf=self.buf[0],self.buf[1:]
@@ -521,6 +541,7 @@ class Decoder:
                 token=seq.group()
                 self.buf=self.buf[len(token):]
                 if token==ESC+"200~":self.captured="";continue
+                self.recovered=False
                 m=self.sgr.match(token)
                 if m and m[4]=="M":
                     out.append(("mouse",(int(m[1]),int(m[2])-1,int(m[3])-1)))
@@ -536,6 +557,8 @@ class Decoder:
             if self.buf[1]=="\x1b":
                 self.buf=self.buf[1:];out.append(("key","esc"))
             else:self.buf=self.buf[2:]
+        if self.pasting():self.deadline=time.monotonic()+2
+        else:self.stuck=self.recovered=False
         return out
 
 def main(arg):
