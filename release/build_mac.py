@@ -12,7 +12,7 @@ import subprocess
 import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from package import APP, HERE, PANEL, ROOT, RUNTIME, VERSION, copy, manifest, package_desk, stamp, validate
+from package import APP, EXCLUDE, HERE, PANEL, ROOT, RUNTIME, VERSION, copy, manifest, package_desk, stamp, validate
 from probe import Failure, LAB_SOCKET, PYTHON, require, scratch
 
 
@@ -70,6 +70,8 @@ def build():
     mac = work / "mac"
     copy(ROOT / "mac", mac)
     copy(ROOT / "assets", work / "assets")
+    # The tests of the home merge its keys as the installer does.
+    copy(HERE, work / "release", (*EXCLUDE, "out"))
     if desk_only:
         with ThreadPoolExecutor(max_workers=2) as pool:
             results = [pool.submit(run, *cmd, cwd=mac) for cmd in desktop_suites(mac)]
@@ -106,8 +108,8 @@ def build():
         print("运行 Mac 自动化测试与隔离安装测试…", flush=True)
         # These measure milliseconds and start many processes of their own. Next to
         # each other or to a compiler they would only measure the load.
-        timed = [job for job in jobs if str(job[0][-1]).endswith(("run_worker.py", "run_feed.py"))]
-        require(len(timed) == 2, "缺少桥接的计时测试。")
+        timed = [job for job in jobs if str(job[0][-1]).endswith(("run_worker.py", "run_feed.py", "run_crew.py"))]
+        require(len(timed) == 3, "缺少桥接的计时测试。")
         for cmd, base in timed:
             run(*cmd, cwd=base)
         with ThreadPoolExecutor(max_workers=4) as pool:

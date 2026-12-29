@@ -17,7 +17,10 @@ export GOMODCACHE="${NODE_MODCACHE:-$GOPATH/pkg/mod}" GOCACHE="${NODE_CACHE:-$NO
 export TMPDIR="$NODE_BUILD/tmp" CLANG_MODULE_CACHE_PATH="$NODE_BUILD/clang"
 mkdir -p "$TMPDIR" "$CLANG_MODULE_CACHE_PATH"
 tags=ts_omit_peerapiserver,ts_omit_logtail,ts_omit_netlog,ts_omit_portmapper,ts_omit_captiveportal,ts_omit_webclient,ts_omit_acme,ts_omit_ssh,ts_omit_taildrop,ts_omit_drive
-go mod download tailscale.com
+go mod download tailscale.com || {
+    echo "Fill the local module cache with go mod download as shown in ios/README.md." >&2
+    exit 1
+}
 python3 overlay.py
 flags=(-mod=readonly -modfile="$NODE_BUILD/lab.mod" -trimpath -buildvcs=false -tags "$tags")
 if [[ ${1:-} == fixture ]]; then
