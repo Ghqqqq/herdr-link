@@ -340,6 +340,230 @@ class Mapping(unittest.TestCase):
             self.assertEqual(cx.socket_path(), "/invented/app-server-control/app-server-control.sock")
 
 
+class Inventory(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.enterContext(patch.object(cx.codex_sessions, "_claims", {}))
+        self.unsupported = set()
+        self.hook = None
+
+    async def rpc(self, method, params):
+        if self.hook:
+            self.hook(method)
+        if method == "thread/loaded/list":
+            return dict(data=list(self.rows))
+        if method in ("thread/read", "thread/resume"):
+            return dict(thread=self.rows[params["threadId"]])
+        self.assertIn(method, ("thread/turns/list", "thread/queue/list", "thread/unsubscribe"))
+        return dict(data=[])
+
+    async def test_only_a_unique_title_or_one_private_user(self):
+        twin = thread(OTHER)
+        fork = thread(OTHER, path=None, name=None, preview="Orchard", forkedFromId=SID)
+        users = [thread(), twin]
+        for private, title, rows, want in (
+                (False, TARGET.title, [thread()], SID),
+                (False, TARGET.title, users, None),
+                (True, TARGET.title, users, None),
+                (False, TARGET.title, [thread(), fork], None),
+                (True, TARGET.title, [thread(), fork], None),
+                (True, TARGET.title, [fork], None),
+                (False, "Orchard | shed", [thread()], None),
+                (False, "Orchard | shed", [thread(), dict(twin, cwd="/shed")], None),
+                (True, "Orchard | shed", [thread(), dict(twin, cwd="/shed")], None),
+                (False, TARGET.title, [thread(), dict(twin, cwd="/shed")], SID),
+                (False, TARGET.title, [thread(), dict(twin, cwd="/else/garden")], None),
+                (False, TARGET.title, [thread(), dict(twin, source={"subagent": {}})], SID),
+                (False, TARGET.title, [thread(), dict(twin, parentThreadId=SID)], SID),
+                (False, TARGET.title, [thread(), dict(twin, threadSource="thread_title")], SID),
+                (True, "", [thread(), dict(twin, threadSource="thread_title", path=None)], SID),
+                (True, "garden", [thread(), dict(twin, agentNickname="seed")], SID),
+                (True, "", [thread(), dict(twin, name="Other")], None),
+                (False, "", [thread()], None)):
+            for bound in (False, True):
+                with self.subTest(private=private, title=title, rows=rows, bound=bound):
+                    s = cx.CodexServer(lambda tid: None)
+                    s.alone = private
+                    tid = TARGET.terminal_id
+                    if bound:
+                        self.rows = {SID: thread()}
+                        s.update({tid: TARGET})
+                        await s._scan(self)
+                        self.assertIn("send", s.backends[tid].can)
+                    self.rows = {r["id"]: r for r in rows}
+                    s.update({tid: replace(TARGET, title=title)})
+                    await s._scan(self)
+                    self.assertEqual({t: b.conversation for t, b in s.backends.items()},
+                                     {tid: want} if want else {})
+                    self.assertFalse(any(b.checking for b in s._subscriptions.values()))
+
+    async def test_scan_exits_finish_or_retry_the_current_title(self):
+        tid = TARGET.terminal_id
+        for case in ("empty", "refused", "after read", "cached inventory", "after unsubscribe",
+                     "before resume", "during resume", "moving", "sole", "unmatched"):
+            with self.subTest(case=case):
+                s = cx.CodexServer(lambda tid: None)
+                s.alone = case != "unmatched"
+                self.rows = {SID: thread()}
+                targets = {tid: TARGET}
+                if case == "after unsubscribe":
+                    self.rows[OTHER] = thread(OTHER, name="Tool shed")
+                    targets = {SECOND.terminal_id: SECOND, **targets}
+                s.update(targets)
+                await s._scan(self)
+                old = s.backends[tid]
+                s.update({tid: replace(TARGET, title="garden")})
+                self.assertTrue(old.checking)
+                if case == "empty":
+                    s.update({})
+                if case == "cached inventory":
+                    s._threads[SID] = self.rows[SID]
+                if case in ("after unsubscribe", "before resume", "during resume"):
+                    self.rows = {OTHER: thread(OTHER, name="Tool shed")}
+                if case == "moving":
+                    s.update({tid: TARGET})
+                    s._notify("thread/started", dict(params=dict(thread=thread())))
+                phase = {"refused": "thread/read", "after read": "thread/read",
+                         "cached inventory": "thread/loaded/list", "after unsubscribe": "thread/unsubscribe",
+                         "before resume": "thread/unsubscribe", "during resume": "thread/resume"}.get(case)
+
+                def interrupt(method):
+                    if method == phase:
+                        self.hook = None
+                        if case == "refused":
+                            raise Reject("unavailable")
+                        if case == "cached inventory":
+                            s.update({tid: replace(s._targets[tid], cwd="/moved")})
+                            self.assertIn(SID, s._threads)
+                        else:
+                            s.update({tid: replace(TARGET, title="")})
+
+                self.hook = interrupt if phase else None
+                s.wake.clear()
+                complete = await s._scan(self)
+                self.assertIsNone(self.hook)
+                if phase or case == "moving":
+                    self.assertFalse(complete)
+                    self.assertFalse(old.can & cx.WRITES)
+                    if case == "refused":
+                        self.assertFalse(old.checking)
+                    elif phase:
+                        self.assertTrue(s.wake.is_set())
+                    s._moving = 0
+                    await s._scan(self)
+                self.assertFalse(old.checking)
+                self.assertFalse(any(b.checking for b in s._subscriptions.values()))
+                if case in ("empty", "unmatched"):
+                    self.assertFalse(s.backends)
+                else:
+                    self.assertEqual(s.backends[tid].title, cx._caption(s._targets[tid]))
+                    self.assertEqual(s.backends[tid].can, ABILITIES)
+
+    async def test_path_appears_and_nested_started_invalidates_the_cache(self):
+        tid = TARGET.terminal_id
+        s = cx.CodexServer(lambda tid: None)
+        s.update({tid: TARGET})
+        self.rows = {SID: thread(path=None)}
+        await s._scan(self)
+        self.assertFalse(s.backends)
+        self.rows[SID] = thread()
+        await s._scan(self)
+        self.assertEqual(s.backends[tid].conversation, SID)
+        self.rows[OTHER] = thread(OTHER, threadSource="thread_title", path=None)
+        await s._scan(self)
+        self.rows[OTHER] = thread(OTHER, path=None)
+        s._notify("thread/started", dict(params=dict(thread=self.rows[OTHER])))
+        await s._scan(self)
+        self.assertFalse(s.backends)
+        self.rows[OTHER] = thread(OTHER)
+        await s._scan(self)
+        self.assertFalse(s.backends)
+
+    async def test_unmatched_resume_keeps_argv_until_evidence_of_a_switch(self):
+        tid = TARGET.terminal_id
+        for title in ("", "garden", "Orch… | garden", "Unknown | garden"):
+            with self.subTest(title=title):
+                cx.codex_sessions._claims.clear()
+                s = cx.CodexServer(lambda tid: None)
+                self.rows = {SID: thread(), OTHER: thread(OTHER, name="Shed")}
+                s.update({tid: replace(TARGET, title=title)})
+                await s._scan(self)
+                self.assertFalse(s.backends)
+                self.assertNotIn(tid, cx.codex_sessions._claims)
+                s.update({tid: replace(TARGET, title="Shed | garden")})
+                await s._scan(self)
+                self.assertIsNone(cx.codex_sessions._claims[tid].sid)
+        cx.codex_sessions._claims.clear()
+        s = cx.CodexServer(lambda tid: None)
+        s.alone = True
+        s.update({tid: replace(TARGET, title="")})
+        s._notify("thread/started", dict(params=dict(thread=thread(OTHER, threadSource="thread_title"))))
+        self.assertNotIn(tid, cx.codex_sessions._claims)
+        s._notify("thread/started", dict(params=dict(thread=thread(OTHER))))
+        await s._scan(self)
+        self.assertIsNone(cx.codex_sessions._claims[tid].sid)
+
+    async def test_private_sole_match_cannot_keep_an_unnamed_title_after_a_fork(self):
+        tid = TARGET.terminal_id
+        for title in ("garden", "Orch… | garden"):
+            with self.subTest(title=title):
+                s = cx.CodexServer(lambda tid: None)
+                s.alone = True
+                s.update({tid: replace(TARGET, title=title)})
+                self.rows = {SID: thread()}
+                await s._scan(self)
+                self.assertIn("send", s.backends[tid].can)
+                cx.codex_sessions.claim(tid, TARGET.group, SID, TARGET.cwd, title)
+                self.rows[OTHER] = thread(OTHER, name="Shed")
+                s._notify("thread/started", dict(params=dict(thread=self.rows[OTHER])))
+                s._moving = 0
+                await s._scan(self)
+                self.assertFalse(s.backends)
+                self.assertIsNone(cx.codex_sessions._claims[tid].sid)
+
+    async def test_a_new_connection_during_new_does_not_take_the_old_one(self):
+        tid = TARGET.terminal_id
+        s = cx.CodexServer(lambda tid: None)
+        s.alone = True
+        s.update({tid: TARGET})  # its old title is still painted
+        self.rows = {SID: thread(), OTHER: thread(OTHER, name="Shed")}
+        s._notify("thread/started", dict(params=dict(thread=self.rows[OTHER])))
+        await s._scan(self)
+        self.assertFalse(s.backends or s._subscriptions)
+        s._moving = 0
+        await s._scan(self)
+        self.assertEqual(s.backends[tid].conversation, SID)  # and it was the old one after all
+
+    async def test_another_windows_subscription_does_not_prove_departure(self):
+        tid = TARGET.terminal_id
+        s = cx.CodexServer(lambda tid: None)
+        self.rows = {SID: thread()}
+        s.update({tid: TARGET})
+        await s._scan(self)
+        other = replace(SECOND, session_id=SID, title="")
+        s.update({tid: TARGET, other.terminal_id: other})
+        await s._scan(self)
+        self.assertNotIn(other.terminal_id, cx.codex_sessions._claims)
+        s.update({tid: replace(TARGET, pid=77, group=77, title="Orch… | garden")})
+        await s._scan(self)
+        self.assertNotIn(tid, cx.codex_sessions._claims)
+
+    async def test_process_evidence_is_pruned_even_during_resume(self):
+        tid = TARGET.terminal_id
+        s = cx.CodexServer(lambda tid: None)
+        self.rows = {SID: thread()}
+        s.update({tid: TARGET})
+        await s._scan(self)
+        self.assertEqual(s._known, {cx._process(TARGET)})
+        s.update({tid: replace(TARGET, pid=87)})
+        self.assertFalse(s._known)
+        def remove(method):
+            if method == "thread/resume":
+                s.update({})
+        self.hook = remove
+        await s._scan(self)
+        self.assertFalse(s._known)
+
+
 class Link(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="hl-link-", dir="/tmp")))
@@ -514,6 +738,37 @@ class Server(unittest.IsolatedAsyncioTestCase):
         await until(lambda: self.fake.calls("thread/unsubscribe"))
         self.assertFalse(self.fake.replies)
 
+    async def test_full_bind_resets_the_next_reconnect_delay(self):
+        delays = []
+        sleep = asyncio.sleep
+        async def record(seconds):
+            if asyncio.current_task() is self.server._task:
+                delays.append(seconds)
+                seconds = 0
+            await sleep(seconds)
+        with patch.object(cx.asyncio, "sleep", record):
+            d = await self.join()
+            for n in range(3):
+                self.fake.writers[-1].close()
+                await until(lambda: self.server.backends and not d.attached)
+                d = self.server.backends[TARGET.terminal_id]
+            self.assertEqual(delays, [.25] * 3)
+
+    async def test_queue_recovers_after_one_incomplete_read_then_sleeps(self):
+        with patch.object(cx, "POLL", .04):
+            d = await self.join()
+            reads = len(self.fake.calls("thread/read"))
+            self.fake.queue = [dict(id="fruit", input=[dict(type="text", text="seed")])]
+            self.fake.fault["thread/read"] = "internal"
+            self.fake.emit(event("thread/queue/changed"))
+            await until(lambda: len(self.fake.calls("thread/read")) > reads)
+            self.fake.fault.clear()
+            await until(lambda: d.queued)
+            self.assertEqual(d.queued, (Queued("fruit", "seed"),))
+            count = len(self.fake.seen)
+            await asyncio.sleep(.12)
+            self.assertEqual(len(self.fake.seen), count)
+
     async def test_mapping_uses_only_resumable_unique_user_threads(self):
         t = replace(TARGET, session_id=None)
         self.fake.threads[OTHER] = thread(OTHER, path=None, ephemeral=True, threadSource="thread_title")
@@ -548,18 +803,19 @@ class Server(unittest.IsolatedAsyncioTestCase):
 
     async def test_inferred_binding_survives_cwd_other_panes_and_approval_animation(self):
         t = replace(TARGET, session_id=None)
+        second = replace(SECOND, title="Tool shed | shed")
         self.fake.threads[OTHER] = thread(OTHER, name="Tool shed", cwd="/shed")
         d = await self.join(t)
         req = await self.prompt(d, request(**COMMAND))
         moved = replace(t, cwd="/new", title="[ ! ] Action Required | Orchard | garden")
-        self.server.update({t.terminal_id: moved, SECOND.terminal_id: SECOND})
+        self.server.update({t.terminal_id: moved, second.terminal_id: second})
         self.assertIs(d.target, moved)
         self.assertEqual(d.can, ABILITIES)
         await until(lambda: SECOND.terminal_id in self.server.backends)
         n = len(self.fake.seen)
         for mark in ("[ . ] Action Required | ", "[ ! ] Action Required | ", "⠋ ", ""):
             changed = replace(moved, title=mark + t.title)
-            self.server.update({t.terminal_id: changed, SECOND.terminal_id: replace(SECOND, title=mark + SECOND.title)})
+            self.server.update({t.terminal_id: changed, second.terminal_id: replace(second, title=mark + second.title)})
             self.assertEqual(d.target, changed)
             self.assertEqual(d.can, ABILITIES)
             await asyncio.sleep(.01)
@@ -669,29 +925,74 @@ class Server(unittest.IsolatedAsyncioTestCase):
         await d.send("Pick", ("/garden/basket.jpg", "/garden/pick me.md"), "phone100")
         self.assertEqual(d.turn, "spring")
         self.assertEqual(self.fake.calls("turn/start"), [
-            dict(threadId=SID, clientUserMessageId="phone100",
+            dict(threadId=SID, clientUserMessageId="herdr-link:phone100",
                  input=[dict(type="localImage", path="/garden/basket.jpg"),
                         dict(type="text", text='"/garden/pick me.md" Pick')])])
         self.fake.emit(event("item/completed", turnId="spring",
-                             item=dict(type="userMessage", id="apple", clientId="phone100", content=[])))
+                             item=dict(type="userMessage", id="apple", clientId="herdr-link:phone100", content=[])))
         await until(lambda: d.echoes)
         self.assertEqual(d.echoes, {"phone100": "apple"})
         await d.send("More", (), "phone101")
         self.assertEqual(self.fake.calls("turn/steer")[0]["expectedTurnId"], "spring")
-        self.assertEqual(self.fake.calls("turn/steer")[0]["clientUserMessageId"], "phone101")
-        self.fake.queue = [dict(id="fruit", input=[dict(type="text", text="seed")], clientUserMessageId="q")]
+        self.assertEqual(self.fake.calls("turn/steer")[0]["clientUserMessageId"], "herdr-link:phone101")
+        self.fake.queue = [dict(id="fruit", input=[dict(type="text", text="seed")],
+                                clientUserMessageId="herdr-link:phone101")]
         self.fake.emit(event("thread/queue/changed"))
         await until(lambda: d.queued)
-        self.assertEqual(d.queued, (Queued("fruit", "seed", "q"),))
+        self.assertEqual(d.queued, (Queued("fruit", "seed", "phone101"),))
         with self.assertRaisesRegex(Reject, "not_running"):
             await d.stop("winter")
-        await d.stop("spring")
+        stop = asyncio.create_task(d.stop("spring"))
+        await until(lambda: self.fake.calls("turn/interrupt") and not d._writing)
+        self.assertFalse(stop.done())
         self.assertEqual(self.fake.calls("turn/interrupt"), [dict(threadId=SID, turnId="spring")])
         self.fake.emit(event("turn/completed", turn=dict(TURN, status="interrupted")))
+        await stop
         await until(lambda: d.state == "idle")
         await d.set_engine("pear", "high")
         self.assertEqual(self.fake.calls("thread/settings/update"), [dict(threadId=SID, model="pear", effort="high")])
         self.assertFalse(self.fake.calls("thread/queue/add"))
+
+    async def test_interrupt_waits_for_this_turn_before_the_next_send(self):
+        d = await self.join()
+        for end in (event("turn/completed", turn=dict(TURN, status="interrupted")),
+                    event("thread/status/changed", status=dict(type="idle"))):
+            self.fake.emit(event("turn/started", turn=TURN))
+            await until(lambda: d.turn == "spring")
+            count = len(self.fake.calls("turn/interrupt"))
+            stop = asyncio.create_task(d.stop("spring"))
+            await until(lambda: len(self.fake.calls("turn/interrupt")) > count and not d._writing)
+            self.fake.emit(event("turn/completed", turn=dict(TURN, id="winter", status="completed")))
+            await d.set_engine("pear", None)  # a read barrier, other writes are still possible
+            self.assertFalse(stop.done())
+            self.fake.emit(end)
+            await stop
+            await d.send("Plant", (), "afterstop")
+            self.assertFalse(self.fake.calls("turn/steer"))
+        self.assertEqual(len(self.fake.calls("turn/start")), 2)
+
+    async def test_interrupt_end_before_reply_and_uncertain_without_end(self):
+        self.fake.threads[SID] = thread(status=ACTIVE)
+        self.fake.turns[SID] = [TURN]
+        d = await self.join()
+        self.fake.fault["turn/interrupt"] = "silent"
+        stop = asyncio.create_task(d.stop("spring"))
+        await until(lambda: self.fake.calls("turn/interrupt"))
+        self.fake.emit(event("turn/completed", turn=dict(TURN, status="interrupted")))
+        self.fake.emit(dict(id=self.fake.seen[-1]["id"], result={}))
+        await stop
+        self.fake.fault.clear()
+        self.fake.emit(event("turn/started", turn=TURN))
+        await until(lambda: d.turn)
+        with self.assertRaises(Uncertain):
+            await d.stop("spring")
+        self.assertEqual(d.turn, "spring")
+        self.assertFalse(d._writing)
+        stop = asyncio.create_task(d.stop("spring"))
+        await until(lambda: len(self.fake.calls("turn/interrupt")) == 3 and not d._writing)
+        self.server.update({})
+        with self.assertRaises(Uncertain):
+            await stop
 
     async def test_all_approval_responses(self):
         d = await self.join()
@@ -865,6 +1166,29 @@ class Server(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(q.diff.endswith(line))
         self.assertLessEqual(len(q.diff.encode()), 32768)
         self.assertGreater(len((q.diff + line).encode()), 32768)
+        self.assertIn("Diff truncated", q.note)  # nobody approves what he cannot see
+
+    async def test_changed_tail_of_cut_patch_invalidates_approval(self):
+        d = await self.join()
+        first = dict(path="list", kind=dict(type="add"), diff="pear\n" * 9000)
+        last = dict(path="extra", kind=dict(type="add"), diff="apple")
+        def update(*changes):
+            d.event("item/fileChange/patchUpdated", event("item/fileChange/patchUpdated",
+                                                         itemId="flower", changes=list(changes)))
+        update(first, last)
+        old = await self.prompt(d, request(cx.FILE))
+        changed = dict(first, diff="pear\n" * 8999 + "lime\n")
+        for changes in ((changed, last), (changed, dict(last, diff="plum"))):
+            update(*changes)
+            new, = d.requests.values()
+            self.assertEqual(new.questions, old.questions)
+            self.assertNotEqual(new.id, old.id)
+            with self.assertRaisesRegex(Reject, "prompt_changed"):
+                await d.answer(old.id, (Answer("decision", ("accept",)),))
+            update(*changes)
+            self.assertIs(d.requests[new.id], new)
+            old = new
+        self.assertFalse(self.fake.replies)
 
     async def test_grouped_multiselect_and_free_text(self):
         d = await self.join()
@@ -1056,6 +1380,49 @@ class Server(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(self.server.backends[TARGET.terminal_id].requests)
         self.assertFalse(self.fake.replies)
 
+    async def test_waiting_without_blocking_request_yields_and_restores_followup(self):
+        self.fake.threads[SID] = thread(status=ACTIVE)
+        self.fake.turns[SID] = [dict(TURN, items=[ASYNC_ITEM])]
+        d = await self.join()
+        original, = d.requests.values()
+        for optional in (False, True):
+            if optional:
+                self.fake.ask(request(cx.INPUT, number=9, isBlocking=False,
+                                      questions=[dict(id="fruit", question="Which?")]))
+                await until(lambda: len(d.requests) == 2)
+            self.fake.emit(event("thread/status/changed", status=WAITING))
+            await until(lambda: d._waiting)
+            self.assertFalse(d.can & {"requests", "answer", "send", "files"})
+            self.assertIs(d.requests[original.id], original)
+            self.fake.ask(request(**COMMAND))
+            await until(lambda: "answer" in d.can)
+            self.assertIn("requests", d.can)
+            self.fake.resolve(8)
+            await until(lambda: all(r.optional for r in d.requests.values()))
+            self.assertNotIn("requests", d.can)
+            self.fake.emit(event("thread/status/changed", status=ACTIVE))
+            await until(lambda: "answer" in d.can)
+            self.assertIn("requests", d.can)
+            self.assertIs(d.requests[original.id], original)
+
+    async def test_partial_reply_has_same_claim_on_both_bridges(self):
+        def remaining(turn, item, index):
+            b = cx.CodexBackend(self.server, None, TARGET, SID)
+            b.turn = turn
+            b._item(item, turn)
+            original, = b.requests.values()
+            q = original.questions[index]
+            text = cx._async_text([q], {q.id: dict(answers=["Pear"])})
+            b._item(dict(type="userMessage", id="reply", content=[dict(type="text", text=text)]), turn)
+            new, = b.requests.values()
+            self.assertNotEqual(new.id, original.id)
+            return new.id
+        key = remaining("spring", ASYNC_ITEM, 0)
+        self.assertEqual(key, remaining("spring", ASYNC_ITEM, 0))
+        self.assertNotEqual(key, remaining("spring", ASYNC_ITEM, 1))
+        self.assertNotEqual(key, remaining("summer", ASYNC_ITEM, 0))
+        self.assertNotEqual(key, remaining("spring", dict(ASYNC_ITEM, id="call_b"), 0))
+
     async def test_partial_terminal_answer_invalidates_group(self):
         d = await self.join()
         self.fake.emit(event("turn/started", turn=TURN))
@@ -1111,6 +1478,42 @@ class Server(unittest.IsolatedAsyncioTestCase):
         await until(lambda: new.turn == "summer")
         self.assertFalse(new.requests)
 
+    async def test_terminal_ids_never_label_a_launch_or_an_answer(self):
+        ids = ["terminal", "30303030-ABCD-4000-8000-000000000003", "cx_" + "1" * 32]
+        items = [dict(type="userMessage", id=str(i), clientId=client, content=[]) for i, client in enumerate(ids)]
+        self.fake.turns[SID] = [dict(TURN, status="completed", items=items)]
+        self.fake.queue = [dict(id="fruit", input=[], clientUserMessageId=ids[1])]
+        d = await self.join()
+        self.assertFalse(d.echoes)
+        self.assertIsNone(d.queued[0].nonce)
+        await d.send("More", (), "phone301")
+        d._item(dict(type="userMessage", id="mac", clientId="terminal", content=[]), "spring")
+        self.assertFalse(d.echoes)
+
+    async def test_both_bridges_recognize_link_steers_and_replayed_starts(self):
+        self.fake.threads[SID] = thread(status=ACTIVE)
+        self.fake.turns[SID] = [dict(TURN, items=[ASYNC_ITEM])]
+        d = await self.join()
+        await d.send("Carry on", (), "phone200")
+        sent, = self.fake.calls("turn/steer")
+        message = dict(type="userMessage", id="echo", clientId=sent["clientUserMessageId"], content=sent["input"])
+        self.fake.turns[SID] = [dict(TURN, items=[ASYNC_ITEM, message])]
+        self.fake.emit(event("item/completed", turnId="spring", item=message))
+        async with cx.CodexServer(lambda tid: None) as other:
+            other.update({TARGET.terminal_id: TARGET})
+            await until(lambda: other.backends)
+            peer = other.backends[TARGET.terminal_id]
+            for backend in (d, peer):
+                self.assertEqual(backend.echoes, {"phone200": "echo"})
+                self.assertTrue(backend.requests)
+            self.fake.emit(event("turn/completed", turn=dict(TURN, status="completed")))
+            await until(lambda: not d.turn and not peer.turn)
+            await d.send("More", (), "phone201")
+            start, = self.fake.calls("turn/start")
+            self.fake.emit(event("item/completed", turnId="spring",
+                                 item=dict(message, id="start", clientId=start["clientUserMessageId"])))
+            await until(lambda: peer.echoes.get("phone201") == "start")
+
     async def test_ordinary_steer_allowed_and_terminal_submission_dismisses(self):
         self.fake.threads[SID] = thread(status=ACTIVE)
         self.fake.turns[SID] = [dict(TURN, items=[ASYNC_ITEM])]
@@ -1121,7 +1524,7 @@ class Server(unittest.IsolatedAsyncioTestCase):
         await d.send("Carry on", (), "phone200")
         sent, = self.fake.calls("turn/steer")
         self.assertEqual(sent["expectedTurnId"], "spring")
-        message = dict(type="userMessage", id="u2", clientId="phone200", content=sent["input"])
+        message = dict(type="userMessage", id="u2", clientId=sent["clientUserMessageId"], content=sent["input"])
         self.fake.emit(event("item/completed", turnId="spring", item=message))
         await until(lambda: d.echoes.get("phone200") == "u2")
         self.assertIn(original.id, d.requests)
@@ -1211,15 +1614,15 @@ class Server(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(self.fake.calls("thread/resume")), 1)
 
     def install_cli(self, version, bundle, *, delay=0):
-        self.cli.write_text(f"""#!{sys.executable}
+        self.cli.write_text(f"""#!{sys.executable} -S
 import os, sys, time
-from pathlib import Path
 assert os.environ["HOME"] == os.environ["CODEX_HOME"]
-assert Path(os.environ["HOME"]).samefile(Path.cwd())
-assert not Path.cwd().stat().st_mode & 0o077
+assert os.path.samefile(os.environ["HOME"], ".")
+assert not os.stat(".").st_mode & 0o077
 if sys.argv[1:] == ["--version"]:
     print("codex-cli {version}")
 else:
+    from pathlib import Path
     assert sys.argv[1:-1] == ["app-server", "generate-json-schema", "--experimental", "--out"]
     out = Path(sys.argv[-1])
     assert out.parent.samefile(Path.cwd())

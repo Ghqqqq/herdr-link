@@ -328,7 +328,7 @@ def _choice(index, q):
                     q.get("multiSelect", False), True)
 
 
-def _request(raw, turn, cwd):
+def _request(raw, cwd):
     kind = raw["kind"]
     tool = token(raw["tool"])
     body = raw["input"]
@@ -347,7 +347,9 @@ def _request(raw, turn, cwd):
     else:
         require(kind == "approval" and tool not in ("AskUserQuestion", "ExitPlanMode"))
         questions = (_approval(raw, tool, body, cwd),)
-    return Request(token(raw["id"]), kind, questions, turn, cwd, _text(raw.get("agent", "")), raw=raw)
+    # Without a turn: its id is unique, and one of a background agent stays
+    # open when the main turn ends.
+    return Request(token(raw["id"]), kind, questions, None, cwd, _text(raw.get("agent", "")), raw=raw)
 
 
 def _answers(request, answers):
@@ -461,17 +463,21 @@ class _Peer:
         require(cwd.startswith("/") and "\0" not in cwd)
         turn = view["turn"]
         require(turn is None or token(turn))
-        require(view["status"] in ("busy", "waiting", "idle") and type(view["engine"]) is bool)
-        require((view["status"] == "waiting" and view.get("waitingFor") in WAITING)
-                or (view["status"] != "waiting" and view.get("waitingFor") is None))
+        require(type(view["engine"]) is bool)
+        if view["status"] not in ("busy", "waiting", "idle") or (
+                view["status"] == "waiting" and view.get("waitingFor") not in WAITING):
+            # Of a later Claude Code. Something is open, and the screen shows it.
+            view.update(status="waiting", waitingFor="dialog open", requests=[])
+        elif view["status"] != "waiting":
+            view["waitingFor"] = None
         requests = OrderedDict()
         for raw in view["requests"]:
             if raw.get("kind") == "approval" and raw.get("via") == "hook":
                 # An approval may read a file or format up to a frame of
                 # arguments. Publish the completed snapshot on the loop.
-                r = await asyncio.to_thread(_request, raw, turn, cwd)
+                r = await asyncio.to_thread(_request, raw, cwd)
             else:
-                r = _request(raw, turn, cwd)
+                r = _request(raw, cwd)
             require(r.id not in requests)
             requests[r.id] = r
         queued = tuple(Queued(token(q["id"]), _text(q["text"]), nonce(q["nonce"])) for q in view["queued"])

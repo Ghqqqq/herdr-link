@@ -20,10 +20,10 @@ struct ReadingPlace: Equatable {
         case failed(String)
     }
 
-    private(set) var open: Set<String> = []
+    @ObservationIgnored private(set) var open: Set<String> = []
     /// By generation and item: a new generation may use the same id for
     /// something else.
-    private var details: [String: Detail] = [:]
+    @ObservationIgnored private var details: [String: Detail] = [:]
     private var generation: String?
     /// Something long that is open over the conversation.
     var reading: Reading?
@@ -51,11 +51,19 @@ struct ReadingPlace: Equatable {
         if let place { keeper.restore(place.spot) }
     }
 
-    func isOpen(_ id: String) -> Bool { open.contains(id) }
+    // Observe just this row, without keeping an object for every row ever read.
+    private subscript(open id: String) -> Bool { open.contains(id) }
+
+    func isOpen(_ id: String) -> Bool {
+        access(keyPath: \.[open: id])
+        return open.contains(id)
+    }
 
     func toggle(_ id: String) {
         keeper.hold()
-        Motion.expand.run { if open.remove(id) == nil { open.insert(id) } }
+        Motion.expand.run {
+            withMutation(keyPath: \.[open: id]) { if open.remove(id) == nil { open.insert(id) } }
+        }
     }
 
     /// Puts words in front of the reply, ready to go on writing.
@@ -78,7 +86,12 @@ struct ReadingPlace: Equatable {
 
     static func key(_ item: FeedItem, in chat: Conversation) -> String { (chat.request.gen ?? "") + "/" + item.id }
 
-    func detail(_ item: FeedItem, in chat: Conversation) -> Detail? { details[Self.key(item, in: chat)] }
+    private subscript(detail key: String) -> Detail? {
+        get { access(keyPath: \.[detail: key]); return details[key] }
+        set { withMutation(keyPath: \.[detail: key]) { details[key] = newValue } }
+    }
+
+    func detail(_ item: FeedItem, in chat: Conversation) -> Detail? { self[detail: Self.key(item, in: chat)] }
 
     /// Drops what was fetched from an earlier record. Rows that are open fetch
     /// their content again.
@@ -86,7 +99,7 @@ struct ReadingPlace: Equatable {
         guard gen != generation else { return }
         generation = gen
         let prefix = (gen ?? "") + "/"
-        details = details.filter { $0.key.hasPrefix(prefix) }
+        for key in details.keys where !key.hasPrefix(prefix) { self[detail: key] = nil }
     }
 
     /// Fetches output or diff the first time. Shows the row open at once.
@@ -99,7 +112,7 @@ struct ReadingPlace: Equatable {
         case .loading, .output, .diff: return
         case .failed, nil: break
         }
-        details[key] = .loading
+        self[detail: key] = .loading
         Task {
             do {
                 let detail = try await chat.detail(item)
@@ -111,10 +124,10 @@ struct ReadingPlace: Equatable {
                 }.value
                 // The record can be a new one by now.
                 guard chat.request.gen == gen else { return }
-                Motion.expand.run { details[key] = shown }
+                Motion.expand.run { self[detail: key] = shown }
             } catch {
                 guard chat.request.gen == gen else { return }
-                details[key] = .failed(error.localizedDescription)
+                self[detail: key] = .failed(error.localizedDescription)
             }
         }
     }

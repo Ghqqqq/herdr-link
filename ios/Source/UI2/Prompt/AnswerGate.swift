@@ -127,7 +127,7 @@ struct AnswerGate {
         switch answer {
         case .text(let text): return prompt.freeText && picture.asking == nil && !text.isEmpty
         case .options(let ids): return ticks(ids) && (!ids.isEmpty || picture.takesEveryTick)
-        case .both(let ids, let text): return ticks(ids) && picture.takesEveryTick && prompt.freeText && !text.isEmpty
+        case .both(let ids, let text): return ticks(ids) && (prompt.assurance == .bound || picture.takesEveryTick) && prompt.freeText && !text.isEmpty
         case .option(let id):
             guard let option = prompt.options.first(where: { $0.id == id }) else { return false }
             let again = PromptChoices(prompt).wider.contains(option)

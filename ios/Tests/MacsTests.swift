@@ -707,8 +707,10 @@ import WebKit
         r.clock.advance(20_000)
         r.greet(TwoMacs.two, [r.card()], host: "Studio-Mac")
         XCTAssertEqual(macs.all.map(macs.title), ["Studio Mac 1", "Studio Mac 2"])
+        for card in macs.sessions { XCTAssertEqual(macs.card(card.id), card) }
         macs.all[1].rename(to: "  Reise  ")
         XCTAssertEqual(macs.all.map(macs.title), ["Studio Mac", "Reise"])
+        for card in macs.sessions { XCTAssertEqual(macs.card(card.id), card) }
         macs.all[1].rename(to: "")
         XCTAssertEqual(macs.all[1].title, "Studio Mac")
     }
@@ -900,5 +902,30 @@ import WebKit
         app.endDemo()
         await r.drain()
         XCTAssertEqual(macs.sessions.map(\.title), ["eins", "zwei"])
+    }
+}
+
+extension MacsTests {
+    func testPullWaitsForEveryMacEvenWhenOneTakesThreeSeconds() async throws {
+        let r = rig(), macs = try await r.both(), app = AppModel(store: macs, options: LaunchOptions([]))
+        let refresh = InboxRefresh(macs)
+        app.reconnect()
+        r.clock.advance(2100)
+        XCTAssertEqual(refresh.result(), .pending)
+        r.greet(TwoMacs.one, [r.card()])
+        XCTAssertEqual(refresh.result(), .pending)
+        XCTAssertEqual(refresh.result(expired: true), .partial)
+        r.clock.advance(900)
+        r.socket(TwoMacs.two).welcome()
+        XCTAssertEqual(refresh.result(), .pending)
+        r.socket(TwoMacs.two).emit(.init(type: "inbox", sessions: [], usage: [], stale: true))
+        XCTAssertEqual(refresh.result(), .pending)
+        r.socket(TwoMacs.two).inbox([])
+        XCTAssertEqual(refresh.result(), .answered)
+        let again = InboxRefresh(macs)
+        app.reconnect()
+        for mac in [TwoMacs.one, TwoMacs.two] { r.socket(mac).inbox([]) }
+        XCTAssertEqual(again.result(), .answered, "Two pulls may have the same receipt time")
+        await r.drain()
     }
 }

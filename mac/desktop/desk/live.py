@@ -13,6 +13,7 @@ if not BRIDGE.is_dir() and ROOT.parent.name == "desktop":
 sys.path[:0] = [str(ROOT), str(BRIDGE)]
 
 import crews
+import conversations
 import herdr
 import runtime
 from crew_live import Live
@@ -40,16 +41,21 @@ class Source:
         self.pane, self.terminal = pane, terminal
         self.child, self.ticket, self.next_mark = child, ticket, 0
         self.check_at, self.server = 0, None
+        self.binding = None
         self.sid, self.handle, self.missing = None, _Waiting(), None
 
     def __call__(self):
+        book = conversations.read(runtime.SOCK)
         if self.child:
             now, server = time.monotonic(), generation()
-            if self.sid and server == self.server and now < self.check_at:
+            if self.sid and not (self.binding or book.get(self.terminal)) and server == self.server and now < self.check_at:
                 return self.handle
-        snapshot = runtime.resolve(runtime.api("session.snapshot")["snapshot"])
+        snapshot = runtime.verified(runtime.resolve(runtime.api("session.snapshot")["snapshot"]), book, self.pane)
+        owner = runtime.current(snapshot, self.pane)
+        record = owner and book.get(owner.get("terminal_id"))
+        binding = (record, owner.get("desk_pending")) if record else None
         if self.child:
-            if now >= self.next_mark or server != self.server:
+            if now >= self.next_mark or server != self.server or binding != self.binding:
                 if not mark(self.child, self.pane, self.terminal, self.ticket, snapshot=snapshot):
                     return None
                 self.next_mark = now+RENEW
@@ -58,7 +64,11 @@ class Source:
         if not p or (self.terminal and self.terminal != p["terminal_id"]):
             return None
         self.terminal = p["terminal_id"]
-        if not p["agent_session"] and p["kind"] in herdr._RESUME and p.get("agent_status") != "stopped":
+        self.binding = binding
+        if p.get("desk_session"):
+            p["agent_session"] = p["desk_session"]
+        if (not p.get("desk_pending") and not p["agent_session"] and p["kind"] in herdr._RESUME
+                and p.get("agent_status") != "stopped"):
             _, p["agent_session"] = herdr._resumed(p)
             if not p["agent_session"] and p["kind"] == "codex":
                 # Keep named reservations and ties on this title, but only read our owner's screen.
@@ -70,9 +80,9 @@ class Source:
         if self.child:
             self.check_at, self.server = min(now+15, self.next_mark), server
         sid = crews.session_id(p)
-        if p["kind"] == "shell" or p.get("agent_status") == "stopped":
+        if p.get("desk_pending") or p["kind"] == "shell" or p.get("agent_status") == "stopped":
             sid = None
-        if not sid:
+        if not sid and not p.get("desk_pending"):
             now = time.monotonic()
             if self.missing is None:
                 self.missing = now

@@ -3,6 +3,11 @@
 let child, pane, session, directory, cwd, turn = null, engine = false
 let state = {status: 'idle'}
 let line = '', visible
+let connecting = false, ended = false, reopened = 0
+// What a waiting hook reads for the others is done by listen(). The calls of a
+// hook can end with its dialog.
+const inbox = []
+let kick = () => {}
 // Submitted and not yet part of the conversation, by nonce.
 const waiting = new Map()
 const routes = new Set()
@@ -14,13 +19,13 @@ const sentNonces = new Set()
 function write($, packet) {
   if (!child) return
   const token = child
-  void $.process.send({token, text: JSON.stringify(packet) + '\n'}).catch(() => {
-    if (child === token) disconnect($)
-  })
+  // A hook whose dialog was closed can no longer send. That is no sign of a
+  // dead helper: listen() hears of that, and the next change is sent again.
+  void $.process.send({token, text: JSON.stringify(packet) + '\n'}).catch(() => {})
 }
 
 // A whole file in one request does not fit the pipe. The terminal shows it.
-const fits = raw => JSON.stringify(raw).length < 1500000
+const fits = raw => JSON.stringify(raw).length < 500000 // up to three bytes each
 
 function publish($, route) {
   if (!routes.size) return
@@ -56,6 +61,7 @@ function disconnect($) {
   questions.clear()
   line = ''
   waiting.clear()
+  inbox.length = 0
   turn = null
   echoes.clear()
   sentNonces.clear()
@@ -91,6 +97,8 @@ async function permission($, e, next) {
   const verdict = await next(e)
   if (!child || verdict.decision || verdict.block || verdict.preventContinuation ||
       next.signal.aborted || e.tool_name === 'AskUserQuestion') return verdict
+  // There Claude does not take a hook's word for a Yes. Keys still answer.
+  if (['auto', 'plan'].includes(e.permission_mode) && e.tool_name !== 'ExitPlanMode') return verdict
   if (e.tool_name === 'ExitPlanMode') {
     // An allow from a mod has no effect on this dialog. The screen driver
     // verifies the plan and the exact modes Claude offers at that moment.
@@ -112,6 +120,7 @@ async function permission($, e, next) {
   permissions.add(p)
   bindPermission()
   publish($)
+  void undrawn($, p)
   const abort = () => p.finish()
   next.signal.addEventListener('abort', abort, {once: true})
   try {
@@ -119,7 +128,8 @@ async function permission($, e, next) {
     // clock excludes an outstanding process.read, unlike a timer or a bare
     // JS promise (which times out after 10 or 40 seconds). Reads are FIFO.
     while (child) {
-      const result = await Promise.race([settled, read($)])
+      const result = await Promise.race([settled, read($, false)])
+      if (result === 'lost') return verdict
       if (result !== 'read') return result ? {decision: result} : verdict
     }
     return verdict
@@ -130,6 +140,23 @@ async function permission($, e, next) {
     // Release the extra pending pipe read even if the user stays idle.
     write($, {type: 'wake'})
   }
+}
+
+// A background agent has no dialog. Its call is refused unless a hook answers,
+// and nobody would ever see what this one waits for.
+async function undrawn($, p) {
+  try { await $.clock.sleep(1500) } catch {}
+  if (permissions.has(p) && visible?.permission !== p && state.status !== 'waiting') p.finish()
+}
+
+// Claude can ignore an answer from a hook. Its dialog is then still open.
+async function ignored($, v, m) {
+  try { await $.clock.sleep(2500) } catch {}
+  if (visible !== v || v.claimed !== m || state.status !== 'waiting') return
+  v.claimed = v.permission = undefined
+  Object.assign(v.raw, {id: crypto.randomUUID(), via: 'keys'})
+  reply($, m, 'unavailable')
+  publish($)
 }
 
 async function ask($, e, next) {
@@ -165,6 +192,7 @@ function resolveAnswer($, m) {
     else return reply($, m, 'invalid')
     v.claimed = m
     v.permission.finish(decision)
+    void ignored($, v, m)
   } else if (raw.kind === 'choice' && questions.get(v.id) === v.question) {
     const qs = raw.input.questions
     const answers = [], annotations = []
@@ -232,12 +260,11 @@ async function command($, m) {
   waiting.set(m.nonce, sent)
   publish($)
   void enter($, m, sent)
-  if (running) {
-    // It joins the running turn at its next step, which can be minutes away.
-    // A refusal comes at once, so by now Claude has it in its queue.
-    await $.clock.sleep(400)
-    confirm($, m, sent)
-  }
+  // It joins a running turn at its next step, which can be minutes away. A
+  // refusal comes at once, so by now Claude has it in its queue. At rest only
+  // a slow hook of the user holds it up, and the bridge waits 15 seconds.
+  await $.clock.sleep(running ? 400 : 10000)
+  confirm($, m, sent)
 }
 
 function confirm($, m, sent, code = '') {
@@ -257,16 +284,26 @@ async function enter($, m, sent) {
 
 // Several can wait at once, and the row carries no nonce.
 function entering(message) {
-  const text = message.content.map(b => b.type === 'text' ? b.text : '').join('\n')
+  const plain = value => value.replace(/\s+/g, ' ').trim()
+  const text = plain(message.content.map(b => b.type === 'text' ? b.text : '').join('\n'))
   const open = [...waiting.values()].filter(s => !echoes.has(s.nonce))
-  return open.find(s => s.text === text) || open.find(s => text.includes(s.text)) ||
+  // Claude wraps one that joins a turn in words of its own. A short one can
+  // stand inside of a longer one, so the longest that fits is meant.
+  return open.find(s => plain(s.text) === text) ||
+    open.filter(s => text.includes(plain(s.text))).sort((a, b) => b.text.length - a.text.length)[0] ||
     (open.length === 1 ? open[0] : undefined)
 }
 
-async function read($) {
+// Only the loop that owns the helper takes a failed read for its end. One made
+// for a waiting hook is cut short when that dialog closes.
+async function read($, own) {
   const token = child
+  let part
+  try { part = await $.process.read({token}) } catch {
+    if (own && child === token) disconnect($)
+    return 'lost'
+  }
   try {
-    const part = await $.process.read({token})
     if (child !== token) return 'read'
     if ('exit' in part) disconnect($)
     else if (part.stream === 'stdout') {
@@ -276,12 +313,12 @@ async function read($) {
       while ((end = line.indexOf('\n')) >= 0) {
         const m = JSON.parse(line.slice(0, end))
         line = line.slice(end + 1)
-        if (m.type === 'sync') {
-          routes.add(m.route)
-          publish($, m.route)
-        } else if (m.type === 'lost') routes.delete(m.route)
-        else if (m.type !== 'wake' && routes.has(m.route))
-          void command($, m).catch(() => reply($, m, 'unknown'))
+        if (m.type === 'sync') routes.add(m.route)
+        else if (m.type === 'lost') routes.delete(m.route)
+        if (m.type !== 'wake' && routes.has(m.route)) {
+          inbox.push(m)
+          kick()
+        }
       }
     }
   } catch { if (child === token) disconnect($) }
@@ -290,11 +327,34 @@ async function read($) {
 
 async function listen($) {
   const token = child
-  while (child === token) await read($)
+  let mine = read($, true)
+  while (child === token) {
+    const others = new Promise(resolve => { kick = resolve })
+    const own = await Promise.race([mine, others])
+    for (const m of inbox.splice(0)) {
+      if (m.type === 'sync') publish($, m.route)
+      else void command($, m).catch(() => reply($, m, 'unknown'))
+    }
+    if (own && child === token) mine = read($, true)
+  }
+  // Lost, not closed. The next conversation would start another one.
+  if (child || ended || reopened > 2) return
+  reopened++
+  try {
+    await $.clock.sleep(1000)
+    if (!ended) await connect($, cwd, session)
+  } catch {}
 }
 
-async function connect($, folder) {
-  session = await $.session.id()
+async function connect($, folder, id) {
+  if (child || connecting) return
+  connecting = true
+  try { await open($, folder, id) } finally { connecting = false }
+}
+
+async function open($, folder, id) {
+  ended = false
+  session = id || await $.session.id()
   cwd = folder
   state = (await $.session.info()).state || {status: 'idle'}
   const commands = (await $.command.list()).filter(x => x.source === 'builtin')
@@ -317,7 +377,6 @@ export const register = on => {
       directory = await $.env.get('HERDR_LINK_CLAUDE_DIR') ||
         /^(.*)\/mod-[a-f0-9]{12}$/.exec($.plugin.root)?.[1] ||
         (await $.env.get('HOME')) + '/.config/herdr/claude-link'
-      await $.fs.list(directory) // throws when there is no Herdr Link here
       await connect($, e.cwd)
     } catch { return result }
 
@@ -339,6 +398,9 @@ export const register = on => {
       return next(e)
     })
     on('session.state', ($, e, next) => {
+      // From one kind of dialog straight to another
+      if (visible && state.status === 'waiting' && e.status === 'waiting' && state.waitingFor &&
+          state.waitingFor !== e.waitingFor) dismiss($)
       state = e
       if (e.status !== 'waiting') {
         dismiss($)
@@ -356,7 +418,10 @@ export const register = on => {
     })
     on('turn.complete', ($, e, next) => {
       if (!e.agentId && turn === e.turnId) turn = null
-      if (visible && visible.raw.agent === e.agentId) dismiss($, e.isAborted ? 'unknown' : '')
+      // A dialog that only the terminal draws does not say whose it is, and one
+      // of a background agent outlives this turn. session.state ends it.
+      if (visible && (visible.permission || visible.question || visible.claimed) &&
+          visible.raw.agent === e.agentId) dismiss($, e.isAborted ? 'unknown' : '')
       for (const p of permissions) if (p.agent === e.agentId) p.finish()
       publish($)
       return next(e)
@@ -377,14 +442,16 @@ export const register = on => {
         return kept
       })
     on('session.end', ($, e, next) => {
+      ended = true
+      reopened = 0
       disconnect($)
       return next(e)
     })
     // /clear and /resume replace the conversation without a session.start.
     // End the old connection first. A target with the old id cannot match.
     on('classic.SessionStart', async ($, e, next) => {
-      if (!e.agent_id && e.session_id !== session && !child)
-        await connect($, e.cwd).catch(() => {})
+      if (!e.agent_id && !child)
+        await connect($, e.cwd, e.session_id).catch(() => {})
       return next(e)
     })
     return result

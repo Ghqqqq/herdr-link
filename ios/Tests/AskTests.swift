@@ -561,3 +561,16 @@ struct Seeded: RandomNumberGenerator {
         return z ^ (z >> 31)
     }
 }
+
+extension AskTests {
+    func testWiderExplanationIncludesTheScopeAndSkipsKeys() throws {
+        let label = "Yes, and don’t ask again for: make *"
+        let rule = try XCTUnwrap(OptionWords.meaning(option("more", label, .acceptMore)))
+        for scope in ["session", "userSettings"] {
+            let hint = scope + " · Bash(make *)"
+            let more = option("more", label, .acceptMore, hint: hint)
+            XCTAssertEqual(OptionWords.meaning(more), rule + "\n" + hint)
+        }
+        XCTAssertEqual(OptionWords.meaning(option("more", label, .acceptMore, hint: "2")), rule)
+    }
+}

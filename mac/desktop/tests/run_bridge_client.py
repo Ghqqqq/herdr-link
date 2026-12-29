@@ -161,6 +161,19 @@ def dialog():
         assert not any(p.get("keys") == ["enter"] for m, p, _ in server.effects)
 
 
+def changed_write_in():
+    with fixture() as (client, server, home):
+        server.change(OTHER, "blocked", frame("claude-plan-feedback"))
+        wait(client, lambda: card(client).get("prompt", {}).get("freeText"))
+        old = card(client)["prompt"]
+        done(client, client.answer(OTHER, dict(old, fp="wrong"), text="测试回答"), "rejected")
+        server.change(OTHER, "blocked", frame("claude-bash"), notify=False)
+        done(client, client.answer(OTHER, old, text="测试回答"), "rejected")
+        assert not server.effects
+        server.event("pane.updated")
+        wait(client, lambda: card(client).get("prompt", {}).get("id") not in (None, old["id"]))
+
+
 def stale():
     with fixture() as (client, server, home):
         client.watch(OTHER)
@@ -436,7 +449,7 @@ def unsent():
 
 
 def main():
-    cases = [slow, launch_pending, replacement, heartbeat, unsent, recover_launch, restart, news, dialog, two_workers, late_ref,
+    cases = [slow, launch_pending, replacement, heartbeat, unsent, recover_launch, restart, news, dialog, changed_write_in, two_workers, late_ref,
              stale, stale_stop]
     if len(sys.argv) == 2:
         case = next(c for c in cases if c.__name__ == sys.argv[1])

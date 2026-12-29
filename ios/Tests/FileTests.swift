@@ -578,3 +578,52 @@ final class FileTests: XCTestCase {
         pipe?.cancel()
     }
 }
+
+extension FileTests {
+    /// Antigravity numbers its messages, so another conversation can bring back an old label.
+    @MainActor func testSentPicturesStayWithTheirConversation() throws {
+        let rig = Rig(), (store, chat) = try online(rig), picture = file(UUID().uuidString)
+        try put(store, picture, in: rig.id)
+        store.brought(picture.id, as: token)
+        chat.draft = "caption"
+        XCTAssertTrue(chat.send(.submit))
+        let waiting = try XCTUnwrap(chat.items.last)
+        XCTAssertEqual(store.files(of: waiting, in: rig.id)?.files.map(\.id), [picture.id])
+        let sent = try XCTUnwrap(rig.current.sent("send").first)
+        rig.current.result(sent)
+        let row = FeedItem(id: "7:user", kind: .user, at: rig.clock.now.linkMilliseconds, text: "caption", nonce: sent.nonce)
+        rig.current.snapshot(rig.id, items: [row])
+        XCTAssertEqual(store.files(of: row, in: rig.id)?.files.map(\.id), [picture.id])
+        greet(rig, key: "another")
+        XCTAssertNil(store.files(of: row, in: rig.id))
+    }
+
+    @MainActor func testAnExactNonceMovesThePictureBeforeEitherRowIsMatched() throws {
+        for variant in 0..<3 {
+            let rig = Rig(), (store, chat) = try online(rig)
+            let picture = file(UUID().uuidString)
+            try put(store, picture, in: rig.id)
+            store.brought(picture.id, as: token)
+            chat.draft = "caption"
+            XCTAssertTrue(chat.send(.submit))
+            let sent = try XCTUnwrap(rig.current.sent("send").first), nonce = try XCTUnwrap(sent.nonce)
+            rig.current.result(sent)
+            let first = FeedItem(id: "first", kind: .user, at: rig.clock.now.linkMilliseconds, text: "caption")
+            let exact = FeedItem(id: "second", kind: .user, at: rig.clock.now.linkMilliseconds + 1, text: "caption", nonce: nonce)
+            rig.current.snapshot(rig.id, items: [first])
+            XCTAssertEqual(chat.items.first?.nonce, nonce)
+            XCTAssertTrue(rig.disk.record?.outbox.isEmpty == true)
+            // A guess made only on the phone needs no withdrawal from the Mac.
+            let changed = [[first, exact], [exact, first], [exact]][variant]
+            rig.current.emit(.init(type: "feed.delta", id: rig.id, gen: "g1", cursor: "c2", items: changed, turn: .idle))
+            XCTAssertEqual(chat.items, [first, exact])
+            XCTAssertEqual(Set(FeedRow.build(chat.items).map(\.id)).count, 2)
+            XCTAssertEqual(rig.disk.record?.sent?[nonce]?.row, exact.id)
+            var later = exact
+            later.nonce = nil
+            rig.current.snapshot(rig.id, items: [first, later])
+            XCTAssertEqual(chat.items, [first, exact])
+            XCTAssertEqual(rig.current.sent("send").count, 1)
+        }
+    }
+}

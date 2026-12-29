@@ -115,6 +115,23 @@ def compact_usage(c,d,x,y,w):
     hint="刷新 " if w>=34 else ""
     c.key(x,y,"F",fit(hint+d.manager.summary(w-2-width(hint)),w-2),"refresh",tone=MINT)
 
+def question(c, d, item, w, room):
+    from layout import LEVELS, request
+    prompt = item["prompt"]
+    if w >= 26 and room > 0 and not d.cramped and prompt and prompt.get("freeText") is True:
+        block = request(d, item, w, True, LEVELS[-1], " ", write_only=True)
+        if len(block.rows) <= room:
+            return block
+
+def paint_question(c, block, x, y, item):
+    from layout import paint_block
+    pid = item["pane_id"]
+    if pid not in c.numbers:
+        c.number(pid)
+    index = c.numbers.index(pid)+1
+    block.number(str(index) if index <= 9 else " ")
+    return paint_block(c, block, x, y, True, 0, "pickrow:"+pid)
+
 def duo(c,d,cut):
     w,h=c.w,c.h
     for y in range(h):c.put(cut,y,"│",RULE)
@@ -147,7 +164,10 @@ def duo(c,d,cut):
         c.put(left+4,py,fit(p["desk_title"],lw-8,True),INK,bg,sel)
         c.put(left+lw-2,py,MARKS[st],HUES[st],bg)
         if rh==2:c.put(left+4,py+1,fit(word(p)+" · "+p['folder'],lw-5),HUES[st],bg)
-    if n:
+    block = question(c, d, items[idx], rw, bottom-y) if n else None
+    if block:
+        r=paint_question(c,block,rx,y,items[idx])+1
+    elif n:
         item=items[idx];pid=item["pane_id"];st=item["state"]
         accent=TONES.get(item['kind'],BLUE)
         c.put(rx,y,fit(NAMES.get(item["kind"],"终端"),rw-10),accent,bold=True)
@@ -243,6 +263,9 @@ def home(c,d):
         if show_dir:end(c,bottom," 目录 › ","folders",BLUE)
     count=max(1,bottom-y)
     idx=next((i for i,p in enumerate(items) if p["pane_id"]==d.picked),0)
+    block=question(c,d,items[idx],w-2,bottom-y) if items else None
+    if block:
+        count-=len(block.rows)
     d.first=max(0,min(idx,len(items)-count,max(d.first,idx-count+1)))
     for i,p in enumerate(items[d.first:d.first+count],d.first):
         sy=y+i-d.first;pid=p["pane_id"];st=p["state"];tone=HUES[st]
@@ -255,7 +278,9 @@ def home(c,d):
         c.put(w-11,sy,MARKS[st]+" "+word(p),tone,bg)
     if not items:
         text(c,y,"没有匹配的会话" if d.find else "点上方助手或按字母启动",DIM)
-    if bottom-y-len(items)>=4 and not d.find and bottom==h-2:
+    if block:
+        paint_question(c,block,1,y+min(count,len(items)-d.first),items[idx])
+    elif bottom-y-len(items)>=4 and not d.find and bottom==h-2:
         text(c,h-5,"数字切回 · Ctrl+B 后按回车返回首页" if w>=40 else "Ctrl+B 回车返回首页",QUIET)
     buttons(c,h-1,[("U 账号","accounts",MINT),("M 远控","remote",LILAC),("O 项目","folders",BLUE),*[(", 设置","settings",DIM)]*(w>=37),("? 帮助","help",DIM)])
 def quota(c,page):

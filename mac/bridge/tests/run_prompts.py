@@ -24,7 +24,8 @@ import herdr
 import prompts
 import terminal
 from actions import Action
-from prompts import Screen, State, Step, clear, composer, holds, live_lines, looks_open, parse, ready, selections
+from prompts import (Screen, State, Step, clear, composer, holds, live_lines, looks_open, parse, ready, selections,
+                     startup_echo)
 from wire import Reject
 
 
@@ -1661,6 +1662,53 @@ class ComposerTests(unittest.TestCase):
             self.assertFalse((found := parse("codex", other)) and found.prompt["options"])
         plain = replace(page(), ansi=page().text)
         self.assertIsNone(parse("codex", plain))
+
+    def test_echo_of_the_launch(self):
+        mod = "/Users/me/.config/herdr/claude-link/mod-0123456789ab"
+        for agent, command in (
+                ("claude", f"claude --plugin-dir {mod} --dangerously-skip-permissions --model opus --effort xhigh"),
+                ("claude", f"claude --resume 01234567-89ab-cdef-0123-456789abcdef --plugin-dir '/Users/my me/é 梨/mod-1'"),
+                ("codex", "codex --remote unix:///Users/me/.config/herdr/codex-link/0123456789ab.sock "
+                          "--dangerously-bypass-approvals-and-sandbox -m gpt-6.3 -c 'model_reasoning_effort=\"high\"'"),
+                ("codex", "codex resume 01234567-89ab-cdef-0123-456789abcdef --remote unix:///Users/me/a.sock"),
+                ("agy", "agy --dangerously-skip-permissions"), ("claude", "claude")):
+            for width in (40, 80, 200):
+                line = "❯ " + command
+                rows = [line[i:i+width] for i in range(0, len(line), width)]
+                with self.subTest(command=command, width=width):
+                    self.assertTrue(startup_echo(agent, ["~/work", *rows][1:]))
+                    self.assertFalse(startup_echo(agent, rows + ["Trust this folder?"]))
+        for other in ("claude; cat dialog", "claude && x", "claude $(cat dialog)", "claude --x `cat`", "cat claude",
+                      "claude | tee", "claude --x > y", "claude say Trust", "codex --x"):
+            self.assertFalse(startup_echo("claude", ["❯ " + other]), other)
+
+    def test_agent_in_the_background_asks(self):
+        raw = (HERE / "prompt_screens/claude-background-agent.ansi").read_text()
+        answer = parse("claude", Screen(herdr.parser_text(raw), raw, 119, 60, False))
+        self.assertEqual((answer.prompt["title"], answer.prompt["detail"]), ("Bash command", "touch /Users/me/work/marker.txt"))
+        self.assertEqual(answer.prompt["note"].split("\n")[0], "From the general-purpose agent")
+        self.assertEqual([o["role"] for o in answer.prompt["options"]], ["accept", "accept_more", "accept_more", "reject"])
+        own = parse("claude", Screen(*(t.replace(" · from the general-purpose agent", "") for t in (herdr.parser_text(raw), raw)),
+                                     119, 60, False))
+        other = raw.replace("general-purpose", "Explore")
+        other = parse("claude", Screen(herdr.parser_text(other), other, 119, 60, False))
+        self.assertNotEqual(answer.prompt["fp"], other.prompt["fp"])
+        for wrong in ("from the general-purpose agent, which", "from the agent"):
+            bad = raw.replace("from the general-purpose agent", wrong)
+            self.assertIsNone(parse("claude", Screen(herdr.parser_text(bad), bad, 119, 60, False)))
+
+    def test_hints_of_a_later_claude_below_the_editor(self):
+        rule = "\x1b[38;2;80;83;111m" + "─" * 119 + "\x1b[0m"
+        def editor(status):
+            raw = "\n".join(("⏺ Done.", "", rule, "❯\xa0\x1b[7m \x1b[0m", rule, "  " + status))
+            return composer("claude", Screen(herdr.parser_text(raw), raw, 119, 40, False))
+        mode = "⏵⏵ bypass permissions on (shift+tab to cycle)"
+        for more in ("", " · gh auth login for PR status · ← 1 agent", " · install gh for PR status", " · PR #123 · ← for agents",
+                     " · view artifacts", " · PR #12 approved", " · gh auth login for PR st…"):
+            self.assertEqual(editor(mode + more), "", more)
+        for more in (" · esc to stop", " · esc to st…", " · enter to return", " · return to team lead", " · tab to amend",
+                     " · enter to confirm", " · something nobody knows"):
+            self.assertIsNone(editor(mode + more), more)
 
     def test_folder_trust(self):
         app = "/Users/me/work/a-very-long-repository-name-with-even-more-components/app"

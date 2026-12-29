@@ -1714,8 +1714,12 @@ def _claude_approval(lines, width, bold):
     _require(not _NUMBER.fullmatch(lines[0]) and not _RAIL.fullmatch(heading)
              and not _OVERLAY.fullmatch(heading))
     _question_safe(heading)
+    # An agent in the background asks in the same dialog, with its name behind the title.
+    heading, _, agent = heading.partition(" · from the ")
+    _require(not agent or re.fullmatch(r"\S.{0,80} agent", agent))
+    asker = agent and "From the " + agent
     pattern = (_PLAN_FOOTER if plan else r"enter to confirm · esc to cancel" if fetch
-               else r"tab to amend · esc to cancel")
+               else r"tab to amend · (?:ctrl\+x ctrl\+k (?:twice )?to stop background agents · )?esc to cancel")
     content, footer = _footer(lines[1:], [pattern], original=True)
     separators = [i for i, s in enumerate(content) if _DASH.fullmatch(s)]
     _require(len(separators) == 2 and all(len(content[i]) == width for i in separators))
@@ -1779,7 +1783,7 @@ def _claude_approval(lines, width, bold):
         _require(neutral or question == prefix + path + "?")
         detail, diff = _numbered_diff(path, body, create, width)
         return _approval("claude", heading if neutral else question, menu, detail, roles,
-                         diff=diff, context=(heading, question))
+                         diff=diff, note=asker, context=(heading, question, asker))
     _require((len(menu.head) == 1 or warning) and (summary or not command))
     if heading == "Edit notebook":
         # The gutter describes a cell, not a hunk in the notebook's JSON.
@@ -1792,8 +1796,8 @@ def _claude_approval(lines, width, bold):
         _require(neutral)
         note, before = _annotations(summary, width - 1, bash=command)
         warning = "\n\n".join(filter(None, (before, warning)))
-    return _approval("claude", heading, menu, detail, roles, note=note, warning=warning,
-                     context=question)
+    return _approval("claude", heading, menu, detail, roles, note="\n".join(filter(None, (asker, note))),
+                     warning=warning, context=(question, asker) if asker else question)
 
 
 _ASK_TIPS = (r"(?:↑/↓ to navigate · )?(?:←/→ to switch · )?"
@@ -2295,8 +2299,10 @@ def startup_echo(agent, lines):
         return True
     if rows[0].startswith("\uf07c  "):
         rows = rows[1:]
-    return bool(rows and len(rows) <= 3 and re.fullmatch(
-        r"(?:❯|\$|%) " + re.escape(agent) + r"(?: --[\w-]+(?: [\w.][\w.-]*)?)*", "".join(rows)))
+    # One command with switches and nothing else, wrapped anywhere: paths,
+    # addresses and quoted values, but no sign that the shell acts on.
+    return bool(rows and len(rows) <= 9 and re.fullmatch(
+        r"(?:❯|\$|%) " + re.escape(agent) + r"(?: (?:--?\w|resume )[\w .~/:+@%,='\"-]*)?", "".join(rows)))
 
 
 def codex_splash(screen):
@@ -3404,11 +3410,13 @@ _CLAUDE_PART = re.compile(
     r"\? for shortcuts|esc to interrupt|paste again to expand|"
     r"\d+ (?:background )?(?:shell|task|monitor|agent|teammate|workflow)s?|"
     r"← (?:\d+ agents?|for agents)|↓ to manage|enter to view tasks|ctrl\+t to (?:show|hide) tasks|"
-    r"↑/↓ to select|ctrl\+x ctrl\+k to stop all agents|" + _CLAUDE_HINT)
+    r"↑/↓ to select|ctrl\+x ctrl\+k to stop all agents|"
+    r"(?:gh auth login|install gh) for PR status|PR #\d+(?: [\w ✓✔✗●○-]{1,24})?|view artifacts|! for shell mode|" + _CLAUDE_HINT)
 _CLAUDE_PARTS = ("? for shortcuts", "esc to interrupt", "← 0 agents", "↓ to manage", "enter to view tasks",
                  "← for agents", "0 shells", "0 tasks", "0 background tasks", "0 monitors", "0 agents",
                  "ctrl+t to show tasks", "ctrl+t to hide tasks", "↑/↓ to select", "ctrl+x ctrl+k to stop all agents",
-                 "(shift+tab to cycle)", "/tasks to see subagents")
+                 "(shift+tab to cycle)", "/tasks to see subagents", "gh auth login for PR status",
+                 "install gh for PR status", "PR #0", "view artifacts", "! for shell mode")
 _CLAUDE_AWAY = re.compile(r"(?:^| · )(?:enter to view tasks|↑/↓ to select)(?: · |$)")
 
 

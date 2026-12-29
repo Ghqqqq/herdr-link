@@ -22,7 +22,7 @@ extension Decisions {
     /// A row of a list, or closing it. The Mac looks once more before it presses a key.
     func choose(_ option: String, on card: SessionCard) {
         guard let list = card.list, choice(in: card)?.phase != .sending else { return }
-        guard store.of(card.id).accepts else {
+        guard store.of(card.id).canAnswer else {
             choices[card.id] = PageChoice(page: list.id, option: option, phase: .refused(Nudge.checking.text))
             return Haptic.failure.play()
         }

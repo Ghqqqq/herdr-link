@@ -116,8 +116,16 @@ def _item(item, display, detail, started):
             return None
         text = _text(item.get("content", item.get("text")), role)
         pictures = _pasted(item, ("payload", "item"), text) if role == "user" else ()
-        if text.strip() or pictures:
-            return Part({"kind": role, "text": display.text(text, user=role == "user")}, pictures=pictures)
+        blocks = array(item.get("content"))
+        local = (role == "user" and item.get("id") and any(obj(b).get("type") == "local_image" for b in blocks)
+                 and not any(string(obj(b).get("text")).strip() for b in blocks))
+        if text.strip() or pictures or local:
+            data = {"kind": role, "text": display.text(text, user=role == "user")}
+            # The bridge marks what it sends. A terminal gives ids as well.
+            client = string(item.get("client_id") or item.get("clientId")).removeprefix("herdr-link:")
+            if role == "user" and 8 <= len(client) <= 64:
+                data["_client"] = client
+            return Part(data, pictures=pictures)
         return None
     if kind == "ImageGeneration":
         return _generated(item, ("payload", "item"))
@@ -169,10 +177,8 @@ def _fallback(payload, display, detail):
         text = _text(payload.get("content"), role)
         pictures = _pasted(payload, ("payload",), text) if role == "user" else ()
         if text.strip() or pictures:
-            # A path-only UserMessage has no visible text item. Keep a pure
-            # image paste even in turns with authoritative assistant messages.
             return Part({"kind": role, "text": display.text(text, user=role == "user")},
-                        fallback=bool(text.strip()), pictures=pictures)
+                        fallback=True, pictures=pictures)
     if kind == "image_generation_call":
         return _generated(payload, ("payload",))
     key = string(payload.get("call_id"))

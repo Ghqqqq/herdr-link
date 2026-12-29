@@ -224,6 +224,10 @@ def toggles(o):
 
 def follows(old, new):
     """Whether new is the same list after one of its boxes was ticked."""
-    bare = lambda p: (p["kind"], p["title"], p.get("step"), [
-        (o["id"], BOX.sub(r"\2", o["label"]), o.get("hint"), o["role"]) for o in p["options"]])
+    def bare(p):
+        facts = {k: v for k, v in p.items() if k not in ("id", "fp", "options")}
+        rows = [{k: v for k, v in o.items() if k not in ("label", "checked")} | {"label": BOX.sub(r"\2", o["label"])}
+                for o in p["options"] if not (p.get("multi") and o["id"] == "continue" and o["label"] == "Submit")]
+        return facts, rows
+
     return any(toggles(o) for o in old["options"]) and bare(old) == bare(new)

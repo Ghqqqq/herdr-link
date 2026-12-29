@@ -19,7 +19,22 @@ import SwiftUI
     private(set) var steadyLink: Link = .none
     private(set) var waitingReason: String?
     private(set) var pairedAddress: String?
-    private(set) var sessions: [SessionCard] = []
+    // A reader of one session need not follow the others.
+    @ObservationIgnored private var cardsByID: [SessionID: SessionCard] = [:]
+    private subscript(session id: SessionID) -> SessionCard? {
+        get { access(keyPath: \.[session: id]); return cardsByID[id] }
+        set { withMutation(keyPath: \.[session: id]) { cardsByID[id] = newValue } }
+    }
+    private(set) var sessions: [SessionCard] = [] {
+        didSet {
+            var removed = Set(cardsByID.keys)
+            for card in sessions {
+                removed.remove(card.id)
+                if cardsByID[card.id] != card { self[session: card.id] = card }
+            }
+            for id in removed { self[session: id] = nil }
+        }
+    }
     private(set) var drafts: Set<SessionID> = []
     private(set) var pairing = UUID()
     /// As the Mac calls itself, and as the user calls it here.
@@ -39,7 +54,10 @@ import SwiftUI
     @ObservationIgnored private var draftTimer: LinkTimer?
     @ObservationIgnored private var orphanedIDs = Set<SessionID>()
     private(set) var usage: [Usage] = []
-    private(set) var inboxAt: Date?
+    private(set) var hasInbox = false
+    private(set) var inboxAt: Date? {
+        didSet { if (oldValue == nil) != (inboxAt == nil) { hasInbox = inboxAt != nil } }
+    }
     private(set) var isDemo = false
     private(set) var isRestoring = true
     private(set) var storageIssue: String?
@@ -206,7 +224,8 @@ import SwiftUI
         }
         connection.changed = { [weak self] link in
             guard let self else { return }
-            self.waitingReason = self.connection.waitingForHerdr ? "Mac 上的 Herdr 没有回应，正在重试" : nil
+            let reason = self.connection.waitingForHerdr ? "Mac 上的 Herdr 没有回应，正在重试" : nil
+            if self.waitingReason != reason { self.waitingReason = reason }
             self.link = link
             var steady = link
             if case .online(var route) = link { route.rtt = 0; steady = .online(route) }
@@ -700,12 +719,27 @@ import SwiftUI
         persist()
     }
 
+    #if DEBUG
+    @ObservationIgnored var unreadComparisons = 0
+    #endif
     func isUnread(_ id: SessionID) -> Bool {
-        guard let last = sessions.first(where: { $0.id == id })?.lastItem, let marker = read[id] else { return false }
+        guard let card = sessions.first(where: {
+            #if DEBUG
+            unreadComparisons += 1
+            #endif
+            return $0.id == id
+        }) else { return false }
+        return isUnread(card)
+    }
+
+    func isUnread(_ card: SessionCard) -> Bool {
+        guard let last = card.lastItem, let marker = read[card.id] else { return false }
         return marker != last
     }
 
     var accepts: Bool { connection.writable }
+    var canAnswer: Bool { accepts && hasFreshInbox }
+    private(set) var hasFreshInbox = false
     var isOnline: Bool { accepts }
     /// Also behind other apps, see `Connection.delivers`.
     var delivers: Bool { connection.delivers }
@@ -823,6 +857,7 @@ import SwiftUI
     }
 
     private func disconnected() {
+        hasFreshInbox = false
         nodeDeadline = nil
         usingWay = nil
         node.detached()
@@ -856,6 +891,7 @@ import SwiftUI
         switch event.type {
         case "inbox":
             if event.stale == true {
+                hasFreshInbox = false
                 // A fallback list can fill an empty screen, but cannot confirm
                 // a read mark, remove a pane, or refresh the cache timestamp.
                 var seen = Set<SessionID>()
@@ -880,7 +916,8 @@ import SwiftUI
             let previous = Set(sessions.map(\.id))
             var seen = Set<String>()
             let hadRecord = feed.flatMap { card($0.id) }?.feed == .ready
-            sessions = cards.filter { !$0.id.isEmpty && seen.insert($0.id).inserted }
+            let fresh = cards.filter { !$0.id.isEmpty && seen.insert($0.id).inserted }
+            if sessions != fresh { sessions = fresh }
             for id in peekRequests.keys {
                 guard let owner = feedRecipient(in: id), card(id)?.owns(owner) == true else {
                     peekRequests[id] = nil
@@ -919,8 +956,13 @@ import SwiftUI
                 chat.refreshTarget()
             }
             noteFirstSightings()
-            self.usage = usage
+            if self.usage != usage { self.usage = usage }
             inboxAt = clock.now
+            if !hasFreshInbox { hasFreshInbox = true }
+            let changed = cache.inboxAt == nil || cache.sessions != sessions || cache.usage != usage
+            let questions = cache.sessions.lazy.filter { $0.prompt != nil }
+            let promptChanged = changed && (questions.contains { cardsByID[$0.id]?.prompt != $0.prompt }
+                || questions.count != sessions.lazy.filter { $0.prompt != nil }.count)
             cache.sessions = sessions
             cache.usage = usage
             cache.inboxAt = inboxAt
@@ -930,7 +972,7 @@ import SwiftUI
             for id in cache.recent where cache.feeds[id] == nil {
                 if let current = conversations[id]?.saved { cache.feeds[id] = current }
             }
-            scheduleCache()
+            if changed { scheduleCache(soon: promptChanged) }
             askCommands()
             // The Mac stops looking once it has said that there is no record. Codex
             // writes one with its first message, and then somebody has to ask again.
@@ -1059,11 +1101,11 @@ import SwiftUI
     // Coalesce inbox changes during the cooldown. A peek has no timeout or
     // retry of its own because the Mac can omit any or all of the answers.
     func peekIfIdle() {
-        guard peekPending, peekTimer == nil, delivers, feed?.loading != true,
+        guard peekPending, peekTimer == nil, connection.isInFront, delivers, feed?.loading != true,
               surface == nil, actions.isEmpty, inFlight.isEmpty,
               !record.outbox.contains(where: \.active) else { return }
         if let lastPeek {
-            let remaining = (connection.isInFront ? 10 : 60) - clock.now.timeIntervalSince(lastPeek)
+            let remaining = 10 - clock.now.timeIntervalSince(lastPeek)
             if remaining > 0 {
                 peekTimer = clock.after(remaining) { [weak self] in
                     self?.peekTimer = nil
@@ -1093,8 +1135,9 @@ import SwiftUI
             cacheTimer = nil
         }
         guard cacheTimer == nil else { return }
-        let remaining = lastCache.map { 5 - clock.now.timeIntervalSince($0) } ?? 0
-        cacheTimer = clock.after(min(5, max(0.25, remaining))) { [weak self] in self?.saveCache() }
+        let interval: TimeInterval = 20
+        let remaining = lastCache.map { interval - clock.now.timeIntervalSince($0) } ?? 0
+        cacheTimer = clock.after(min(interval, max(0.25, remaining))) { [weak self] in self?.saveCache() }
     }
 
     private func saveCache() {
@@ -1467,7 +1510,9 @@ extension AppStore {
     private func matchEcho(_ row: FeedItem, at index: Int) -> String {
         let item = record.outbox[index], id = item.id
         noteRow(row, of: item)
-        if row.nonce == nil, let at = row.at {
+        // After a bridge restart even a previously labelled row can return
+        // without its nonce. Never spend that row on another identical send.
+        if let at = row.at {
             if record.textEchoes == nil { record.textEchoes = [:] }
             record.textEchoes?[id, default: [:]][row.id] = at
         }
@@ -1760,8 +1805,9 @@ extension AppStore {
                 if draft {
                     finishLaunch(nonce)
                     let current = card(id)
-                    let owner = original?.recipient ?? (current?.agent == launch.kind ? DraftRecipient(current) :
+                    var owner = original?.recipient ?? (current?.agent == launch.kind ? DraftRecipient(current) :
                         DraftRecipient(agent: launch.kind, key: nil, title: current?.title))
+                    if original?.awaitingRecipient == true || (original == nil && current == nil) { owner.awaitingFirstCard = true }
                     mergeDraft(text, in: id, for: owner)
                     handle?.returnedToDraft()
                     persist()
@@ -1861,7 +1907,7 @@ extension AppStore {
             pending.settle(.rejected(reason))
             return pending
         }
-        guard isOnline else { return refuse(waitingReason ?? "尚未连接 Mac，请在恢复后重试") }
+        guard canAnswer else { return refuse(waitingReason ?? "尚未连接 Mac，请在恢复后重试") }
         let changed = "问题已更新，请重新核对后回答"
         guard current(prompt, in: id) else { return refuse(changed) }
         guard record.answered?[id]?.contains(prompt.id) != true else {
@@ -1875,10 +1921,10 @@ extension AppStore {
             message.option = option
         case .options(let ids), .both(let ids, _):
             let tickable = Set(prompt.options.compactMap { $0.checked == nil ? nil : $0.id })
-            guard prompt.multi == true, Set(ids).count == ids.count, ids.allSatisfy(tickable.contains) else {
+            guard prompt.multi == true, Set(ids).count == ids.count, ids.allSatisfy(tickable.contains),
+                  !ids.isEmpty || answer.words != nil || card(id)?.takesEveryTick == true else {
                 return refuse("请核对可勾选的选项后再提交")
             }
-            // Only the agent can tell whether an empty selection may be submitted.
             message.options = ids
         case .text: break
         }
@@ -1904,7 +1950,7 @@ extension AppStore {
         persist { [weak self] success in
             self?.storing.remove(nonce)
             guard let self, let intent = self.record.answers?[nonce] else { return }
-            guard success, self.isOnline, self.current(prompt, in: id),
+            guard success, self.canAnswer, self.current(prompt, in: id),
                   intent.recipient?.agent == self.card(id)?.agent, intent.recipient?.key == self.card(id)?.key else {
                 self.record.answered?[id]?.remove(prompt.id)
                 self.finishAnswer(nonce, state: .rejected(success ? changed : LinkIssue.storage.localizedDescription))
@@ -1947,8 +1993,7 @@ extension AppStore {
         guard isOnline, let current = self.card(card.id), current.agent != .shell,
               current.agent == card.agent, current.stateAt == card.stateAt,
               current.key == card.key || current.replaces(card.key, for: card.agent),
-              current.state == .working, current.turn != .idle, current.prompt == nil,
-              card.state == .working, card.turn != .idle, card.prompt == nil
+              current.canStopTurn, card.canStopTurn
         else { return refuseStop() }
         return perform(PhoneMessage(type: "stop", id: card.id, turnAt: card.stateAt), reference: current)
     }
@@ -2479,7 +2524,7 @@ extension AppStore {
 // MARK: - Draft ownership and recovery
 
 extension AppStore {
-    private func card(_ id: SessionID) -> SessionCard? { sessions.first { $0.id == id } }
+    func card(_ id: SessionID) -> SessionCard? { self[session: id] }
 
     private func storedDraft(_ id: SessionID) -> String {
         id == Self.legacyTask ? taskDraft : record.drafts[id] ?? ""
@@ -2755,6 +2800,31 @@ extension AppStore {
             guard let owner = record.sentRecipients?[nonce] else { return false }
             return card(id)?.owns(owner) == true
         }?.key
+    }
+
+    /// What went out with a message. Once the window goes on with another
+    /// conversation, a message there can carry the same label.
+    func files(of item: FeedItem, in id: SessionID) -> SentFiles? {
+        guard let nonce = item.nonce, let sent = sentFiles[nonce], sent.id == id else { return nil }
+        guard let owner = record.sentRecipients?[nonce], let card = card(id) else { return sent }
+        return card.owns(owner) ? sent : nil
+    }
+
+    // A delta can withdraw a guessed label and name the right row, in either order.
+    func correctPictures(_ batch: [FeedItem], in id: SessionID) -> [String: String] {
+        guard record.sent?.isEmpty == false else { return [:] }
+        var moved: [String: String] = [:]
+        for row in batch where row.kind == .user {
+            guard let nonce = row.nonce, let sent = record.sent?[nonce], sent.id == id, let old = sent.row,
+                  let owner = record.sentRecipients?[nonce], card(id)?.owns(owner) == true,
+                  old != row.id || sent.rowAt != row.at else { continue }
+            moved[old] = nonce
+            record.sent?[nonce]?.row = row.id
+            record.sent?[nonce]?.rowAt = row.at
+            if let at = row.at { record.textEchoes?[id, default: [:]][row.id] = at }
+        }
+        if !moved.isEmpty { publishFiles() }
+        return moved
     }
 
     private func noteRow(_ row: FeedItem, of item: OutgoingItem) {

@@ -25,7 +25,7 @@ from backend import ABILITIES, Answer, Option, Question, Queued, Request, Target
 import codex_host
 import codex_sessions
 from codex_sessions import caption
-from wire import Reject, encode, require
+from wire import NONCE, Reject, encode, require
 
 LIMIT = 8 << 20
 TIMEOUT = 5
@@ -143,21 +143,23 @@ def _lookup(target):
     return _binding(target) + (_caption(target), target.cwd, target.started_at)
 
 
+def _folder(target, thread):
+    folder = _caption(target).rpartition(" | ")[2]
+    cwd = thread.get("cwd") or ""
+    return (bool(folder.strip()) and not folder.endswith(("…", "...")) and os.path.isabs(cwd)
+            and normalize("NFC", Path(os.path.normpath(cwd)).name) == folder)
+
+
 def _named(target, thread):
     """The window says which conversation it shows. Only that makes it safe to
     write around the terminal: after /new or /resume it says something else."""
-    name, _, folder = _caption(target).rpartition(" | ")
-    name = " ".join(name.split())
-    if not name or not folder.strip() or folder.endswith(("…", "...")):
+    name = " ".join(_caption(target).rpartition(" | ")[0].split())
+    if not name or not _folder(target, thread):
         return False
     clipped = re.fullmatch(r"(.{16,}?)\s*(?:…|\.\.\.)", name)
     # The first message stands in only as long as there is no name.
     text = " ".join(normalize("NFC", thread.get("name") or thread.get("preview") or "").split())
     return name == text or bool(clipped) and text.startswith(clipped[1])
-
-
-def _titled(target):
-    return bool(_caption(target).rpartition(" | ")[0].strip())
 
 
 def _local(target, thread):
@@ -216,13 +218,15 @@ def _match(targets, metadata, bound=None, known=(), only=None):
             # told apart here, not even by what was bound before: /resume can
             # go from one to the other without another title.
             # A new name is known here before the title has it.
-            choices = [sid for sid, thread in metadata.items() if sid == bound.get(tid)
-                       or _named(target, thread) and (sid == own or _local(target, thread))]
+            choices = [sid for sid, thread in metadata.items() if _named(target, thread)
+                       or sid == bound.get(tid) and _folder(target, thread)]
         if len(choices) != 1:
             continue
         sid, = choices
-        if ((sid in (own, bound.get(tid), only) or tid in known or _fits(target, metadata[sid]))
-                and not _contested(tid, sid, metadata[sid], targets)):
+        thread = metadata[sid]
+        if (thread.get("path") and (sid in (own, bound.get(tid), only)
+                or tid in known and _local(target, thread) or _fits(target, thread))
+                and not _contested(tid, sid, thread, targets)):
             result[tid] = sid
     return result
 
@@ -414,6 +418,7 @@ PERMISSIONS = "item/permissions/requestApproval"
 INPUT = "item/tool/requestUserInput"
 MCP = "mcpServer/elicitation/request"
 ASYNC = "request_user_input_async"
+CUT = "Diff truncated at a line boundary (32 KiB limit).\n\n"
 REQUESTS = {INPUT, COMMAND, FILE, PERMISSIONS, MCP, "applyPatchApproval", "execCommandApproval"}
 # Only these notifications affect a subscription. In particular, don't
 # accumulate text/output deltas while a resume is waiting on a history page.
@@ -641,6 +646,7 @@ def _edits(changes):
     paths = []
     patch = bytearray()
     limit = 32 * 1024
+    cut = False
     for change in changes:
         path = _string(change["path"])
         kind = change.get("kind") or change
@@ -650,6 +656,7 @@ def _edits(changes):
         if target != path:
             paths.append(_string(target))
         if len(patch) >= limit:
+            cut = True
             continue
         diff = change.get("diff") or change.get("unified_diff") or change.get("content") or ""
         if not diff and target == path and op == "update":
@@ -674,9 +681,10 @@ def _edits(changes):
             del patch[patch.rfind(b"\n") + 1:]
             # Keep collecting paths, but never skip over a truncated hunk.
             limit = len(patch)
+            cut = True
         else:
             patch.extend(data)
-    return "\n".join(paths), patch.decode()
+    return "\n".join(paths), patch.decode(), cut
 
 
 def _approval(method, p, edits):
@@ -723,7 +731,9 @@ def _approval(method, p, edits):
         else:
             title = edits_title
             reason = reason or "Apply proposed file edits"
-            detail, diff = edits
+            detail, diff, *cut = edits
+            if any(cut):
+                reason = CUT + reason
             # 0.180 has no decision list for files. These are the three
             # FileChangeApprovalDecision variants offered by its terminal.
             decisions = p.get("availableDecisions", ["accept", "acceptForSession", "cancel"])
@@ -758,7 +768,9 @@ def _approval(method, p, edits):
         else:
             title = edits_title
             reason = reason or "Apply proposed file edits"
-            detail, diff = _edits(dict(record, path=path) for path, record in p["fileChanges"].items())
+            detail, diff, cut = _edits(dict(record, path=path) for path, record in p["fileChanges"].items())
+            if cut:
+                reason = CUT + reason
         add(_decision("accept"), dict(decision="approved"))
         add(_decision("cancel"), dict(decision="abort"))
     elif method == MCP:
@@ -855,6 +867,14 @@ def _input(text, files):
     return result
 
 
+def _nonce(client):
+    # The terminal also assigns ids. Only ordinary Link sends use this namespace.
+    if isinstance(client, str) and client.startswith("herdr-link:"):
+        value = client.removeprefix("herdr-link:")
+        if NONCE.fullmatch(value):
+            return value
+
+
 @dataclass
 class _Pending:
     method: str
@@ -892,8 +912,10 @@ class CodexBackend:
         self._published = None
         self._closed = False
         self._writing = False
+        self._stops = {}
         self._revision = 0
         self.checking = False  # the window has a new title, writes wait for what it means
+        self._renaming = False
         self._evidence = {}
         self.title = _caption(target)  # as last seen to name this conversation
 
@@ -926,10 +948,9 @@ class CodexBackend:
             can = can - {"requests", "answer", "send", "files"}
         if self._active and not self.turn:
             can = can - {"send", "files", "stop"}
-        if self._waiting and not any(r.method != ASYNC for r in self._pending.values()):
-            # Still authoritative that something waits. Do not advertise a
-            # writable prompt until the server actually replays its request.
-            can = can - {"answer", "send", "files"}
+        if self._waiting and all(r.optional for r in self.requests.values()):
+            # Keep follow-ups, but let the screen show the unreplayed blocker.
+            can = can - {"requests", "answer", "send", "files"}
         if any(p.method == FILE and not self.requests[rid].questions[0].detail.strip()
                for rid, p in self._pending.items()):
             # A replay can arrive before the patch. Leave the dialog to the
@@ -937,7 +958,7 @@ class CodexBackend:
             can = can - {"requests", "answer"}
         if self.checking:
             can = can - WRITES
-        self.can = frozenset() if self._unknown or self._unknown_async else can
+        self.can = frozenset() if self._unknown or self._unknown_async or self._renaming else can
         tid = self.target.terminal_id
         self.attached = bool(self.can)
         if self.attached:
@@ -952,6 +973,8 @@ class CodexBackend:
 
     def detach(self):
         self._closed = True
+        self.checking = False
+        self._end_stops()
         self.attached = False
         self.can = frozenset()
         self.turn = None
@@ -999,6 +1022,8 @@ class CodexBackend:
 
     def _patch(self, item_id, changes):
         edits = _edits(changes)
+        if edits[2]:
+            edits += (hashlib.sha256(encode(changes)).digest(),)
         if edits == self._files.get(item_id):
             return
         self._files[item_id] = edits
@@ -1014,7 +1039,7 @@ class CodexBackend:
                 self._unknown.add(pending.key)
                 self._remove(rid)
                 continue
-            if updated.questions != req.questions:
+            if edits[2] or updated.questions != req.questions:
                 self.requests = {updated.id if k == rid else k: updated if k == rid else v
                                  for k, v in self.requests.items()}
                 self._pending[updated.id] = self._pending.pop(rid)
@@ -1033,8 +1058,8 @@ class CodexBackend:
                     return
             self._add(ASYNC, _string(item["id"]), dict(item=item, turnId=turn))
         elif kind == "userMessage":
-            client = item.get("clientId")
-            if isinstance(client, str) and client:
+            client = _nonce(item.get("clientId"))
+            if client:
                 self.echoes[client] = _string(item["id"])
                 if len(self.echoes) > 128:
                     self.echoes.pop(next(iter(self.echoes)))
@@ -1045,9 +1070,8 @@ class CodexBackend:
                 if part["type"] == "text":
                     answered.update(_answered(part["text"]))
             if not answered:
-                # A local submission clears the TUI's queue. The echo of
-                # our own steer leaves that queue open on the Mac.
-                if self.server._steered.get(client) != (self.conversation, turn):
+                # Only a terminal submission clears the TUI's queue.
+                if not client:
                     self._clear_async()
                 return
             for rid, req in list(self.requests.items()):
@@ -1057,7 +1081,8 @@ class CodexBackend:
                     pending = self._pending[rid]
                     self._remove(rid)
                     if rest:
-                        new = replace(req, id="cx_" + secrets.token_hex(16), questions=rest)
+                        identity = encode([turn, pending.key, [q.id for q in rest]])
+                        new = replace(req, id="cx_" + hashlib.sha256(identity).hexdigest()[:32], questions=rest)
                         self.requests[new.id] = new
                         self._pending[new.id] = pending
         elif kind == "fileChange":
@@ -1074,6 +1099,7 @@ class CodexBackend:
             raise ValueError()
         self._waiting = bool(flags)
         if not self._active:
+            self._end_stops()
             self.turn = None
             self._clear_async()
 
@@ -1101,6 +1127,7 @@ class CodexBackend:
         elif method == "thread/status/changed":
             self._status(p["status"])
         elif method == "thread/name/updated":
+            self._renaming = self._renaming or _named(self.target, self._evidence)
             self._evidence["name"] = p.get("threadName")
         elif method == "turn/started":
             self._revision += 1
@@ -1112,6 +1139,7 @@ class CodexBackend:
             self.turn = turn
         elif method == "turn/completed":
             turn = _string(p["turn"]["id"])
+            self._end_stops(turn)
             self._revision += 1
             if self.turn in (turn, None):
                 self.turn = None
@@ -1147,7 +1175,7 @@ class CodexBackend:
         else:
             self.queued = tuple(Queued(_string(row["id"]),
                                        "\n".join(_string(i["text"]) for i in row["input"] if i["type"] == "text"),
-                                       row.get("clientUserMessageId")) for row in rows)
+                                       _nonce(row.get("clientUserMessageId"))) for row in rows)
             self._has_queue = True
         self._publish()
 
@@ -1220,15 +1248,9 @@ class CodexBackend:
                 continue
             require(pending.method == ASYNC, "prompt_pending")
         require(not self._waiting, "prompt_pending")
-        if self.turn:
-            # The echo may arrive before the RPC's result, or on rejoin.
-            steered = self.server._steered
-            steered[nonce] = self.conversation, self.turn
-            if len(steered) > 128:
-                steered.pop(next(iter(steered)))
         self._writing = True
         try:
-            await self._send(text, files, nonce)
+            await self._send(text, files, "herdr-link:" + nonce)
         finally:
             self._writing = False
 
@@ -1259,14 +1281,31 @@ class CodexBackend:
         finally:
             self._writing = False
 
+    def _end_stops(self, turn=None):
+        for done, expected in self._stops.items():
+            if not done.done() and turn in (None, expected):
+                done.set_result(not self._closed)
+
     async def stop(self, turn):
         self._check("stop")
         require(turn and self.turn == turn, "not_running")
-        self._writing = True
+        # Completion can precede the interrupt reply. The reply alone is too
+        # early for the next send to choose between starting and steering.
+        done = asyncio.get_running_loop().create_future()
+        self._stops[done] = turn
         try:
-            await self._effect("turn/interrupt", dict(threadId=self.conversation, turnId=turn))
+            async with asyncio.timeout(TIMEOUT):
+                self._writing = True
+                try:
+                    await self._effect("turn/interrupt", dict(threadId=self.conversation, turnId=turn))
+                finally:
+                    self._writing = False
+                if not await done:
+                    raise Uncertain()
+        except (TimeoutError, asyncio.CancelledError):
+            raise Uncertain() from None
         finally:
-            self._writing = False
+            del self._stops[done]
 
     async def set_engine(self, model, effort):
         self._check("engine")
@@ -1318,7 +1357,7 @@ class CodexServer:
         self._threads = {}
         self._known = set()
         self._moving = 0
-        self._steered = {}
+        self._started = None
         self._task = None
 
     async def _compatible(self, agent):
@@ -1365,6 +1404,7 @@ class CodexServer:
                   or any(_lookup(t) != _lookup(self._targets[tid]) for tid, t in current.items()))
         if rescan:
             self._targets = current
+            self._known.intersection_update(map(_process, current.values()))
         else:
             # No evidence changed. Let a scan in flight finish with the new
             # Targets, even if the TUI animates its title on every snapshot.
@@ -1400,20 +1440,26 @@ class CodexServer:
         if not isinstance(params, dict):
             raise ValueError()
         sid = params.get("threadId") or params.get("conversationId")
+        if method == "thread/started":
+            sid = sid or (params.get("thread") or {}).get("id")
         if method.startswith("thread/"):
             self._threads.pop(sid, None)
         if method == "thread/started" and self.alone and _user_thread(params.get("thread") or {}):
             # Only its own terminal starts one here, with /new or /fork.
             # The new title follows a moment later. Until then nothing is sure.
-            self._moving = time.monotonic() + 1.5
-            for backend in list(self._subscriptions.values()):
-                if not backend._closed:
-                    backend.checking = True
-                    backend._publish()
+            self._moving, self._started = time.monotonic() + 1.5, sid
+            for tid, target in self._targets.items():
+                old = _explicit(target)
+                if old and sid and old != sid and old not in self._subscriptions:
+                    codex_sessions.leave(tid, target.group, old)
         if method in ("thread/started", "thread/name/updated"):
             # An inventory already in flight may predate the rename. The
             # terminal title can follow the notification by a snapshot.
             self._inventory_revision += 1
+            for backend in list(self._subscriptions.values()):
+                if not backend._closed:
+                    backend.checking = True
+                    backend._publish()
             self.wake.set()
         if "id" not in message and method not in EVENTS:
             if sid in self._subscriptions and method.startswith(("serverRequest/", "turn/", "thread/status/")):
@@ -1431,58 +1477,63 @@ class CodexServer:
         targets = self._targets
         revision = self._inventory_revision
         if not targets:
-            return
+            return False
         loaded = {_string(i) for i in await _pages(connection, "thread/loaded/list")}
         metadata = {}
-        users = set()
         for sid in loaded:
             thread = self._threads.get(sid)
             if not thread:
                 try:
                     result = await connection.rpc("thread/read", dict(threadId=sid, includeTurns=False))
                 except Reject:
-                    # An incomplete inventory cannot prove uniqueness. What is
-                    # bound keeps its title, anything else waits for the next look.
-                    return
+                    # An incomplete inventory cannot settle a changed title.
+                    for backend in list(self._subscriptions.values()):
+                        if backend.checking:
+                            backend.detach()
+                    return False
                 thread = result["thread"]
                 if thread["id"] != sid:
                     raise ValueError()
                 if targets is not self._targets or revision != self._inventory_revision:
-                    return
+                    return False
                 # Nothing announces the first message of an empty one.
-                if thread.get("name") or thread.get("preview") or not _user_thread(thread):
+                if not _user_thread(thread) or thread.get("path") and (thread.get("name") or thread.get("preview")):
                     self._threads[sid] = thread
             if _user_thread(thread):
-                users.add(sid)
-                if thread.get("path"):
-                    metadata[sid] = thread
+                metadata[sid] = thread  # a fork can share a title before it has a path
         if targets is not self._targets or revision != self._inventory_revision:
-            return
+            return False
         bound = {}
         for sid, backend in self._subscriptions.items():
             if backend._closed or sid not in metadata:
                 continue
-            if not backend.checking or _named(backend.target, metadata[sid]):
+            if _named(backend.target, metadata[sid]) or backend._renaming and backend.title == _caption(backend.target):
                 bound[backend.target.terminal_id] = sid
-        only = next(iter(users)) if self.alone and len(users) == 1 and users == metadata.keys() else None
+        only = next(iter(metadata)) if self.alone and len(metadata) == 1 else None
         matches = _match(targets, metadata, bound, {tid for tid, t in targets.items()
                                                     if self.alone or _process(t) in self._known}, only)
+        previous = {_process(b.target): sid for sid, b in self._subscriptions.items() if b._ready}
         for tid, target in targets.items():
-            # It says that it shows something else than it did or was started with.
-            old = next((sid for sid, b in self._subscriptions.items() if b.target.terminal_id == tid), _explicit(target))
-            if old and matches.get(tid) != old and (old in self._subscriptions or _titled(target)):
+            # A missing or clipped first title alone doesn't disprove resume.
+            prior = previous.get(_process(target))
+            old = prior or _explicit(target)
+            if old and matches.get(tid) != old and (prior or any(
+                    sid != old and _named(target, thread) for sid, thread in metadata.items())):
                 codex_sessions.leave(tid, target.group, old)
-        for tid, sid in bound.items():
-            backend = self._subscriptions[sid]
+        for sid, backend in self._subscriptions.items():
+            tid = backend.target.terminal_id
             moving = time.monotonic() < self._moving and backend.title == _caption(backend.target)
-            if matches.get(tid) == sid and not moving:
+            if not backend._closed and matches.get(tid) == sid and not moving:
                 backend._remember(metadata[sid])
                 backend.checking = False
+                # Retain an in-flight reply across a rename, without offering
+                # the subscription until its new name reaches the window.
+                backend._renaming = sid != only and not _named(backend.target, metadata[sid])
                 backend.title = _caption(backend.target)
                 backend._publish()
         for sid, backend in list(self._subscriptions.items()):
             if targets is not self._targets or revision != self._inventory_revision:
-                return
+                return False
             if backend._closed or matches.get(backend.target.terminal_id) != sid:
                 backend.detach()
                 del self._subscriptions[sid]
@@ -1492,12 +1543,14 @@ class CodexServer:
                     pass
         for tid, sid in matches.items():
             if targets is not self._targets or revision != self._inventory_revision:
-                return
+                return False
             backend = self._subscriptions.get(sid)
             if backend:
                 if backend._queue_changed:
                     await backend.refresh_queue()
                 continue
+            if time.monotonic() < self._moving and sid != self._started:
+                continue  # the title of the one it just left can still be painted
             backend = CodexBackend(self, connection, targets[tid], sid)
             self._subscriptions[sid] = backend
             try:
@@ -1507,7 +1560,11 @@ class CodexServer:
                 backend.detach()
                 del self._subscriptions[sid]
             else:
-                self._known.add(_process(targets[tid]))
+                if not backend._closed and targets is self._targets:
+                    self._known.add(_process(targets[tid]))
+        return (targets is self._targets and revision == self._inventory_revision
+                and len(self._subscriptions) == sum(_explicit(t) != "" for t in targets.values())
+                and not any(b._closed or b.checking or b._queue_changed for b in self._subscriptions.values()))
 
     async def _run(self):
         delay = .25
@@ -1528,11 +1585,10 @@ class CodexServer:
                     await connection.initialize(self._compatible)
                     while self._targets:
                         self.wake.clear()
-                        await self._scan(connection)
-                        if (len(self._subscriptions) == sum(_explicit(t) != "" for t in self._targets.values())
-                                and not any(b._closed or b.checking for b in self._subscriptions.values())):
+                        if await self._scan(connection):
                             # Nothing is missing. New, renamed and closed threads,
                             # a title and a queue change all wake us.
+                            delay = .25
                             await self.wake.wait()
                             continue
                         try:

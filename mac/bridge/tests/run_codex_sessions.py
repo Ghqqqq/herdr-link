@@ -146,7 +146,7 @@ class Resolver(unittest.TestCase):
             self.assertEqual(value("Find plums | shed")[0], "new")
             self.assertIsNone(value("shed")[0])
             self.now += 21
-            self.assertEqual(value("Find plums | shed")[0], started)
+            self.assertIsNone(value("Find plums | shed")[0])
             # It left. Its arguments count no more, a title search does.
             sessions.claim(TID, 7, started, "/garden/grove", "Find peaches | grove")
             sessions.leave(TID, 7, started)
@@ -159,6 +159,26 @@ class Resolver(unittest.TestCase):
             self.panes.pop(TID)
             herdr.snapshot()
             self.assertFalse(sessions._claims)
+
+    def test_departed_resume_stays_gone_after_the_claim_expires(self):
+        started = ref("codex", "started")
+        def resolve(group=7):
+            p = dict(window(), kind="codex", agent_name="codex", agent_session=started,
+                     argv_session=started, argv_group=group, project="/launch/site")
+            sessions.repair({TID: p}, lambda _: "")
+            return p["agent_session"]
+        sessions.claim(TID, 7, "started", "/launch/site", "Start | site")
+        sessions.leave(TID, 7, "started")
+        sessions.claim(TID, 7, "next", "/garden/grove", "Find peaches | grove")
+        sessions.release(TID)
+        self.now += 19
+        self.assertEqual(resolve(), ref("codex", "next"))
+        self.now += 2
+        self.assertIsNone(resolve())
+        store(self.root, "found")
+        self.now += 3
+        self.assertEqual(resolve(), ref("codex", "found"))
+        self.assertEqual(resolve(8), started)
 
     def test_precedence_and_reservations(self):
         sid = "00000000-0000-0000-0000-000000000001"

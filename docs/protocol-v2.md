@@ -188,6 +188,7 @@ Live strip, sent only while a feed is open and `turn` is `working`, at most ever
 ```ts
 Prompt {
   id: string            // new for every appearance on screen
+  optional?: true       // the assistant goes on meanwhile: messages and stop stay possible
   fp: string            // fingerprint, opaque
   kind: "approval"|"choice"|"plan"|"text"|"menu"
   title: string         // ≤ 160

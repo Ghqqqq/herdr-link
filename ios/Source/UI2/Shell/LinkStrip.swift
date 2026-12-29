@@ -8,12 +8,13 @@ enum LinkNotice: Equatable {
     case refused(String)
     case storage(String)
 
-    init?(link: AppStore.Link, inboxAt: Date?, storageIssue: String? = nil, reason: String? = nil) {
+    init?(link: AppStore.Link, inboxAt: @autoclosure () -> Date?, storageIssue: String? = nil, reason: String? = nil) {
         if case .refused(let reason) = link { self = .refused(reason); return }
         if let storageIssue { self = .storage(storageIssue); return }
         switch link {
         case .connecting: self = .updating
         case .waiting:
+            let inboxAt = inboxAt()
             // The phone reaches the Mac, but Herdr on it does not answer.
             if reason != nil {
                 let time = inboxAt.map { "，内容截至 \(Words.clock($0))" } ?? ""

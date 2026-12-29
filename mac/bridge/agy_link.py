@@ -15,6 +15,7 @@ import os
 from pathlib import Path
 import re
 import secrets
+import socket
 import stat
 import struct
 import subprocess
@@ -62,6 +63,43 @@ def _lsof(*args):
 _libproc = ctypes.CDLL("/usr/lib/libproc.dylib")
 
 
+def _descriptors(pid):
+    size = _libproc.proc_pidinfo(pid, 1, ctypes.c_uint64(0), None, 0)  # PROC_PIDLISTFDS
+    if size <= 0:
+        return
+    rows = ctypes.create_string_buffer(size + 256)
+    size = _libproc.proc_pidinfo(pid, 1, ctypes.c_uint64(0), rows, len(rows))
+    yield from struct.iter_unpack("iI", rows.raw[:max(0, size) // 8 * 8])
+
+
+def _connections(pid):
+    """Its TCP sockets on IPv4 as lsof writes them, in a tenth of a millisecond
+    instead of forty. Falls back to lsof if macOS changes the structure."""
+    found = set()
+    for fd, kind in _descriptors(pid):
+        if kind != 2:  # PROX_FDTYPE_SOCKET
+            continue
+        info = ctypes.create_string_buffer(1024)
+        size = _libproc.proc_pidfdinfo(pid, fd, 3, info, len(info))  # socket_fdinfo
+        if size <= 0:
+            continue  # closed meanwhile
+        if size != 792:
+            return {address for owner, _, address in _lsof("-a", "-p", str(pid), "-iTCP") if owner == pid}
+        family, sort = (struct.unpack_from("i", info, at)[0] for at in (184, 256))
+        if (family, sort) != (socket.AF_INET, 2):  # SOCKINFO_TCP
+            continue
+        theirs, ours, state = (struct.unpack_from("i", info, at)[0] for at in (264, 268, 344))
+        end = lambda at, port: f"{socket.inet_ntoa(info.raw[at:at+4])}:{socket.ntohs(port & 0xffff)}"
+        address = end(324, ours)
+        found.add(address if state == 1 else f"{address}->{end(308, theirs)}")  # TSI_S_LISTEN
+    return found
+
+
+def _name(pid):
+    name = ctypes.create_string_buffer(256)
+    return name.value.decode("utf8", "replace") if _libproc.proc_name(pid, name, len(name)) > 0 else ""
+
+
 def _path(pid, fd):
     info = ctypes.create_string_buffer(1200)  # vnode_fdinfowithpath, the path is last
     if _libproc.proc_pidfdinfo(pid, fd, 2, info, 1200) == 1200:
@@ -73,14 +111,9 @@ def _held(pid, folder):
     """The conversations this very process has open. It holds one lock per
     conversation it shows, and changes it at once on /clear and /resume. What
     Herdr knows follows with the next message. No file is opened or read."""
-    size = _libproc.proc_pidinfo(pid, 1, ctypes.c_uint64(0), None, 0)  # PROC_PIDLISTFDS
-    if size <= 0:
-        return {}
-    rows = ctypes.create_string_buffer(size + 256)
-    size = _libproc.proc_pidinfo(pid, 1, ctypes.c_uint64(0), rows, len(rows))
     prefix = os.fsencode(folder) + b"/"
     held = {}
-    for fd, kind in struct.iter_unpack("iI", rows.raw[:max(0, size) // 8 * 8]):
+    for fd, kind in _descriptors(pid):
         if kind == 1:  # PROX_FDTYPE_VNODE
             path = _path(pid, fd)
             if path.startswith(prefix) and path.endswith(b".lock"):
@@ -102,30 +135,30 @@ class _Endpoint:
     stamp: tuple
 
 
-def _listeners(root, only_pid):
-    if not root.is_dir() or root.is_symlink():
+def _listeners(root, pid):
+    if not root.is_dir() or root.is_symlink() or _name(pid) not in _AGY:
         return []
-    ports = {int(m[1]): p for p in root.iterdir() if (m := re.fullmatch(r"cli_([1-9]\d{0,4})\.json", p.name))
-             and int(m[1]) <= 65535}
-    if not ports:
-        return []
-    args = ("-a", "-p", str(only_pid)) if only_pid else ()
-    listeners = {}
-    for pid, name, address in _lsof(*args, "-iTCP:" + ",".join(map(str, ports)), "-sTCP:LISTEN"):
-        if address.startswith("127.0.0.1:"):
-            port = int(address.split(":")[1])
-            if port in ports and name in _AGY:
-                listeners[pid, port] = ports[port]
-    return [_Endpoint(path, port, pid, _stamp(path.lstat())) for (pid, port), path in listeners.items()]
+    found = []
+    for address in _connections(pid):
+        if m := re.fullmatch(r"127\.0\.0\.1:([1-9]\d{0,4})", address):
+            path = root / f"cli_{m[1]}.json"
+            if path.exists():
+                found.append(_Endpoint(path, int(m[1]), pid, _stamp(path.lstat())))
+    return found
 
 
 def _credential(endpoint, local):
     address = f"127.0.0.1:{endpoint.port}"
     # A listening socket alone is vulnerable to a port changing owners between
     # lookup and connect. Require this exact accepted peer in the same PID.
-    owned = {addr for pid, name, addr in _lsof("-a", "-p", str(endpoint.pid), "-iTCP:" + str(endpoint.port))
-             if pid == endpoint.pid and name in _AGY}
-    _check(address in owned and f"{address}->127.0.0.1:{local}" in owned)
+    end = time.monotonic() + .5
+    while True:
+        owned = _connections(endpoint.pid)
+        # Connected is not yet accepted. The process picks it up in a moment.
+        if address not in owned or f"{address}->127.0.0.1:{local}" in owned or time.monotonic() > end:
+            break
+        time.sleep(.002)
+    _check(_name(endpoint.pid) in _AGY and address in owned and f"{address}->127.0.0.1:{local}" in owned)
     fd = os.open(endpoint.path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     with os.fdopen(fd, "rb") as stream:
         _check(_stamp(os.fstat(fd)) == endpoint.stamp)
@@ -165,6 +198,7 @@ class _NoStream(Exception):
 @asynccontextmanager
 async def _post(endpoint, method, data, *, stream=False, before_write=None):
     raw = await asyncio.to_thread(encode, data) if data.get("media") else encode(data)
+    require(len(raw) <= _MAX, "full")
     content = "application/connect+json" if stream else "application/json"
     if stream:
         raw = b"\x00" + len(raw).to_bytes(4, "big") + raw
@@ -278,24 +312,33 @@ def _permission(value, step):
         no = "No, cancel"
     elif action in ("write_file", "edit_file"):
         _check(args["Path"] == target)
-        create = action == "write_file" and not (args.get("Overwrite") or args.get("Append"))
-        title = "Allow creation of this file?" if create else "Accept this file edit?"
+        title = "Accept this file edit?"
+        create = False
+        if action == "write_file":
+            overwrite, append = args.get("Overwrite", False), args.get("Append", False)
+            _check(type(overwrite) is bool and type(append) is bool and not (overwrite and append))
+            create = not (overwrite or append)
+            title = ("Allow creation of this file?" if create else
+                     "Overwrite this file?" if overwrite else "Append to this file?")
+            fragments = [("", args["Content"])]
+        elif "Edits" in args:
+            edits = args["Edits"]
+            _check(isinstance(edits, list) and edits and "Target" not in args and "Replacement" not in args)
+            _check(all(edit.get("Path", target) == target for edit in edits))
+            fragments = ((edit["Target"], edit["Replacement"]) for edit in edits)
+        else:
+            fragments = [(args["Target"], args["Replacement"])]
         yes, no = (("Yes, allow creation", "No, deny creation") if create else
                    ("Yes, accept this change", "No, reject this change"))
         options.append(Option("once", yes, "accept", _SCOPE + "ONCE"))
-        if create:
-            before, after = "", args["Content"]
-        else:
-            _check(action == "edit_file")
-            before, after = args["Target"], args["Replacement"]
-        _check(isinstance(before, str) and isinstance(after, str))
-        # The CLI gives a replacement fragment, not the original file.
-        # Number within that fragment. Never read a proposed target from disk.
-        removed, added = _DISPLAY.clean(before).splitlines(), _DISPLAY.clean(after).splitlines()
-        diff = (f"@@ -{int(bool(removed))},{len(removed)} +{int(bool(added))},{len(added)} @@\n"
-                + "".join("-" + line + "\n" for line in removed)
-                + "".join("+" + line + "\n" for line in added))
-        _check(len(diff.encode()) <= 32 * 1024)
+        # Number within each supplied fragment. Never read the target from disk.
+        for before, after in fragments:
+            _check(isinstance(before, str) and isinstance(after, str))
+            removed, added = _DISPLAY.clean(before).splitlines(), _DISPLAY.clean(after).splitlines()
+            diff += (f"@@ -{int(bool(removed))},{len(removed)} +{int(bool(added))},{len(added)} @@\n"
+                     + "".join("-" + line + "\n" for line in removed)
+                     + "".join("+" + line + "\n" for line in added))
+            _check(len(diff.encode()) <= 32 * 1024)
     else:
         raise ValueError()
     options.append(Option("deny", no, "reject", _SCOPE + "ONCE"))
@@ -308,7 +351,9 @@ def _request(step, index, trajectory, cwd):
     previous = step.get("completedInteractions", [])
     # A permission check can precede a question on the same step. Never
     # re-offer a completed interaction just because WAITING still shows.
-    _check(isinstance(previous, list) and all(c["request"] != interaction for c in previous))
+    _check(isinstance(previous, list))
+    if any(c["request"] == interaction for c in previous):
+        return None
     if "askQuestion" in interaction:
         _check(step["type"] == "CORTEX_STEP_TYPE_ASK_QUESTION")
         rows = interaction["askQuestion"]["questions"]
@@ -376,10 +421,23 @@ def _matches(expected, recorded):
 
 def _pending(item):
     key = token(item["id"])
-    step = Message(base64.b64decode(item["stepPayload"], validate=True))
+    raw = base64.b64decode(item["stepPayload"], validate=True)
+    step = Message(raw)
     _check(step.number(1) == 14)
     user = step.child(19)
-    return Queued(key, _DISPLAY.clean(user.text(2)), user.text(19) or None)
+    text = user.text(2) or "".join(part.text(1) for part in user.many(3))
+    queued = Queued(key, _DISPLAY.clean(text), user.text(19) or None)
+    # Media.inline_data is binary. Older ImageData.base64_data is text.
+    hashes = []
+    try:
+        legacy = 9 not in user
+        for media in user.many(5 if legacy else 9):
+            start, end = media._one(1 if legacy else 2, None)
+            data = memoryview(raw)[start:end]
+            hashes.append(sha256(base64.b64decode(data, validate=True) if legacy else data).hexdigest())
+    except (FeedUnavailable, TypeError, ValueError):
+        hashes = None  # A reference alone cannot confirm an upload.
+    return queued, hashes
 
 
 def _media(paths):
@@ -399,6 +457,7 @@ def _media(paths):
                 require(attachments.regular(st), "gone")
                 total += st.st_size
                 require(0 < st.st_size <= attachments.FILE_LIMIT and total <= attachments.MESSAGE_LIMIT, "full")
+                require(4 * ((total + 2) // 3) <= _MAX, "full")
                 raw = stream.read(attachments.FILE_LIMIT + 1)
                 require(len(raw) == st.st_size, "gone")
         hashes.append(sha256(raw).hexdigest())
@@ -429,10 +488,14 @@ class _Conversation:
         self.echoes = {}
         self._waiting = {}
         self._pending = {}
+        self._over = {}
         self._seen = {}
         self._size = 0
         self._execution = None
-        self.doubt = 0
+        self._execution_index = 0
+        self._idle = True
+        self.doubt, self.stands = 0, None
+        self.born = time.monotonic()
         self._lock = asyncio.Lock()
         self._signal = asyncio.Event()
 
@@ -446,12 +509,20 @@ class _Conversation:
                and step["type"].startswith("CORTEX_STEP_TYPE_")
                and isinstance(step.get("status"), str) and step["status"].startswith("CORTEX_STEP_STATUS_"))
         meta = step.get("metadata", {})
-        if meta.get("executionId") and index == self._size - 1:
+        if meta.get("executionId") and index >= self._execution_index:
             self._execution = token(meta["executionId"])
+            self._execution_index = index
         self._waiting.pop(index, None)
         self._seen.pop(index, None)
         if step["status"] == _WAIT:
-            self._waiting[index] = _request(step, index, self.trajectory, self.target.cwd)
+            try:
+                request = _request(step, index, self.trajectory, self.target.cwd)
+            except _ERRORS:
+                self._waiting[index] = None  # Only this question needs the screen.
+            else:
+                # A late frame can still show the question from before its answer.
+                if request and request.id not in self._over:
+                    self._waiting[index] = request
         if step["type"] == "CORTEX_STEP_TYPE_USER_INPUT" and meta.get("source") == _SOURCE:
             user = step["userInput"]
             key = user.get("clientMessageId")
@@ -473,28 +544,33 @@ class _Conversation:
             self._size = size
             for i, step in rows:
                 self._step(i, step)
+        pending = self._pending
         if "pendingAgentMessagesUpdate" in update:
             size, rows = _delta(update["pendingAgentMessagesUpdate"], "pendingAgentMessages")
             self._pending = {i: item for i, item in self._pending.items() if i < size}
             for i, item in rows:
                 self._pending[i] = _pending(item)
             _check(len(self._pending) == size)
-        queued = tuple(item for _, item in sorted(self._pending.items()))
-        requests = {r.id: r for _, r in sorted(self._waiting.items())}
+        queued = tuple(item for _, (item, _) in sorted(self._pending.items()))
+        requests = {r.id: r for _, r in sorted(self._waiting.items()) if r}
         echoes = {key: f"{i}:user" for i, key in sorted(self._seen.items())}
         if update.get("executorMetadata", {}).get("executionId"):
             self._execution = token(update["executorMetadata"]["executionId"])
         if status == "IDLE":
             self._execution = None
+        self._idle = status == "IDLE"
         turn = self._execution
-        state = "needs_you" if requests else "idle" if status == "IDLE" else "working"
-        can = {"turn", "requests", "answer", "send", "files"}
+        state = "needs_you" if self._waiting else "idle" if self._idle else "working"
+        can = {"turn", "requests", "answer"}
+        if streaming or self._idle:
+            can.update(("send", "files"))
         if streaming:
             can.add("queue")
         if turn and status in ("RUNNING", "BUSY"):
             can.add("stop")
         new = (frozenset(can), state, turn, requests, queued, echoes)
-        if new != (self.can, self.state, self.turn, self.requests, self.queued, self.echoes):
+        if (pending != self._pending or
+                new != (self.can, self.state, self.turn, self.requests, self.queued, self.echoes)):
             self.can, self.state, self.turn, self.requests, self.queued, self.echoes = new
             self.link._attach(self)
             self._notify()
@@ -503,14 +579,17 @@ class _Conversation:
         require(self.link.backends.get(self.target.terminal_id) is self, "changed")
 
     def _retire(self, request):
+        self._over[request.id] = True
+        if len(self._over) > 64:
+            del self._over[next(iter(self._over))]
         if self.requests.pop(request.id, None):
             self._waiting.pop(request.raw[0], None)
-            self.state = "needs_you" if self.requests else "working" if self.turn else "idle"
+            self.state = "needs_you" if self._waiting else "idle" if self._idle else "working"
             self._notify()
 
     def _shown(self):
         # Never write into a conversation the terminal has left.
-        if self.link._look(self.target.terminal_id, self.target.pid) != self.conversation:
+        if self.link._look(self.target.terminal_id, self.target.pid, True) != self.conversation:
             self.link.follow()
             raise Reject("changed")
 
@@ -518,16 +597,16 @@ class _Conversation:
         self._guard()
         self._shown()
         try:
-            match = await self.link._find(self.conversation)
+            found = await self.link._find(self.target)
         except _ERRORS:
             self._guard()
             self.link._lose(self.target.terminal_id, "local server unavailable")
             raise Reject("unavailable") from None
         self._guard()
-        if not match or match[0] != self.server or match[1]["trajectoryId"] != self.trajectory:
+        if len(found) != 1 or found[0][0] != self.server or found[0][1]["trajectoryId"] != self.trajectory:
             self.link._lose(self.target.terminal_id, "server changed")
             raise Reject("changed")
-        return match[1]
+        return found[0][1]
 
     async def _steps(self, index):
         result = await _rpc(self.server, "GetCascadeTrajectorySteps",
@@ -589,17 +668,19 @@ class _Conversation:
             if media:
                 data["media"] = media
             if _status(summary["status"]) != "IDLE":
+                require("queue" in self.can, "unavailable")
                 data["deliveryStrategy"] = "MESSAGE_DELIVERY_STRATEGY_NEXT_INVOCATION"
 
             def check():
-                require(not self.requests, "prompt_pending")
+                require(self.state != "needs_you", "prompt_pending")
+                require("send" in self.can, "unavailable")
                 require(nonce not in self.echoes and not any(q.nonce == nonce for q in self.queued), "mismatch")
 
             async def confirm():
                 await self._until(lambda: nonce in self.echoes or
-                                  not media and any(q.nonce == nonce and q.text == _DISPLAY.clean(text)
-                                                    for q in self.queued))
-                if media:
+                                  any(q.nonce == nonce and q.text == _DISPLAY.clean(text) and recorded == hashes
+                                      for q, recorded in self._pending.values()))
+                if media and nonce in self.echoes:
                     index = int(self.echoes[nonce].split(":")[0])
                     _check(index >= offset)
                     user = (await self._steps(index))[0]["userInput"]
@@ -659,15 +740,23 @@ class _Conversation:
             try:
                 summary = await self._fresh()
                 require(_status(summary["status"]) in ("RUNNING", "BUSY"), "not_running")
-                rows = await self._steps(integer(summary["stepCount"], 1) - 1)
-                require(rows and rows[-1]["metadata"].get("executionId") == turn, "not_running")
+                execution = summary.get("executionId")
+                if not execution:
+                    # Include the last step that named an execution, even if
+                    # newer steps don't. Recheck the whole tail before cancel.
+                    index = self._execution_index
+                    rows = await self._steps(index)
+                    require(rows and index + len(rows) == summary["stepCount"], "not_running")
+                    execution = next((s["metadata"]["executionId"] for s in reversed(rows)
+                                      if s.get("metadata", {}).get("executionId")), None)
+                require(execution == turn, "not_running")
             except Reject:
                 raise
             except _ERRORS:
                 raise Reject("unavailable") from None
 
             async def confirm():
-                await self._until(lambda: self.state == "idle" and bool(self.can))
+                await self._until(lambda: self.can and (self._idle or self.turn and self.turn != turn))
 
             await self._write("CancelCascadeInvocation", {}, turn, check, confirm)
 
@@ -676,16 +765,16 @@ class _Conversation:
 
 
 class AgyLink(Provider):
-    def __init__(self, changed, *, directory=None, only_pid=None):
+    def __init__(self, changed, *, directory=None):
         self.changed = changed
         self.backends = {}
         self.unavailable = {}
         self._root = directory or Path.home() / ".gemini/antigravity-cli/daemon"
         self._presence = os.path.realpath(Path(self._root).parent / "presence")
-        self._pid = only_pid
         self.shown = {}  # terminal -> the conversation it shows, also one without a server
         self._given = {}
-        self._locks = {}
+        self._locks = {}  # terminal -> (process, conversation, descriptor, when all were read)
+        self._pause = {}  # terminal -> (failures in a row, not before)
         self._targets = {}
         self._watchers = {}
         self._issued = {}
@@ -753,21 +842,21 @@ class AgyLink(Provider):
 
     def look(self, tid):
         """For every snapshot: what the process shows at that very moment."""
-        target = self._given[tid]
-        return lambda: self._look(tid, target.pid)
+        target = self._given.get(tid)
+        return target and (lambda: self._look(tid, target.pid))
 
-    def _look(self, tid, pid):
-        # The whole list takes about 2 ms, one known entry next to nothing.
+    def _look(self, tid, pid, sure=False):
+        # Reading them all takes about 2 ms, one known descriptor next to
+        # nothing. The agents view can open another lock beside the first, so
+        # all are read once a second and before every write.
         known, sid, fd, at = self._locks.get(tid, (None, None, -1, 0))
-        if known == pid:
-            if sid and _path(pid, fd).endswith(b"/" + sid.encode() + b".lock"):
-                return sid
-            if not sid and time.monotonic() - at < .5:
-                return None
+        if (known == pid and not sure and time.monotonic() - at < .9
+                and (not sid or _path(pid, fd) == os.fsencode(f"{self._presence}/{sid}.lock"))):
+            return sid
         held = _held(pid, self._presence)
-        if known != pid or sid not in held:
-            sid = next(iter(held)) if len(held) == 1 else None
-        self._locks[tid] = pid, sid, held.get(sid, -1), time.monotonic()
+        sid = next(iter(held)) if len(held) == 1 else None
+        # Several are between two conversations. The next look decides anew.
+        self._locks[tid] = pid, sid, held.get(sid, -1), time.monotonic() if len(held) < 2 else 0
         return sid
 
     def follow(self):
@@ -777,8 +866,9 @@ class AgyLink(Provider):
             if sid := self._look(tid, target.pid):
                 self.shown[tid] = sid
                 wanted[tid] = replace(target, session_id=sid)
-        for tid in self._locks.keys() - self._given.keys():
-            self._locks.pop(tid, None)
+        for past in (self._locks, self._pause):
+            for tid in past.keys() - self._given.keys():
+                past.pop(tid, None)
         self._follow(wanted)
         for tid in self._given:
             if before.get(tid) != self.shown.get(tid):
@@ -796,40 +886,31 @@ class AgyLink(Provider):
             new = wanted.get(tid)
             if not new or any(getattr(old, k) != getattr(new, k) for k in (
                     "pane_id", "session_id", "agent_name", "cwd", "pid", "group", "started_at")):
+                self._pause.pop(tid, None)
                 self._lose(tid)
             elif tid in self._watchers:
                 self._watchers[tid][0].target = new
         self._targets = wanted
         self._wake.set()
 
-    async def _catalogue(self):
-        servers = await asyncio.to_thread(_listeners, self._root, self._pid)
+    async def _find(self, target):
+        """The server is the very process of the terminal. Another one may list
+        the same conversation, a message there would not show here."""
+        servers = await asyncio.to_thread(_listeners, self._root, target.pid)
         results = await asyncio.gather(*(_rpc(s, "GetAllCascadeTrajectories", {}) for s in servers))
-        catalogue = {}
-        wanted = {t.session_id for t in self._targets.values()}
+        found = []
         for server, result in zip(servers, results):
             summaries = result.get("trajectorySummaries", {})
             _check(isinstance(summaries, dict) and (not result or "trajectorySummaries" in result))
-            for sid in wanted.intersection(summaries):
-                row = summaries[sid]
+            if row := summaries.get(target.session_id):
+                token(row["trajectoryId"])
+                integer(row["stepCount"])
+                _status(row["status"])
                 summary = {key: row.get(key) for key in ("trajectoryId", "stepCount", "status")}
                 summary["waitingSteps"] = bool(row.get("waitingSteps"))
-                catalogue.setdefault(sid, []).append((server, summary))
-        return catalogue
-
-    @staticmethod
-    def _unique(catalogue, sid):
-        matches = catalogue.get(sid, ())
-        if len(matches) != 1:
-            return None
-        server, row = matches[0]
-        token(row["trajectoryId"])
-        integer(row["stepCount"])
-        _status(row["status"])
-        return server, row
-
-    async def _find(self, sid):
-        return self._unique(await self._catalogue(), sid)
+                summary["executionId"] = row.get("executorMetadata", {}).get("executionId")
+                found.append((server, summary))
+        return found
 
     async def _monitor(self):
         while True:
@@ -837,40 +918,49 @@ class AgyLink(Provider):
             self._wake.clear()
             if not self._targets:
                 continue
-            try:
-                catalogue = await self._catalogue()
-            except _ERRORS:
-                catalogue = None
-            for tid, target in list(self._targets.items()):
+            now = time.monotonic()
+            paused = {tid: until for tid, (_, until) in self._pause.items() if until > now and tid in self._targets}
+            targets = {tid: t for tid, t in self._targets.items() if tid not in paused}
+            results = await asyncio.gather(*(self._find(t) for t in targets.values()), return_exceptions=True)
+            for (tid, target), found in zip(list(targets.items()), results):
+                if self._targets.get(tid) != target:
+                    continue  # it went on meanwhile, and that has woken us again
                 try:
-                    if catalogue is None:
+                    if isinstance(found, BaseException):
                         self._lose(tid, "local server unavailable")
                         continue
-                    match = self._unique(catalogue, target.session_id)
-                    if not match:
-                        self._lose(tid, "multiple servers" if target.session_id in catalogue else "no matching server")
+                    if len(found) != 1:
+                        self._lose(tid, "multiple servers" if found else "no matching server")
                         continue
-                    server, summary = match
+                    (server, summary), = found
                     trajectory = summary["trajectoryId"]
                     current = self._watchers.get(tid)
-                    if current and (current[0].server, current[0].trajectory) == (server, trajectory):
+                    if (current and not current[1].done()
+                            and (current[0].server, current[0].trajectory) == (server, trajectory)):
                         # A stream can fall silent. Two looks in a row that
-                        # contradict it are worth a new one.
-                        idle = _status(summary["status"]) == "IDLE"
-                        current[0].doubt = (current[0].doubt + 1 if current[0].can and
-                                            idle != (current[0].state == "idle") else 0)
-                        if current[0].doubt < 2:
+                        # contradict it are worth a new one. One that moved on
+                        # in between is alive, and ahead of this list.
+                        backend = current[0]
+                        differs = ((_status(summary["status"]) == "IDLE") != backend._idle
+                                   or summary["waitingSteps"] != (backend.state == "needs_you")
+                                   or summary["stepCount"] != backend._size)
+                        stands = backend._size, backend._idle, backend.state
+                        backend.doubt = (0 if not (backend.can and differs) else
+                                         backend.doubt + 1 if stands == backend.stands else 1)
+                        backend.stands = stands
+                        if backend.doubt < 2:
                             continue
                     self._lose(tid)
                     backend = _Conversation(self, target, server, trajectory)
                     self._watchers[tid] = backend, self._spawn(self._watch(backend))
                 except _ERRORS:
                     self._lose(tid, "unsupported server response")
-            # A stream that ends calls for a new look itself. Asking all servers costs
-            # two process listings, so nothing is asked every few seconds for nothing.
+            # A stream that ends calls for a new look itself, so nothing is asked
+            # every few seconds for nothing.
             calm = all(tid in self._watchers for tid in self._targets)
             try:
-                await asyncio.wait_for(self._wake.wait(), 30 if calm else 4)
+                await asyncio.wait_for(self._wake.wait(), max(.01, min(paused.values()) - time.monotonic()) if paused
+                                       else 30 if calm else 4)
             except TimeoutError:
                 self._wake.set()
 
@@ -895,8 +985,16 @@ class AgyLink(Provider):
                     _check(len(rows) == size)
                     delta = dict(indices=list(range(size)), steps=rows, totalLength=size)
                     backend.apply(dict(conversationId=trajectory["cascadeId"], trajectoryId=trajectory["trajectoryId"],
+                                       executorMetadata=result.get("executorMetadata", {}),
                                        status=result["status"], mainTrajectoryUpdate=dict(stepsUpdate=delta)), False)
                     await asyncio.sleep(.4 if backend.turn else 2)
         except _ERRORS:
             if tid in self._watchers and self._watchers[tid][0] is backend:
+                # What fails at once will fail again. One that worked for a
+                # while is worth an early look.
+                now = time.monotonic()
+                failures = 1 if now - backend.born > 10 else self._pause.get(tid, (0, 0))[0] + 1
+                failures = min(6, failures)
+                self._pause[tid] = failures, now + .125 * 2 ** failures
                 self._lose(tid, "unsupported or disconnected server")
+                self._wake.set()  # A failed first snapshot never attached.

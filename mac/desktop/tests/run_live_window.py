@@ -27,6 +27,8 @@ import live
 import desk
 import live_window as window
 import runtime
+from conversations import Writer, read
+from desktop_bridge import handoff
 
 
 class World:
@@ -323,6 +325,102 @@ class Window(unittest.TestCase):
             self.assertLessEqual(len(w.calls), 6)
             self.assertFalse(any(p.get("pane_id") == "w:two" for _, p in w.calls))
             self.assertTrue(any(m == "pane.report_metadata" for m, _ in w.calls))
+
+    def test_provider_conversation_is_shared_and_fenced_by_the_process(self):
+        w = self.world
+        owner = w.panes[w.focus]
+        owner.update(agent="agy", foreground_process_group_id=333)
+        w.processes[w.focus] = dict(pane_id=w.focus, terminal_id="term_one", foreground_process_group_id=333)
+        file = self.socket.with_name("conversations.json")
+        with file.open("w") as writer:
+            file.chmod(0o600)
+            fcntl.flock(writer, fcntl.LOCK_EX)
+            json.dump(dict(server=window.generation(), panes={"term_one": [w.focus, "agy", 333, "next"]}), writer)
+            writer.flush()
+            snap = runtime.snapshot()
+            row = runtime.current(snap, w.focus)
+            card = dict(id="term_one", agent="agy", key=runtime.recipient(owner | {
+                "agent_session": dict(kind="id", value="next")}), state="needs_you",
+                prompt=dict(id="p1", fp="f1"), preview="进度", crew=dict(running=1))
+            home = SimpleNamespace(live=True, cards={"term_one": card}, disputes={}, s_at=0, soon=lambda: None)
+            with self.subTest("home"):
+                self.assertEqual(desk.Desk.card_of(home, row | dict(kind="agy")), card)
+            with patch.object(live, "Live", side_effect=lambda *args: args):
+                source = live.Source(w.focus)
+                with self.subTest("live"):
+                    self.assertEqual(source(), ("agy", "next"))
+                self.assertEqual(window._session(row), window._session(owner | {
+                    "agent_session": dict(kind="id", value="next")}))
+                w.processes[w.focus]["foreground_process_group_id"] = 444
+                self.assertIsInstance(source(), live._Waiting)
+                self.assertFalse(window._session(runtime.current(runtime.snapshot(), w.focus)))
+
+    def test_worker_replacement_pauses_live_until_its_provider_confirms(self):
+        w = self.world
+        owner = w.panes[w.focus]
+        owner.update(agent_session=None, foreground_process_group_id=333)
+        w.processes[w.focus] = dict(pane_id=w.focus, foreground_process_group_id=333,
+            foreground_processes=[dict(argv=["codex", "resume", "00000000-0000-0000-0000-000000000000"])])
+        file = self.socket.with_name("conversations.json")
+        pane = dict(owner, kind="codex", agent_session=dict(kind="id", value="current"))
+        backend = SimpleNamespace(conversation="current")
+        session = SimpleNamespace(target=SimpleNamespace(group=333), driver=SimpleNamespace(backend=backend), followed=None)
+        inbox = SimpleNamespace(online=True, panes={"term_one": pane}, sessions=SimpleNamespace(panes={"term_one": session}))
+        writer = Writer(runtime.SOCK, file)
+        handoff(writer, inbox, live.herdr)
+        self.assertEqual(file.stat().st_mode & 0o777, 0o600)
+        with patch.object(live, "Live", side_effect=lambda *args: args), patch.object(live.herdr, "_resumed") as argv:
+            source = live.Source(w.focus)
+            self.assertEqual(source(), ("codex", "current"))
+            writer.stream.close()
+            self.assertIsInstance(source(), live._Waiting)
+            writer = Writer(runtime.SOCK, file)
+            inbox.online = False
+            inbox.panes = {}
+            handoff(writer, inbox, live.herdr)
+            self.assertEqual(read(runtime.SOCK)["term_one"], (w.focus, "codex", 333, None))
+            self.assertIsInstance(source(), live._Waiting)
+            inbox.online, inbox.panes = True, {"term_one": pane}
+            backend.conversation = "next"
+            handoff(writer, inbox, live.herdr)
+            self.assertIsInstance(source(), live._Waiting, "the applied card is still for the old conversation")
+            pane["agent_session"]["value"] = "next"
+            handoff(writer, inbox, live.herdr)
+            self.assertEqual(source(), ("codex", "next"))
+            argv.assert_not_called()
+            writer.stream.close()
+
+    def test_the_file_outlives_a_second_home(self):
+        file = self.socket.with_name("conversations.json")
+        server, rows = window.generation(), {"term_one": ("w:one", "codex", 333, "pear")}
+        first, second = Writer(runtime.SOCK, file), Writer(runtime.SOCK, file)
+        self.addCleanup(lambda: first.stream.close())
+        first.publish(server, rows)
+        second.publish(server, rows)
+        kept = file.stat().st_ino
+        first.publish(server, rows)
+        self.assertEqual(file.stat().st_ino, kept)  # one of them is enough
+        second.stream.close()
+        self.assertIsNone(read(runtime.SOCK, file)["term_one"][3])
+        first.publish(server, rows)
+        self.assertEqual(read(runtime.SOCK, file), rows)
+
+    def test_a_new_process_does_not_inherit_the_last_conversation(self):
+        file = self.socket.with_name("conversations.json")
+        writer = Writer(runtime.SOCK, file)
+        pane = dict(pane_id="w:one", kind="codex", agent_session=dict(kind="id", value="pear"))
+        session = SimpleNamespace(target=SimpleNamespace(group=333), followed=None,
+                                  driver=SimpleNamespace(backend=SimpleNamespace(conversation="pear")))
+        inbox = SimpleNamespace(online=True, panes={"term_one": pane}, sessions=SimpleNamespace(panes={"term_one": session}))
+        handoff(writer, inbox, live.herdr)
+        self.addCleanup(lambda: writer.stream.close())
+        self.assertEqual(read(runtime.SOCK, file)["term_one"], ("w:one", "codex", 333, "pear"))
+        session.driver = SimpleNamespace()
+        handoff(writer, inbox, live.herdr)
+        self.assertEqual(read(runtime.SOCK, file)["term_one"], ("w:one", "codex", 333, None))
+        session.target.group = 444  # started again, without a provider
+        handoff(writer, inbox, live.herdr)
+        self.assertFalse(read(runtime.SOCK, file))
 
     def test_unnamed_owner_only_probes_its_own_arguments(self):
         w = self.world

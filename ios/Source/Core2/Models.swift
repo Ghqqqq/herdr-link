@@ -76,7 +76,7 @@ enum LaunchAccess: String, Codable, CaseIterable { case full, ask }
 enum SendMode: String, Codable { case submit, fill }
 enum Answer: Equatable {
     case option(String), options([String]), text(String)
-    /// Exactly these ticks, and words of one's own. Only Antigravity takes both together.
+    /// Exactly these ticks, and words of one's own.
     case both([String], String)
 
     /// What was written.
@@ -145,8 +145,14 @@ struct SessionCard: Codable, Equatable, Identifiable {
     /// Something would be cut off when it ended now. A terminal cannot tell.
     var isBusy: Bool { agent == .shell || state == .working || state == .needsYou }
 
-    /// Antigravity takes an answer in which nothing is ticked, and ticks together with words.
-    var takesEveryTick: Bool { agent == .agy }
+    /// Only the Antigravity screen accepts an empty selection without any words.
+    var takesEveryTick: Bool { agent == .agy && prompt?.assurance != .bound }
+
+    var hasOptionalQuestion: Bool { state == .needsYou && prompt?.optional == true }
+
+    var canStopTurn: Bool {
+        hasOptionalQuestion ? turn == .working : state == .working && turn != .idle && prompt == nil
+    }
 
     var canReceiveDraft: Bool { agent != .shell && state != .shell && unsupportedAgent != true }
 
@@ -276,6 +282,8 @@ struct Prompt: Codable, Equatable, Identifiable {
     var options: [Option]
     var freeText: Bool
     var assurance: Assurance
+    /// Only an explicit true means the assistant can keep working through the question.
+    var optional: Bool?
     var multi: Bool?
     /// Only for a list: what else its screen offers, and whether it has rows that are not here.
     var keys: [String]?

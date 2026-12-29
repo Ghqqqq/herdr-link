@@ -246,6 +246,10 @@ def _media(step, item, buf, message, field):
             if info:
                 locations.append((start, end, encoded))
                 sizes.append(info.size())
+            elif field == 9 and not encoded and end > start and not item["text"].strip():
+                # An explicit document can be the entire submission.
+                if (mime := media.text(1)) and not mime.startswith("image/"):
+                    item["text"] = "[文件]"
             if len(sizes) == 12:
                 break
     except (FeedUnavailable, TypeError):
@@ -309,7 +313,14 @@ def _decode(display, idx, kind, status, buf, checksum, detail=False):
         if human(text) or not text.strip():
             item = dict(kind="user", text=text)
             _media(step, item, buf, data, 9)
-            if text.strip() or step.pictures:
+            if item["text"].strip() or step.pictures:
+                if 19 in data:
+                    try:
+                        start, end = data._one(19, None)
+                        if 8 <= end - start <= 64:
+                            item["_client"] = data.text(19)
+                    except (FeedUnavailable, TypeError):
+                        pass  # A malformed optional client id cannot hide the message.
                 step.items.append(item)
     elif kind == PLANNER:
         # Only responses are visible. Neither thinking nor raw_thinking is text.

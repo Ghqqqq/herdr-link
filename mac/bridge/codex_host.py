@@ -34,7 +34,7 @@ CLIENT = 40
 RESTART = 3
 STOP = 4
 SWEEP_RETRY = 1
-CLIENT_POLL = .25
+CLIENT_POLL = 1
 _sysctl = getattr(ctypes.CDLL(None), "sysctl", None)
 
 
@@ -83,14 +83,19 @@ async def start(cwd, pane_id, herdr_socket, full_access):
             shell = user.pw_shell
             if os.path.basename(shell) not in ("zsh", "bash"):
                 return None
-            # Commands of Codex run in the server's environment. Make it the one a
-            # new terminal has, not that of an app started by the system.
-            env = {k: os.environ[k] for k in ("TMPDIR", "SSH_AUTH_SOCK", "LANG", "HERDR_LINK_CODEX_DIR") if k in os.environ}
-            env.update(HOME=str(Path.home()), USER=user.pw_name, LOGNAME=user.pw_name, SHELL=shell, TERM="xterm-256color",
-                       COLORTERM="truecolor", PATH="/usr/bin:/bin:/usr/sbin:/sbin", HERDR_ENV="1",
-                       HERDR_PANE_ID=pane_id, HERDR_SOCKET_PATH=str(herdr_socket))
+            env = await asyncio.to_thread(_environment, herdr_socket)
+            if not env:
+                env = {k: os.environ[k] for k in ("TMPDIR", "SSH_AUTH_SOCK", "LANG", "CODEX_HOME") if k in os.environ}
+                env.update(HOME=str(Path.home()), USER=user.pw_name, LOGNAME=user.pw_name, SHELL=shell,
+                           PATH="/usr/bin:/bin:/usr/sbin:/sbin")
+            env.setdefault("TERM", "xterm-256color")
+            env.setdefault("COLORTERM", "truecolor")
+            env.update(HERDR_ENV="1", HERDR_PANE_ID=pane_id, HERDR_SOCKET_PATH=str(herdr_socket))
+            # Read the inherited mask before login scripts run, without changing
+            # the process-wide mask of the multithreaded bridge.
             process = await asyncio.create_subprocess_exec(
-                shell, "-ilc", 'exec "$0" "$@"', sys.executable, "-I", "-B", os.path.abspath(__file__), str(path),
+                "/bin/sh", "-c", 'exec "$@" "$(umask)"', "sh",
+                shell, "-ilc", 'exec "$0" "$@"', sys.executable, "-I", "-B", os.path.abspath(__file__), str(path), cwd,
                 *(FULL_ACCESS if full_access else ()), cwd=cwd, env=env, start_new_session=True,
                 stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             if await process.wait() == 0 and await asyncio.to_thread(_answers, path):
@@ -128,7 +133,23 @@ def _processes():
             if pid.isdecimal() and command] or None
 
 
-def _argv(pid):
+def _environment(path):
+    """Start where a pane's login shell starts. Only trust our own socket peer."""
+    try:
+        with socket.socket(socket.AF_UNIX) as peer:
+            peer.settimeout(.5)
+            peer.connect(str(path))
+            version, uid = struct.unpack_from("II", peer.getsockopt(0, socket.LOCAL_PEERCRED, 128))
+            if version != 0 or uid != os.getuid():
+                return None
+            pid = peer.getsockopt(0, 2)  # SOL_LOCAL, LOCAL_PEERPID
+            if pid > 1:
+                return _argv(pid, environment=True)
+    except (OSError, ValueError, struct.error):
+        return None
+
+
+def _argv(pid, *, environment=False):
     # ps flattens arguments. Read the original argv before treating any
     # candidate as a remote terminal or signalling a listener.
     mib = (ctypes.c_int * 3)(1, 49, pid)  # CTL_KERN, KERN_PROCARGS2
@@ -141,7 +162,18 @@ def _argv(pid):
     _, sep, args = data.partition(b"\0")  # skip the executable path
     if not sep or argc <= 0:
         return None
-    return [os.fsdecode(arg) for arg in args.lstrip(b"\0").split(b"\0", argc)[:argc]]
+    fields = args.lstrip(b"\0").split(b"\0", argc)
+    if len(fields) != argc + 1:
+        return None
+    if environment:
+        env = {}
+        for entry in fields[-1].split(b"\0"):
+            key, sep, value = os.fsdecode(entry).partition("=")
+            if (key and sep and not key.startswith(("DYLD_", "HERDR_LINK_"))
+                    and key not in ("HERDR_TAB_ID", "HERDR_WORKSPACE_ID", "CODEX_THREAD_ID", "PWD", "OLDPWD")):
+                env[key] = value
+        return env
+    return [os.fsdecode(arg) for arg in fields[:argc]]
 
 
 def _remote(argv, address):
@@ -238,7 +270,10 @@ def _wait(pids, server):
     return True
 
 
-def main(path, *config):
+def main(path, cwd, *config):
+    *config, inherited = config
+    os.chdir(cwd)  # A login startup file may have changed directories.
+    os.environ["PWD"] = os.getcwd()
     codex = shutil.which("codex")
     if not codex:
         return 1
@@ -284,7 +319,13 @@ def main(path, *config):
     try:
         if stopping:
             return 1
-        server = subprocess.Popen([codex, "app-server", *config, "--listen", PREFIX + path], start_new_session=True)
+        # Herdr's umask isn't available. Undo the app's 077 for the server
+        # only, and only when the login shell kept it.
+        mask = os.umask(0o077)
+        os.umask(mask)
+        server = subprocess.Popen([codex, "app-server", *config, "--listen", PREFIX + path],
+                                  start_new_session=True, umask=0o022 if mask == int(inherited, 8) == 0o077 else -1)
+        os.environ["HERDR_LINK_CODEX_DIR"] = str(Path(path).parent)  # for the supervisor's sweep
         interruptible = True
         if stopping:
             return 1

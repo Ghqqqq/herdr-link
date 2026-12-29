@@ -38,7 +38,7 @@ LEVELS = [
     dict(air=0, gap=0, two=0, pad=0, blank=0, rest=0, work=0, tail=1),
 ]
 BOARD = (60, 18)        # smallest window for the board
-DECIDES = {"yes", "widen", "no", "confirm", "local_prompt"}      # what a click can decide, with every "pick:"
+DECIDES = {"yes", "widen", "no", "confirm", "local_prompt", "send_write"}  # also every "pick:"
 
 
 # ---------- times and names ----------
@@ -166,7 +166,7 @@ def head(d, row, w, left, on, num, decided, spelled_out):
     return rows, need
 
 
-def request(d, row, w, on, level, num, cap=None):
+def request(d, row, w, on, level, num, cap=None, *, write_only=False):
     """A request in w columns. Only the selected one is spelled out and can be answered.
 
     Without cap the card shows everything the bridge has sent. When that does
@@ -183,7 +183,7 @@ def request(d, row, w, on, level, num, cap=None):
     if on and d.renaming == row["pane_id"] and d.rename_target():
         draft = fit(d.draft, w-left-4)
         block.rows[0][3:] = [Piece(left, draft, INK, True)]
-        block.cursor = left+width(draft)
+        block.cursor = left+width(draft), 0
     note = d.outcome_of(row)
     if on and left == 9 and d.settings["sky"] == "on":
         block.animal = sky.beside(row["kind"], "look")
@@ -226,7 +226,7 @@ def request(d, row, w, on, level, num, cap=None):
             lost = "目录还对不上，按 ↵ 到会话里回答"
         if level["blank"]:
             block.text("")
-        controls(d, row, block, prompt, state if not lost else "elsewhere", lost, level["blank"])
+        controls(d, row, block, prompt, state if not lost else "elsewhere", lost, level["blank"], write_only)
         if block.ask:
             block.need = ask.needed | who
             block.whose = row["who"], prompt["id"]
@@ -403,7 +403,7 @@ def offered(rows, can):
     return rows if can else [[piece._replace(act=None) for piece in row] for row in rows]
 
 
-def buttons(prompt, index, armed, state, lost, left, w, pid):
+def buttons(prompt, index, armed, state, lost, left, w, pid, write_only=False):
     """The rows with the answers and the way into the session."""
     picks, no = options(prompt), refusal(prompt)
     chosen, choice, can = picks[index] if picks else None, prompt["kind"] == "choice", state == "open"
@@ -418,14 +418,17 @@ def buttons(prompt, index, armed, state, lost, left, w, pid):
         groups.append([(" 换了一个请求 ", LAMP, True, CARD)])
     elif state == "elsewhere" and lost:
         groups.append([(lost,)])
-    elif can and chosen:
+    elif can and chosen and not write_only:
         text = " 按 W 确认放宽 " if armed else f" Y {fit(verb(prompt, chosen), max(8, min(40, w-left-8)))} "
         groups.append([(text, ON, True, FILL, "widen" if armed else "yes")])
-    if no and can:
+    if no and can and not write_only:
         groups.append([("N", INK, True, None, "no"), ("取消" if choice else "拒绝", DIM, False, None, "no")])
+    if can and prompt.get("freeText") is True:
+        groups.append([("E 填写", INK, True, None, "write")])
     go = "go:"+pid
-    groups.append([("↵", INK, True, None, go), ("打开会话" if prompt["kind"] != "text" else "去会话里回答", DIM, False, None, go)])
-    if len(picks) > 1 and can:
+    groups.append([("↵", INK, True, None, go),
+                   ("打开会话" if prompt["kind"] != "text" or can else "去会话里回答", DIM, False, None, go)])
+    if len(picks) > 1 and can and not write_only:
         groups.append([("← →", INK, True, None, "right"), ("选择", DIM, False, None, "right")])
     rows, x, line, gap = [], left, [], 3 if w >= 56 else 2
     for parts in groups:
@@ -456,29 +459,56 @@ def tallest(sealed, left, w):
                 for armed in {False, o["role"] == "accept_more"}), default=1)
 
 
-def controls(d, row, block, prompt, state, lost, blank):
+def controls(d, row, block, prompt, state, lost, blank, write_only=False):
     """The answer buttons. Their number of rows does not depend on what was pressed."""
     left, w, pid = block.left, block.w, row["pane_id"]
     picks = options(prompt)
     index = d.pick(row)
     choice, can = prompt["kind"] == "choice", state == "open"
+    writing = can and d.writing is not None and d.writing == d.write_binding(row)
+    choose = can and not (writing or write_only)
     first = len(block.rows)
     block.notice = state == "swapped"
     if choice and picks:
-        block.rows += offered(choices(prompt, index, left, w), can)
+        block.rows += offered(choices(prompt, index, left, w), choose)
         if blank:
             block.add()
-    rows = buttons(prompt, index, can and d.is_armed(row), state, lost, left, w, pid)
-    if can or state == "swapped":
-        rows += [[] for _ in range(tallest(seal(prompt), left, w)-len(rows))]
-    block.rows += rows+offered(denial(prompt, left, w, can) if choice else extras(prompt, index, left, w, can), can)
+    rows = buttons(prompt, index, can and d.is_armed(row), state, lost, left, w, pid, write_only)
+    height = tallest(seal(prompt), left, w) if not write_only and (can or state == "swapped") else len(rows)
+    if writing:
+        field, cursor = write_field(d.write_draft, left, w)
+        block.cursor = cursor, len(block.rows)
+        rows = [field]
+    rows += [[] for _ in range(height-len(rows))]
+    block.rows += rows+offered(denial(prompt, left, w, choose) if choice else extras(prompt, index, left, w, choose), choose)
     if row["flow"]:
         # What was decided stands where the buttons were. The height stays, unless its words need more.
         lines = progress(row["flow"], left, w-left-3)
         gap = max(len(block.rows)-first, len(lines))
         block.rows[first:] = lines+[[] for _ in range(gap-len(lines))]
-    elif can and picks:
-        block.ask = dict(pane=pid, prompt=prompt, picks=[o["id"] for o in picks])
+    elif can and (picks or prompt.get("freeText") is True):
+        block.ask = dict(pane=pid, prompt=prompt, picks=[] if write_only else [o["id"] for o in picks])
+
+
+def write_field(value, left, w):
+    """The controls give their row to the input. Keep the end of the answer at the cursor."""
+    send, close = "↵ 发送", "Esc 关闭"
+    right = w-(1 if w < 32 else 3)-width(close)
+    at = right-(1 if w < 32 else 2)-width(send)
+    start = left+6 if at-left >= 18 else left
+    room = at-start-2
+    tail = []
+    for text, size in reversed(clusters(value)):
+        if size > room:
+            break
+        tail.append(text)
+        room -= size
+    shown = "".join(reversed(tail))
+    field = [Piece(left, "回答", DIM)] if start > left else []
+    if shown:
+        field.append(Piece(start, shown, INK, True))
+    field += [Piece(at, send, INK, True, act="send_write"), Piece(right, close, DIM, act="esc")]
+    return field, start+width(shown)
 
 
 def paint_block(c, block, x, y, on, padded, act):
@@ -509,7 +539,8 @@ def paint_block(c, block, x, y, on, padded, act):
     if block.animal and len(block.rows) > 3:
         c.pixels(x+1, y+1, block.animal)
     if block.cursor:
-        c.cursor = (x+block.cursor, y)
+        cx, cy = block.cursor
+        c.cursor = (x+cx, y+cy)
     if block.note:
         c.notes.append(block.note["n"])
     c.notice = c.notice or block.notice
@@ -527,7 +558,8 @@ def intact(c):
         if not c.proof:
             return False
         x, y, w, h, cells = c.proof
-        if [row[x:x+w] for row in c.cells[y:y+h]] != cells or not (c.offers("yes") or c.offers("widen")):
+        if [row[x:x+w] for row in c.cells[y:y+h]] != cells or not any(
+                c.offers(action) for action in ("yes", "widen", "write", "send_write")):
             return False
     elif not (c.offers("confirm") or c.offers("local_prompt")):
         return False
@@ -1015,6 +1047,8 @@ def footer(c, d, x, y, w):
         c.hit(at, y, 6, 1, "save")
         c.hit(at+9, y, 8, 1, "esc")
         return
+    elif d.writing:
+        return
     else:
         every = ("Esc", "显示全部", "clear") if d.filtering() else ("B", "只看需要你", "alert")
         items = [("↑↓", "选择", "down"), ("↵", "打开", "enter"), ("/", "搜索", "find"), every,
@@ -1280,7 +1314,9 @@ def layout(d, cols, rows):
         d.cramped = True
         c = compose(d, cols, rows)
         d.cramped = False
-    wants = None if d.leaving else d.mark(d.row(c.ask["pane"])) if c.ask else c.wants
+    wants = None if d.leaving else c.wants
+    if c.ask and (c.ask["picks"] or d.writing) and not d.leaving:
+        wants = d.mark(d.row(c.ask["pane"]))
     whole = intact(c)
     if c.wants and not whole:
         for spot in [h for h in c.hits if h[4] in DECIDES]:

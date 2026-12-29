@@ -711,6 +711,86 @@ class Reach(Case):
 
 
 class Answers(Case):
+    def test_write_in_is_bound_to_the_visible_question(self):
+        prompt = choose("补充说明？", [], "write")
+        world = self.one(80, 24, prompt=prompt)
+        self.assertIn("E 填写", world.text())
+        world.key("e")
+        world.turn(b"\x1b[200~" + "中文答复".encode() + b"\x1b[201~").turn()
+        self.assertIn("中文答复", world.text())
+        world.key("esc", "e")
+        self.assertIn("中文答复", world.text())
+        with patch.object(world.client, "answer", wraps=world.client.answer) as answer:
+            world.key("enter")
+            answer.assert_called_once_with("term_rel", prompt, text="中文答复")
+        self.assertEqual(len(world.answers()), 1)
+
+    def test_write_in_scrolls_in_board_and_compact_layouts(self):
+        prompt = choose("要补充什么？", [("维持原样", "")], "write")
+        for w, h in ((80, 24), (120, 36), (200, 50), (46, 16), (80, 17)):
+            with self.subTest(w=w, h=h):
+                world = self.world([session("answer", "codex", "测试会话", "项目", "needs_you", prompt=prompt)], w, h)
+                world.click("write")
+                world.key("中", "文")
+                self.assertIn("中文", world.text())
+                paste = "起始" + "横向滚动" * 80 + "最后一段"
+                world.turn(b"\x1b[200~" + paste.encode() + b"\x1b[201~").turn()
+                x, y = world.desk.last.cursor
+                line = world.desk.last.text()[y]
+                self.assertNotIn("起始", line)
+                self.assertIn("最后一段", line)
+                self.assertIn("↵ 发送", line)
+                self.assertIn("Esc 关闭", line)
+                self.assertLess(x, w)
+                self.whole(world)
+                world.key("enter")
+                self.assertEqual(world.answers()[0][:4], ("answer", "term_answer", prompt["id"], "中文"+paste))
+
+    def test_a_paste_that_does_not_fit_is_refused_whole(self):
+        world = self.one(prompt=choose("补充说明？", [], "write")).key("e", "中")
+        for size, fits in ((20000, False), (100, True)):
+            world.turn(b"\x1b[200~" + b"a" * size + b"\x1b[201~").turn()
+            self.assertEqual(world.desk.write_draft, "中" + "a" * size * fits)
+            self.assertEqual("内容太长" in world.text(), not fits)
+            world.settle(6)
+
+    def test_write_in_refuses_changed_id_or_fingerprint(self):
+        prompt = choose("补充说明？", [], "write")
+        for change in (dict(id="replacement"), dict(fp="different")):
+            with self.subTest(change=change):
+                world = self.one(prompt=prompt).key("e", "答")
+                world.news(prompt=prompt | change).key("enter")
+                self.assertFalse(world.answers())
+                self.assertFalse(world.calls)
+                self.assertIn("请求已更换", world.text())
+                world.key("esc").settle(2).key("e")
+                self.assertEqual(world.desk.write_draft, "")
+
+    def test_write_in_sends_the_checked_choices_with_text(self):
+        prompt = choose("选择检查项", [("[x] 甲", ""), ("[ ] 乙", "")], "write", multi=True)
+        prompt["options"][0]["checked"] = True
+        world = self.one(prompt=prompt).key("e", "答")
+        with patch.object(world.client, "answer", return_value=fakes.Ticket()) as answer:
+            world.key("enter")
+            answer.assert_called_once_with("term_rel", prompt, text="答", options=["1"])
+
+    def test_checkbox_selection_survives_submit_appearing_and_disappearing(self):
+        def boxes(tag, checked):
+            prompt = choose("选择检查项", [("[ ] 甲", ""), ("[x] 乙" if checked else "[ ] 乙", "")],
+                            tag, multi=True)
+            if checked:
+                prompt["options"].append(dict(id="continue", label="Submit", role="neutral"))
+            return prompt
+
+        world = self.one(prompt=boxes("before", False)).key("right", "y")
+        self.assertEqual(world.answers()[-1][3], "2")
+        world.finish().news(prompt=boxes("after", True)).settle(.3)
+        self.assertIn("Y 取消勾选 乙", world.text())
+        world.key("y")
+        self.assertEqual(world.answers()[-1][3], "2")
+        world.finish().news(prompt=boxes("again", False)).settle(.3)
+        self.assertIn("Y 勾选 乙", world.text())
+
     def test_one_key(self):
         for size in SIZES:
             world = self.one(*size)
@@ -1626,7 +1706,8 @@ class Background(Case):
             world.settle()
             self.assertEqual(world.output, "")
         world = self.world(busy()[2:5], 100, 30).settle()
-        later(.45)
+        # Two advances can land on the same colour.
+        Clock.t = (world.desk.frame+1)*.4+.001
         world.output = ""
         world.turn()
         self.assertTrue(0 < len(world.output) < 400, len(world.output))

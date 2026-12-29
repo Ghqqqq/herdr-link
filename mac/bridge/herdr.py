@@ -357,6 +357,33 @@ def display(s, *, path=False):
     return SECRET.sub("[已隐藏]", PRIVATE.sub("[已隐藏]", s))
 
 
+# Characters nobody sees, or that turn the order of the text around them.
+_UNSEEN = re.compile("[\u00ad\u034f\u061c\u115f\u1160\u17b4\u17b5\u180e\u200b-\u200f\u2028-\u202e\u2060-\u206f"
+                     "\u2800\u3164\ufeff\uffa0\U000e0000-\U000e007f]")
+_JOINED = re.compile("(?<=[\u2190-\u2bff\ufe0f\U0001f000-\U0001faff])\u200d")  # the parts of one emoji
+
+
+def reveal(prompt):
+    """What a person approves has to be what stands on the phone. Only there,
+    in an ordinary answer or a plan such characters are part of the language."""
+    if prompt.get("kind") != "approval":
+        return prompt
+
+    def show(value):
+        if isinstance(value, str) and _UNSEEN.search(value):
+            parts = _JOINED.split(value)
+            return "\u200d".join(_UNSEEN.sub(lambda m: f"⟨U+{ord(m[0]):04X}⟩", part) for part in parts)
+        return value
+
+    fields = ("title", "detail", "note", "warning", "diff")
+    seen = {k: show(prompt[k]) for k in fields if k in prompt}
+    options = [{**o, **{k: show(o[k]) for k in ("label", "hint") if k in o}} for o in prompt.get("options", ())]
+    if options == list(prompt.get("options", ())) and all(prompt[k] == v for k, v in seen.items()):
+        return prompt
+    said = "这里有看不见或会改变文字顺序的字符，已用 ⟨U+…⟩ 标出。"
+    return {**prompt, **seen, "options": options, "warning": "\n".join(filter(None, (said, seen.get("warning"))))}
+
+
 def screen_lines(view):
     """A short, passive drawer preview. Clean *before* taking the tail
     so cutting through a private key cannot undo the redaction."""

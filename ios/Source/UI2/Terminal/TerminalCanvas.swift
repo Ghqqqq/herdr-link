@@ -204,7 +204,7 @@ import UIKit
         if highlight != nil, shown.cols != latest.cols || shown.rows != latest.rows { clearSelection(); return }
         guard highlight == nil else { return }
         keepHeld()
-        redraw()
+        redraw(frameOnly: true)
     }
 
     private func goLive() {
@@ -434,12 +434,13 @@ import UIKit
     }
 
     /// Takes over a new state: size of the page, position, rows, cursor.
-    private func redraw(linksNow: Bool = false) {
+    private func redraw(linksNow: Bool = false, frameOnly: Bool = false) {
         guard !isSuspended else { return }
         #if DEBUG
         redraws += 1
         #endif
         // Selected text stands still, whatever happens to size and font meanwhile.
+        let previous = shown.lines
         if highlight == nil { shown = guess.applied(to: latest) }
         guard fitted != .zero else { return }
         isPlacing = true
@@ -452,7 +453,8 @@ import UIKit
         if contentSize != page { contentSize = page }
         if !isReading, !isMoving { contentOffset.y = rest }
         isPlacing = false
-        if linksNow { links = findLinks() } else { findLinksSoon() }
+        if linksNow { links = findLinks() }
+        else if !frameOnly || shown.lines != previous { findLinksSoon() }
         placeRows()
         placeCaret()
         placeHandles()

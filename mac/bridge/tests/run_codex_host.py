@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import signal
 import socket
+import struct
 import subprocess
 import sys
 import tempfile
@@ -70,6 +71,11 @@ if name in ("zsh", "bash"):
     report("login.json")
     if settings["mode"] == "shell-zero":
         sys.exit(0)
+    if settings.get("login_cd"):
+        os.chdir(root)
+        os.environ["PWD"] = str(root)
+    if settings.get("login_mask") is not None:
+        os.umask(settings["login_mask"])
     os.environ["PATH"] = str(root / "bin")
     os.execv(python, [python, isolated, bytecode, root / "tool", "host", script, *args])
 
@@ -93,10 +99,17 @@ if name == "codex":
     if settings["slow_stop"]:
         signal.signal(signal.SIGTERM, lambda *_: report("term.json"))
     if settings["descendant"]:
-        child("descendant")
+        if not os.fork():
+            server.close()
+            signal.signal(signal.SIGTERM, signal.SIG_IGN)
+            report("descendant.json", group=os.getpgrp())
+            pause()
         await_file("descendant.json")
-    report("server.json", host=os.getppid(), argv=sys.argv[1:], cwd=os.getcwd(),
+    mask = os.umask(0o077)
+    os.umask(mask)
+    report("server.json", host=os.getppid(), argv=sys.argv[1:], cwd=os.getcwd(), mask=mask,
            pane=os.environ["HERDR_PANE_ID"], herdr=os.environ["HERDR_SOCKET_PATH"],
+           inherited={key: os.getenv(key) for key in settings.get("inspect_env", [])},
            group=os.getpgrp())
     if mode == "unready":
         pause()
@@ -105,6 +118,15 @@ if name == "codex":
         connection.close()
 
 role, *args = sys.argv[1:]
+if role == "peer":
+    peer = socket.socket(socket.AF_UNIX)
+    peer.bind(args[0])
+    peer.listen()
+    report("peer.json")
+    while True:
+        connection, _ = peer.accept()
+        connection.recv(1)  # like Herdr, wait for a request or EOF
+        connection.close()
 if role == "host":
     script, *args = args
     main = runpy.run_path(script)["main"]
@@ -122,6 +144,10 @@ if role == "host":
         return original_wait(pids, server)
 
     def processes():
+        if settings.get("count_ps"):
+            with (root / "scans").open("a") as log:
+                print(namespace["time"].monotonic(), file=log)
+            return []
         if (root / "ps-unknown").exists():
             (root / "ps-observed").touch()
             return None
@@ -165,13 +191,21 @@ if role == "host":
             return lstat(path)
 
         Path.lstat = disappear
+    if settings.get("count_ps"):
+        # Count the supervisor's steps independently of ps and scheduler latency.
+        class Clock:
+            at = 0
+            def monotonic(self):
+                return self.at
+            def sleep(self, delay):
+                if delay <= .03:  # real server startup and shutdown
+                    time.sleep(delay)
+                self.at += delay
+        namespace["time"] = Clock()
     namespace.update(READY=5 if settings["mode"] == "listen" else settings["ready"], CLIENT=settings["client"], RESTART=settings["restart"], STOP=.65,
-                     CLIENT_POLL=.07, SWEEP_RETRY=.35, _wait=wait, _processes=processes, _clients=clients, _answers=answers)
+                     CLIENT_POLL=namespace["CLIENT_POLL"] if settings.get("count_ps") else .07,
+                     SWEEP_RETRY=.35, _wait=wait, _processes=processes, _clients=clients, _answers=answers)
     sys.exit(main(*args))
-if role == "descendant":
-    signal.signal(signal.SIGTERM, signal.SIG_IGN)
-    report("descendant.json", group=os.getpgrp())
-    pause()
 if role == "wrapper":
     remote, address = args
     assert remote == "--remote"
@@ -321,6 +355,75 @@ class Host(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(self.sockets.stat().st_mode & 0o777, 0o700)
                 os.kill(server["host"], signal.SIGTERM)
                 await self.gone(path, *self.pids())
+
+    async def test_login_keeps_codex_settings_and_drops_app_environment(self):
+        keep = ("CODEX_HOME", "CODEX_SQLITE_HOME", "CODEX_API_KEY", "CODEX_ACCESS_TOKEN", "OPENAI_API_KEY",
+                "OPENAI_BASE_URL", "OPENAI_IDENTITY_TOKEN_FILE", "OPENAI_FEDERATION_RULE_ID",
+                "HTTPS_PROXY", "no_proxy", "SSL_CERT_FILE", "SSH_AUTH_SOCK", "LC_TIME", "PROJECT_TOOL")
+        drop = ("HERDR_LINK_STATE", "HERDR_LINK_HOME_PANE", "HERDR_LINK_CODEX_SERVER",
+                "HERDR_LINK_CODEX_DIR", "HERDR_TAB_ID", "HERDR_WORKSPACE_ID", "CODEX_THREAD_ID", "DYLD_TEST")
+        self.settings["inspect_env"] = keep + drop
+        (self.base / "settings").write_text(json.dumps(self.settings))
+        test = {key: str(self.base / key) for key in keep + drop}
+        peer = self.child(sys.executable, "-I", "-B", self.tool, "peer", self.herdr, "ARG=not_env", "",
+                          env=dict(test, HOME=str(self.base), HERDR_PANE_ID="old", HERDR_SOCKET_PATH="old",
+                                   HERDR_ENV="0", PROJECT_TOOL="one=two"))
+        await until(lambda: self.info("peer"))
+        try:
+            with patch.dict(os.environ, CODEX_HOME="wrong", HERDR_LINK_STATE="private"):
+                _, path, server = await self.launch()
+        finally:
+            peer.terminate()
+            await until(lambda: peer.poll() is not None)
+        os.kill(server["host"], signal.SIGTERM)
+        await self.gone(path, *self.pids())
+        test["PROJECT_TOOL"] = "one=two"
+        self.assertEqual(server["inherited"], {key: test[key] if key in keep else None for key in keep + drop})
+        self.assertEqual((server["pane"], server["herdr"]), (PANE, str(self.herdr)))
+
+    async def test_other_user_environment_is_never_read(self):
+        with patch.object(host.socket, "socket") as sock, patch.object(host, "_argv") as read:
+            peer = sock.return_value.__enter__.return_value
+            peer.getsockopt.return_value = struct.pack("II", 0, os.getuid() + 1)
+            self.assertIsNone(host._environment(self.herdr))
+            read.assert_not_called()
+
+    async def test_unreadable_peer_uses_minimal_environment(self):
+        self.settings["inspect_env"] = ["CODEX_HOME", "SSH_AUTH_SOCK", "XPC_SERVICE_NAME", "HERDR_LINK_STATE"]
+        with patch.dict(os.environ, CODEX_HOME=str(self.base), SSH_AUTH_SOCK="agent", XPC_SERVICE_NAME="app",
+                        HERDR_LINK_STATE="private"):
+            _, path, server = await self.launch()
+        os.kill(server["host"], signal.SIGTERM)
+        await self.gone(path, *self.pids())
+        self.assertEqual(server["inherited"], dict(CODEX_HOME=str(self.base), SSH_AUTH_SOCK="agent",
+                                                   XPC_SERVICE_NAME=None, HERDR_LINK_STATE=None))
+
+    async def test_login_cd_and_private_app_umask_do_not_reach_server(self):
+        self.settings.update(login_cd=True, inspect_env=["PWD"])
+        for mask, login, expected in ((0o077, None, 0o022), (0o027, None, 0o027),
+                                      (0o027, 0o077, 0o077), (0o077, 0o027, 0o027)):
+            with self.subTest(mask=mask, login=login):
+                self.settings["login_mask"] = login
+                (self.base / "server.json").unlink(missing_ok=True)
+                saved = os.umask(mask)
+                try:
+                    _, path, server = await self.launch()
+                finally:
+                    observed = os.umask(saved)
+                os.kill(server["host"], signal.SIGTERM)
+                await self.gone(path, *self.pids())
+                self.assertEqual(observed, mask)
+                self.assertEqual(server["cwd"], str(self.project.resolve()))
+                self.assertEqual(Path(server["inherited"]["PWD"]).resolve(), self.project.resolve())
+                self.assertEqual(server["mask"], expected)
+
+    async def test_client_search_limits_ps_and_checks_at_deadline(self):
+        self.settings.update(client=1.1, count_ps=True, hold_first_scan=True)
+        _, path, _ = await self.launch()
+        (self.base / "scan").touch()
+        await self.gone(path, *self.pids())
+        scans = [float(v) for v in (self.base / "scans").read_text().splitlines()]
+        self.assertEqual([round(v - scans[0], 2) for v in scans], [0, 1, 1.1])
 
     async def test_group_stays_until_the_last_client_exits(self):
         self.settings["descendant"] = True

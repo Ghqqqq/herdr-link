@@ -2306,6 +2306,12 @@ extension Core2Tests {
         prompt.fp = "after-toggle-fp"
         card.prompt = prompt
         rig.current.inbox([card])
+        guard case .rejected = store.answer(prompt, in: rig.id, with: .options([])).state else {
+            return XCTFail("Codex requires a choice or words")
+        }
+        XCTAssertEqual(rig.current.sent("answer").count, 1)
+        card.agent = .agy
+        rig.current.inbox([card])
         let empty = store.answer(prompt, in: rig.id, with: .options([]))
         let request = try XCTUnwrap(rig.current.sent("answer").last)
         XCTAssertEqual(request.options, [])

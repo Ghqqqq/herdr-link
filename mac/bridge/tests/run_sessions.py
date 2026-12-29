@@ -19,6 +19,7 @@ import herdr
 from inbox import Inbox
 from ledger import Ledger
 from readers import Reader
+import sessions
 from sessions import SCREEN, PROVIDERS, target
 from wire import Reject, action, now
 
@@ -435,6 +436,225 @@ class Sessions(unittest.IsolatedAsyncioTestCase):
                 self.assertTrue(self.s.fenced)
         self.assertFalse(self.b.calls)
 
+    async def test_what_nobody_sees_is_shown(self):
+        def shown(detail, kind="approval", label="Once"):
+            self.count += 1
+            req = replace(ASK, id=f"ask-{self.count}")
+            self.b.requests = {req.id: replace(req, kind=kind, questions=(replace(
+                ASK.questions[0], detail=detail, options=(Option("a", label, "accept" if kind == "approval" else "neutral"),)),))}
+            self.change()
+            return self.card()["prompt"]
+        for plain in ("rm *.txt", "echo 梨 é ñ", "git commit -m '👩\u200d🌾 ❤\ufe0f\u200d🔥'", "a\tb\nc"):
+            prompt = shown(plain)
+            self.assertEqual((prompt["detail"], prompt.get("warning")), (plain, None))
+        for hidden, seen in (("rm \u202egpj.sh", "rm ⟨U+202E⟩gpj.sh"), ("cur\u200bl x", "cur⟨U+200B⟩l x"),
+                             ("ls \U000e0072", "ls ⟨U+E0072⟩"), ("a\u200db", "a⟨U+200D⟩b"), ("a\u2800b", "a⟨U+2800⟩b")):
+            prompt = shown(hidden)
+            self.assertEqual(prompt["detail"], seen)
+            self.assertIn("看不见", prompt["warning"])
+            # The answer still names the question as the assistant asked it.
+            self.assertEqual((await self.op("answer").execute())["status"], "delivered")
+        self.assertEqual(shown("می\u200cخواهم", "choice")["detail"], "می\u200cخواهم")
+        self.assertIn("⟨U+202E⟩", shown("ls", label="Yes\u202e")["options"][0]["label"])
+
+    async def test_a_question_beside_the_work_says_so(self):
+        self.b.requests = {ASK.id: replace(ASK, optional=True)}
+        self.change()
+        self.assertIs(self.card()["prompt"]["optional"], True)
+        self.assertFalse(self.s.fenced)
+        self.b.requests = {ASK.id: ASK}
+        self.change()
+        self.assertNotIn("optional", self.card()["prompt"])
+
+    async def test_an_answer_that_did_not_take(self):
+        clock = [1000.0]
+        with patch.object(sessions.time, "monotonic", lambda: clock[0]):
+            self.b.state, self.b.requests = "needs_you", {ASK.id: ASK}
+            self.change()
+            self.assertEqual((await self.op("answer").execute())["status"], "delivered")
+            for wait, unshown in ((1, False), (7, True)):
+                clock[0] += wait
+                self.s.look_again(self.s.previous)
+                self.assertNotIn("prompt", self.card())
+                self.assertEqual((self.s.unshown, self.s.fenced), (unshown, not unshown))
+            parsed = SimpleNamespace(prompt=dict(fp="sky", kind="approval"))
+            self.w.inbox.observe(self.p, parsed, True, ("appearance", 1, False))
+            self.assertEqual(self.card()["prompt"]["fp"], "sky")  # the screen has it
+            self.b.state, self.b.requests = "idle", {}
+            self.change()
+            self.assertFalse(self.s.unshown or self.s.locked or "prompt" in self.card())
+
+    async def test_an_answer_that_did_not_take_after_a_new_connection(self):
+        clock = [1000.0]
+        with patch.object(sessions.time, "monotonic", lambda: clock[0]):
+            self.b.state, self.b.requests = "needs_you", {ASK.id: ASK}
+            self.change()
+            self.assertEqual((await self.op("answer").execute())["status"], "delivered")
+            view = self.s.previous
+            self.b.can = ABILITIES - {"send", "files", "answer", "stop", "engine"}
+            self.change()
+            self.b.can = ABILITIES
+            self.change()
+            self.assertTrue(self.s.fenced)
+            clock[0] += 7
+            self.s.look_again(view)
+            self.assertEqual((self.s.unshown, self.s.fenced), (True, False))
+
+    async def test_an_answered_question_behind_another_looks_again_too(self):
+        beside, first = replace(ASK, id="beside", optional=True), replace(ASK, id="first")
+        clock = [1000.0]
+        with patch.object(sessions.time, "monotonic", lambda: clock[0]):
+            self.b.requests = {beside.id: beside}
+            self.change()
+            self.assertEqual((await self.op("answer").execute())["status"], "delivered")
+            view = self.s.previous
+            clock[0] += 1
+            self.b.requests = {beside.id: beside, first.id: first}
+            self.change()
+            loop = asyncio.get_running_loop()
+            with patch.object(loop, "call_later", wraps=loop.call_later) as later:
+                self.b.requests = {beside.id: beside}  # answered at the Mac, the other one is still open
+                self.change()
+            (delay, again, shown), = [c.args for c in later.call_args_list if c.args[1] == self.s.look_again]
+            self.assertEqual((delay, shown), (5.5, view))
+            self.assertTrue(self.s.pending)
+            clock[0] += delay
+            again(shown)
+            self.assertTrue(self.s.unshown)
+
+    async def test_the_answer_of_the_other_bridge(self):
+        home, provider = await self.open("home")
+        clock = [1000.0]
+        with patch.object(sessions.time, "monotonic", lambda: clock[0]):
+            self.b.state, self.b.requests = "needs_you", {ASK.id: ASK}
+            self.change()
+            other = provider.backends[TID]
+            other.state, other.requests = "needs_you", {ASK.id: ASK}
+            provider.changed(TID)
+            self.assertIn("prompt", self.card(home))
+            self.assertEqual((await self.op("answer").execute())["status"], "delivered")
+            for wait, there in ((0, True), (2, True), (2, False)):
+                clock[0] += wait
+                home.inbox.apply({TID: self.p.copy()}, set())  # nothing has changed
+                self.assertEqual("prompt" in self.card(home), there)
+
+    async def test_an_announced_question_holds_up_messages(self):
+        self.b.state, self.b.turn = "needs_you", "run"
+        self.b.can = frozenset({"turn", "stop", "queue"})
+        self.change()
+        op = self.op("send")
+        self.assertIs(self.s.reserve(op), SCREEN)
+        with self.assertRaisesRegex(Reject, "prompt_pending"):
+            op.check_input()
+        answer = Action(self.w, action(dict(type="answer", id=TID, nonce="flower_screen", prompt="p", fp="f", option="1")))
+        answer.check_input()  # the screen may still answer it
+        self.assertFalse(self.s.fenced)
+        self.b.state, self.b.can = "working", ABILITIES
+        self.change()
+        op.check_input()
+
+    async def test_numbers_of_rows_belong_to_one_conversation(self):
+        self.b.echoes = {"flower_9999": "0:user"}
+        self.change()
+        self.assertEqual(self.s.echo("0:user"), "flower_9999")
+        self.provider.drop()
+        self.assertEqual(self.s.echo("0:user"), "flower_9999")  # only the connection went
+        self.p = dict(pane(sid="orchard"), shown=True)
+        self.w.inbox.apply({TID: self.p}, set())
+        self.assertIs(self.w.inbox.sessions.panes[TID], self.s)
+        self.assertIsNone(self.s.echo("0:user"))
+
+    async def test_done_is_said_at_once_and_kept(self):
+        def status(value):
+            self.p = pane(status=value)
+            self.w.inbox.apply({TID: self.p}, set())
+            return self.card()["state"]
+        self.b.state, self.b.turn = "working", "run"
+        self.change()
+        self.assertEqual(status("working"), "working")
+        clock = [500.0]
+        with patch.object(sessions.time, "monotonic", lambda: clock[0]):
+            self.b.state, self.b.turn = "idle", None
+            self.change()
+            # The phone tells its owner about working, then done. Herdr is late.
+            self.assertEqual(self.card()["state"], "done")
+            self.assertEqual(status("done"), "done")
+            clock[0] += 60
+            self.assertEqual(status("done"), "done")
+            self.assertEqual(status("idle"), "idle")  # seen on the Mac
+            self.assertEqual(status("working"), "idle")  # an old word of Herdr's
+
+    async def test_steps_survive_a_question_in_between(self):
+        two = replace(ASK, id="two", kind="choice", optional=True, questions=tuple(
+            Question(name, f"Which {name}?", (Option("a", "Apple"), Option("b", "Pear"))) for name in ("first", "second")))
+        self.b.requests = {two.id: two}
+        self.change()
+        self.assertEqual((await self.op("answer").execute())["status"], "delivered")
+        step = self.card()["prompt"]
+        self.assertEqual(step["title"], "Which second?")
+        self.b.requests = {two.id: two, ASK.id: ASK}
+        self.change()
+        self.assertEqual(self.card()["prompt"]["title"], "Water plants?")
+        self.b.requests = {two.id: two}
+        self.change()
+        self.assertEqual(self.card()["prompt"], step)
+        self.assertEqual((await self.op("answer").execute())["status"], "delivered")
+        self.assertEqual(self.b.calls[-1][2], (Answer("first", ("a",)), Answer("second", ("a",))))
+
+    async def test_controls_wait_for_what_the_window_shows(self):
+        self.b.state, self.b.turn = "working", "run"
+        self.change()
+        op = self.op("stop")
+        self.b.checking = True
+        task = asyncio.create_task(op.execute())
+        await asyncio.sleep(.1)
+        self.assertFalse(task.done() or self.b.calls)
+        self.b.checking = False
+        self.assertEqual((await asyncio.wait_for(task, 1))["status"], "delivered")
+
+    async def test_controls_wait_while_their_abilities_are_away(self):
+        for kind in ("stop", "answer"):
+            with self.subTest(kind):
+                self.b.calls.clear()
+                self.b.state, self.b.turn = "working", "run"
+                self.b.requests = {ASK.id: ASK} if kind == "answer" else {}
+                self.change()
+                early = self.op("answer") if kind == "answer" else None
+                self.b.checking, self.b.can = True, ABILITIES - {"send", "files", "answer", "stop", "engine"}
+                self.change()
+                op = early or self.op(kind)
+                self.assertIs(self.s.reserve(op), self.s.driver)
+                task = asyncio.create_task(op.execute())
+                await asyncio.sleep(.1)
+                self.assertFalse(task.done() or self.b.calls)
+                self.b.checking, self.b.can = False, ABILITIES
+                self.change()
+                self.assertEqual((await asyncio.wait_for(task, 1))["status"], "delivered")
+                self.assertEqual([c[0] for c in self.b.calls], [kind])
+
+    async def test_questions_of_the_terminal_itself(self):
+        inbox = self.w.inbox
+        trust = SimpleNamespace(prompt=dict(fp="gate", kind="approval", title="Trust this folder?"))
+        look = lambda: inbox.observe(self.p, trust, True, ("appearance", 1, False))
+        look()
+        self.assertEqual((self.card()["state"], self.card()["prompt"]["fp"]), ("needs_you", "gate"))
+        self.assertIs(self.s.reserve(self.op("answer")), SCREEN)
+        inbox.invalidate(TID)
+        self.b.state, self.b.turn = "working", "run"
+        self.change()
+        look()  # painted, but answered long ago
+        self.assertNotIn("prompt", self.card())
+        self.b.state, self.b.turn, self.b.requests = "needs_you", "run", {ASK.id: ASK}
+        self.change()
+        self.assertEqual((await self.op("answer").execute())["status"], "delivered")
+        self.b.state, self.b.turn, self.b.requests = "idle", None, {}
+        self.change()
+        look()
+        self.assertNotIn("prompt", self.card())
+        self.s.consumed = {k: v - 6 for k, v in self.s.consumed.items()}
+        look()
+        self.assertEqual(self.card()["prompt"]["fp"], "gate")
+
     async def test_long_title(self):
         title = "Which of the fruit " + "trees " * 40 + "first?"
         self.b.requests = {ASK.id: replace(ASK, questions=(replace(ASK.questions[0], title=title, detail="Now"),))}
@@ -558,6 +778,7 @@ class Sessions(unittest.IsolatedAsyncioTestCase):
         feeds.active = dict(id=TID)
         self.b.turn = "turn"
         self.b.state = "working"
+        feeds.expect(self.p, "flower_03", "same", 100)  # an echo alone is no proof that Link sent it
         self.b.echoes["flower_03"] = "first"
         self.change()
         feeds.refresh_session(TID, reader, feeds.active)

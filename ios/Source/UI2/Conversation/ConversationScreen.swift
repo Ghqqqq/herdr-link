@@ -22,7 +22,7 @@ struct ConversationScreen: View {
 
     var body: some View {
         let chat = app.store.conversation(id)
-        let card = app.decisions.held[id] ?? app.store.sessions.first { $0.id == id }
+        let card = app.decisions.held[id] ?? app.store.card(id)
         // Pages of workers and messages in the feed use everybody, `chat.crew`.
         let crew = app.store.listed(chat.crew, in: id)
         // The feed ends at the header. Behind it nothing can be seen, but the messages there

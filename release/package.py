@@ -20,13 +20,15 @@ BUNDLE = "local.ghostty.herdr-link"
 DESK_VERSION = "Herdr 首页 3.0"
 DESK_FILES = ("VERSION", ".zshenv", "desk.py", "bridge_client.py", "asks.py", "frame.py", "sky.py",
               "live-boot/.zshenv", "live_window.py", "live.py", "live_app.py", "live_page.py",
+              "desktop_bridge.py", "conversations.py",
               "phone_page.py", "phone_link.py", "qr.py", "shown_file.py",
               "gate.py", "keys.py", "hands.py", "glyphs.py",
               "layout.py", "runtime.py", "paint.py", "accounts.py", "mobile.py", "remote.py",
               "look.py", "settings_page.py", "wallpaper/Ghostty.icns", "wallpaper/herdr-pasture.png",
               "wallpaper/herdr-pasture-dusk.png", "wallpaper/herdr-pasture-dawn.png",
-              "bridge/worker.py", "bridge/codex_host.py", "bridge/claude-link/.claude-plugin/plugin.json",
-              "bridge/claude-link/hooks/register.js", "assets/scene.json")
+              "bridge/worker.py", "bridge/codex_host.py", "assets/scene.json",
+              *("bridge/claude-link/" + name for name in (".claude-plugin/plugin.json", "hooks/hooks.json",
+                                                          "hooks/register.js", "relay.py")))
 EXCLUDE = ("__pycache__", "*.pyc", ".DS_Store", "bin", "_build", "build", "SwiftCache",
            ".git", "DerivedData", "xcuserdata", ".pytest_cache")
 RUNTIME = EXCLUDE + ("tests", "test", "test_*.py", "*_test.py", "run_test*.py", "*.sock", "lock",

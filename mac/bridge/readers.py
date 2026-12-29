@@ -1,12 +1,15 @@
 """Thread-affine feed handles. Only bounded batches leave the reader thread."""
 import asyncio
 from collections import OrderedDict, namedtuple
+from contextlib import closing
 from copy import copy
 import hashlib
 import json
 import os
 from pathlib import Path
 import re
+import sqlite3
+import stat
 
 import feed
 import engine
@@ -88,6 +91,34 @@ def digest(text):
     return hashlib.sha256(normalized.encode()).digest()
 
 
+def sent_nonces(tid, candidates):
+    # The phone and the home pane each own a private ledger. A client id
+    # alone proves nothing, even if it has the right length and alphabet.
+    root = Path.home() / ".config/herdr"
+    paths = {Path(os.getenv("HERDR_LINK_STATE") or root / "iphone-net"),
+             Path(os.getenv("HERDR_DESK_STATE") or root / "desk-state").expanduser()}
+    if "HERDR_LINK_HOME_PANE" in os.environ:
+        paths.add(root / "iphone-net")
+    found = set()
+    for directory in paths:
+        path = directory / "ledger.db"
+        try:
+            info = path.lstat()
+            if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_nlink != 1
+                    or info.st_mode & 0o077 or directory.is_symlink()):
+                continue
+            with closing(sqlite3.connect(path.absolute().as_uri() + "?mode=ro", uri=True, timeout=0)) as db:
+                query = ("SELECT nonce FROM actions WHERE target=? AND kind='send' "
+                         "AND status IN ('reserved','delivered','unknown') AND nonce IN ("
+                         + ",".join("?" for _ in candidates) + ")")
+                found.update(key for key, in db.execute(query, (tid, *candidates)))
+        except FileNotFoundError:
+            continue
+        except (OSError, sqlite3.Error):
+            return None  # transient errors must not become negative evidence
+    return found
+
+
 def preview(item):
     text = herdr.display(item.get("text", ""))
     line = next((s for s in text.splitlines() if s.strip()), "")
@@ -103,6 +134,15 @@ class Reader:
         self.handle = None
         self.card = {}
         self.seen = OrderedDict()
+        self.verified = OrderedDict()
+        self.users = OrderedDict()
+        self.user_bytes = 0
+        self.user_cursor = None
+        self.revision = ""
+        self.repaired = set()
+        self.echoes = {}
+        self.records = OrderedDict()
+        self.blocks = OrderedDict()
         self.turn = "idle"
         self.gen = None
         self.empty_gen = None

@@ -131,9 +131,9 @@ class BridgeClient:
         _wake(self._ui)
         return ticket
 
-    def answer(self, tid, prompt, option=None, text=None) -> Ticket:
+    def answer(self, tid, prompt, option=None, text=None, options=None) -> Ticket:
         return self._action("answer", id=tid, prompt=prompt.get("id"), fp=prompt.get("fp"),
-                            option=option, text=text)
+                            option=option, text=text, options=options)
 
     def stop(self, tid) -> Ticket:
         seen = next((card.get("stateAt") for card in self.sessions if card["id"] == tid), None)
@@ -408,7 +408,8 @@ class BridgeClient:
             conn += 1
             try:
                 self._proc = subprocess.Popen(
-                    ["/opt/homebrew/bin/python3", "-I", "-B", str(bridge / "worker.py")],
+                    ["/opt/homebrew/bin/python3", "-I", "-B", str(Path(__file__).with_name("desktop_bridge.py")),
+                     str(bridge / "worker.py")],
                     env=self._env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                     stderr=subprocess.DEVNULL, bufsize=0)
                 self._serve(self._proc, conn)

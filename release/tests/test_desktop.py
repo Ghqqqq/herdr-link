@@ -200,6 +200,11 @@ class Payload(unittest.TestCase):
         self.assertTrue(page.guard(dict(panes=[pane]), pane))
         info["foreground_processes"] = [leader]
         self.assertFalse(page.guard(dict(panes=[pane]), pane))
-        info["foreground_processes"].append(dict(worker, argv=["Python", "-I", "-B", "/different.py"]))
-        with self.assertRaises(Failure):
-            page.guard(dict(panes=[pane]), pane)
+        through = [*worker["argv"][:3], "/isolated/desk/desktop_bridge.py", worker["argv"][3]]
+        info["foreground_processes"] = [leader, dict(worker, argv=through)]
+        self.assertTrue(page.guard(dict(panes=[pane]), pane))
+        for argv in (["Python", "-I", "-B", "/different.py"], [*through[:4], "/different.py"], through[:4],
+                     [*through, "more"]):
+            info["foreground_processes"] = [leader, dict(worker, argv=argv)]
+            with self.subTest(argv), self.assertRaises(Failure):
+                page.guard(dict(panes=[pane]), pane)

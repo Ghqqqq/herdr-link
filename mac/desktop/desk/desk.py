@@ -56,12 +56,13 @@ SETTLE = 2.5        # seconds that the bridge gets to find the conversation behi
 GRACE = 12          # seconds during which the last known cards stay, marked as old
 HOLD = 1.0          # how long a delivered answer stays on screen
 SMALL = (30, 7)     # below this nothing can be read, so only leaving works
-ANSWERS = {"y", "Y", "n", "N", "w", "W", "enter", "yes", "widen", "no", "confirm", "local_prompt"}  # what can decide something
+ANSWERS = {"y", "Y", "n", "N", "w", "W", "enter", "yes", "widen", "no", "confirm", "local_prompt", "send_write"}
 MOVES = {"up", "down", "left", "right", "pageup", "pagedown"}    # a tab can be part of pasted text
 AGAIN = "松开一秒再按"
 UNENDED = "粘贴没有结束，按 Esc 继续"
 INTERRUPTED = "刚才的粘贴中断了，停一秒，按 ↑ 或 ↓"
 MEMORY = 2000       # answered requests that are remembered after they are gone
+WRITE_BYTES = 16384  # the bridge's limit for one text answer
 
 
 def open_session(ref, kind, force=False, place=None, how=None):
@@ -195,6 +196,8 @@ class Desk:
         self.draft = ""
         self.renaming = ""
         self.rename_for = None
+        self.writing = self.write_for = None
+        self.write_draft = ""
         self.folder = BASE
         self.dirs = []
         self.loading = False
@@ -399,7 +402,7 @@ class Desk:
         before = said()
         self.take()
         self.dirty = True
-        if said() != before:
+        if said() != before or self.live and any(r.get("desk_pending") for r in self.rows):
             self.soon(.05)
         if self.s:
             self.build()
@@ -635,10 +638,13 @@ class Desk:
                 del self.answered[key]
 
     def card_of(self, p):
-        """The bridge's card for this pane, if Herdr's own snapshot names the same agent and conversation."""
+        """Use the bridge card for the conversation verified for this pane."""
         tid = p.get("terminal_id")
         card = self.cards.get(tid) if self.live is not None else None
         p["unsure"] = False
+        if p.get("desk_pending"):
+            p["unsure"] = True
+            return {}
         if not card:
             return {}
         key = card.get("key")
@@ -654,6 +660,9 @@ class Desk:
             self.soon()
         since = self.disputes[tid][2]
         p["unsure"] = self.s_at < since
+        if p.get("desk_session"):
+            p["unsure"] = True
+            return {}
         if found:
             # Codex behind its shared server does not tell Herdr what it talks about. The bridge finds it out by the
             # title. After another title it gets the time to look again, before anything of the card can be answered.
@@ -724,7 +733,7 @@ class Desk:
         ticked = self.ticked.get(pid)
         if ticked and ticked[0]["id"] != prompt["id"]:
             del self.ticked[pid]
-            if follows(ticked[0], prompt):
+            if ticked[2] == p["who"] and follows(ticked[0], prompt):
                 self.picks[pid] = (prompt["id"], ticked[1])
         if pid in self.picks and self.picks[pid][0] != prompt["id"]:
             del self.picks[pid]
@@ -877,6 +886,7 @@ class Desk:
     def clear(self):
         self.shut()
         self.subpage = None
+        self.writing = None
         self.view = self.renaming = self.draft = self.query = self.filter_kind = self.msg = ""
         self.find = self.loading = False
         self.lane = None
@@ -906,7 +916,7 @@ class Desk:
     def answering(self, row):
         """Whether this request can be answered from here, or why not."""
         prompt = row["prompt"]
-        if not self.answers or prompt.get("more") or not options(prompt):
+        if not self.answers or prompt.get("more") or not (options(prompt) or prompt.get("freeText") is True):
             return "elsewhere"
         if self.find or self.renaming:
             return "typing"
@@ -941,9 +951,12 @@ class Desk:
         if row["pane_id"] in self.doubts or None in self.doubts or self.answering(row) != "open":
             return None
         prompt, no = row["prompt"], refusal(row["prompt"])
-        return ("ask", *row["who"], row["title"], row["folder"], row["project"], row["card"].get("folder"),
-                prompt["id"], prompt["fp"], seal(prompt), options(prompt)[self.pick(row)]["id"], no and no["id"],
-                self.is_armed(row))
+        mark = (*row["who"], row["title"], row["folder"], row["project"], row["card"].get("folder"),
+                prompt["id"], prompt["fp"], seal(prompt))
+        if self.writing:
+            return ("write", *mark) if self.writing == self.write_binding(row) else None
+        picks = options(prompt)
+        return ("ask", *mark, picks[self.pick(row)]["id"], no and no["id"], self.is_armed(row)) if picks else None
 
     def current_consent(self):
         """What a deciding key would do by the data of this moment."""
@@ -1009,15 +1022,74 @@ class Desk:
             self.armed, self.armed_until = (row["who"], prompt["id"], option["id"]), time.monotonic()+8
             self.notify("这个选项放宽了权限，按 W 确认", 8)
             return
+        self.send_answer(row, said(prompt, option), option=option["id"], quick=toggles(option))
+
+    @staticmethod
+    def write_binding(row):
+        prompt = row and row["prompt"]
+        if prompt and prompt.get("freeText") is True:
+            return row["who"], prompt["id"], prompt["fp"]
+
+    def begin_write(self):
+        row, page = self.row(self.picked), self.last
+        bound = self.write_binding(row)
+        if (not bound or not page or not page.ask or not page.offers("write")
+                or page.whose != (row["who"], row["prompt"]["id"])
+                or seal(page.ask["prompt"]) != seal(row["prompt"]) or self.answering(row) != "open"):
+            return False
+        self.shut()
+        if self.write_for != bound:
+            self.write_draft = ""
+        self.writing = self.write_for = bound
+        self.steered = True
+
+    def edit_write(self, key, typed=None):
+        if key == "esc":
+            self.shut()
+            self.writing = None
+        elif key in ("enter", "send_write"):
+            row = self.row(self.picked)
+            if not row or self.write_binding(row) != self.writing:
+                self.notify("请求已更换，按 Esc 关闭")
+            elif not self.write_draft.strip():
+                self.notify("请先填写回答")
+            elif self.decide():
+                text = self.write_draft
+                self.writing = self.write_for = None
+                self.write_draft = ""
+                picks = [o["id"] for o in row["prompt"]["options"] if o.get("checked") is True]
+                fields = {"options": picks} if picks else {}
+                self.send_answer(row, "发送回答", text=text, **fields)
+        elif typed is not None:
+            more = "".join(c if c.isprintable() else " " if c.isspace() else "" for c in typed.replace("\r\n", "\n"))
+            if len((self.write_draft+more).encode()) > WRITE_BYTES:
+                self.notify("内容太长，没有粘贴")
+            else:
+                self.write_draft += more
+        elif key == "back":
+            self.write_draft = self.write_draft[:-1]
+        elif key == "clearline":
+            self.write_draft = ""
+        elif len(key) == 1 and key.isprintable():
+            if len((self.write_draft+key).encode()) <= WRITE_BYTES:
+                self.write_draft += key
+        else:
+            return False
+        self.dirty = True
+        return True
+
+    def send_answer(self, row, words, quick=False, **fields):
+        self.shut()
         self.msg = ""
+        prompt = row["prompt"]
         tid = row["terminal_id"]
         self.answered[tid, prompt["id"]] = "sent"
         self.forgive(row["who"], prompt["id"])
-        if toggles(option):
-            self.ticked[row["pane_id"]] = (prompt, option["id"])
-        ticket = self.client.answer(tid, prompt, option=option["id"])
-        self.flows.append(dict(ticket=ticket, prompt=prompt, id=prompt["id"], tid=tid, said=said(prompt, option),
-                               phase="sending", until=0, quick=toggles(option), pane=row["pane_id"], who=row["who"],
+        if quick:
+            self.ticked[row["pane_id"]] = (prompt, fields["option"], row["who"])
+        ticket = self.client.answer(tid, prompt, **fields)
+        self.flows.append(dict(ticket=ticket, prompt=prompt, id=prompt["id"], tid=tid, said=words,
+                               phase="sending", until=0, quick=quick, pane=row["pane_id"], who=row["who"],
                                title=row["title"], since=row["since"]))
         self.settle()
         self.build()
@@ -1354,7 +1426,7 @@ class Desk:
 
     def do(self, k):
         # A printable way back avoids the Escape delay of SSH terminals.
-        typing = self.renaming or self.find or (isinstance(self.subpage, Remote) and self.subpage.stage == "manual")
+        typing = self.writing or self.renaming or self.find or (isinstance(self.subpage, Remote) and self.subpage.stage == "manual")
         if k in ("q", "Q") and not typing and (self.view or self.subpage or self.filtering()):
             k = "esc"
         cols, rows = size()
@@ -1368,6 +1440,8 @@ class Desk:
             return False
         if self.subpage is not None:
             return self.subpage.handle(k)
+        if self.writing:
+            return self.edit_write(k)
         if k == "esc":
             self.shut()
             if self.view == "dirs" and self.find:
@@ -1403,6 +1477,8 @@ class Desk:
         if k == "clear":
             self.steered = False
             self.clear()
+        elif low in ("e", "write"):
+            return self.begin_write()
         elif low in ("y", "yes"):
             self.answer(True)
         elif low in ("n", "no"):
@@ -1617,7 +1693,7 @@ class Desk:
         """Some bytes from the terminal, which arrived at this time."""
         settled = self.gate.calm(now)
         self.silent, self.heard, self.gate.empty = now-self.heard >= 1, now, None
-        events = decoder.feed(raw)
+        events = decoder.feed(raw, paste_limit=WRITE_BYTES+1) if self.writing else decoder.feed(raw)
         self.take_input(events, settled, decoder.older)
 
     def take_input(self, events, settled=False, older=0):
@@ -1669,7 +1745,9 @@ class Desk:
                 return
             data = "up" if button == 64 else "down" if button == 65 else self.last.click(x, y) if button == 0 else None
         self.clicked = op == "mouse"
-        if op in ("key", "alt", "mouse") and data and (data in ANSWERS or data.startswith("pick:")):
+        decides = data in ("enter", "send_write") if self.writing else isinstance(data, str) and (
+            data in ANSWERS or data.startswith("pick:"))
+        if op in ("key", "alt", "mouse") and decides:
             self.quiet = self.gate.press(time.monotonic(), alone and settled)
         elif op in ("key", "mouse") and data in MOVES and alone and self.silent:
             self.barred = False         # a hand is at work again
@@ -1683,6 +1761,8 @@ class Desk:
             if isinstance(self.subpage, Remote) and self.subpage.stage == "manual":
                 self.subpage.edit = "".join(c for c in data.strip() if c.isprintable())[:276]
                 self.dirty = True
+            elif self.writing:
+                self.edit_write("", typed=data)
             elif self.find or self.renaming:
                 self.edit_text("", typed=data)
             return

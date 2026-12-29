@@ -163,7 +163,7 @@ extension AppStore {
         withObservationTracking {
             _ = store.sessions
             for mac in store.all {
-                _ = mac.link
+                _ = mac.steadyLink
                 _ = mac.accepts
             }
         } onChange: { [weak self] in
@@ -177,16 +177,19 @@ extension AppStore {
     /// with all its buttons while it fades out of the list.
     @ObservationIgnored private var farewells: [SessionID: Phase] = [:]
     private func farewell(_ id: SessionID) -> Phase? {
-        guard let words = farewells[id], store.sessions.first(where: { $0.id == id })?.state != .needsYou else { return nil }
+        guard let words = farewells[id], store.card(id)?.state != .needsYou else { return nil }
         return words
     }
 
     /// Cards that stay in their place for a moment after they were answered,
     /// although the Mac already counts them as running.
     var held: [SessionID: SessionCard] {
-        var cards = entries.compactMapValues { entry in
+        var cards = entries.compactMapValues { entry -> SessionCard? in
+            guard let current = store.card(entry.card.id), current.owns(DraftRecipient(entry.card)) else { return nil }
             switch entry.phase {
-            case .sending, .delivered, .elsewhere: return entry.card
+            case .sending: return entry.card
+            case .delivered: return current.prompt == nil || current.prompt == entry.card.prompt ? entry.card : nil
+            case .elsewhere: return current.state == .needsYou ? nil : entry.card
             case .open, .uncertain: return nil
             }
         }
@@ -204,11 +207,12 @@ extension AppStore {
     }
 
     private func isLive(_ id: SessionID) -> Bool { isLive(store.of(id)) }
-    private func isLive(_ mac: AppStore) -> Bool { if case .online = mac.link { return true } else { return false } }
+    private func isLive(_ mac: AppStore) -> Bool { if case .online = mac.steadyLink { return true } else { return false } }
 
     /// Holds between the change of the inbox and `follow`, so that the card never leaves in between.
     private func settledElsewhere(_ id: SessionID) -> Bool {
-        guard isLive(id), entries[id] == nil, waiting[id] != nil, let card = store.sessions.first(where: { $0.id == id }) else { return false }
+        guard isLive(id), entries[id] == nil, let old = waiting[id], let card = store.card(id),
+              card.owns(DraftRecipient(old)) else { return false }
         return card.state != .needsYou
     }
 
@@ -246,7 +250,7 @@ extension AppStore {
     @discardableResult
     func answer(_ prompt: Prompt, on card: SessionCard, with answer: Answer, asking: Prompt.Option? = nil, at place: AnswerGate.Spot.Place) -> Bool {
         let spot = AnswerGate.Spot(session: card.id, place: place), answer = withTicks(answer, prompt, card)
-        guard store.of(card.id).accepts, isIdle(card.id), let watch = watches[spot]?.watch else { return false }
+        guard store.of(card.id).canAnswer, isIdle(card.id), let watch = watches[spot]?.watch else { return false }
         var touch = FingerWatch.current
         if answer.words != nil {
             touch?.point = nil
@@ -267,17 +271,17 @@ extension AppStore {
         return true
     }
 
-    /// What was ticked here goes along with words of one's own. As long as the ticks are those
-    /// of the Mac, the words alone say everything.
+    /// The screen keeps its own ticks. A bound answer must name every selection.
     private func withTicks(_ answer: Answer, _ prompt: Prompt, _ card: SessionCard) -> Answer {
-        guard case .text(let text) = answer, card.takesEveryTick, prompt.multi == true else { return answer }
+        guard case .text(let text) = answer, prompt.multi == true else { return answer }
         let ticks = ticked(prompt, in: card.id)
-        return ticks == Ticks(prompt) ? answer : .both(ticks.ids(prompt), text)
+        if prompt.assurance == .bound { return ticks.chosen.isEmpty ? answer : .both(ticks.ids(prompt), text) }
+        return card.takesEveryTick && ticks != Ticks(prompt) ? .both(ticks.ids(prompt), text) : answer
     }
 
     /// Why the tap did not count, for the key that took it.
     func nudge(_ prompt: Prompt, at spot: AnswerGate.Spot) -> Nudge {
-        if !store.of(spot.session).accepts { return .checking }
+        if !store.of(spot.session).canAnswer { return .checking }
         if gate.wasAnswered(prompt.id, in: spot.session) { return .answered }
         return watches[spot]?.watch?.isRenewed == true ? .renewed : .moving
     }
@@ -439,6 +443,7 @@ extension AppStore {
         while FingerWatch.rest < Self.calm, entries[id]?.token == token { try? await Task.sleep(for: .milliseconds(120)) }
         guard entries[id]?.token == token else { return }
         farewells[id] = entries[id]?.phase
+        if waiting[id] == nil { ticks[id] = nil }
         Motion.move.run { entries[id] = nil }
     }
 
@@ -446,8 +451,21 @@ extension AppStore {
     /// Mac, and remarks about requests that are gone.
     func follow(_ sessions: [SessionCard]) {
         let now = Dictionary(sessions.map { ($0.id, $0) }) { first, _ in first }
+        for (id, old) in waiting where now[id]?.owns(DraftRecipient(old)) != true {
+            waiting[id] = nil
+            ticks[id] = nil
+            trails[id] = nil
+        }
         for (id, entry) in entries {
             let card = now[id]
+            if let card, !card.owns(DraftRecipient(entry.card)) {
+                // The store still follows a pending result, separately from this screen.
+                entries[id] = nil
+                answering[id] = nil
+                ticks[id] = nil
+                trails[id] = nil
+                continue
+            }
             switch entry.phase {
             case .open:
                 // A remark belongs to the request that it was made about.
@@ -463,8 +481,13 @@ extension AppStore {
                 }
             case .delivered:
                 // The next question takes the place at once.
-                if let prompt = card?.prompt, prompt.id != entry.card.prompt?.id { Motion.lamp.run { entries[id] = nil } }
-            case .sending, .elsewhere: break
+                if let prompt = card?.prompt, prompt != entry.card.prompt { Motion.lamp.run { entries[id] = nil } }
+            case .elsewhere:
+                if card?.state == .needsYou {
+                    if card?.prompt != entry.card.prompt { ticks[id] = nil }
+                    Motion.lamp.run { entries[id] = nil }
+                }
+            case .sending: break
             }
         }
         for (id, card) in waiting where entries[id] == nil && now[id] != nil && now[id]?.state != .needsYou && isLive(id) {
@@ -486,11 +509,11 @@ extension AppStore {
             if card.prompt != nil { next[card.id] = card } else if !isLive(card.id) { next[card.id] = waiting[card.id] }
         }
         if next != waiting { waiting = next }
-        if store.all.allSatisfy({ if case .online = $0.link { return true } else { return false } }) {
+        if store.all.allSatisfy(isLive) {
             let open = Set(next.values.compactMap { $0.prompt?.id })
             if !unfolded.isSubset(of: open) { unfolded.formIntersection(open) }
         }
         for id in trails.keys where now[id]?.state != .needsYou && isLive(id) { trails[id] = nil }
-        for id in ticks.keys where next[id]?.prompt?.multi != true && isLive(id) { ticks[id] = nil }
+        for id in ticks.keys where next[id]?.prompt?.multi != true && isLive(id) && entries[id]?.phase != .elsewhere { ticks[id] = nil }
     }
 }

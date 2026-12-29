@@ -8,7 +8,8 @@ Herdr Link puts a home page into [Herdr](https://herdr.dev), the terminal
 multiplexer for agents, and connects it to a native iPhone app over your own
 Tailscale network. You read conversations instead of a tiny terminal, answer
 questions and approvals with a tap, start new work, and see which assistant sent
-out which worker. There is no server in between.
+out which worker. It talks to Codex, Claude Code and Antigravity themselves, and
+there is no server in between.
 
 <a href="#on-the-phone">On the phone</a> &nbsp;·&nbsp; <a href="#on-the-mac">On the Mac</a> &nbsp;·&nbsp; <a href="#the-family">The family</a> &nbsp;·&nbsp; <a href="#how-it-fits-together">How it fits together</a> &nbsp;·&nbsp; <a href="#try-it">Try it</a> &nbsp;·&nbsp; <a href="README.zh-CN.md">中文</a>
 
@@ -37,7 +38,7 @@ out which worker. There is no server in between.
 </tr>
 <tr>
 <td valign="top"><b>What needs you comes first.</b> Approve, refuse or answer on the card. The sky turns to sunset when somebody waits.</td>
-<td valign="top"><b>Conversations, not a screen.</b> Messages, folded tools, diffs and pictures come from the record on the Mac. The real terminal is one tap away.</td>
+<td valign="top"><b>Conversations, not a screen.</b> Messages, folded tools, diffs and pictures come from the record on the Mac, questions and live state from the assistant itself. The real terminal is one tap away.</td>
 <td valign="top"><b>Who works for whom.</b> Workers of all three assistants, what they were asked and what they brought back.</td>
 </tr>
 </table>
@@ -109,11 +110,11 @@ flowchart LR
   phone["iPhone app<br/>SwiftUI"] -- "Tailscale, one owner, one device" --> host["Host<br/>Go, tsnet"]
   home["Home in the terminal<br/>Python"] --> bridge
   host --> bridge["Bridge<br/>Python"]
-  bridge -- "socket" --> herdr["Herdr"]
-  herdr --> claude["Claude Code"]
-  herdr --> codex["Codex"]
-  herdr --> agy["Antigravity"]
-  bridge -. "reads transcripts and worker records" .-> claude & codex & agy
+  bridge -- "module socket" --> claude["Claude Code"]
+  bridge -- "app-server" --> codex["Codex"]
+  bridge -- "local server" --> agy["Antigravity"]
+  bridge -. "screen fallback" .-> herdr["Herdr"]
+  herdr -.-> claude & codex & agy
   claude -- "Fugato" --> workers(("workers"))
   codex -- "Codex Fugato" --> workers
   agy -- "Anti-Fugato" --> workers
@@ -123,7 +124,7 @@ flowchart LR
 | --- | --- |
 | [`ios/`](ios/README.md) | The app for iPhone, iPhone Duo and iPad. SwiftUI, iOS 17 or later |
 | `mac/phone/` | The host: a small menu bar app with its own Tailscale node |
-| `mac/bridge/` | Turns Herdr, transcripts and worker records into one protocol |
+| `mac/bridge/` | Talks to each assistant, reads records and falls back to Herdr |
 | `mac/desktop/` | The home, the wallpapers and the icons |
 | `mac/desk/` | The page for the older phone version and for Safari |
 | [`docs/protocol-v2.md`](docs/protocol-v2.md) | The contract between phone, host and bridge |
@@ -132,10 +133,24 @@ flowchart LR
 
 **Your data stays with you.** The host accepts one phone of one owner, by its
 Tailscale app and by the node in Herdr Link itself, and checks it with Tailscale
-on every connection. It opens no port in your local network or
-on the internet. Conversations are read from the files that the assistants keep
-on the Mac anyway. Whoever can use the paired phone can run commands on the Mac,
-so take its permission back in the home when you lose it.
+on every connection. It opens no port in your local network or on the internet.
+Conversations are read from the files that the assistants keep on the Mac anyway,
+everything else goes over local sockets and `127.0.0.1`. Whoever can use the paired
+phone can run commands on the Mac, so take its permission back in the home when
+you lose it.
+
+### How it reaches the assistants
+
+Messages, answers, approvals and stop go to the assistant itself, usually within
+a tenth of a second. The dialog on the Mac stays open too, and a draft in its input
+field stays where it is. Whatever an assistant offers no way for is read from its
+terminal and typed there, after another look at the screen.
+
+| | Through | Still in the terminal | Sessions you start by hand |
+|---|---|---|---|
+| Codex | An app-server of its own for every window | The first message, plan approval, `/` commands | Join when Codex uses its shared server |
+| Claude Code | A small module, from 2.1.354 | Files, plan approval, `/` commands | Copy `mac/bridge/claude-link` to `~/.claude/skills/herdr-link` once |
+| Antigravity | Its own local server | The first message, model and effort, `/` commands | Nothing to do |
 
 ## Try it
 
@@ -165,6 +180,7 @@ release/build-mac.zsh && release/install-mac.zsh --apply
 
 The build runs the Mac tests. On another Mac, `--quick` skips them.
 Use `release/install-mac.zsh --check` to preview an install after building.
+Sessions keep running through an update. Open them again to use what is new.
 Keep the [backup for rollback](release/README.md).
 
 For an iPhone, choose your Personal Team in Xcode. A free profile usually lasts

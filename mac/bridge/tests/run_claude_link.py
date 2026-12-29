@@ -260,7 +260,7 @@ class Previews(unittest.TestCase):
 
     def preview(self, tool, reason="", **body):
         raw = dict(APPROVAL, tool=tool, input=body, reason=reason, suggestions=[])
-        req = claude_link._request(raw, "turn1", str(self.root))
+        req = claude_link._request(raw, str(self.root))
         self.assertEqual(req.raw["input"], body)
         q, = req.questions
         self.assertLessEqual(len(q.title), 160)
@@ -713,7 +713,7 @@ class Link(unittest.IsolatedAsyncioTestCase):
 
     async def test_bad_frames_and_token(self):
         for bad in [b"{\n", b"[]\n", b"1\n", b"\xff\n", b"x" * (claude_link.LIMIT + 1) + b"\n",
-                    dict(type="garbage"), snapshot(status="unknown"), snapshot(session="other"),
+                    dict(type="garbage"), snapshot(session="other"),
                     snapshot(token="wrong"), snapshot([dict(APPROVAL, kind="made-up")])]:
             fake, b = await self.attach()
             if isinstance(bad, bytes):
@@ -726,6 +726,17 @@ class Link(unittest.IsolatedAsyncioTestCase):
         wrong.send(snapshot(token="bad"))
         self.assertEqual(await wrong.reader.read(1), b"")
         self.assertFalse(self.link.backends)
+
+    async def test_words_of_a_later_claude(self):
+        fake, b = await self.attach()
+        for later in (snapshot(status="dreaming"), snapshot(status="waiting", waitingFor="a new kind of dialog")):
+            fake.send(later)
+            await until(lambda: b.state == "needs_you")
+            self.assertTrue(b.attached)
+            self.assertFalse(b.requests or b.can & {"send", "requests", "answer"})  # the screen has it
+            fake.send(snapshot())
+            await until(lambda: b.state == "idle")
+            self.assertIn("send", b.can)
 
     async def test_disconnect_reload_uncertain_and_stale_answer(self):
         fake, b = await self.attach(APPROVAL)

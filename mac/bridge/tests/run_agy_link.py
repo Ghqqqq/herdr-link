@@ -8,8 +8,10 @@ import json
 import os
 from pathlib import Path
 import secrets
+import socket
 import sys
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -17,10 +19,11 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
 import agy_link as agy
 from backend import Answer, Target, Uncertain
+from sessions import Session
 from wire import Reject
 
 
-T = Target("term_a", "w4:p5", "agy", cwd="/orchard", session_id="peach", pid=77)
+T = Target("term_a", "w4:p5", "agy", cwd="/orchard", session_id="peach", pid=os.getpid())
 TRAJ = "basket"
 RUN = "CASCADE_RUN_STATUS_RUNNING"
 IDLE = "CASCADE_RUN_STATUS_IDLE"
@@ -40,6 +43,7 @@ COMMAND = dict(type="CORTEX_STEP_TYPE_GENERIC", status="CORTEX_STEP_STATUS_WAITI
                generic=dict(args=dict(CommandLine="printf fruit")))
 FILE = dict(COMMAND, generic=dict(args=dict(Path="fruit.txt", Content="pear")),
             requestedInteraction=dict(permission=dict(resource=dict(action="write_file", target="fruit.txt"))))
+TAIL = dict(type="CORTEX_STEP_TYPE_PLANNER_RESPONSE", status="CORTEX_STEP_STATUS_DONE", metadata={})
 WRITE = {"SendUserCascadeMessage", "HandleCascadeUserInteraction", "CancelCascadeInvocation"}
 
 
@@ -56,6 +60,7 @@ class Fake:
         self.status = IDLE
         self.version = "1.6.5"
         self.stream = None
+        self.executor = {}
         self.sessions = {T.session_id}
         self.writes = []
         self.reads = 0
@@ -87,7 +92,7 @@ class Fake:
     def update(self, *, delta=None, **kw):
         if delta is None:
             delta = dict(steps=self.steps, indices=list(range(len(self.steps))), totalLength=len(self.steps))
-        body = dict(conversationId=T.session_id, trajectoryId=TRAJ, status=self.status,
+        body = dict(conversationId=T.session_id, trajectoryId=TRAJ, status=self.status, executorMetadata=self.executor,
                     mainTrajectoryUpdate=dict(stepsUpdate=delta))
         body.update(kw)
         self.frame(dict(update=body))
@@ -107,11 +112,27 @@ class Fake:
         if self.stream:
             self.update()
 
+    def queue(self, data, files):
+        # The small fields in this fixture all have one-byte lengths.
+        def field(tag, value):
+            return tag + bytes([len(value)]) + value
+
+        user = field(b"\x9a\x01", data["clientMessageId"].encode())
+        for item in data["items"]:
+            user += field(b"\x1a", field(b"\x0a", item["text"].encode()))
+        for raw in files:
+            user += field(b"\x4a", field(b"\x12", raw))
+        step = b"\x08\x0e" + field(b"\x9a\x01", user)
+        entry = dict(id="q1", stepPayload=base64.b64encode(step).decode())
+        self.update(pendingAgentMessagesUpdate=dict(totalLength=1, indices=[0], pendingAgentMessages=[entry]))
+
     def rpc(self, method, data):
         if method in WRITE:
             self.writes.append((method, data))
         if method == "GetAllCascadeTrajectories":
-            summary = dict(trajectoryId=TRAJ, status=self.status, stepCount=len(self.steps))
+            summary = dict(trajectoryId=TRAJ, status=self.status, stepCount=len(self.steps),
+                           executorMetadata=self.executor,
+                           waitingSteps=[i for i, s in enumerate(self.steps) if s["status"] == agy._WAIT])
             return dict(trajectorySummaries={sid: summary for sid in self.sessions})
         assert data["cascadeId"] == T.session_id
         if method == "GetCascadeTrajectorySteps":
@@ -123,7 +144,10 @@ class Fake:
         if method == "SendUserCascadeMessage":
             if self.mode == "no-confirm":
                 return {}
-            media = [dict(intrinsicMetadata=dict(sha256=sha256(base64.b64decode(m["inlineData"])).hexdigest()))
+            if self.mode == "queue":
+                self.queue(data, [base64.b64decode(m["inlineData"]) for m in data.get("media", [])])
+                return {}
+            media = [dict(m, intrinsicMetadata=dict(sha256=sha256(base64.b64decode(m["inlineData"])).hexdigest()))
                      for m in data.get("media", [])]
             self.steps.append(dict(START, userInput=dict(clientMessageId=data["clientMessageId"], media=media)))
             self.status = RUN
@@ -141,7 +165,10 @@ class Fake:
                 response["askQuestion"]["responses"][0]["selectedOptionIds"] = ["y"]
             self.settle(response)
         elif method == "CancelCascadeInvocation":
-            self.status = IDLE
+            if self.mode == "next-turn":
+                self.steps.append(dict(START, metadata=dict(META, executionId="summer")))
+            else:
+                self.status = IDLE
             if self.stream:
                 self.update()
         else:
@@ -236,6 +263,41 @@ class Tests(unittest.IsolatedAsyncioTestCase):
             await b.set_engine("any", "low")
         self.assertEqual(len(self.fake.writes), 3)
 
+    async def test_stop_before_next_turn_without_idle(self):
+        self.fake.status = RUN
+        self.fake.mode = "next-turn"
+        b = await self.attach()
+        async with asyncio.timeout(3):
+            await b.stop(b.turn)
+        self.assertEqual((b.turn, b.state), ("summer", "working"))
+        self.assertEqual(len(self.fake.writes), 1)
+
+    async def test_stop_with_executionless_tail(self):
+        self.fake.status = RUN
+        self.fake.steps.append(TAIL)
+        b = await self.attach()
+        self.assertEqual(b.turn, "season")
+        self.fake.steps[0] = dict(START, metadata=dict(META, executionId="summer"))
+        with self.assertRaisesRegex(Reject, "not_running"):
+            await b.stop(b.turn)
+        self.assertFalse(self.fake.writes)
+        self.fake.steps[0] = START
+        await b.stop(b.turn)
+        self.assertEqual(b.state, "idle")
+
+    async def test_stop_checks_executor(self):
+        self.fake.status = RUN
+        self.fake.steps = [TAIL]
+        self.fake.executor = dict(executionId="season")
+        b = await self.attach()
+        self.fake.executor = dict(executionId="summer")
+        with self.assertRaisesRegex(Reject, "not_running"):
+            await b.stop("season")
+        self.assertFalse(self.fake.writes)
+        self.fake.executor = dict(executionId="season")
+        await b.stop("season")
+        self.assertEqual(b.state, "idle")
+
     async def test_choices_and_invalid_answer(self):
         b = await self.attach(ASK)
         rid = next(iter(b.requests))
@@ -329,7 +391,90 @@ class Tests(unittest.IsolatedAsyncioTestCase):
         self.fake.steps[-1] = dict(COMMAND, completedInteractions=[completed])
         self.fake.update()
         await until(lambda: not b.requests)
+        self.assertIs(self.link.backends.get(T.terminal_id), b)
+        self.assertEqual(b.state, "working")
         self.assertFalse(self.fake.writes)
+
+    async def test_waiting_step_shapes(self):
+        def write(**flags):
+            return dict(FILE, generic=dict(args=dict(FILE["generic"]["args"], **flags)))
+
+        def edit(**changes):
+            return dict(FILE, generic=dict(args=dict(Path="fruit.txt", **changes)),
+                        requestedInteraction=dict(permission=dict(resource=dict(action="edit_file", target="fruit.txt"))))
+
+        def other(kind):
+            return dict(COMMAND, requestedInteraction={kind: {}})
+
+        first = dict(Target="apple", Replacement="pear")
+        second = dict(Target="nut", Replacement="seed")
+        completed = dict(request=COMMAND["requestedInteraction"], response=dict(permission={}))
+        file_buttons = ("once", "deny")
+        cases = [
+            ("command", COMMAND, ("once", "conversation", "global", "deny")),
+            ("choice", ASK, ("x", "y")),
+            ("create", FILE, file_buttons),
+            ("overwrite", write(Overwrite=True), file_buttons),
+            ("append", write(Append=True), file_buttons),
+            ("edit", edit(**first), file_buttons),
+            ("several", edit(Edits=[first, second]), file_buttons),
+            ("completed", dict(COMMAND, completedInteractions=[completed]), ()),
+            ("MCP", other("mcp"), None),
+            ("browser", dict(COMMAND, requestedInteraction=dict(permission=dict(
+                resource=dict(action="browser", target="local")))), None),
+            ("plan", other("planReview"), None),
+            ("file permission", other("filePermission"), None),
+            ("unknown", other("other"), None),
+            ("bad edit", edit(Edits=[first, {}]), None),
+            ("other path", edit(Edits=[first, dict(second, Path="seed.txt")]), None),
+            ("ambiguous", write(Append=True, Overwrite=True), None),
+            ("choice after permission", dict(ASK, completedInteractions=[completed]), ("x", "y")),
+        ]
+        b = await self.attach()
+        stream = self.fake.stream
+        worker = SimpleNamespace(feeds=SimpleNamespace(refresh=asyncio.Event()), engines=SimpleNamespace(waiting={}))
+        inbox = SimpleNamespace(invalidate=lambda _: None, request_screen=lambda _: None, states={},
+                                worker=worker, changed=asyncio.Event())
+        session = Session(inbox, dict(terminal_id=T.terminal_id, kind="agy"))
+        self.fake.status = RUN
+        for i, (name, step, buttons) in enumerate(cases):
+            with self.subTest(name):
+                nonce = f"shape_{i:02}"
+                self.fake.steps = [dict(START, userInput=dict(clientMessageId=nonce)), step]
+                self.fake.update()
+                await until(lambda: nonce in b.echoes or not b.can)
+                self.assertIs(self.link.backends.get(T.terminal_id), b)
+                self.assertIs(self.fake.stream, stream)
+                self.assertTrue({"turn", "stop", "send", "queue", "requests"} <= b.can)
+                self.assertEqual(b.state, "working" if buttons == () else "needs_you")
+                session.bind(b)
+                self.assertEqual(session.unshown, buttons is None)
+                self.assertEqual(session.pending, bool(buttons))
+                if not buttons:
+                    self.assertFalse(b.requests)
+                    continue
+                q = session.view.request.questions[0]
+                self.assertEqual(tuple(o.id for o in q.options), buttons)
+                if name in ("overwrite", "append"):
+                    self.assertIn(name, q.title.lower())
+                    self.assertIn("+pear", q.diff)
+                if name == "several":
+                    self.assertIn("-apple\n+pear\n", q.diff)
+                    self.assertIn("-nut\n+seed\n", q.diff)
+        self.assertFalse(self.fake.writes)
+
+    async def test_screen_question_survives_another_answer(self):
+        self.fake.steps.append(dict(ASK, requestedInteraction=dict(other={})))
+        b = await self.attach(COMMAND)
+        await b.answer(next(iter(b.requests)), (Answer("1", ("once",)),))
+        self.assertEqual((b.state, b.requests), ("needs_you", {}))
+        with self.assertRaisesRegex(Reject, "prompt_pending"):
+            await b.send("pear", (), "nonce_35")
+        self.fake.steps[1] = TAIL
+        self.fake.update()
+        await until(lambda: b.state == "working")
+        await b.send("pear", (), "nonce_35")
+        self.assertEqual(len(self.fake.writes), 2)
 
     async def test_terminal_wins_during_write(self):
         await self.mismatch("mac", ASK)
@@ -408,12 +553,12 @@ class Tests(unittest.IsolatedAsyncioTestCase):
     async def test_unverified_accepted_connection(self):
         b = await self.attach()
         before = self.fake.received
-        original = agy._lsof
+        original = agy._connections
 
-        def incomplete(*args):
-            return (row for row in original(*args) if "->" not in row[-1])
+        def incomplete(pid):
+            return {address for address in original(pid) if "->" not in address}
 
-        with patch.object(agy, "_lsof", incomplete), self.assertRaises(Reject):
+        with patch.object(agy, "_connections", incomplete), self.assertRaises(Reject):
             await b.send("fruit", (), "nonce_24")
         self.assertEqual(self.fake.received, before)
 
@@ -430,11 +575,14 @@ class Tests(unittest.IsolatedAsyncioTestCase):
         self.fake.mode = "garbage"
         self.link.update({T.terminal_id: T})
         await until(lambda: self.link.unavailable)
+        self.assertFalse(self.link.backends)
         self.fake.mode = ""
         self.fake.steps += [dict(ASK, requestedInteraction=dict(filePermission={}))]
         self.link._wake.set()
-        await until(lambda: self.fake.stream is not None and self.link.unavailable)
-        self.assertFalse(self.link.backends)
+        await until(lambda: self.link.backends)
+        b = self.link.backends[T.terminal_id]
+        self.assertEqual((b.state, b.requests), ("needs_you", {}))
+        self.assertFalse(self.link.unavailable)
         self.assertFalse(self.fake.writes)
 
     async def test_lost_stream_and_reconnect(self):
@@ -447,14 +595,97 @@ class Tests(unittest.IsolatedAsyncioTestCase):
         await until(lambda: self.link.backends)
         self.assertFalse(self.link.backends[T.terminal_id].requests)
 
+    async def test_silent_running_stream(self):
+        self.fake.status = RUN
+        b = await self.attach()
+        for steps, state in (([START, TAIL], "working"), ([START, ASK], "needs_you"),
+                             ([START, TAIL], "working")):
+            self.fake.steps = steps
+            self.link._wake.set()
+            await until(lambda: b.doubt == 1)
+            self.assertIs(self.link.backends.get(T.terminal_id), b)
+            self.link._wake.set()
+            await until(lambda: self.link.backends and self.link.backends[T.terminal_id] is not b)
+            b = self.link.backends[T.terminal_id]
+            self.assertEqual((b.state, bool(b.requests)), (state, state == "needs_you"))
+
+    async def test_finished_watcher_and_new_target(self):
+        b = await self.attach()
+        watcher = self.link._watchers[T.terminal_id][1]
+        watcher.cancel()
+        await asyncio.gather(watcher, return_exceptions=True)
+        self.link._wake.set()
+        await until(lambda: self.link.backends and self.link.backends[T.terminal_id] is not b)
+        self.link._pause[T.terminal_id] = (6, agy.time.monotonic() + 8)
+        self.held = {"plum": 8}
+        self.link.follow()
+        self.assertFalse(self.link._pause)
+
     async def test_no_stream_polling(self):
         self.fake.mode = "poll"
         b = await self.attach(ASK)
         self.assertNotIn("queue", b.can)
+        self.assertTrue({"send", "files"}.isdisjoint(b.can))
         self.fake.settle({})
         await until(lambda: not b.requests)
         self.link.update({})
         self.assertFalse(self.link.backends)
+
+    async def test_no_stream_turn_started_before_send(self):
+        self.fake.mode = "poll"
+        b = await self.attach()
+        self.assertTrue({"send", "files"} <= b.can)
+        self.fake.status = RUN
+        with self.assertRaisesRegex(Reject, "unavailable"):
+            await b.send("pear", (), "nonce_36")
+        self.assertFalse(self.fake.writes)
+
+    def upload(self, name, raw):
+        day = self.root / "link-files" / "2026-10-01"
+        day.parent.mkdir(mode=0o700, exist_ok=True)
+        day.mkdir(mode=0o700, exist_ok=True)
+        f = day / name
+        f.write_bytes(raw)
+        f.chmod(0o600)
+        return str(f)
+
+    async def test_queued_media(self):
+        self.fake.status = RUN
+        self.fake.mode = "queue"
+        b = await self.attach()
+        files = (self.upload("fruit.png", b"image"), self.upload("note.txt", b"pear"))
+        async with asyncio.timeout(3):
+            await b.send("fruit", files, "nonce_37")
+        self.assertEqual(b.queued, (agy.Queued("q1", "fruit", "nonce_37"),))
+        self.assertNotIn("nonce_37", b.echoes)
+        self.assertEqual(len(self.fake.writes), 1)
+
+    async def test_queued_media_needs_matching_hashes(self):
+        self.fake.status = RUN
+        self.fake.mode = "no-confirm"
+        b = await self.attach()
+        files = (self.upload("fruit.png", b"image"), self.upload("note.txt", b"pear"))
+        async with asyncio.TaskGroup() as group:
+            send = group.create_task(b.send("fruit", files, "nonce_38"))
+            await until(lambda: self.fake.writes)
+            data = self.fake.writes[0][1]
+            self.fake.queue(data, [b"pear", b"image"])
+            await until(lambda: b.queued)
+            self.assertFalse(send.done())
+            self.fake.queue(data, [b"image", b"pear"])
+            async with asyncio.timeout(3):
+                await send
+        self.assertEqual(len(self.fake.writes), 1)
+
+    async def test_media_too_large_for_stream(self):
+        b = await self.attach()
+        # The base64 alone, then the full encoded message including its envelope.
+        for size in (1600, 1500):
+            files = (self.upload("fruit.png", b"x" * size), self.upload("note.txt", b"y" * size))
+            with patch.object(agy, "_MAX", 4096), self.assertRaisesRegex(Reject, "full"):
+                await b.send("fruit", files, "nonce_39")
+        self.assertFalse(self.fake.writes)
+        self.assertIn("queue", b.can)
 
     async def test_media_hash_and_file_boundary(self):
         b = await self.attach()
@@ -500,7 +731,7 @@ class Tests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.link.unavailable[T.terminal_id], "no matching server")
         self.held = {"plum": 9, T.session_id: 10}
         self.link.follow()
-        self.assertEqual(self.link.shown, {T.terminal_id: "plum"})
+        self.assertFalse(self.link.shown)
         self.held = {T.session_id: 10}
         self.link.follow()
         await until(lambda: self.link.backends)
@@ -519,8 +750,120 @@ class Tests(unittest.IsolatedAsyncioTestCase):
                 await b.send("pear", (), "nonce_32")
         self.assertFalse(self.fake.writes)
 
+    async def test_two_locks_are_looked_at_again_at_once(self):
+        await self.attach()
+        tid, held = T.terminal_id, {T.session_id: 9, "plum": 10}
+        with patch.object(agy, "_held", lambda *_: held):
+            look = self.link.look(tid)
+            self.link.follow()
+            self.assertFalse(self.link.shown or look())
+            held = {"plum": 10}
+            self.assertEqual(look(), "plum")  # not after the second its cache lasts
+        self.assertIsNone(self.link.look("term_gone"))
+
+    async def test_a_list_behind_a_moving_stream_is_no_doubt(self):
+        self.fake.status = RUN
+        b = await self.attach()
+        found = self.link._find
+        async def late(target):
+            (server, summary), = await found(target)
+            return [(server, summary | dict(stepCount=b._size - 1))]
+        with patch.object(self.link, "_find", late):
+            for size in (2, 3, 4):
+                b._size = size
+                self.link._wake.set()
+                await until(lambda: b.stands and b.stands[0] == size)
+                self.assertEqual(b.doubt, 1)
+            self.assertIs(self.link.backends.get(T.terminal_id), b)
+
+    async def test_second_lock_just_before_write(self):
+        b = await self.attach()
+        held = iter([{T.session_id: 9}])
+        path = os.fsencode(f"{self.link._presence}/{T.session_id}.lock")
+        with patch.object(agy, "_path", lambda *_: path), \
+                patch.object(agy, "_held", lambda *_: next(held, {T.session_id: 9, "plum": 10})):
+            with self.assertRaisesRegex(Reject, "changed"):
+                await b.send("pear", (), "nonce_33")
+        self.assertFalse(self.fake.writes or b.can or self.link.shown)
+
+    async def test_a_late_frame_does_not_reopen_a_question(self):
+        b = await self.attach(ASK)
+        request, = b.requests.values()
+        b._retire(request)
+        self.assertFalse(b.requests)
+        self.fake.update(delta=dict(totalLength=2, indices=[1], steps=[ASK]), status=RUN)
+        await asyncio.sleep(.05)
+        self.assertFalse(b.requests)
+
+    async def test_only_the_server_of_its_own_process(self):
+        other = replace(T, terminal_id="term_b", pane_id="w4:p6", pid=os.getppid())
+        self.assertFalse(await self.link._find(other))
+        self.assertEqual(len(await self.link._find(T)), 1)
+
+
+class Retry(unittest.TestCase):
+    def test_three_thousand_failures(self):
+        asyncio.run(self.recovery())
+
+    async def recovery(self):
+        link = agy.AgyLink(lambda _: None, directory=HERE)
+        now = 0
+        attempts = []
+
+        async def find(target):
+            return [(1, dict(trajectoryId=TRAJ, stepCount=1, status=RUN, waitingSteps=False))]
+
+        async def updates(server, sid):
+            attempts.append(now)
+            if len(attempts) <= 3000:
+                raise ConnectionError()
+            delta = dict(steps=[START], indices=[0], totalLength=1)
+            yield dict(conversationId=sid, trajectoryId=TRAJ, status=RUN, mainTrajectoryUpdate=dict(stepsUpdate=delta))
+            await asyncio.Event().wait()
+
+        async def wait_for(wake, seconds):
+            nonlocal now
+            # Let the newly scheduled watcher run before advancing the clock.
+            await asyncio.sleep(0)
+            if link._wake.is_set():
+                return await wake
+            wake.close()
+            if watch := link._watchers.get(T.terminal_id):
+                if watch[1].done():
+                    watch[1].result()
+                self.assertIn(T.terminal_id, link.backends)
+                raise asyncio.CancelledError()
+            now += seconds
+            raise TimeoutError()
+
+        link._find = find
+        link._follow({T.terminal_id: T})
+        try:
+            with patch.object(agy, "time", SimpleNamespace(monotonic=lambda: now)), \
+                    patch.object(agy, "_updates", updates), patch.object(asyncio, "wait_for", wait_for), \
+                    self.assertRaises(asyncio.CancelledError):
+                await link._monitor()
+            self.assertEqual(len(attempts), 3001)
+            self.assertTrue(all(0 < b-a <= 8 for a, b in zip(attempts, attempts[1:])))
+            # Only one that has worked for a while starts from the beginning.
+            self.assertLessEqual(link._pause[T.terminal_id][0], 3010)
+        finally:
+            await link.__aexit__()
+
 
 class Locks(unittest.TestCase):
+    def test_sockets_as_lsof_writes_them(self):
+        with socket.create_server(("127.0.0.1", 0)) as server, socket.create_connection(server.getsockname()) as client:
+            peer, _ = server.accept()
+            with peer:
+                port, far = server.getsockname()[1], client.getsockname()[1]
+                found = agy._connections(os.getpid())
+                self.assertLessEqual({f"127.0.0.1:{port}", f"127.0.0.1:{port}->127.0.0.1:{far}",
+                                      f"127.0.0.1:{far}->127.0.0.1:{port}"}, found)
+                self.assertEqual(found, {a for p, _, a in agy._lsof("-a", "-p", str(os.getpid()), "-i4TCP")
+                                         if p == os.getpid()})
+        self.assertFalse(agy._connections(99999999) or agy._name(99999999))
+
     def test_reads_the_open_files_of_a_process(self):
         with tempfile.TemporaryDirectory() as root:
             folder = Path(root).resolve() / "presence"

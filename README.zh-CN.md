@@ -4,7 +4,7 @@
 </picture>
 
 **Claude Code、Codex 和 Antigravity 都在一个终端里，也都在你的 iPhone 上。**
-Herdr Link 给 [Herdr](https://herdr.dev)（给 agent 用的终端复用器）加了一个首页，再通过你自己的 Tailscale 网络连到原生 iPhone App。手机上看到的是对话，不是缩小的终端：点一下就能批准或回答，随时开新任务，也看得到哪个助手派出了谁。中间没有服务器。
+Herdr Link 给 [Herdr](https://herdr.dev)（给 agent 用的终端复用器）加了一个首页，再通过你自己的 Tailscale 网络连到原生 iPhone App。手机上看到的是对话，不是缩小的终端：点一下就能批准或回答，随时开新任务，也看得到哪个助手派出了谁。它直接和 Codex、Claude Code、Antigravity 打交道，中间没有服务器。
 
 <a href="#手机上">手机上</a> &nbsp;·&nbsp; <a href="#mac-上">Mac 上</a> &nbsp;·&nbsp; <a href="#一家人">一家人</a> &nbsp;·&nbsp; <a href="#怎么连起来的">怎么连起来的</a> &nbsp;·&nbsp; <a href="#试一试">试一试</a> &nbsp;·&nbsp; <a href="README.md">English</a>
 
@@ -33,7 +33,7 @@ Herdr Link 给 [Herdr](https://herdr.dev)（给 agent 用的终端复用器）�
 </tr>
 <tr>
 <td valign="top"><b>等你的排在最前。</b>在卡片上直接批准、拒绝或回答。有人在等你时，天空会变成黄昏。</td>
-<td valign="top"><b>是对话，不是屏幕。</b>消息、折叠的工具、改动和图片都来自 Mac 上的记录。真正的终端点一下就到。</td>
+<td valign="top"><b>是对话，不是屏幕。</b>消息、折叠的工具、改动和图片来自 Mac 上的记录，提问和实时状态来自助手本身。真正的终端点一下就到。</td>
 <td valign="top"><b>谁在替谁干活。</b>三家派出的 worker 都看得到：被交代了什么，交回了什么。</td>
 </tr>
 </table>
@@ -87,14 +87,14 @@ Herdr Link 给 [Herdr](https://herdr.dev)（给 agent 用的终端复用器）�
 
 ```mermaid
 flowchart LR
-  phone["iPhone app<br/>SwiftUI"] -- "Tailscale, one owner, one device" --> host["Host<br/>Go, tsnet"]
-  home["Home in the terminal<br/>Python"] --> bridge
-  host --> bridge["Bridge<br/>Python"]
-  bridge -- "socket" --> herdr["Herdr"]
-  herdr --> claude["Claude Code"]
-  herdr --> codex["Codex"]
-  herdr --> agy["Antigravity"]
-  bridge -. "reads transcripts and worker records" .-> claude & codex & agy
+  phone["iPhone App<br/>SwiftUI"] -- "Tailscale，单人单机" --> host["主机<br/>Go, tsnet"]
+  home["终端首页<br/>Python"] --> bridge
+  host --> bridge["桥接<br/>Python"]
+  bridge -- "模块 socket" --> claude["Claude Code"]
+  bridge -- "app-server" --> codex["Codex"]
+  bridge -- "本机服务" --> agy["Antigravity"]
+  bridge -. "终端兜底" .-> herdr["Herdr"]
+  herdr -.-> claude & codex & agy
   claude -- "Fugato" --> workers(("workers"))
   codex -- "Codex Fugato" --> workers
   agy -- "Anti-Fugato" --> workers
@@ -104,14 +104,24 @@ flowchart LR
 | --- | --- |
 | [`ios/`](ios/README.md) | iPhone、iPhone Duo 和 iPad 的 App，SwiftUI，iOS 17 起 |
 | `mac/phone/` | 主机：菜单栏小程序，自带 Tailscale 节点 |
-| `mac/bridge/` | 桥接：把 Herdr、对话记录和 worker 记录变成同一套协议 |
+| `mac/bridge/` | 桥接：直连三家助手、读取记录，并以 Herdr 兜底 |
 | `mac/desktop/` | 首页、壁纸和图标 |
 | `mac/desk/` | 给旧版手机 App 和 Safari 用的页面 |
 | [`docs/protocol-v2.md`](docs/protocol-v2.md) | 手机、主机和桥接之间的协议 |
 | [`docs/ui-map.md`](docs/ui-map.md) | App 怎么分工，测试教会了我们什么 |
 | [`release/`](release/README.md) | 构建、安装和回滚 |
 
-**数据留在你自己手里。** 主机只接受一个主人的一部手机（它的 Tailscale App，或 Herdr Link 自己的节点），每次连接都用 Tailscale 核对身份，不在局域网或公网开端口。对话直接读助手本来就存在 Mac 上的文件。拿到已配对手机的人就能在 Mac 上执行命令，手机丢了请马上在首页撤销授权。
+**数据留在你自己手里。** 主机只接受一个主人的一部手机（它的 Tailscale App，或 Herdr Link 自己的节点），每次连接都用 Tailscale 核对身份，不在局域网或公网开端口。对话直接读助手本来就存在 Mac 上的文件，其余都走本机的 socket 和 `127.0.0.1`。拿到已配对手机的人就能在 Mac 上执行命令，手机丢了请马上在首页撤销授权。
+
+### 怎么连到助手
+
+发消息、回答、批准和停止都直接交给助手本身，通常不到十分之一秒。Mac 上的弹窗照样开着，输入框里没发的草稿也原样留着。助手没有提供接口的部分，就读终端画面，核对一遍再输入。
+
+| | 通过什么 | 仍走终端 | 自己手动开的会话 |
+|---|---|---|---|
+| Codex | 每个窗口自带一个 app-server | 第一条消息、计划批准、`/` 命令 | Codex 用共享服务时可以接上 |
+| Claude Code | 一个小模块，2.1.354 起 | 文件、计划批准、`/` 命令 | 把 `mac/bridge/claude-link` 拷到 `~/.claude/skills/herdr-link`，一次就好 |
+| Antigravity | 它自己的本机服务 | 第一条消息、模型和强度、`/` 命令 | 什么都不用做 |
 
 ## 试一试
 
@@ -133,7 +143,7 @@ Mac 端用 Apple 芯片、macOS 14 或以上。先打开一次 Xcode，选好命
 release/build-mac.zsh && release/install-mac.zsh --apply
 ```
 
-构建会先跑 Mac 端测试。更新另一台 Mac 时，构建可以加 `--quick` 跳过测试。构建后可用 `release/install-mac.zsh --check` 预览。请留好[回滚用的备份](release/README.md)。
+构建会先跑 Mac 端测试。更新另一台 Mac 时，构建可以加 `--quick` 跳过测试。构建后可用 `release/install-mac.zsh --check` 预览。更新时会话不会中断，重新打开后才用上新功能。请留好[回滚用的备份](release/README.md)。
 
 装到 iPhone 时，在 Xcode 里选自己的个人团队。免费描述文件通常从签发起有效 7 天。在 Mac 菜单栏和手机的 Tailscale App 里登录同一个账号。打开 Herdr 首页的「手机」，允许这台手机，再把 Mac 的 Tailscale IP 地址填进 Herdr Link。内置连接的做法见 [iPhone 说明](ios/README.md)。
 

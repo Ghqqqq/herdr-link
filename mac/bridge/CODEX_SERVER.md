@@ -1,69 +1,64 @@
 # Codex app-server handoff
 
-For a new or resumed Codex window started here, the bridge checks CLI support
-and tries to launch a dedicated app-server on a private Unix socket. The terminal
-uses `--remote` to join it. A separate helper owns the server until its terminal
-exits. Full access is passed to the server when selected, and a remote resume
-omits the terminal's full-access flag. If the dedicated server cannot start,
-the launch keeps the available local arguments, including `--no-daemon` where
-supported.
+For a new or resumed Codex window, Link checks CLI support and tries a dedicated
+app-server on a private Unix socket. The terminal joins with `--remote`. A helper
+watches for clients once a second during startup and restart, then sleeps until
+they or the server exit. Full access goes to the server when selected. A remote
+resume omits the terminal's full-access flag. Failed setup keeps the local launch
+arguments, including `--no-daemon` where supported.
 
-`CodexLink` maintains a `CodexServer` connection per socket used by the foreground
-windows. A hand-started window can attach to the shared local app-server when it
-matches a thread. `--no-daemon` and unrecognized remote addresses use the screen.
+The login shell inherits the same user's Herdr socket peer environment, excluding
+loader, Link and stale pane settings. If unavailable it gets a minimal environment
+including any inherited `CODEX_HOME`. Link sets the pane and socket, restores the
+requested directory after shell startup and substitutes 022 for an inherited 077
+on the server only.
 
 ## Which conversation the window shows
 
-The window title names it: `<name> | <folder>`, the first message until there is
-a name, and only the folder for a new or unnamed one. The backend is bound while
-the title names one loaded user thread of the window's folder. A clipped title
-can match by a prefix of at least 16 characters. Two threads the title could mean
-are never told apart, not even by what was bound before. On the shared server a
-first match also needs a resume ID, or a conversation created within one second
-before to ten seconds after the terminal process started. A dedicated server
-with a single user thread needs no title at all.
+`CodexLink` keeps one connection per socket. Hand-started windows can use the
+shared local server. Unknown remotes and `--no-daemon` stay on the screen.
 
-The first message of a fresh window goes through the screen, there is nothing to
-subscribe to before it. When the title changes, or a dedicated server starts
-another thread, all writes wait until the server has said what it means. A
-message that was already accepted waits with them, up to 2.5 seconds. It is then
-sent, or refused with `changed`.
+The title must name one loaded user thread by `<name> | <folder>`. The first
+message stands in until named. A clipped name needs at least 16 characters.
+Even a fork without a rollout counts against uniqueness, though attachment needs
+a rollout. The folder must agree with the thread even on resume. On the shared
+server a first match also needs the resume ID or a local conversation created
+from one second before to ten seconds after process start. A private server
+with one user thread needs no title.
 
-The server's word is the identity of the window for the feed and the phone.
-After a lost connection it holds for 20 seconds as long as the title stays. Once
-the window has left a conversation, its resume argument no longer counts.
-Reconnection reads the latest turn, replayed requests and queue before
-publishing the subscription.
+The first message of a fresh window uses the screen. Writes wait while a title
+or thread change is checked. A reserved send waits up to 2.5 seconds, then fails
+with `changed` if still unconfirmed. A lost connection retains the last identity
+for 20 seconds while the title agrees. A missing or clipped initial title alone
+keeps the resume argument valid. Once a switch is known, expiry falls back to
+title lookup. Reconnection reads the latest turn, replayed requests and queue.
+Incomplete scans retry. Fully attached windows wait for events.
 
 ## Actions and prompts
 
-The session selects one driver for the operation. The server can start or steer
-turns, interrupt a named turn, change model and effort, and answer supported
-requests. It exposes the server queue read-only when available. A plain send
-carries the phone nonce as the client message ID and a recorded echo can match it
-to the feed row. The screen handles standalone slash commands, fill and draft editing, the
-TUI's plan approval, and requests without a supported backend answer.
+The backend starts and steers turns, changes model and effort, and exposes a
+read-only queue where available. Stop waits up to five seconds for the named
+turn to finish or the thread to go idle. Acknowledging the interrupt alone leaves
+the outcome uncertain. Refused or uncertain writes never trigger a terminal retry.
 
-On the phone, `assurance: "bound"` identifies a prompt tracked by the backend.
-For server requests, Codex reports that the request settled without identifying
-which client answered. `assurance: "checked"` means the bridge verifies the dialog
-on screen before sending keys. Neither a refusal nor an uncertain backend
-write triggers another attempt through the terminal.
+A `bound` prompt uses a server request or a turn-scoped follow-up. Codex reports
+settlement of a server request without naming the winning client. A cut patch
+is marked and a change anywhere in it invalidates the prior approval. Missing
+blocking requests yield to the screen even with follow-ups open. The screen
+also handles unsupported requests, plan approval, slash commands and drafts.
+A `checked` prompt is verified on screen before sending keys.
 
-Async follow-ups are turn-scoped. Reconnection restores only prompts from the
-running turn with timestamps demonstrably after this terminal process started.
-Answers go through `turn/steer` using tagged question replies. Partial replies
-replace the prior group with the remaining questions. An unattributed ordinary
-user message may mean the terminal queue was cleared. The bridge recognizes its
-own recent steers by nonce. Async replies are ordinary messages without an atomic
-first-writer claim at the server.
+Ordinary sends use `herdr-link:<nonce>` as the client message ID. Both bridges
+recognize these echoes and preserve follow-ups. A terminal submission can clear
+them. Reconnection restores only questions from the running turn demonstrably
+after terminal startup. Replies use tagged `turn/steer` messages. Partial replies
+give the remaining questions the same ID across bridges for the shared claim.
+Codex itself has no first-writer claim for these messages.
 
 ## Server compatibility
 
-Codex 0.180.x is recognized directly. For a different reported version, the
-bridge probes the matching CLI before and after generating its experimental
-JSON schema in a temporary home, within eight seconds. The result is cached by
-version for the worker's lifetime. Incompatible versions and failed checks leave
-the window on the screen. The schema digest covers the selected methods,
-responses, notifications and referenced types. It ignores description
-annotations and key order.
+Codex 0.180.x is recognized directly. For other versions the bridge verifies the
+CLI version before and after generating its experimental schema in a temporary
+home, within eight seconds. It caches the result per version for the worker's
+lifetime. The digest covers selected calls, responses, events and referenced
+types, ignoring descriptions and key order. Failed checks use the screen.

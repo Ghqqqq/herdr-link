@@ -1975,7 +1975,7 @@ extension Core2Tests {
         }
         store.scene(.background)
         print("Cache minute: \(writes) writes, \(bytes) bytes")
-        XCTAssertLessThanOrEqual(writes, 13)
+        XCTAssertLessThanOrEqual(writes, 4)
         XCTAssertGreaterThan(bytes, 4_900_000)
         XCTAssertLessThan(bytes, 66_000_000)
         XCTAssertEqual(encoder.encodedTails, 12)
@@ -2717,5 +2717,759 @@ extension Core2Tests {
         socket.emit(HostMessage(type: "term.echo", id: rig.id, n: enter, echo: true, view: view))
         XCTAssertFalse(link.acknowledged(enter))
         XCTAssertFalse(link.dropped(enter))
+    }
+}
+
+/// The bridge's bound questions and replies, through the same decoder as a socket.
+@MainActor final class BackendTests: XCTestCase {
+    private let fruit = #"""
+    {"id":"fruit","fp":"pick","kind":"choice","title":"Fruit?","step":"1/2","assurance":"bound",
+     "multi":true,"freeText":true,"options":[{"id":"1","label":"[ ] Peach","role":"neutral","checked":false},
+                                            {"id":"2","label":"[ ] Pear","role":"neutral","checked":false}]}
+    """#
+    private let size = #"""
+    {"id":"size","fp":"choose","kind":"choice","title":"Size?","step":"2/2","assurance":"bound",
+     "freeText":true,"options":[{"id":"1","label":"Small","role":"neutral"},{"id":"2","label":"Large","role":"neutral"}]}
+    """#
+
+    private func inbox(_ agent: String = "codex", key: String = "orchard", was: String? = nil,
+                       prompt: String? = nil, turn: String = "working", id: String = "term_a") throws -> HostMessage {
+        let state = prompt == nil ? turn : "needs_you"
+        let previous = was.map { #","was":"\#($0)""# } ?? ""
+        let question = prompt.map { #","prompt":\#($0)"# } ?? ""
+        return try XCTUnwrap(HostMessage.decode(#"""
+        {"type":"inbox","sessions":[{"id":"\#(id)","agent":"\#(agent)","key":"\#(key)"\#(previous),
+         "title":"Orchard","folder":"garden","feed":"ready","state":"\#(state)","stateAt":1790000000000,
+         "turn":"\#(turn)"\#(question)}],"usage":[]}
+        """#))
+    }
+
+    private func answer(_ socket: TestChannel, _ action: PhoneMessage, _ status: String = "delivered", code: String = "") throws {
+        let nonce = try XCTUnwrap(action.nonce)
+        socket.emit(try XCTUnwrap(HostMessage.decode(#"""
+        {"type":"result","id":"term_a","nonce":"\#(nonce)","status":"\#(status)","code":"\#(code)","message":""}
+        """#)))
+    }
+
+    func testLiftingAFingerAfterTheMacAnswersCannotChooseTheNextQuestion() throws {
+        let rig = Rig(), store = try rig.online()
+        rig.current.emit(try inbox("agy", prompt: size))
+        let decisions = Decisions(store: store)
+        let old = try XCTUnwrap(store.sessions.first?.prompt)
+        let spot = AnswerGate.Spot(session: rig.id, place: .session)
+        let inboxSpot = AnswerGate.Spot(session: rig.id, place: .inbox)
+        let area = CGRect(x: 0, y: 0, width: 200, height: 44)
+        decisions.gate.painted(.init(prompt: old, place: area), at: spot, now: 0)
+        // Already standing in the session, just appeared in the inbox.
+        decisions.gate.painted(.init(prompt: old, place: area), at: inboxSpot, now: 0.99)
+        let finger = AnswerGate.Touch(down: 1, point: CGPoint(x: 80, y: 22))
+        XCTAssertTrue(decisions.gate.isOpen(spot, now: finger.down))
+        XCTAssertFalse(decisions.gate.isOpen(inboxSpot, now: finger.down))
+        // Answered elsewhere, then the same words on another request 80 ms later.
+        rig.current.emit(try inbox("agy"))
+        decisions.follow(store.sessions)
+        XCTAssertEqual(decisions.phase(rig.id), .elsewhere)
+        rig.clock.advance(80)
+        rig.current.emit(try inbox("agy", prompt: size.replacingOccurrences(of: #""id":"size""#, with: #""id":"next""#)))
+        decisions.follow(store.sessions)
+        let next = try XCTUnwrap(store.sessions.first?.prompt)
+        XCTAssertEqual(next.id, "next")
+        XCTAssertNil(decisions.held[rig.id], "The answered card must make room for the next question")
+        XCTAssertTrue(decisions.accepts(rig.id))
+        let picture = AnswerGate.Picture(prompt: next, place: area)
+        for place in [spot, inboxSpot] {
+            decisions.gate.painted(picture, at: place, now: 1.08)
+            XCTAssertNil(decisions.gate.pass(.option("1"), picture, at: place, touch: finger, now: 1.09))
+            XCTAssertNil(decisions.gate.pass(.option("1"), picture, at: place, touch: finger, now: 2))
+        }
+        guard case .rejected = store.answer(old, in: rig.id, with: .option("1")).state else { return XCTFail("The old button still works") }
+        XCTAssertTrue(rig.current.sent("answer").isEmpty)
+        let fresh = AnswerGate.Touch(down: 2, point: finger.point)
+        let pass = try XCTUnwrap(decisions.gate.pass(.option("2"), picture, at: spot, touch: fresh, now: 2.05))
+        _ = store.answer(pass.prompt, in: pass.session, with: pass.answer)
+        XCTAssertEqual(rig.current.sent("answer").map(\.prompt), ["next"])
+    }
+
+    func testReconnectingKeepsMyChecksOnlyForTheSameQuestion() throws {
+        let rig = Rig(), store = try rig.online()
+        let question = try inbox("agy", prompt: fruit)
+        rig.current.emit(question)
+        let decisions = Decisions(store: store)
+        let first = try XCTUnwrap(store.sessions.first?.prompt)
+        decisions.toggle(first.options[1], of: first, in: rig.id)
+        rig.current.closed?(nil)
+        decisions.follow(store.sessions)
+        rig.current.welcome()
+        rig.current.emit(question)
+        decisions.follow(store.sessions)
+        let back = try XCTUnwrap(store.sessions.first?.prompt)
+        XCTAssertEqual(decisions.ticked(back, in: rig.id).ids(back), ["2"])
+        rig.current.emit(try inbox("agy", prompt: fruit.replacingOccurrences(of: "fruit", with: "another")))
+        decisions.follow(store.sessions)
+        let other = try XCTUnwrap(store.sessions.first?.prompt)
+        XCTAssertNotEqual(other.id, first.id)
+        XCTAssertEqual(other.fp, first.fp)
+        XCTAssertTrue(decisions.ticked(other, in: rig.id).chosen.isEmpty)
+        XCTAssertTrue(rig.current.sent("answer").isEmpty)
+    }
+
+    func testTheNextStepRemembersMyChoicesWhetherItArrivesBeforeOrAfterConfirmation() async throws {
+        for inboxFirst in [true, false] {
+            let rig = Rig(), store = try rig.online()
+            rig.current.emit(try inbox("agy", prompt: fruit))
+            let decisions = Decisions(store: store)
+            let card = try XCTUnwrap(store.sessions.first), prompt = try XCTUnwrap(card.prompt)
+            for option in prompt.options.reversed() { decisions.toggle(option, of: prompt, in: rig.id) }
+            decisions.answer(prompt, on: card, with: .options(decisions.ticked(prompt, in: rig.id).ids(prompt)))
+            let first = try XCTUnwrap(rig.current.sent("answer").first)
+            XCTAssertEqual(first.options, ["1", "2"])
+            XCTAssertEqual(first.fp, "pick")
+            let second = try inbox("agy", prompt: size)
+            if inboxFirst { rig.current.emit(second); decisions.follow(store.sessions) }
+            try answer(rig.current, first)
+            for _ in 0..<100 {
+                if case .sending = decisions.phase(rig.id) { await Task.yield() } else { break }
+            }
+            if !inboxFirst { rig.current.emit(second); decisions.follow(store.sessions) }
+            let next = try XCTUnwrap(store.sessions.first), question = try XCTUnwrap(next.prompt)
+            XCTAssertEqual(decisions.answersBefore(question, in: rig.id).map(\.answer), ["Peach、Pear"])
+            XCTAssertEqual(decisions.phase(rig.id), .open(nil))
+            decisions.answer(question, on: next, with: .option("1"))
+            XCTAssertEqual(rig.current.sent("answer").map(\.prompt), ["fruit", "size"])
+            XCTAssertEqual(rig.current.sent("answer").last?.option, "1")
+            XCTAssertNil(rig.current.sent("answer").last?.options)
+            try answer(rig.current, XCTUnwrap(rig.current.sent("answer").last))
+        }
+    }
+
+    func testAQuestionThatDoesNotFitInItsTitleIsShownInFullOnce() throws {
+        let start = String(repeating: "a", count: 159), full = start + " or the other option?"
+        let question = #"""
+        {"id":"long","fp":"longer","kind":"choice","assurance":"bound","freeText":true,"options":[],
+         "title":"\#(start)…","detail":"\#(full)\n\nBe brief"}
+        """#
+        let prompt = try XCTUnwrap(inbox("claude", prompt: question).sessions?.first?.prompt)
+        XCTAssertEqual(prompt.title.count, 160)
+        let shown = Ask(prompt, agent: .claude)
+        XCTAssertEqual(shown.body, full + "\n\nBe brief")
+        XCTAssertTrue(shown.notes.isEmpty)
+        XCTAssertNil(shown.draft)
+    }
+
+    func testTheChecksGoWithMyWrittenAnswerForEachAssistant() async throws {
+        for agent in ["codex", "claude", "agy"] {
+            let stage = try Stage()
+            defer { stage.close() }
+            stage.channel.emit(try inbox(agent, prompt: fruit))
+            let card = try XCTUnwrap(stage.app.store.sessions.first), prompt = try XCTUnwrap(card.prompt)
+            stage.openSession()
+            let open = try await stage.opens(.session)
+            XCTAssertTrue(open, agent)
+            let decisions = stage.app.decisions
+            XCTAssertFalse(decisions.answer(prompt, on: card, with: .options([]), at: .session), "A bound step needs choices or words")
+            decisions.toggle(prompt.options[1], of: prompt, in: card.id)
+            stage.type("Lime", under: prompt)
+            XCTAssertTrue(decisions.answer(prompt, on: card, with: .text("Lime"), at: .session), agent)
+            let sent = try XCTUnwrap(stage.channel.sent("answer").first)
+            XCTAssertEqual(sent.options, ["2"], agent)
+            XCTAssertEqual(sent.text, "Lime", agent)
+            XCTAssertNil(sent.option)
+            try answer(stage.channel, sent)
+        }
+    }
+
+    private func followUp(writeIn: Bool, optional: Bool = true) -> String {
+        let flag = optional ? #","optional":true"# : ""
+        return #"""
+        {"id":"follow","fp":"colour","kind":"choice","assurance":"bound","title":"Which colour?",
+         "options":[{"id":"1","label":"Blue","role":"neutral"},{"id":"2","label":"Red","role":"neutral"}],
+         "freeText":\#(writeIn)\#(flag)}
+        """#
+    }
+
+    func testICanSendAndStopWhileCodexKeepsWorkingOnAnOptionalQuestion() throws {
+        let rig = Rig(), store = try rig.online()
+        rig.current.emit(try inbox(prompt: followUp(writeIn: false)))
+        let card = try XCTUnwrap(store.sessions.first)
+        let rules = ComposerRules(card: card, turn: .working, draft: "Keep going", online: true, marked: false)
+        XCTAssertEqual(rules.send, .message)
+        XCTAssertNil(rules.messageInstead)
+        let chat = store.conversation(rig.id)
+        let decisions = Decisions(store: store)
+        decisions.typed(in: rig.id, under: ComposerRules.draftRequest(card.prompt))
+        XCTAssertTrue(decisions.isMessage(in: rig.id), "The very first tap should send it")
+        let message = try send("Keep going", from: chat, on: rig.current)
+        XCTAssertEqual(message.key, card.key)
+        try answer(rig.current, message)
+        XCTAssertTrue(rig.current.sent("answer").isEmpty)
+        XCTAssertTrue(rules.showsStop)
+        XCTAssertTrue(Actions.isSameTurn(card, card))
+        let actions = Actions(store: store, toaster: Toaster())
+        actions.stop(card, from: .session)
+        XCTAssertEqual(rig.current.sent("stop").map(\.turnAt), [card.stateAt])
+        try answer(rig.current, XCTUnwrap(rig.current.sent("stop").first))
+    }
+
+    func testAQuestionWithoutTheOptionalFlagStillBlocksMessagesAndStop() throws {
+        let rig = Rig(), store = try rig.online()
+        rig.current.emit(try inbox(prompt: followUp(writeIn: false, optional: false)))
+        let card = try XCTUnwrap(store.sessions.first)
+        let rules = ComposerRules(card: card, turn: .working, draft: "Hold this", online: true, marked: false)
+        XCTAssertNil(rules.send)
+        XCTAssertFalse(rules.showsStop)
+        XCTAssertFalse(Actions.isSameTurn(card, card))
+        guard case .rejected = store.stop(card).state else { return XCTFail("Stopped through a blocking question") }
+        XCTAssertTrue(rig.current.sent("stop").isEmpty)
+    }
+
+    func testAnOptionalWriteInStillAnswersOnTapAndOffersStop() throws {
+        let card = try XCTUnwrap(inbox(prompt: followUp(writeIn: true)).sessions?.first)
+        let rules = ComposerRules(card: card, turn: .idle, draft: "Green", online: true, marked: false)
+        XCTAssertEqual(rules.send, .answer)
+        XCTAssertEqual(rules.messageInstead, "follow")
+        XCTAssertTrue(rules.showsStop, "The card can arrive before the working feed")
+        let idle = try XCTUnwrap(inbox(prompt: followUp(writeIn: true), turn: "idle").sessions?.first)
+        XCTAssertFalse(ComposerRules(card: idle, turn: .working, draft: "Green", online: true, marked: false).showsStop)
+    }
+
+    func testHoldingSendCanSendAnOrdinaryMessageWithoutAnsweringAnOptionalQuestion() throws {
+        let rig = Rig(), store = try rig.online()
+        rig.current.emit(try inbox(prompt: followUp(writeIn: true)))
+        let chat = store.conversation(rig.id), card = try XCTUnwrap(store.sessions.first)
+        let text = "Please keep going"
+        chat.draft = text
+        store.bindDraft(in: rig.id, to: card.prompt?.id)
+        let rules = ComposerRules(card: card, turn: .working, draft: text, online: true, marked: false)
+        XCTAssertTrue(rules.sendAsMessage(text, in: chat, on: store))
+        XCTAssertEqual(rig.current.sent("send").map(\.text), [text])
+        XCTAssertTrue(chat.draft.isEmpty)
+        XCTAssertNil(store.draftRequest(in: rig.id))
+        XCTAssertTrue(rig.current.sent("answer").isEmpty)
+        chat.draft = text
+        rig.current.emit(try inbox(prompt: followUp(writeIn: true, optional: false)))
+        XCTAssertFalse(rules.sendAsMessage(text, in: chat, on: store))
+        let blocking = ComposerRules(card: store.sessions.first, turn: .working, draft: text, online: true, marked: false)
+        XCTAssertEqual(blocking.send, .answer)
+        XCTAssertNil(blocking.messageInstead)
+        XCTAssertEqual(chat.draft, text)
+        XCTAssertEqual(rig.current.sent("send").count, 1)
+    }
+
+    func testTheCardCanAlreadyBeIdleWhenStopIsConfirmed() async throws {
+        let rig = Rig(), store = try rig.online(), chat = try running(rig, store)
+        let card = try XCTUnwrap(store.sessions.first)
+        let actions = Actions(store: store, toaster: Toaster())
+        actions.stop(card, from: .session)
+        let stop = try XCTUnwrap(rig.current.sent("stop").first)
+        rig.current.emit(try inbox("claude", turn: "idle"))
+        try answer(rig.current, stop)
+        for _ in 0..<100 where !actions.stopping.isEmpty { await Task.yield() }
+        XCTAssertTrue(actions.stopping.isEmpty)
+        let idle = try XCTUnwrap(store.sessions.first)
+        XCTAssertEqual(idle.turn, .idle)
+        XCTAssertFalse(ComposerRules(card: idle, turn: chat.turn, draft: "", online: true, marked: false).showsStop)
+        chat.draft = "Another thought"
+        XCTAssertFalse(actions.canInterrupt(idle, with: chat))
+        actions.stop(card, from: .session)
+        XCTAssertEqual(rig.current.sent("stop").count, 1)
+    }
+
+    // MARK: Sends and the assistant's queue
+
+    private func send(_ text: String, from chat: Conversation, on socket: TestChannel) throws -> PhoneMessage {
+        chat.draft = text
+        XCTAssertTrue(chat.send(.submit))
+        let request = try XCTUnwrap(socket.sent("send").last)
+        XCTAssertEqual(request.text, text)
+        return request
+    }
+
+    func testAfterNewOnTheMacOnlyOneDeliberateTapSendsMyRefusedTextToTheNewConversation() throws {
+        for inboxFirst in [true, false] {
+            let rig = Rig(), store = try rig.online()
+            rig.current.emit(try inbox())
+            let chat = store.conversation(rig.id)
+            let request = try send("Study pears", from: chat, on: rig.current)
+            let nonce = try XCTUnwrap(request.nonce)
+            let replacement = try inbox(key: "new", turn: "idle")
+            if inboxFirst { rig.current.emit(replacement) }
+            try answer(rig.current, request, "rejected", code: "changed")
+            if !inboxFirst {
+                XCTAssertEqual(chat.recovery(nonce), .draftOnly)
+                rig.current.emit(replacement)
+            }
+            rig.current.closed?(nil)
+            rig.current.welcome()
+            rig.current.emit(replacement)
+            let row = try XCTUnwrap(chat.items.first)
+            XCTAssertEqual(row.text, request.text)
+            XCTAssertEqual(row.deliveryCode, "changed")
+            XCTAssertEqual(SendTrouble(row, recovery: chat.recovery(nonce))?.steps.first, .anyway)
+            XCTAssertFalse(chat.retry(nonce))
+            XCTAssertEqual(rig.sockets.flatMap { $0.sent("send") }, [request])
+            XCTAssertTrue(chat.retarget(nonce, to: try XCTUnwrap(store.sessions.first)))
+            let again = try XCTUnwrap(rig.current.sent("send").first)
+            XCTAssertEqual(again.key, "new")
+            XCTAssertEqual(again.text, request.text)
+            XCTAssertNotEqual(again.nonce, nonce)
+            XCTAssertEqual(rig.sockets.flatMap { $0.sent("send") }.count, 2)
+        }
+    }
+
+    func testWhenTheAssistantNamesTheSameConversationMyDraftAndWaitingMessageGoWithIt() throws {
+        let rig = Rig(), store = try rig.online()
+        rig.current.emit(try inbox("claude", key: "starting"))
+        let chat = store.conversation(rig.id)
+        let first = try send("Start", from: chat, on: rig.current)
+        chat.draft = "Waiting"
+        XCTAssertTrue(chat.send(.submit))
+        chat.draft = "Still writing"
+        rig.current.emit(try inbox("claude", key: "named", was: "starting"))
+        rig.current.emit(try inbox("claude", key: "named"))
+        XCTAssertEqual(chat.draftTarget, .same)
+        XCTAssertEqual(chat.draft, "Still writing")
+        XCTAssertEqual(rig.current.sent("send"), [first])
+        try answer(rig.current, first)
+        XCTAssertEqual(rig.current.sent("send").map(\.key), ["starting", "named"])
+        XCTAssertEqual(rig.current.sent("send").last?.text, "Waiting")
+        XCTAssertEqual(chat.draft, "Still writing")
+    }
+
+    func testANewConversationDoesNotInheritTheOldDraftOrDeliveredMessages() throws {
+        let rig = Rig(), store = try rig.online()
+        rig.current.emit(try inbox("claude"))
+        let chat = store.conversation(rig.id)
+        chat.open()
+        rig.current.snapshot(rig.id, items: [.init(id: "old", kind: .assistant, text: "Before")])
+        let first = try send("Already queued", from: chat, on: rig.current)
+        try answer(rig.current, first)
+        let second = try send("On the way", from: chat, on: rig.current)
+        chat.draft = "Still writing"
+        rig.current.emit(try inbox("claude", key: "different"))
+        try answer(rig.current, second)
+        XCTAssertTrue(chat.items.isEmpty)
+        XCTAssertEqual(chat.draft, "Still writing")
+        XCTAssertEqual(chat.draftTarget, .newConversation)
+        XCTAssertFalse(chat.send(.submit))
+        XCTAssertEqual(rig.current.sent("send").map(\.key), ["orchard", "orchard"])
+    }
+
+    func testTheFirstMessageThatCouldNotBeSentBelongsToItsNewSessionEvenIfTheCardComesLast() throws {
+        for inboxFirst in [true, false] {
+            let rig = Rig(), store = try rig.online()
+            let pending = store.launch(.claude, like: nil, text: "Study pears")
+            let nonce = try XCTUnwrap(rig.current.sent("launch").first?.nonce)
+            let id = "term_created", card = try inbox("claude", key: "born", turn: "idle", id: id)
+            rig.current.emit(HostMessage(type: "result", id: id, nonce: nonce, status: "pending", created: true))
+            if inboxFirst { rig.current.emit(card) }
+            rig.current.emit(HostMessage(type: "result", id: id, nonce: nonce, status: "delivered", code: "not_sent"))
+            if !inboxFirst { rig.current.emit(card) }
+            let chat = store.conversation(id)
+            XCTAssertTrue(pending.notSent)
+            XCTAssertEqual(chat.draft, "Study pears")
+            XCTAssertEqual(chat.draftTarget, .same)
+            rig.current.emit(try inbox("claude", key: "other", id: id))
+            XCTAssertEqual(chat.draftTarget, .newConversation)
+            XCTAssertTrue(rig.current.sent("send").isEmpty)
+        }
+    }
+
+    private func running(_ rig: Rig, _ store: AppStore) throws -> Conversation {
+        rig.current.answerPings()
+        rig.current.emit(try inbox("claude"))
+        let chat = store.conversation(rig.id)
+        chat.open()
+        rig.current.emit(try XCTUnwrap(HostMessage.decode(#"""
+        {"type":"feed.snapshot","id":"term_a","gen":"g","cursor":"c1","hasMore":false,"turn":"working","items":[]}
+        """#)))
+        return chat
+    }
+
+    private func delta(_ rig: Rig, _ items: [FeedItem]) {
+        rig.current.emit(HostMessage(type: "feed.delta", id: rig.id, gen: "g", cursor: "c\(rig.clock.now.linkMilliseconds)",
+                                     items: items, turn: .working))
+    }
+
+    func testAfterMinutesInTheQueueTheSameMessageCanBeSentAgainAndEachAppearsOnce() throws {
+        let rig = Rig(), store = try rig.online(), chat = try running(rig, store)
+        let first = try send("More", from: chat, on: rig.current)
+        try answer(rig.current, first)
+        for minute in 1...5 {
+            rig.clock.advance(60_000)
+            delta(rig, [.init(id: "work\(minute)", kind: .tool, at: rig.clock.now.linkMilliseconds)])
+            XCTAssertEqual(chat.items.last?.nonce, first.nonce)
+            XCTAssertEqual(chat.items.last?.delivery, .delivered)
+        }
+        XCTAssertEqual(rig.current.sent("send"), [first])
+        let row = FeedItem(id: "read:0", kind: .user, at: first.madeAt, text: first.text, nonce: first.nonce)
+        delta(rig, [row])
+        XCTAssertEqual(chat.items.filter { $0.kind == .user }, [row])
+        let again = try send("More", from: chat, on: rig.current)
+        try answer(rig.current, again)
+        delta(rig, [row])
+        XCTAssertEqual(chat.items.compactMap(\.nonce), [try XCTUnwrap(first.nonce), try XCTUnwrap(again.nonce)])
+        XCTAssertEqual(chat.items.last?.delivery, .delivered)
+        let next = FeedItem(id: "later:0", kind: .user, at: again.madeAt, text: again.text, nonce: again.nonce)
+        delta(rig, [next])
+        XCTAssertEqual(chat.items.filter { $0.kind == .user }, [row, next])
+        XCTAssertEqual(rig.disk.record?.outbox.count, 0)
+    }
+
+    func testWhenClaudeReadsOneOfTwoMessagesTheOtherStillWaitsBelowItsWork() throws {
+        let rig = Rig(), store = try rig.online(), chat = try running(rig, store)
+        let first = try send("Apples", from: chat, on: rig.current)
+        try answer(rig.current, first)
+        let second = try send("Pears", from: chat, on: rig.current)
+        try answer(rig.current, second)
+        rig.clock.advance(180_000)
+        let row = FeedItem(id: "read:0", kind: .user, at: first.madeAt, text: first.text, nonce: first.nonce)
+        delta(rig, [row, .init(id: "update", kind: .assistant, at: rig.clock.now.linkMilliseconds, text: "Checking")])
+        XCTAssertEqual(chat.items.map(\.text), ["Apples", "Checking", "Pears"])
+        XCTAssertEqual(chat.items.compactMap(\.delivery), [.delivered])
+        XCTAssertEqual(rig.disk.record?.outbox.map(\.nonce), [try XCTUnwrap(second.nonce)])
+        XCTAssertEqual(rig.current.sent("send").count, 2)
+    }
+
+    func testReconnectingCannotMistakeAnEarlierCopyForMySecondIdenticalMessage() throws {
+        let rig = Rig(), store = try rig.online(), chat = try running(rig, store)
+        let first = try send("Continue", from: chat, on: rig.current)
+        try answer(rig.current, first)
+        rig.clock.advance(180_000)
+        // When the queue is read, the Mac's clock is one second ahead of the phone.
+        var read = FeedItem(id: "read:0", kind: .user, at: rig.clock.now.linkMilliseconds + 1_000,
+                            text: first.text, nonce: first.nonce)
+        delta(rig, [read])
+        XCTAssertEqual(chat.items, [read])
+        rig.clock.advance(500)
+        let again = try send("Continue", from: chat, on: rig.current)
+        try answer(rig.current, again)
+        // A fresh bridge can read the same record without its in-memory labels.
+        rig.current.closed?(nil)
+        rig.current.welcome()
+        rig.current.emit(try inbox("claude"))
+        read.nonce = nil
+        rig.current.emit(HostMessage(type: "feed.snapshot", id: rig.id, gen: "fresh", cursor: "c1",
+                                     items: [read], hasMore: false, turn: .working))
+        XCTAssertEqual(chat.items.map(\.text), ["Continue", "Continue"])
+        XCTAssertEqual(chat.items.last?.nonce, again.nonce)
+        XCTAssertEqual(chat.items.last?.delivery, .delivered)
+        XCTAssertEqual(rig.disk.record?.outbox.count, 1)
+    }
+
+    func testAnUncertainSendIsNeverRepeatedAndALateRecordStillLeavesOneCopy() throws {
+        let rig = Rig(), store = try rig.online(), chat = try running(rig, store)
+        let sent = try send("Try pears", from: chat, on: rig.current)
+        let nonce = try XCTUnwrap(sent.nonce)
+        try answer(rig.current, sent, "unknown", code: "unavailable")
+        let row = try XCTUnwrap(chat.items.first)
+        XCTAssertEqual(row.delivery, .unknown)
+        XCTAssertEqual(SendTrouble(row, recovery: chat.recovery(nonce))?.steps.first, .again(twice: true))
+        rig.current.closed?(nil)
+        rig.current.welcome()
+        rig.current.emit(try inbox("claude"))
+        delta(rig, [.init(id: "seen:0", kind: .user, at: sent.madeAt, text: sent.text, nonce: nonce)])
+        XCTAssertEqual(chat.items.count, 1)
+        XCTAssertEqual(chat.items.first?.recorded, true)
+        XCTAssertEqual(chat.items.first?.delivery, .unknown)
+        XCTAssertFalse(chat.retry(nonce))
+        XCTAssertEqual(rig.sockets.flatMap { $0.sent("send") }, [sent])
+    }
+}
+
+extension Core2Tests {
+    @MainActor func testOnlyReceiptTimeChangedDoesNotRewriteTheCache() throws {
+        let rig = Rig(), store = try rig.online()
+        rig.current.answerPings()
+        var writes = 0
+        rig.disk.cached = { _ in writes += 1 }
+        rig.clock.advance(250)
+        for _ in 0..<12 {
+            rig.current.inbox([rig.card()])
+            rig.clock.advance(5000)
+        }
+        XCTAssertEqual(writes, 1)
+        XCTAssertEqual(store.inboxAt, rig.clock.now.addingTimeInterval(-5))
+        var card = rig.card()
+        card.state = .needsYou
+        card.prompt = Prompt(id: "p", fp: "f", kind: .choice, title: "Pick", options: [], freeText: true, assurance: .bound)
+        rig.current.inbox([card])
+        rig.clock.advance(250)
+        XCTAssertEqual(rig.disk.snapshot?.sessions, [card])
+        rig.current.inbox([rig.card()])
+        rig.clock.advance(250)
+        XCTAssertEqual(rig.disk.snapshot?.sessions, [rig.card()])
+    }
+
+    @MainActor func testOpenCardAndAnswerChecksIgnoreOtherActivityAndRTT() throws {
+        let rig = Rig(), store = try rig.online()
+        let macs = Macs(store), decisions = Decisions(store: store)
+        @MainActor final class Count { var changes = 0 }
+        let cards = Count(), checks = Count()
+        for n in 1...12 {
+            _ = withObservationTracking { macs.card(rig.id) } onChange: {
+                MainActor.assumeIsolated { cards.changes += 1 }
+            }
+            _ = withObservationTracking { decisions.accepts(rig.id) } onChange: {
+                MainActor.assumeIsolated { checks.changes += 1 }
+            }
+            rig.current.inbox([rig.card(), rig.card("other", at: Int64(n))], rtt: n)
+        }
+        XCTAssertEqual(cards.changes, 0)
+        XCTAssertEqual(checks.changes, 0)
+        rig.current.inbox([])
+        XCTAssertNil(macs.card(rig.id))
+        XCTAssertGreaterThan(cards.changes, 0)
+        let removed = cards.changes
+        _ = withObservationTracking { macs.card(rig.id) } onChange: {
+            MainActor.assumeIsolated { cards.changes += 1 }
+        }
+        rig.current.inbox([rig.card()])
+        XCTAssertEqual(cards.changes, removed + 1)
+        rig.current.closed?(nil)
+        XCTAssertGreaterThan(checks.changes, 0)
+    }
+}
+
+extension Core2Tests {
+    @MainActor func testUnreadDoesNotSearchAgainForEveryCard() throws {
+        let rig = Rig(), store = try rig.online(), app = AppModel(store: store)
+        var cards = (0..<60).map { rig.card("term_\($0)") }
+        rig.current.inbox(cards)
+        for i in cards.indices { cards[i].lastItem = "next" }
+        rig.current.inbox(cards)
+        store.unreadComparisons = 0
+        XCTAssertEqual(app.unread, Set(cards.map(\.id)))
+        XCTAssertEqual(store.unreadComparisons, 0)
+    }
+
+    @MainActor func testPeeksWaitForTheForegroundAndUseTheNewestInbox() throws {
+        let rig = Rig(), store = try rig.online(), channel = rig.current
+        channel.answerPings()
+        store.lingers = { nil }
+        store.scene(.background)
+        let start = channel.sent("feed.peek").count
+        for n in 1...3 {
+            rig.clock.advance(60_000)
+            channel.inbox([rig.card("other\(n)")])
+        }
+        XCTAssertEqual(channel.sent("feed.peek").count - start, 0)
+        XCTAssertEqual(store.sessions.first?.id, "other3")
+        store.scene(.active)
+        XCTAssertEqual(channel.sent("feed.peek").count - start, 1)
+        XCTAssertEqual(channel.sent("feed.peek").last?.ids, ["other3"])
+        XCTAssertEqual(rig.sockets.count, 1)
+    }
+
+    @MainActor func testPagingReusesTheRowIndexAndReleasesItOnExit() async throws {
+        let rig = Rig(), store = try rig.online(), chat = store.conversation(rig.id)
+        let socket = rig.current
+        chat.open()
+        func page(_ offset: Int) -> [FeedItem] {
+            (offset..<(offset + 60)).map { FeedItem(id: "i\($0)", kind: .assistant) }
+        }
+        var offset = 5940
+        socket.snapshot(chat.id, items: page(offset), more: true)
+        socket.onWrite = { [weak socket] request in
+            guard request.type == "feed.before" else { return }
+            offset -= 60
+            socket?.emit(.init(type: "feed.page", id: request.id, gen: "g1", items: page(offset),
+                               hasMore: offset > 0, nonce: request.nonce))
+        }
+        for _ in 1..<100 { await chat.loadOlder() }
+        XCTAssertEqual(chat.items.count, 6000)
+        XCTAssertEqual(chat.items.first?.id, "i0")
+        XCTAssertEqual(chat.knownVisits, 0)
+        chat.close()
+        XCTAssertEqual(chat.items.count, 200)
+        XCTAssertLessThan(chat.indexCapacity, 512)
+        print("Paging index capacity \(chat.indexCapacity)")
+    }
+
+    @MainActor func testOpeningOneToolLeavesOtherReadersAlone() {
+        let memory = FeedMemory()
+        @MainActor final class Count { var changes = 0 }
+        let unrelated = Count(), same = Count()
+        for n in 0..<100 {
+            _ = withObservationTracking { memory.isOpen("row\(n)") } onChange: {
+                MainActor.assumeIsolated { unrelated.changes += 1 }
+            }
+        }
+        _ = withObservationTracking { memory.isOpen("tool") } onChange: {
+            MainActor.assumeIsolated { same.changes += 1 }
+        }
+        memory.toggle("tool")
+        XCTAssertEqual(unrelated.changes, 0)
+        XCTAssertEqual(same.changes, 1)
+        XCTAssertTrue(memory.isOpen("tool"))
+        memory.toggle("tool")
+        XCTAssertFalse(memory.isOpen("tool"))
+    }
+
+    @MainActor func testReaderCopiesTheCodeBytesOnce() {
+        for source in [String(repeating: "let x = 1\n", count: 5900), String(repeating: "x", count: 262144)] {
+            let before = Syntax.copies.counts.main
+            let result = Syntax.rich(source, language: "swift", font: .systemFont(ofSize: 15), spacing: 3)
+            XCTAssertEqual(result.string, source)
+            XCTAssertEqual(Syntax.copies.counts.main - before, source.utf8.count > Syntax.limit ? 0 : 1)
+        }
+    }
+
+    @MainActor func testCursorOnlyFramesDoNotTriggerLinkSearches() async throws {
+        let canvas = TerminalCanvas(size: 13)
+        defer { canvas.close() }
+        canvas.frame = CGRect(x: 0, y: 0, width: 366, height: 360)
+        canvas.layoutIfNeeded()
+        canvas.show(.init(bytes: Data("https://example.org".utf8), cols: 46, rows: 10, full: true))
+        canvas.isSuspended = true
+        canvas.isSuspended = false
+        let before = canvas.linkSearches
+        for row in 2...5 {
+            canvas.show(.init(bytes: Data("\u{1B}[\(row);1H".utf8), cols: 46, rows: 10, full: false))
+        }
+        try await Task.sleep(for: .milliseconds(180))
+        XCTAssertEqual(canvas.shown.cursor.row, 4)
+        XCTAssertEqual(canvas.linkSearches - before, 0)
+        canvas.show(.init(bytes: Data("new text".utf8), cols: 46, rows: 10, full: false))
+        try await Task.sleep(for: .milliseconds(180))
+        XCTAssertEqual(canvas.linkSearches - before, 1)
+    }
+}
+
+extension BackendTests {
+    func testReturningQuestionKeepsChecksAndImmediatelyReplacesTheHold() throws {
+        let rig = Rig(), store = try rig.online()
+        let question = try inbox("claude", prompt: fruit)
+        rig.current.emit(question)
+        let decisions = Decisions(store: store)
+        let prompt = try XCTUnwrap(store.sessions.first?.prompt)
+        decisions.toggle(prompt.options[1], of: prompt, in: rig.id)
+        rig.current.emit(try inbox("claude"))
+        decisions.follow(store.sessions)
+        XCTAssertNotNil(decisions.held[rig.id])
+        rig.current.emit(question)
+        decisions.follow(store.sessions)
+        XCTAssertNil(decisions.held[rig.id])
+        XCTAssertTrue(decisions.accepts(rig.id))
+        XCTAssertEqual(decisions.ticked(prompt, in: rig.id).ids(prompt), ["2"])
+    }
+
+    func testAHoldNeverCoversADifferentConversation() throws {
+        let rig = Rig(), store = try rig.online()
+        rig.current.emit(try inbox("claude", prompt: fruit))
+        let decisions = Decisions(store: store)
+        rig.current.emit(try inbox("claude"))
+        decisions.follow(store.sessions)
+        XCTAssertNotNil(decisions.held[rig.id])
+        rig.current.emit(try inbox("claude", key: "other"))
+        XCTAssertNil(decisions.held[rig.id])
+        decisions.follow(store.sessions)
+        XCTAssertNil(decisions.held[rig.id])
+        XCTAssertEqual(decisions.phase(rig.id), .open(nil))
+    }
+
+    func testOnlyTheAntigravityScreenMaySubmitNoChoices() throws {
+        for agent in ["agy", "claude", "codex"] {
+            for bound in [true, false] {
+                let rig = Rig(), store = try rig.online()
+                rig.current.emit(try inbox(agent, prompt: bound ? fruit : fruit.replacingOccurrences(of: "bound", with: "checked")))
+                let prompt = try XCTUnwrap(store.sessions.first?.prompt)
+                let pending = store.answer(prompt, in: rig.id, with: .options([]))
+                if agent == "agy" && !bound {
+                    XCTAssertEqual(rig.current.sent("answer").first?.options, [])
+                    XCTAssertEqual(pending.state, .sending)
+                } else {
+                    XCTAssertTrue(rig.current.sent("answer").isEmpty)
+                    XCTAssertTrue(rig.disk.record?.answers?.isEmpty ?? true)
+                }
+            }
+        }
+    }
+}
+
+extension Core2Tests {
+    @MainActor func testCachedQuestionsWaitForThisConnectionsInbox() throws {
+        let rig = Rig(), card = question(rig), prompt = try XCTUnwrap(card.prompt)
+        rig.disk.record = PhoneRecord(address: rig.address)
+        rig.disk.snapshot = InboxCache(address: rig.address, sessions: [card], inboxAt: rig.clock.now)
+        let store = rig.make()
+        for _ in 0..<2 {
+            let channel = rig.current
+            channel.welcome()
+            let pending = store.answer(prompt, in: card.id, with: .option("1"))
+            XCTAssertTrue(channel.sent("answer").isEmpty)
+            XCTAssertTrue(rig.disk.record?.answers?.isEmpty ?? true)
+            guard case .rejected = pending.state else { return XCTFail("The cached answer went out") }
+            channel.inbox([card])
+            _ = store.answer(prompt, in: card.id, with: .option("1"))
+            XCTAssertEqual(channel.sent("answer").count, 1)
+            channel.result(try XCTUnwrap(channel.sent("answer").first), "rejected")
+            channel.closed?(nil)
+        }
+    }
+
+    @MainActor func testAPathChangeChecksASurvivingSocketOnce() throws {
+        let rig = Rig(), store = try rig.online(), socket = rig.current
+        for _ in 0..<3 { rig.path.changed?() }
+        XCTAssertFalse(socket.ended)
+        XCTAssertEqual(socket.sent("ping").count, 1)
+        XCTAssertFalse(store.accepts)
+        let probe = try XCTUnwrap(socket.sent("ping").last?.t)
+        socket.emit(.init(type: "pong", t: probe - 1))
+        XCTAssertFalse(store.accepts)
+        socket.emit(.init(type: "pong", t: probe))
+        XCTAssertTrue(store.accepts)
+        XCTAssertEqual(rig.sockets.count, 1)
+        rig.clock.advance(10_000)
+        XCTAssertEqual(socket.sent("ping").count, 2)
+        rig.path.changed?()
+        rig.clock.advance(2500)
+        XCTAssertTrue(socket.ended)
+        XCTAssertEqual(rig.sockets.count, 2)
+        XCTAssertFalse(store.accepts)
+    }
+}
+
+extension Core2Tests {
+    @MainActor func testOnlyReadersOfTheRequestedToolFollowItsDetail() throws {
+        let rig = Rig(), store = try rig.online(), chat = store.conversation(rig.id)
+        let memory = FeedMemory()
+        chat.open()
+        let tool = FeedItem(id: "tool", kind: .tool, more: true)
+        rig.current.snapshot(chat.id, items: [tool])
+        memory.follow(chat.request.gen)
+        @MainActor final class Count { var changes = 0 }
+        let unrelated = Count(), same = Count()
+        for n in 0..<100 {
+            let row = FeedItem(id: "other\(n)", kind: .tool, more: true)
+            _ = withObservationTracking { memory.detail(row, in: chat) } onChange: {
+                MainActor.assumeIsolated { unrelated.changes += 1 }
+            }
+        }
+        _ = withObservationTracking { memory.detail(tool, in: chat) } onChange: {
+            MainActor.assumeIsolated { same.changes += 1 }
+        }
+        memory.load(tool, from: chat)
+        XCTAssertEqual(unrelated.changes, 0)
+        XCTAssertEqual(same.changes, 1)
+        XCTAssertEqual(memory.detail(tool, in: chat), .loading)
+        chat.close()
+    }
+
+    @MainActor func testReceiptTimeIsReadOnlyForADatedNotice() throws {
+        let rig = Rig(), store = try rig.online()
+        @MainActor final class Count { var changes = 0 }
+        let count = Count()
+        for _ in 0..<12 {
+            _ = withObservationTracking {
+                (store.hasInbox, LinkNotice(link: store.steadyLink, inboxAt: store.inboxAt, reason: store.waitingReason))
+            } onChange: { MainActor.assumeIsolated { count.changes += 1 } }
+            rig.clock.advance(100)
+            rig.current.inbox([rig.card()])
+        }
+        XCTAssertEqual(count.changes, 0)
+        rig.current.closed?(nil)
+        XCTAssertGreaterThan(count.changes, 0)
+        let notice = LinkNotice(link: .waiting(since: rig.clock.now), inboxAt: store.inboxAt)
+        XCTAssertTrue(notice?.text.contains(Words.clock(rig.clock.now)) == true)
     }
 }

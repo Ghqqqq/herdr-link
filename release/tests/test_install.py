@@ -126,6 +126,7 @@ class Double:
         self.screens = []
         self.views = []
         self.foreign = set()
+        self.through = {}  # pane -> what its bridge is started through
         if not missing:
             self.panes["old"] = pane("old", True)
         (self.top / "work").mkdir()
@@ -178,11 +179,15 @@ class Double:
             key = f"h{self.next}"
             p = self.panes[key] = pane(key, True)
             self.labels[p["tab_id"]] = params["label"]
+            # A home starts its bridge the way the files of that moment do.
+            script = self.root / "desk/desktop_bridge.py"
+            self.through[key] = [str(script)] if script.exists() else []
             return dict(root_pane=p, tab=dict(tab_id=p["tab_id"]))
         if method == "pane.process_info":
             desk = self.root / "desk"
             leader = dict(pid=7, name="Python", argv=["Python", "-I", str(desk / "desk.py"), "page"])
-            worker = dict(pid=8, name="Python", argv=["Python", "-I", "-B", str(desk / "bridge/worker.py")])
+            worker = dict(pid=8, name="Python", argv=["Python", "-I", "-B", *self.through.get(key, ()),
+                                                      str(desk / "bridge/worker.py")])
             if key in self.foreign:
                 leader = dict(pid=7, name="vim", argv=["vim", "draft"])
             return dict(process_info=dict(shell_pid=7, foreground_process_group_id=7,

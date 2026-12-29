@@ -187,7 +187,7 @@ class ScreenAction:
             observed = self.inbox.panes.get(self.tid, {})
             self.requested_turn = turn(observed)
             session = self.inbox.sessions.panes.get(self.tid)
-            self.seen_turn = session.running if session and session.has("stop") else None
+            self.seen_turn = session.running if session and (session.has("stop") or session.moving()) else None
             self.run_group = observed.get("run_group")
             self.run = observed.get("run")
             self.run_at = observed.get("run_at", 0)
@@ -217,8 +217,12 @@ class ScreenAction:
             session = self.inbox.sessions.panes.get(self.target or self.tid)
             if session:
                 if self.kind == "answer":
-                    require(not session.owns() or session.screen_menu(), "prompt_changed")
-                require(not session.pending, "prompt_pending")
+                    # The start of a window has just read its question itself.
+                    require(self.startup or not session.owns() or session.screen_menu(), "prompt_changed")
+                else:
+                    require(not session.locked, "prompt_pending")
+                    require(not session.moving(), "busy")
+                require(not session.pending or not session.locked, "prompt_pending")
 
     async def write(self, method, *, commits=True, mark=None, tick=False, guard=None, **params):
         self.connected()
@@ -1393,6 +1397,8 @@ class ScreenAction:
         if "resume" in self.data:
             flag = {"claude": "--resume", "codex": "resume", "agy": "--conversation"}[kind]
             args = [flag, self.resume.sid, *args]
+        # However long that took, the start itself gets its try.
+        self.start_deadline = max(self.start_deadline, time.monotonic() + 4)
         options = {"args": args} if args else {}
         if self.scope and not await self.worker.io(herdr.arm_startup, self.target, self.start_name):
             self.scope = None

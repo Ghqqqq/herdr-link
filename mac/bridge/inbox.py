@@ -522,6 +522,8 @@ class Inbox(ScreenInbox):
             self.worker.engines.wake(self.panes, panes)
             self.panes = panes
             self.sessions.update(panes)
+        for session in self.sessions.panes.values():
+            session.elsewhere()
         self.live.set()
         if fresh:
             if self.stale_timer:

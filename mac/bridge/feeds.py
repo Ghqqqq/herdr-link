@@ -2,14 +2,18 @@
 import asyncio
 from collections import OrderedDict
 import os
+import re
 import secrets
 import select
 import time
 
 import feed
 import herdr
-from readers import BUDGET, Reader, digest, same_launch, source
-from wire import NONCE, error, integer, nonce, now, require, terminal_id, token
+from readers import BUDGET, Reader, digest, same_launch, sent_nonces, source
+from wire import NONCE, encode, error, integer, nonce, now, require, terminal_id, token
+
+
+_FILES_ONLY = re.compile(r'(?:(?:"[^"\n]*/link-files/\d{4}-\d{2}-\d{2}/[^"/\n]+"|\[Image #\d+\]) *)+')
 
 
 class _Retry(Exception):
@@ -123,6 +127,7 @@ class Feeds:
         self.refresh = asyncio.Event()
         self.watch = RecordWatch(self.refresh)
         self.expected = OrderedDict()
+        self.sent = OrderedDict()
         self.labels = OrderedDict()
 
     def summary(self, p):
@@ -134,6 +139,9 @@ class Feeds:
         # Anchor the start so digest's usual trim cannot hide extra spaces.
         expected = (digest(">" + text), digest(">" + unpadded)) if unpadded else (digest(text),)
         self.expected[key] = (p["terminal_id"], source(p), at, expected, first, bool(unpadded))
+        self.sent[key] = self.expected[key]
+        if len(self.sent) > 512:
+            self.sent.popitem(last=False)
         if len(self.expected) > 256:
             self.expected.popitem(last=False)
 
@@ -142,14 +150,14 @@ class Feeds:
 
     def retire(self, key):
         self.forget(key)
+        self.sent.pop(key, None)
         for ident, nonce in list(self.labels.items()):
             if nonce == key:
                 del self.labels[ident]
                 reader = self.cache.get(ident[0])
                 if reader and reader.recent:
-                    for item in reader.recent["items"]:
-                        if item.get("nonce") == key:
-                            item.pop("nonce")
+                    reader.records.pop(ident[2], None)
+                    reader.echoes = None
 
     def session(self, tid, reader):
         inbox = self.worker.inbox
@@ -167,22 +175,87 @@ class Feeds:
         if len(self.labels) > 512:
             self.labels.popitem(last=False)
 
-    def mark(self, tid, reader, gen, items, historical=False):
+    def known(self, tid, reader, key):
+        if not isinstance(key, str) or not NONCE.fullmatch(key):
+            return False
+        if key in self.sent:
+            target, src, _, _, first, _ = self.sent[key]
+            return tid == target and (src == reader.source or first and same_launch(src, reader.source))
+        return reader.verified.get(key, False)
+
+    async def verify(self, tid, reader, batch):
+        session = self.session(tid, reader)
+        candidates = set()
+        if session and session.echoes != reader.echoes:
+            # The Claude module reports only its own prompt submissions.
+            if session.pane["kind"] == "claude":
+                for key in session.echoes.values():
+                    reader.verified[key] = True
+            else:
+                candidates.update(session.echoes.values())
+        if batch:
+            for item in batch.items:
+                if item["kind"] == "user":
+                    key = item.get("_client", item.get("nonce"))
+                    if isinstance(key, str):
+                        candidates.add(key)
+        candidates = [key for key in candidates if NONCE.fullmatch(key)
+                      and key not in self.sent and key not in reader.verified]
+        if candidates:
+            found = await reader.run(sent_nonces, tid, candidates)
+            if found is not None:
+                for key in candidates:
+                    reader.verified[key] = key in found
+        while len(reader.verified) > 1024:
+            reader.verified.popitem(last=False)
+
+    def mark(self, tid, reader, gen, items, historical=False, *, recheck=False):
         session = self.session(tid, reader)
         echoes = session.echoes if session else {}
+        if not recheck:
+            for item in items:
+                if item["kind"] != "user":
+                    continue
+                key = item.get("_client", item.get("nonce"))
+                if self.known(tid, reader, key) and reader.records.get(item["id"]) != key:
+                    reader.records[item["id"]] = key
+                    reader.echoes = None
+                    if len(reader.records) > 512:
+                        reader.records.popitem(last=False)
+                if "_combined" in item:
+                    reader.blocks[item["id"]] = item["_combined"]
+                    if len(reader.blocks) > 512:
+                        reader.blocks.popitem(last=False)
         exact_nonces = set(echoes.values())
+        recorded = {key: ident for ident, key in reader.records.items() if key not in exact_nonces}
+        exact_nonces.update(recorded)
         reserved = exact_nonces.copy()
         if session:
             reserved.update(q.nonce for q in session.queued if q.nonce)
-        reserved.update(i["nonce"] for i in items if i["kind"] == "user"
-                        and isinstance(i.get("nonce"), str) and NONCE.fullmatch(i["nonce"]))
+        used = set()
         result = []
         for original in items:
             item = original
             ident = (tid, gen, item["id"])
             if item["kind"] == "user":
-                exact = (session and session.echo(item["id"])) or item.get("nonce")
-                if isinstance(exact, str) and NONCE.fullmatch(exact):
+                item = item.copy()
+                item.pop("nonce", None)
+                item.pop("_client", None)
+                item.pop("_combined", None)
+                block = reader.blocks.get(item["id"])
+                index, linked, repeated = block or (0, False, False)
+                exact = session and session.echo(item["id"])
+                if not self.known(tid, reader, exact):
+                    exact = reader.records.get(item["id"])
+                    if recorded.get(exact) != item["id"]:
+                        exact = None
+                if exact and block and item["id"] not in echoes:
+                    # An append UUID names the whole message, not every block.
+                    sent = self.sent.get(exact)
+                    if repeated or (sent and digest(item["text"]) not in sent[3]) or (not sent and index):
+                        exact = None
+                if exact and exact not in used:
+                    used.add(exact)
                     self.label(ident, exact)
                 elif self.labels.get(ident) in exact_nonces:
                     # A late record id can disprove an earlier text match,
@@ -191,23 +264,26 @@ class Feeds:
                 elif self.expected and not historical and ident[1:] not in reader.seen and ident not in self.labels:
                     text = item.get("text", "")
                     hashed = digest(text)
+                    empty = digest("") if _FILES_ONLY.fullmatch(text) else None
                     anchored = None
                     for key, (target, src, start, expected, first, padded) in list(self.expected.items()):
                         if padded and anchored is None:
                             anchored = digest(">" + text)
                         if now() - start > 600_000:
                             self.forget(key)
-                        elif (key not in reserved and tid == target and (anchored if padded else hashed) in expected and
+                        elif (key not in reserved and tid == target and
+                              ((anchored if padded else hashed) in expected or empty in expected) and
                               (reader.source == src or (first and same_launch(src, reader.source))) and
-                              type(item.get("at")) is int and item["at"] >= start):
+                              (type(item.get("at")) is int and item["at"] >= start or
+                               linked and item.get("at") is None)):
                             self.label(ident, key)
                             break
                 if ident in self.labels:
-                    item = dict(item, nonce=self.labels[ident])
+                    item["nonce"] = self.labels[ident]
                 if item.get("pictures") and not item.get("text", "").strip():
                     # Older phones count inline marks. Match echoes first.
                     marks = " ".join(f"[Image #{i+1}]" for i in range(len(item["pictures"])))
-                    item = dict(item, text=marks)
+                    item["text"] = marks
             result.append(item)
             if not historical:
                 reader.seen[ident[1:]] = True
@@ -219,6 +295,11 @@ class Feeds:
         if batch and reader.gen != batch.gen:
             reader.seen.clear()
             reader.recent = None
+            reader.records.clear()
+            reader.blocks.clear()
+            reader.users.clear()
+            reader.user_bytes = 0
+            reader.user_cursor = None
         card, reader.urls, reader.first_user = summary
         card["title"] = title or reader.first_user
         if reader.card != card:
@@ -253,6 +334,49 @@ class Feeds:
                              hasMore=bool(more), items=recent[::-1])
         return items
 
+    def published(self, reader, items, cursor, snapshot=False):
+        # Only rows the phone received may be corrected by a delta. Keep
+        # these apart from the 40-row tail that background reads replace.
+        if snapshot:
+            reader.users.clear()
+            reader.user_bytes = 0
+            reader.revision = ""
+            reader.repaired.clear()
+        reader.user_cursor = cursor
+        for item in items:
+            if item["kind"] != "user":
+                continue
+            key = item["id"]
+            if key in reader.users:
+                reader.user_bytes -= reader.users[key][1]
+            size = len(encode(item)) + 96
+            reader.users[key] = item, size
+            reader.user_bytes += size
+            while reader.user_bytes > BUDGET or len(reader.users) > 512:
+                dropped, (_, size) = reader.users.popitem(last=False)
+                reader.user_bytes -= size
+                reader.repaired.discard(dropped)
+
+    def corrections(self, tid, reader, items=()):
+        session = self.session(tid, reader)
+        echoes = session.echoes if session else {}
+        if reader.echoes == echoes:
+            return []
+        reader.echoes = echoes.copy()
+        incoming = {item["id"] for item in items}
+        visible = ([row for row, _ in reader.users.values()] if reader.user_cursor is not None
+                   else reader.recent["items"])
+        old = [row for row in visible if row["kind"] == "user" and row["id"] not in incoming]
+        marked = self.mark(tid, reader, reader.gen, old, historical=True, recheck=True)
+        changed = {row["id"]: row for before, row in zip(old, marked) if before != row}
+        if changed:
+            # A delta can still be in the old owner's queue at close. The
+            # record cursor alone cannot acknowledge a change of label.
+            reader.revision = "~" + secrets.token_hex(6)
+            reader.repaired.update(changed)
+            reader.recent["items"] = [changed.get(row["id"], row) for row in reader.recent["items"]]
+        return list(changed.values())
+
     def bump(self, tid):
         self.versions[tid] = self.versions.get(tid, 0) + 1
 
@@ -282,12 +406,14 @@ class Feeds:
         else:
             self.bump(tid)
 
-    def send_batch(self, request, batch, items, snapshot, turn=None):
+    def send_batch(self, request, batch, items, snapshot, turn=None, revision=""):
         message = dict(type="feed.snapshot" if snapshot else "feed.delta", id=request["id"],
                        gen=batch.gen, cursor=batch.cursor, items=items, turn=turn or batch.turn)
         if snapshot:
             message["hasMore"] = batch.has_more
             self.page_version += 1
+        else:
+            message["cursor"] += revision
         self.bump(request["id"])
         return self.worker.send(message, owner=request)
 
@@ -318,8 +444,11 @@ class Feeds:
         limit = active["limit"]
         message = dict(cached, type="feed.snapshot", id=active["id"], items=cached["items"][-limit:],
                        hasMore=cached["hasMore"] or len(cached["items"]) > limit)
+        message["items"] = self.mark(active["id"], reader, cached["gen"], message["items"],
+                                     historical=True, recheck=True)
         message["turn"] = self.turn(active["id"], reader, reader.record_turn)
         if self.worker.send(message, owner=active):
+            self.published(reader, message["items"], cached["cursor"], True)
             self.page_version += 1
             return dict(active, gen=cached["gen"], cursor=cached["cursor"], turn=message["turn"])
 
@@ -381,11 +510,17 @@ class Feeds:
                 self.loading += 1
             try:
                 request = (resume or active) if opening else peek
+                replay = False
+                if opening and reader.revision and request.get("gen") == reader.gen:
+                    cursor, _, version = request["cursor"].partition("~")
+                    replay = "~" + version != reader.revision
+                    request = dict(request, cursor=cursor)
                 if active and reader.empty_gen:
                     request = dict(limit=active["limit"])
                 if p.get("feed_reason") == "ambiguous":
                     raise feed.FeedUnavailable("ambiguous")
                 data = await reader.run(reader.read, p, request)
+                await self.verify(tid, reader, data[0])
             except Exception as exc:
                 if active and self.active is active:
                     await self.worker.inbox.live.wait()
@@ -435,10 +570,16 @@ class Feeds:
                 if serial == self.worker.serial and self.worker.inbox.online and self.current(tid, version):
                     message = dict(type="feed.peek", id=tid, nonce=peek["nonce"], items=items,
                                    gen=batch.gen, cursor=batch.cursor, turn=reader.turn, hasMore=batch.has_more)
-                    await self.worker.bulk_send(message, version=version)
+                    if await self.worker.bulk_send(message, version=version):
+                        self.published(reader, items, batch.cursor, True)
                 return
             if active is None or self.active is not active or not self.worker.inbox.online:
                 return
+            if not snapshot:
+                items = self.corrections(tid, reader, items) + items
+                if replay:
+                    missing = reader.repaired.difference(row["id"] for row in items)
+                    items = [row for key, (row, _) in reader.users.items() if key in missing] + items
             if (resume and not snapshot and not items and batch.cursor == resume["cursor"]
                     and reader.turn == resume["turn"]):
                 return
@@ -446,38 +587,27 @@ class Feeds:
                 self.worker.send(dict(type="links", id=tid, urls=reader.urls), owner=active)
             if reader.turn != "working":
                 self.clear_live()
-            if not self.send_batch(active, batch, items, snapshot, reader.turn):
+            if self.send_batch(active, batch, items, snapshot, reader.turn, reader.revision):
+                self.published(reader, items, batch.cursor, snapshot)
+            else:
                 self.worker.send(error("too_long"))
                 self.close()
 
     def refresh_session(self, tid, reader, active):
-        session = self.session(tid, reader)
         turn = self.turn(tid, reader, reader.record_turn)
-        changed = []
-        if session and session.echoes:
-            reserved = set(session.echoes.values())
-            for item in reader.recent["items"]:
-                if item["kind"] != "user":
-                    continue
-                exact = session.echo(item["id"])
-                ident = tid, reader.gen, item["id"]
-                if exact and item.get("nonce") != exact:
-                    item["nonce"] = exact
-                    self.label(ident, exact)
-                    changed.append(item)
-                elif not exact and item.get("nonce") in reserved:
-                    self.labels.pop(ident, None)
-                    item.pop("nonce")
-                    changed.append(item)
+        online = active and self.active is active and self.worker.inbox.online
+        changed = self.corrections(tid, reader) if online else []
         if not changed and reader.turn == turn:
             return
         reader.turn = reader.recent["turn"] = turn
-        if active and self.active is active and self.worker.inbox.online:
+        if online:
             if turn != "working":
                 self.clear_live()
             self.bump(tid)
-            self.worker.send(dict(type="feed.delta", id=tid, gen=reader.gen, cursor=reader.recent["cursor"],
-                                  items=changed, turn=turn), owner=active)
+            cursor = reader.user_cursor or reader.recent["cursor"]
+            if self.worker.send(dict(type="feed.delta", id=tid, gen=reader.gen, cursor=cursor + reader.revision,
+                                     items=changed, turn=turn), owner=active):
+                self.published(reader, changed, cursor)
 
     async def more(self, request, active):
         tid = request["id"]
@@ -493,8 +623,13 @@ class Feeds:
             if request["type"] == "feed.before":
                 batch = await reader.run(reader.page, request["before"], request["limit"])
                 require(batch.gen == reader.gen, "gone")
+                await self.verify(tid, reader, batch)
                 items = self.mark(tid, reader, batch.gen, batch.items, historical=True)
-                message.update(type="feed.page", cursor=batch.cursor, items=items, hasMore=batch.has_more)
+                # A page can settle an earlier guess on a newer row.
+                if reader.recent and self.cache.get(tid) is reader:
+                    self.refresh_session(tid, reader, active)
+                message.update(type="feed.page", cursor=batch.cursor + reader.revision,
+                               items=items, hasMore=batch.has_more)
             else:
                 detail = await reader.run(reader.handle.detail, request["item"])
                 raw = detail.body.encode()
@@ -502,7 +637,9 @@ class Feeds:
                                body=raw[:262144].decode("utf-8", "ignore"),
                                truncated=bool(detail.truncated or len(raw) > 262144))
             if self.active is active and self.cache.get(tid) is reader:
-                await self.worker.bulk_send(message, active, request.get("version"))
+                sent = await self.worker.bulk_send(message, active, request.get("version"))
+                if sent and message["type"] == "feed.page":
+                    self.published(reader, items, batch.cursor)
 
     async def poll(self):
         retrying = None

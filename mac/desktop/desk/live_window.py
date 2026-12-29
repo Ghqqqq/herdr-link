@@ -17,6 +17,7 @@ if __name__ == "__main__":
     sys.path.insert(0, str(ROOT))
 import look
 import runtime
+from conversations import generation as server_generation
 
 SOURCE = "local.desk.live"
 BOOT = 4
@@ -62,15 +63,11 @@ def _save(book):
 
 
 def generation():
-    try:
-        st = os.stat(runtime.SOCK)
-        return [st.st_dev, st.st_ino, getattr(st, "st_birthtime", 0)]
-    except OSError:
-        return None
+    return server_generation(runtime.SOCK)
 
 
 def _session(p):
-    if not runtime.named(p):
+    if p.get("desk_pending") or not runtime.named(p):
         return ""
     identity = runtime.norm(p.get("agent")), p["agent_session"]["value"]
     return hashlib.sha256(json.dumps(identity).encode()).hexdigest()
@@ -81,7 +78,7 @@ def _same_tab(p, other):
 
 
 def _snapshot():
-    return runtime.resolve(runtime.api("session.snapshot")["snapshot"])
+    return runtime.verified(runtime.resolve(runtime.api("session.snapshot")["snapshot"]))
 
 
 def _tokens(p, owner, terminal):
@@ -186,12 +183,15 @@ def scan(s, book):
             if identity := _session(p):
                 sessions.setdefault(identity, []).append(p["pane_id"])
     for ticket, r in book.items():
+        target = runtime.current(s, r["owner"])
+        if target and target.get("terminal_id") == r["terminal"] and target.get("desk_pending"):
+            continue
         retry = (r.get("restore") and not r.get("confirmed") and r["attempt"] < 2
                  and time.time() >= r["started"]+BOOT)
         if not r["session"] or not (r.get("closed") or r.get("confirmed") or retry):
             continue
         matches = sessions.get(r["session"], ())
-        if r["owner"] in matches and runtime.current(s, r["owner"]).get("terminal_id") == r["terminal"]:
+        if r["owner"] in matches and target.get("terminal_id") == r["terminal"]:
             owner = r["owner"]
         elif len(matches) == 1 and server and r.get("server") != server:
             owner = matches[0]
@@ -227,7 +227,8 @@ def mark(pid, owner, terminal, ticket=None, *, snapshot=None):
             identity = _session(target)
             if server and server != r.get("server") and (not identity or identity != r["session"]):
                 return False
-            updated = dict(r, confirmed=True, server=server, child=pid, leader=os.getpid(), session=identity or r["session"])
+            reading = identity if target.get("desk_pending") else identity or r["session"]
+            updated = dict(r, confirmed=True, server=server, child=pid, leader=os.getpid(), session=reading)
             if updated != r:
                 book[ticket] = updated
                 _save(book)
@@ -364,6 +365,7 @@ def _change(action, pane, expected):
             session = target.get("agent_session")
             conversation = session.get("value") if isinstance(session, dict) else None
             if (owner in pages or kind not in ("agy", "codex") or target.get("agent_status") == "stopped"
+                    or target.get("desk_pending")
                     or action == "auto" and (terminal, kind, conversation) != expected or not target.get("tab_id")
                     or target["tab_id"] != (runtime.current(s) or {}).get("tab_id")
                     or look.load().get("fugato") == "off"):

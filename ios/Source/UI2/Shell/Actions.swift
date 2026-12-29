@@ -45,7 +45,7 @@ extension Pending {
     /// Whether the turn on the screen is still the one that runs. Pure, tested.
     nonisolated static func isSameTurn(_ seen: SessionCard, _ now: SessionCard?) -> Bool {
         guard let now else { return false }
-        return seen.state == .working && now.state == .working && now.turn != .idle && now.stateAt == seen.stateAt
+        return seen.canStopTurn && now.canStopTurn && now.stateAt == seen.stateAt
     }
 
     /// `seen` is the card that was under the finger. Only its turn is stopped,
@@ -55,7 +55,7 @@ extension Pending {
         guard !stopping.contains(id) else { return }
         Haptic.stop.play()
         guard Self.isSameTurn(seen, store.sessions.first { $0.id == id }) else {
-            toaster.show(seen.state == .working ? "这一轮已经结束了，没有停下别的" : "刚刚才开始，再点一次就停", symbol: "exclamationmark.triangle", in: column)
+            toaster.show(seen.canStopTurn ? "这一轮已经结束了，没有停下别的" : "刚刚才开始，再点一次就停", symbol: "exclamationmark.triangle", in: column)
             return
         }
         stopping.insert(id)
@@ -76,7 +76,7 @@ extension Pending {
 
     /// The main turn runs, and what is written is a message. A command that throws something away asks on its own first.
     func canInterrupt(_ card: SessionCard?, with chat: Conversation) -> Bool {
-        guard let card, store.of(card.id).accepts, card.state != .needsYou, !stopping.contains(card.id), chat.draftTarget == .same,
+        guard let card, store.of(card.id).accepts, card.state != .needsYou, card.turn != .idle, !stopping.contains(card.id), chat.draftTarget == .same,
               FeedWords.turn(chat.turn, card, hasRecord: chat.unavailable == nil) == .working,
               !chat.draft.allSatisfy(\.isWhitespace), !History.isAsked(chat.draft), InputRule.issue(chat.draft, submit: true) == nil else { return false }
         return CommandSearch.called(chat.draft, in: store.commands(in: card.id) ?? [])?.careful != true

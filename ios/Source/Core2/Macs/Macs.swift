@@ -129,10 +129,10 @@ import SwiftUI
     /// How it is called wherever there is more than one.
     func title(_ store: AppStore) -> String {
         // One that never answered has not said its name.
-        if store.name == nil, store.host == nil, store.inboxAt == nil, let address = store.pairedAddress { return address }
+        if store.name == nil, store.host == nil, !store.hasInbox, let address = store.pairedAddress { return address }
         let name = store.title
         // Two that call themselves the same are told apart by their place.
-        guard store.name == nil, all.contains(where: { $0 !== store && $0.title == name && $0.inboxAt != nil }), let index = all.firstIndex(where: { $0 === store }) else { return name }
+        guard store.name == nil, all.contains(where: { $0 !== store && $0.title == name && $0.hasInbox }), let index = all.firstIndex(where: { $0 === store }) else { return name }
         return "\(name) \(index + 1)"
     }
 
@@ -296,7 +296,13 @@ import SwiftUI
         }
     }
 
-    func card(_ id: SessionID?) -> SessionCard? { sessions.first { $0.id == id } }
+    func card(_ id: SessionID?) -> SessionCard? {
+        guard let id else { return nil }
+        let owner = of(id)
+        guard var card = owner.card(id) else { return nil }
+        if several { card.mac = title(owner) }
+        return card
+    }
     func conversation(_ id: SessionID) -> Conversation { of(id).conversation(id) }
     func terminal(_ id: SessionID) -> TerminalLink { of(id).terminal(id) }
     func markRead(_ id: SessionID) { of(id).markRead(id) }

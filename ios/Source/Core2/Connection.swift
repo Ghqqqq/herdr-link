@@ -133,8 +133,18 @@ final class LinkTimer {
     func start(monitor: Bool, create: @escaping () -> LiveSocket?) {
         stop()
         self.create = create
-        if monitor { path.start { [weak self] in self?.pathChanged?(); self?.restart() } }
+        if monitor { path.start { [weak self] in self?.checkPath() } }
         restart()
+    }
+
+    private func checkPath() {
+        pathChanged?()
+        guard online else { return restart() }
+        // A wake-up or another path change may already be checking this socket.
+        guard foregroundProbe == nil, foreground || isComing || isKept else { return }
+        check()
+        scheduleHeartbeat()
+        settle()
     }
 
     func stop() {

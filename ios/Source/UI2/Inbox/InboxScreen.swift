@@ -26,7 +26,7 @@ struct InboxScreen: View {
     @State private var isLongGone = false
 
     var body: some View {
-        let digest = InboxDigest(app.store.sessions, unread: app.unread, held: app.decisions.held, known: app.store.inboxAt != nil, stuck: app.store.stuck,
+        let digest = InboxDigest(app.store.sessions, unread: app.unread, held: app.decisions.held, known: app.store.all.contains(where: \.hasInbox), stuck: app.store.stuck,
                                  open: app.launches.problems.first.map(LeftoverWords.open) ?? app.store.leftovers.first.map(LeftoverWords.title))
         ZStack(alignment: .top) {
             InboxSky(digest: digest, news: news, captioned: !showsStrip, scroll: scroll)
@@ -333,20 +333,20 @@ struct InboxScreen: View {
         guard !refreshing else { return }
         refreshing = true
         news = nil
-        let before = app.store.inboxAt
+        let pull = InboxRefresh(app.store)
         app.reconnect()
-        var isAnswered = false, isOver = false
-        for _ in 0..<70 where !isOver {
+        for _ in 0..<70 {
             try? await Task.sleep(for: .milliseconds(100))
-            switch app.store.bestSteadyLink {
-            case .online where app.store.inboxAt != before: isAnswered = true; isOver = true
-            case .waiting, .refused, .none: isOver = true
-            case .online, .connecting: break
-            }
+            if Task.isCancelled || pull.result() != .pending { break }
         }
         refreshing = false
+        guard !Task.isCancelled else { return }
         // The wheel stops now, the sentence stays a little longer.
-        tell(isAnswered ? "刚刚和 Mac 核对过" : app.store.inboxAt.map { "没有连上，内容截至 \(Words.clock($0))" } ?? "没有连上 Mac")
+        switch pull.result(expired: true) {
+        case .answered: tell("刚刚和 Mac 核对过")
+        case .failed: tell(app.store.inboxAt.map { "没有连上，内容截至 \(Words.clock($0))" } ?? "没有连上 Mac")
+        case .partial, .pending: break
+        }
     }
 }
 
@@ -618,5 +618,25 @@ struct NewTaskBar: View {
         }
         .padding(.horizontal, Margin.bar)
         .background { EdgeFade(edge: .bottom).padding(.top, -20).ignoresSafeArea() }
+    }
+}
+
+@MainActor struct InboxRefresh {
+    enum Result { case pending, answered, partial, failed }
+    private let macs: [AppStore]
+
+    init(_ store: Macs) { macs = store.all }
+
+    func result(expired: Bool = false) -> Result {
+        var answered = 0
+        for mac in macs {
+            if mac.hasFreshInbox { answered += 1; continue }
+            switch mac.steadyLink {
+            case .refused, .none: break
+            case .online, .connecting, .waiting: if !expired { return .pending }
+            }
+        }
+        if answered == 0 { return .failed }
+        return answered == macs.count ? .answered : .partial
     }
 }

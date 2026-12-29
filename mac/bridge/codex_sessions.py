@@ -325,6 +325,9 @@ def _claimed(p):
             # A new title while the server still looks into it: nobody types meanwhile.
             p["codex_moving"] = not same
             return known
+        # The replacement expired, but this process already left its resume id.
+        if known.sid != (p.get("argv_session") or {}).get("value"):
+            return False
 
 
 @lru_cache(maxsize=1)

@@ -5,6 +5,8 @@ import Observation
     #if DEBUG
     nonisolated static let decodes = ThreadCounts()
     @ObservationIgnored var visits = 0
+    @ObservationIgnored var knownVisits = 0
+    var indexCapacity: Int { positions.capacity }
     @ObservationIgnored var rebuildDeltas = false
     #endif
     let id: SessionID
@@ -470,6 +472,8 @@ import Observation
             tail[0] = anchor
         }
         if items.lazy.filter({ !$0.isLocal }).count > tail.lazy.filter({ !$0.isLocal }).count { moreAvailable = true }
+        positions.removeAll()
+        stamps.removeAll()
         items = tail
         trimmed = true
     }
@@ -673,12 +677,24 @@ import Observation
     // Apply a whole batch before publishing it. A repeated upsert of an old
     // user item must never consume a second, identical local message.
     private func merge(_ batch: [FeedItem], snapshot: Bool, sameGeneration: Bool, prepend: Bool = false) {
-        if !snapshot, !prepend, upsert(batch) { return }
+        let moved = prepend ? [:] : store?.correctPictures(batch, in: id) ?? [:]
+        if !snapshot, !prepend, moved.isEmpty, upsert(batch) { return }
         #if DEBUG
         visits += items.count
         #endif
-        let known = sameGeneration ? Set(items.filter { !$0.isLocal }.map(\.id)) : []
+        // An older page checks positions below before it can match an echo.
+        let known: Set<String> = sameGeneration && !prepend ? Set(items.compactMap { row in
+            #if DEBUG
+            knownVisits += 1
+            #endif
+            return row.isLocal ? nil : row.id
+        }) : []
         var merged = snapshot ? items.filter(\.isLocal) : items
+        for (old, nonce) in moved where !snapshot {
+            guard let index = positions[old], merged[index].nonce == nonce else { continue }
+            merged[index] = merged[index].withoutOutcome
+            merged[index].nonce = nil
+        }
         if prepend {
             // A delta may have brought a newer value at the end before
             // the page brings its place. Move it without echoing it twice.
@@ -689,7 +705,7 @@ import Observation
         for (index, row) in merged.enumerated() where !row.isLocal { indices[row.id] = index }
         var insertion = (merged.lastIndex { !$0.isLocal } ?? -1) + 1
         var older: [FeedItem] = []
-        var echoed = false
+        var echoed = !moved.isEmpty
         var firstUser = !moreAvailable && (snapshot || prepend || !items.contains { !$0.isLocal && $0.kind == .user })
         for var row in batch {
             if prepend, let index = positions[row.id] {

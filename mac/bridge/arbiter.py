@@ -343,6 +343,17 @@ def claim_request(tid, identity):
         return len(old), previous
 
 
+def claimed(tid, identity):
+    """Whether some worker has answered it already, also one before a restart."""
+    key = bytes.fromhex(identity)
+    try:
+        with open_file(tid, ".answers") as claims:
+            old = claims.read()
+    except OSError:
+        return False
+    return any(old[i:i+32] == key for i in range(0, len(old), 32))
+
+
 def release_request(tid, claim):
     """Only a definite pre-write refusal may undo a reservation."""
     size, previous = claim

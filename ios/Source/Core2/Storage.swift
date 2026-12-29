@@ -140,6 +140,8 @@ struct DraftRecipient: Codable, Equatable {
     var key: String?
     var title: String?
     var mixed: Bool?
+    /// A launch returned the first message before its session appeared in the inbox.
+    var awaitingFirstCard: Bool?
     // An unconfirmed answer or message can return to a draft before its
     // session disappears. Keep the warning across composition and relaunch.
     var isUncertain: Bool?
@@ -230,6 +232,12 @@ struct PhoneRecord: Codable {
     mutating func resolveRecipients(_ cards: [SessionCard], preparing: Set<String>) -> Bool {
         var changed = false
         // Creation can precede the first card of the new session.
+        for card in cards where recipients?[card.id]?.awaitingFirstCard == true {
+            guard card.canReceiveDraft, recipients?[card.id]?.agent == card.agent else { continue }
+            recipients?[card.id]?.key = card.key
+            recipients?[card.id]?.awaitingFirstCard = nil
+            changed = true
+        }
         for index in outbox.indices where outbox[index].awaitingRecipient == true {
             let item = outbox[index]
             guard let card = cards.first(where: { $0.id == item.id && $0.agent == item.agent && $0.canReceiveDraft }) else { continue }

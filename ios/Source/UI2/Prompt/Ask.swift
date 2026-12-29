@@ -224,15 +224,21 @@ enum OptionWords {
     }
 
     /// A single letter is only the key that the agent would take itself.
-    static func hint(_ option: Prompt.Option, in prompt: Prompt) -> String? {
+    static func hint(_ option: Prompt.Option, in prompt: Prompt?) -> String? {
         guard let hint = option.hint, !hint.isEmpty, hint != option.text else { return nil }
         let isKey = hint.count == 1 || ["esc", "enter", "tab", "shift+tab"].contains(hint)
         // A picture made of letters comes in one line, with a sign for each line break.
-        return isKey && prompt.kind != .choice ? nil : hint.replacingOccurrences(of: "\u{FFFD}", with: "\n")
+        return isKey && prompt?.kind != .choice ? nil : hint.replacingOccurrences(of: "\u{FFFD}", with: "\n")
     }
 
     /// One sentence for the options that every user of these agents meets.
     static func meaning(_ option: Prompt.Option) -> String? {
+        let words = explanation(option)
+        guard option.role == .acceptMore, let scope = hint(option, in: nil), scope != words else { return words }
+        return [words, scope].compactMap { $0 }.joined(separator: "\n")
+    }
+
+    private static func explanation(_ option: Prompt.Option) -> String? {
         let label = option.label.replacingOccurrences(of: "’", with: "'")
         if let exact = fixed[label] { return exact }
         func has(_ start: String, _ end: String = "") -> Bool { label.hasPrefix(start) && label.hasSuffix(end) && label.count > start.count + end.count }

@@ -13,7 +13,7 @@ struct UserRow: View {
 
     var body: some View {
         let found = FileMarks.split(item.text ?? "")
-        let ask = FeedWords.ask(found.text), files = item.nonce.flatMap { app.store.of(chat.id).sentFiles[$0]?.files } ?? []
+        let ask = FeedWords.ask(found.text), files = app.store.of(chat.id).files(of: item, in: chat.id)?.files ?? []
         VStack(alignment: .trailing, spacing: 6) {
             if !files.isEmpty { SentShelf(files: files) } else if !found.names.isEmpty { SentNames(names: found.names) }
             let shots = Shot.all([item])
@@ -51,14 +51,14 @@ struct UserRow: View {
 
     /// Without the marks of files, which mean nothing in another message.
     private func menu(_ ask: FeedWords.Ask, isSpoken: Bool = false) -> some View {
-        let hasFiles = ask.pictures > 0 || item.text?.contains("/link-files/") == true || item.nonce.flatMap { app.store.of(chat.id).sentFiles[$0] } != nil
+        let hasFiles = ask.pictures > 0 || item.text?.contains("/link-files/") == true || app.store.of(chat.id).files(of: item, in: chat.id) != nil
         return MessageMenu(text: hasFiles ? ask.text : item.text ?? "", chat: chat, memory: memory, isOwn: true, hasFiles: hasFiles, isSpoken: isSpoken)
     }
 
     @ViewBuilder private var status: some View {
         switch item.delivery {
         case .queued:
-            let isLoading = item.nonce.flatMap { app.store.of(chat.id).sentFiles[$0] }?.files.contains { app.store.of(chat.id).desk.progress[$0.id] != nil } == true
+            let isLoading = app.store.of(chat.id).files(of: item, in: chat.id)?.files.contains { app.store.of(chat.id).desk.progress[$0.id] != nil } == true
             line(item.afterStop ? "正在打断，停下就发" : app.isOffline ? "等待发送，连上后自动送出" : isLoading ? "正在上传，传完自动送出" : "等待发送") {
                 action("撤回", id: "withdraw") { withdraw() }
             }

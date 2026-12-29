@@ -66,7 +66,7 @@ class Decoder:
         self.state, self.tail, self.rescue, self.told = "keys", b"", False, False
         self.pasted.clear()
 
-    def feed(self, raw):
+    def feed(self, raw, paste_limit=LIMIT):
         now = self.clock()
         out, older = [], None if self.state != "keys" else 0
         if self.state == "paste":
@@ -88,7 +88,7 @@ class Decoder:
         i = 0
         while i < len(raw):
             if self.state == "paste":
-                i = self.paste(raw, i, out)
+                i = self.paste(raw, i, out, paste_limit)
             else:
                 self.byte(raw[i], out)
                 i += 1
@@ -97,16 +97,17 @@ class Decoder:
         self.older = older
         return out
 
-    def paste(self, raw, i, out):
+    def paste(self, raw, i, out, limit):
         data = self.tail+raw[i:]
         end = data.find(END)
+        room = max(0, limit*4-len(self.pasted))
         if end < 0:
             keep = next((n for n in range(len(END)-1, 0, -1) if data.endswith(END[:n])), 0)
-            self.pasted += data[:len(data)-keep][:LIMIT*4-len(self.pasted)]
+            self.pasted += data[:min(len(data)-keep, room)]
             self.tail = data[len(data)-keep:]
             return len(raw)
-        self.pasted += data[:end][:LIMIT*4-len(self.pasted)]
-        out.append(("paste", self.pasted.decode("utf-8", "ignore")[:LIMIT]))
+        self.pasted += data[:min(end, room)]
+        out.append(("paste", self.pasted.decode("utf-8", "ignore")[:limit]))
         i += end+len(END)-len(self.tail)
         self.end_paste()
         return i

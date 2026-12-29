@@ -11,6 +11,8 @@ struct ComposerRules: Equatable {
 
     var placeholder: String
     var send: Send?
+    /// A long press can send an ordinary message instead of answering this question.
+    var messageInstead: Prompt.ID?
     var showsStop: Bool
     /// Why the text cannot be sent as it is.
     var issue: String?
@@ -46,12 +48,16 @@ struct ComposerRules: Equatable {
             return
         }
         let mine = target == .same
-        if card?.state == .needsYou {
+        let optional = card?.hasOptionalQuestion == true
+        let working = optional ? card?.turn == .working : turn == .working && card?.turn != .idle
+        if card?.state == .needsYou, !optional || card?.prompt?.freeText == true {
             if let prompt = card?.prompt, prompt.freeText {
                 placeholder = !online ? "连上后才能回答" : prompt.kind == .plan ? "说说怎么改" : prompt.kind == .choice ? "或者直接写回答" : "直接回答"
                 // The dialogs of the agents take a single line.
                 if issue == nil, draft.trimmingCharacters(in: .newlines).contains("\n") { issue = "这里只能写一行，请去掉换行" }
                 send = ready && issue == nil && online && mine && accepts ? .answer : nil
+                showsStop = optional && working && online
+                if optional, send == .answer, FileRules.issue(files) == nil { messageInstead = prompt.id }
             } else {
                 // The draft stays until the request is settled.
                 placeholder = "先处理上面的请求"
@@ -59,7 +65,6 @@ struct ComposerRules: Equatable {
             }
             return
         }
-        let working = turn == .working
         placeholder = !online ? "先写好，连上后送出" : working ? "补充一句" : "回一句"
         issue = issue ?? FileRules.issue(files)
         // Files need no words. With them a “/” is one.
@@ -67,6 +72,21 @@ struct ComposerRules: Equatable {
         takesCommands = mine && files.isEmpty && !reading
         // Only the main turn can be stopped. Workers are not a reason for the key.
         showsStop = working && online
+    }
+
+    /// Typing under an optional button-only question starts a message, not an answer.
+    static func draftRequest(_ prompt: Prompt?) -> Prompt.ID? {
+        guard let prompt, prompt.optional != true || prompt.freeText else { return nil }
+        return prompt.id
+    }
+
+    /// A menu can stay up while the question or the draft changes.
+    @MainActor func sendAsMessage(_ draft: String, in chat: Conversation, on mac: AppStore) -> Bool {
+        guard let messageInstead, draft == chat.draft, mac.accepts,
+              let card = mac.sessions.first(where: { $0.id == chat.id }),
+              card.hasOptionalQuestion, card.prompt?.id == messageInstead, card.prompt?.freeText == true,
+              CommandSearch.called(draft, in: mac.commands(in: chat.id) ?? [])?.careful != true else { return false }
+        return chat.send(.submit)
     }
 }
 
@@ -246,7 +266,7 @@ struct Composer: View {
     /// What the card above shows, also while the Mac cannot be asked.
     private var shownRequest: Prompt.ID? {
         guard let card, card.state == .needsYou else { return nil }
-        return app.decisions.shown(card).prompt?.id
+        return ComposerRules.draftRequest(app.decisions.shown(card).prompt)
     }
 
     /// Pinyin reaches the draft only when it is chosen. What counts is where it was begun.
@@ -347,13 +367,20 @@ struct Composer: View {
     /// Still, because the session goes on working while its menu is open.
     private func sendKey(_ rules: ComposerRules) -> some View {
         let interrupts = canInterrupt(rules), fills = rules.send == .message && app.canAct, draft = chat.draft
-        return Still(state: ["\(rules)", interrupts, fills, draft, card?.key, card?.stateAt]) {
+        return Still(state: ["\(rules)", interrupts, fills, draft, card?.key, card?.stateAt, card?.prompt?.id]) {
             BarKey(symbol: "arrow.up", label: rules.send == .answer ? "发送回答" : "发送", id: "send",
                    fill: rules.send == nil ? nil : Tone.ink, ink: rules.send == nil ? Tone.quiet : Tone.ground) { submit(rules) }
                 .disabled(rules.send == nil)
                 // Holding a key is hard to find without seeing it.
                 .accessibilityActions { if interrupts { Button("打断并发送", action: interrupt) } }
                 .contextMenu {
+                    if rules.messageInstead != nil {
+                        Button("当普通消息发送", systemImage: "paperplane") {
+                            guard rules.sendAsMessage(draft, in: chat, on: app.store.of(chat.id)) else { return }
+                            Haptic.send.play()
+                            sent()
+                        }
+                    }
                     if interrupts { Button("打断并发送", systemImage: "stop.circle", action: interrupt) }
                     if fills {
                         Button("只填入，不提交", systemImage: "text.cursor") {

@@ -86,6 +86,24 @@ def _picture_matches(log, end, needle):
             yield off, line if line is not None else log.line(off)
 
 
+def _local_before(feed, pos):
+    # A picture without a caption may be the only user record in an
+    # otherwise authoritative turn. Only fold it into a local-image item.
+    log = feed._logs[pos[0]]
+    for n, (off, line) in enumerate(log.backwards(pos[1])):
+        if n == 12 or pos[1] - off > 48 * SEARCH:
+            break
+        if line is None:
+            line = log.line(off)
+        if b'"local_image"' in line:
+            event = feed._record((pos[0], off), line)
+            return any(p.companion and p.data.get("kind") == "user" and not p.data["text"]
+                       for p in event.parts) if event else False
+        if any(tag in line for tag in (b'"response_item"', b'"item_completed"', b'"task_started"', b'"task_complete"')):
+            break
+    return False
+
+
 def _companion(feed, pos, part):
     # Codex can put the input before the authoritative item. Restrict this
     # look-behind to the neighbouring message, never crossing a turn.
@@ -105,7 +123,7 @@ def _companion(feed, pos, part):
             if not candidate.fallback:
                 return
             if part.data["kind"] == "user":
-                if candidate.data.get("kind") != "user":
+                if candidate.data.get("kind") != "user" or bool(candidate.data["text"]) != bool(part.data["text"]):
                     return
             elif not candidate.result or candidate.key != part.key:
                 return
@@ -312,7 +330,7 @@ class Timeline:
     def keep(self, row, historical=False):
         if row.pictures:
             self.pictures[row.data["id"]] = row.pictures
-        if row.data["kind"] == "user" and (not self.user or row.origin.pos > self.user.pos):
+        if row.data["kind"] == "user" and (not self.user or row.origin.pos >= self.user.pos):
             self.user = row.origin
         if row.key and (not historical or row.key not in self.calls):
             remember(self.calls, row.key, row.origin)
@@ -388,12 +406,13 @@ class Timeline:
                     checked = True
                 if seed and turn == self.turn:
                     self.authoritative |= authority
-                    self.fallback |= fallback and not authority
+                    self.fallback |= fallback and not authority and not (
+                        event.parts[0].data.get("kind") == "user" and not event.parts[0].data["text"])
                 if fallback and authority:
                     wrapper = event.parts[0]
                     if not wrapper.pictures or pos in paired:
                         continue
-                    if not wrapper.result:
+                    if not wrapper.result and (wrapper.data.get("text") or _local_before(feed, pos)):
                         paste = (turn, wrapper)
                         continue
             if seed and not self.state and event.state:
@@ -446,12 +465,12 @@ class Timeline:
                     patch = media.pop(patch_pos, None) or _part(feed, patch_pos)
                     if patch:
                         row.patch(feed, patch_pos, patch)
+                if row.data["kind"] == "user" and paste:
+                    if turn == paste[0] and not part.pictures:
+                        row.patch(feed, (*paste[1].source[:2], 0), paste[1])
+                    paste = None
                 if row.pictures and row.pictures[0][:2] < pos:
                     remember(paired, row.pictures[0][:2], True)
-                if row.data["kind"] == "user" and paste:
-                    if turn == paste[0] and not row.pictures:
-                        row._pictures(paste[1])
-                    paste = None
                 if (interrupt and row.data.get("state") == "running"
                         and (not row.origin.patches or row.origin.patches[-1][:2] <= interrupt)):
                     row.cancel()
@@ -518,6 +537,11 @@ class Timeline:
             if part:
                 return part.body, info[1]
         return "", False
+
+    def _has_picture(self, feed):
+        # Then the next one without words is a message of its own.
+        row = self.user and Row.read(feed, self.user)
+        return bool(row and row.pictures)
 
     def _find(self, feed, pos, key, *, picture=False, canonical=False):
         """A late result can predate the snapshot or the bounded call cache."""
@@ -587,7 +611,7 @@ class Timeline:
                         if not event.parts[0].pictures:
                             continue
                         event.state = ""
-                    else:
+                    elif event.parts[0].data.get("kind") != "user" or event.parts[0].data["text"]:
                         self.fallback = True
             if event.state:
                 self.state = "final" if event.final else event.state
@@ -597,9 +621,12 @@ class Timeline:
                 name = part.maybe_shell if shell else part.key
                 key = ("" if feed._claude else turn, name)
                 if part.fallback and self.authoritative and part.data.get("kind") == "user":
-                    if not self.user or self.user.turn != turn:
+                    if not part.data["text"] and (not _local_before(feed, event.pos) or self._has_picture(feed)):
+                        origin = None
+                    elif not self.user or self.user.turn != turn:
                         continue
-                    origin = self.user
+                    else:
+                        origin = self.user
                 elif part.target:
                     origin = Origin(*part.target)
                 else:
@@ -628,6 +655,18 @@ class Timeline:
                         continue
                     row = Row(feed, loc, part, turn)
                     row.origin.provisional = feed._claude and event.provisional
+                    if (row.data["kind"] == "user" and self.user and row.pictures
+                            and (*row.pictures[0][:2], 0) in self.user.patches):
+                        row.pictures = None
+                        row.data.pop("pictures")
+                    if (row.data["kind"] == "user" and self.user and row.pictures
+                            and row.pictures[0][:2] == self.user.pos[:2]):
+                        # The wrapper came first. Replace it in this batch, or
+                        # reset if its temporary ordinal was already sent.
+                        old = next((k for k, r in changes.items() if r.origin is self.user), None)
+                        if old is None:
+                            return None
+                        size -= _size(changes.pop(old).data)
                 self.keep(row)
                 if row.origin.pos >= self.floor:
                     # No delta larger than the wire budget can be delivered.

@@ -13,9 +13,22 @@ enum Syntax {
     }
 
     static let limit = 60_000
+    #if DEBUG
+    static let copies = ThreadCounts()
+    #endif
+
+    private static func utf8(_ code: String) -> [UInt8] {
+        #if DEBUG
+        copies.record()
+        #endif
+        return Array(code.utf8)
+    }
 
     static func spans(_ code: String, language: String?) -> [Span] {
-        let bytes = Array(code.utf8)
+        spans(code, language: language, bytes: utf8(code))
+    }
+
+    private static func spans(_ code: String, language: String?, bytes: [UInt8]) -> [Span] {
         let whole = bytes.isEmpty ? [] : [Span(kind: .plain, range: 0..<bytes.count)]
         guard bytes.count <= limit, let grammar = Grammar.named(language, code: code) else { return whole }
         if grammar.isDiff { return diff(bytes) }
@@ -27,8 +40,8 @@ enum Syntax {
 
     static func text(_ code: String, language: String?) -> AttributedString {
         var result = AttributedString()
-        let bytes = Array(code.utf8)
-        for span in spans(code, language: language) {
+        let bytes = utf8(code)
+        for span in spans(code, language: language, bytes: bytes) {
             var part = AttributedString(String(decoding: bytes[span.range], as: UTF8.self))
             switch span.kind {
             case .plain: break
@@ -48,10 +61,11 @@ enum Syntax {
         let paragraph = NSMutableParagraphStyle()
         paragraph.lineSpacing = spacing
         let base: [NSAttributedString.Key: Any] = [.font: font, .foregroundColor: Tone.Role.ink.uiColor, .paragraphStyle: paragraph]
+        guard code.utf8.count <= limit else { return NSAttributedString(string: code, attributes: base) }
         let result = NSMutableAttributedString()
-        let bytes = Array(code.utf8)
+        let bytes = utf8(code)
         let heavy = UIFont.monospacedSystemFont(ofSize: font.pointSize, weight: .semibold)
-        for span in spans(code, language: language) {
+        for span in spans(code, language: language, bytes: bytes) {
             var style = base
             switch span.kind {
             case .plain: break

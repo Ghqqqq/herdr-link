@@ -315,6 +315,78 @@ class FeedTests(unittest.TestCase):
         self.assertEqual(self.pages(self.reader(CODEX), 1), expected)
         self.assertNotIn("base64", str(expected))
 
+    def test_codex_picture_without_caption(self):
+        path = self.paths[CODEX]
+        picture = response("user", "")
+        picture["payload"]["content"].append(dict(type="input_image",
+            image_url="data:image/gif;base64," + b64encode(gif(6)).decode()))
+        local = [dict(type="local_image", path="never-open.gif")]
+        append(path, meta(), event("task_started"), picture, msg(0))
+        f = self.reader(CODEX)
+        original = f.snapshot(10)
+        self.assertEqual(original.items[0]["pictures"], [dict(w=6, h=1)])
+        append(path, event("task_started", turn_id="summer"),
+               event("item_completed", turn_id="summer", item=dict(type="UserMessage", id="a", content=local)))
+        f.poll()
+        append(path, picture)
+        delta = f.poll()
+        self.assertEqual([i["id"] for i in delta.items], ["summer:a"])
+        self.assertEqual(f.picture("summer:a", 0), gif(6))
+        self.assertEqual(self.pages(self.reader(CODEX), 1), original.items + delta.items)
+        append(path, event("task_started", turn_id="fall"),
+               event("item_completed", turn_id="fall", item=dict(type="AgentMessage", id="b", content="note")))
+        f.poll()
+        append(path, picture)
+        standalone, = f.poll().items
+        self.assertEqual(f.picture(standalone["id"], 0), gif(6))
+        self.assertEqual(self.reader(CODEX).snapshot(1).items, [standalone])
+
+    def test_consecutive_codex_pictures(self):
+        path = self.paths[CODEX]
+        append(path, meta(), event("task_started"))
+        live = self.reader(CODEX)
+        live.snapshot(4)
+        for i in (1, 2):
+            picture = response("user", "")
+            picture["payload"]["content"].append(dict(type="input_image",
+                image_url="data:image/gif;base64," + b64encode(gif(i)).decode()))
+            append(path, item("UserMessage", f"p{i}", content=[dict(type="local_image")]))
+            self.assertNotIn("pictures", live.poll().items[0])
+            append(path, picture)
+            row, = live.poll().items
+            self.assertEqual(live.picture(row["id"], 0), gif(i))
+        f = self.reader(CODEX)
+        rows = self.pages(f, 1)
+        self.assertEqual([r["id"] for r in rows], ["spring:p1", "spring:p2"])
+        self.assertEqual([f.picture(r["id"], 0) for r in rows], [gif(1), gif(2)])
+
+    def test_two_codex_pictures_before_their_items(self):
+        path = self.paths[CODEX]
+        append(path, meta(), event("task_started"))
+        live = self.reader(CODEX)
+        live.snapshot(4)
+        for i in (1, 2):
+            picture = response("user", "")
+            picture["payload"]["content"].append(dict(type="input_image",
+                image_url="data:image/gif;base64," + b64encode(gif(i)).decode()))
+            append(path, picture, item("UserMessage", f"p{i}", content=[dict(type="local_image")]))
+            row, = live.poll().items
+            self.assertEqual((row["id"], live.picture(row["id"], 0)), (f"spring:p{i}", gif(i)))
+        self.assertEqual([r["id"] for r in self.pages(self.reader(CODEX), 1)], ["spring:p1", "spring:p2"])
+
+    def test_codex_standalone_picture_does_not_resend(self):
+        path = self.paths[CODEX]
+        picture = response("user", "")
+        picture["payload"]["content"].append(dict(type="input_image",
+            image_url="data:image/gif;base64," + b64encode(gif(1)).decode()))
+        append(path, meta(), event("task_started"), picture)
+        f = self.reader(CODEX)
+        snap = f.snapshot(10)
+        append(path, msg(1))
+        delta = f.poll()
+        self.assertEqual(delta.gen, snap.gen)
+        self.assertEqual([r["id"] for r in delta.items], ["spring:a1"])
+
     def test_concurrent_picture_results(self):
         path = self.paths[CODEX]
         append(path, meta(), event("task_started"),
@@ -2073,6 +2145,15 @@ class AntigravityTests(unittest.TestCase):
         old, = f.poll().items
         self.assertEqual(f.picture(old["id"], 0), gif(5))
 
+    def test_document_without_caption(self):
+        self.step(0, 14, pb((9, pb((1, "text/plain"), (2, b"private document"))), (19, b"\xff")))
+        self.step(1, 14, pb((9, pb((1, "text/plain"), (5, "ignored")))))
+        self.step(2, 14, pb((9, pb((1, "image/gif"), (2, b"invalid image")))))
+        f = self.reader()
+        row, = f.snapshot(10).items
+        self.assertEqual((row["id"], row["text"]), ("0:user", "[文件]"))
+        self.assertNotIn("private", str(row))
+
     def test_anti_fugato(self):
         ids = iter(range(0, 100, 2))
 
@@ -2617,6 +2698,375 @@ class AntigravityTests(unittest.TestCase):
         self.assertTrue(detail.body.startswith("[已隐藏] token = 4\n雪"))
         self.assertLessEqual(len(detail.body.encode()), 256*1024)
         self.assertNotIn("hidden", json.dumps(b.items))
+
+
+class EchoTests(unittest.IsolatedAsyncioTestCase):
+    tid = "term_a"
+    stamp = 1767225600000
+
+    def prepare(self, agent):
+        from feeds import Feeds
+        from sessions import Session
+
+        self.agent = agent
+        self.log = log = AntigravityTests() if agent == AGY else FeedTests()
+        log.setUp()
+        self.addCleanup(log.doCleanups)
+        self.enterContext(patch.dict(os.environ, HOME=str(log.home),
+                                     HERDR_LINK_STATE=str(log.home / "phone"),
+                                     HERDR_DESK_STATE=str(log.home / "desk")))
+        self.enterContext(patch("readers.roots", return_value=log.roots))
+        self.enterContext(patch("feeds.now", return_value=self.stamp + 100))
+        self.p = dict(terminal_id=self.tid, kind=agent, pane_id="p", project="", agent_session=ref(agent),
+                      unsupported=False, agent_status="idle", launch_pending=False, completion_seq=None)
+        inbox = Mock(panes={self.tid: self.p}, online=True, live=asyncio.Event())
+        inbox.live.set()
+        self.session = Session(inbox, self.p)
+        inbox.sessions.panes = {self.tid: self.session}
+        self.frames = []
+
+        def send(message, *args, **kw):
+            self.frames.append(json.loads(line(message)))
+            return True
+
+        async def bulk(*args, **kw):
+            return send(*args, **kw)
+
+        pool = self.enterContext(ThreadPoolExecutor(1))
+        worker = Mock(inbox=inbox, send=send, bulk_send=bulk, readers=pool, writable=inbox.live,
+                      background_readers=self.enterContext(ThreadPoolExecutor(1)))
+        self.feeds = Feeds(worker)
+        self.addAsyncCleanup(self.feeds.shutdown)
+        self.addCleanup(self.feeds.close)
+        if agent == CODEX:
+            append(log.paths[CODEX], meta(), event("task_started"))
+        self.answer(0)
+
+    def answer(self, n):
+        if self.agent == AGY:
+            self.log.step(n, 15, pb((1, str(n))))
+        else:
+            append(self.log.paths[self.agent], msg(n) if self.agent == CODEX else
+                   dict(type="assistant", uuid=f"a{n}", sessionId="garden", message=dict(content=str(n))))
+
+    def write(self, n, text, client=None):
+        picture = text == "picture"
+        document = text == "document"
+        if document:
+            text = '"/link-files/2026-01-01/leaf.pdf"'
+        if self.agent == AGY:
+            if document or picture:
+                mime, raw = ("image/gif", gif(n)) if picture else ("application/pdf", b"%PDF-private")
+                data = pb((9, pb((1, mime), (2, raw))))
+            else:
+                data = pb((2, text))
+            self.log.step(n, 14, data + (pb((19, client)) if client else b""))
+            return f"{n}:user", f"{n}:user"
+        if self.agent == CLAUDE:
+            if picture:
+                text = [dict(type="image", source=dict(type="base64", data=b64encode(gif(n)).decode()))]
+            append(self.log.paths[CLAUDE], human(n, text, timestamp=self.stamp + 1))
+            return f"u{n}:0", f"u{n}"
+        if picture:
+            paste = response("user", "")
+            paste["payload"]["content"].append(dict(type="input_image",
+                image_url="data:image/gif;base64," + b64encode(gif(n)).decode()))
+            append(self.log.paths[CODEX], paste)
+            text = [dict(type="local_image", path="never-open.gif")]
+        row = item("UserMessage", f"u{n}", content=text, **({"client_id": client} if client else {}))
+        append(self.log.paths[CODEX], dict(row, timestamp=self.stamp + 1))
+        return f"spring:u{n}", f"u{n}"
+
+    async def read(self, *, limit=None, resume=None):
+        before = len(self.frames)
+        if limit:
+            cursor = {k: resume[k] for k in ("gen", "cursor")} if resume else {}
+            self.feeds.open(dict(type="feed.open", id=self.tid, limit=limit, **cursor))
+        await self.feeds.update(self.p, self.feeds.active, bool(limit))
+        self.assertEqual(len(self.frames), before + 1)
+        return self.frames[-1]
+
+    async def page(self, snap):
+        await self.feeds.more(dict(type="feed.before", id=self.tid, gen=snap["gen"], nonce="before_01",
+                                   before=snap["items"][0]["id"], limit=100), self.feeds.active)
+        return self.frames[-1]
+
+    def users(self, *frames):
+        rows = {}
+        for frame in frames:
+            items = {r["id"]: r.get("nonce") for r in frame["items"] if r["kind"] == "user"}
+            self.assertEqual(len(items), sum(r["kind"] == "user" for r in frame["items"]))
+            if frame["type"] == "feed.snapshot":
+                rows.clear()
+            rows = items | rows if frame["type"] == "feed.page" else rows | items
+            nonces = [n for n in rows.values() if n]
+            self.assertEqual(len(nonces), len(set(nonces)))
+        return list(rows.items())
+
+    async def test_frame_count(self):
+        for agent in (CLAUDE, CODEX, AGY):
+            with self.subTest(agent=agent):
+                self.prepare(agent)
+                await self.read(limit=10)
+                self.frames.clear()
+                self.feeds.refresh.clear()
+                for _ in range(20):
+                    await self.feeds.update(self.p, self.feeds.active)
+                self.assertEqual(self.frames, [])
+                self.assertFalse(self.feeds.refresh.is_set())
+                for i in range(1, 21):
+                    self.answer(i)
+                    delta = await self.read()
+                    self.assertEqual(delta["type"], "feed.delta")
+                    self.assertEqual([r["text"] for r in delta["items"]], [str(i)])
+                self.assertEqual(len(self.frames), 20)
+
+    async def test_send_table(self):
+        sends = [("repeat", "repeat"), ("repeat", "repeat"), ("a seed  ", "a seed"),
+                 ("seed", "seed"), ("  a  \r\n  b  ", "a\n  b"), ("", "document"), ("", "picture")]
+        for agent in (CLAUDE, CODEX, AGY):
+            for late in (False, True):
+                with self.subTest(agent=agent, late=late):
+                    self.prepare(agent)
+                    await self.read(limit=1)
+                    expected, echoes = [], {}
+                    for i, words in enumerate([None, sends[0], None, *sends[1:], None], 1):
+                        ident, key = self.write(i, words[1] if words else "repeat")
+                        nonce = f"phone_{i:02}" if words else None
+                        if words:
+                            self.feeds.expect(self.p, nonce, words[0], self.stamp)
+                            echoes[key] = nonce
+                        expected.append((ident, nonce))
+                    if not late:
+                        self.session.echoes.update(echoes)
+                    batch = await self.read()
+                    frames = [batch]
+                    if late:
+                        self.session.echoes.update(echoes)
+                        frames.append(await self.read())
+                    self.assertEqual(self.users(*frames), expected)
+                    self.assertEqual(sum(bool(i.get("pictures")) for i in batch["items"]), 1)
+                    self.assertEqual(next(i["pictures"] for i in batch["items"] if i.get("pictures")),
+                                     [dict(w=9, h=1)])
+                    self.feeds.close()
+                    resumed = await self.read(limit=2, resume=frames[-1])
+                    self.assertEqual(self.users(*frames, resumed), expected)
+                    snap = await self.read(limit=1)
+                    self.assertEqual(self.users(snap, await self.page(snap)), expected)
+
+    async def test_move_with_append(self):
+        for agent in (CLAUDE, CODEX, AGY):
+            with self.subTest(agent=agent):
+                self.prepare(agent)
+                self.feeds.expect(self.p, "phone_01", "seed", self.stamp)
+                mac, _ = self.write(1, "seed")
+                first = await self.read(limit=10)
+                self.assertEqual(self.users(first), [(mac, "phone_01")])
+                phone, key = self.write(2, "seed")
+                self.session.echoes[key] = "phone_01"
+                delta = await self.read()
+                self.assertEqual(self.users(first, delta), [(mac, None), (phone, "phone_01")])
+                await self.feeds.update(self.p, self.feeds.active)
+                self.assertEqual(len(self.frames), 2)
+
+    async def test_late_after_page_and_close(self):
+        for agent in (CLAUDE, CODEX, AGY):
+            for where in ("page", "tail", "closed"):
+                with self.subTest(agent=agent, where=where):
+                    self.prepare(agent)
+                    self.feeds.expect(self.p, "phone_01", "seed", self.stamp)
+                    ident, key = self.write(1, "altered")
+                    if where != "closed":
+                        for i in range(2, 48):
+                            self.answer(i)
+                    snap = await self.read(limit=1 if where == "page" else 60)
+                    prior = await self.page(snap) if where == "page" else snap
+                    self.assertEqual(self.users(prior), [(ident, None)])
+                    self.session.echoes[key] = "phone_01"
+                    if where == "closed":
+                        self.feeds.close()
+                        await self.feeds.update(self.p)
+                        await self.feeds.update(self.p)
+                        self.assertEqual(len(self.frames), 1)
+                        delta = await self.read(limit=60, resume=prior)
+                    else:
+                        delta = await self.read()
+                    self.assertEqual(self.users(delta), [(ident, "phone_01")])
+                    self.assertEqual(delta["type"], "feed.delta")
+                    again = await self.read(limit=60, resume=delta)
+                    self.assertEqual(again["items"], [])
+
+    async def test_client_ids_are_not_nonces(self):
+        for agent in (CODEX, AGY):
+            with self.subTest(agent=agent):
+                self.prepare(agent)
+                self.feeds.expect(self.p, "launch_01", "seed", self.stamp, first=True)
+                launch, key = self.write(1, "seed", "local_01")
+                self.session.echoes[key] = "local_01"
+                mac, key = self.write(2, "seed", "local_02")
+                self.session.echoes[key] = "local_02"
+                snap = await self.read(limit=10)
+                self.assertEqual(self.users(snap), [(launch, "launch_01"), (mac, None)])
+                await self.feeds.update(self.p, self.feeds.active)
+                self.assertEqual(len(self.frames), 1)
+
+    async def test_plugin_and_combined(self):
+        self.prepare(CLAUDE)
+        origin = dict(kind="plugin", name="herdr-link", asUser=True)
+        prompt = [dict(type="text", text=t) for t in ("a seed", "seed")]
+        append(self.log.paths[CLAUDE], human(1, prompt, origin=origin),
+               dict(type="attachment", uuid="q", attachment=dict(type="queued_command", commandMode="prompt",
+                    origin=origin, prompt="later")),
+               human(2, "hidden", origin=dict(origin, asUser=False)),
+               human(3, "hidden", origin=dict(origin, name="other")),
+               human(4, "hidden", origin=origin, isMeta=True))
+        for i, text in enumerate(("a seed  ", "seed", "later")):
+            self.feeds.expect(self.p, f"phone_0{i}", text, self.stamp)
+        self.session.echoes.update(u1="phone_01", q="phone_02")
+        snap = await self.read(limit=10)
+        expected = [("u1:0", "phone_00"), ("u1:1", "phone_01"), ("q:0", "phone_02")]
+        self.assertEqual(self.users(snap), expected)
+        self.assertNotIn("hidden", str(snap))
+        small = await self.read(limit=2)
+        self.assertEqual(self.users(small, await self.page(small)), expected)
+
+    async def test_one_uuid_for_two_blocks(self):
+        self.prepare(CLAUDE)
+        self.feeds.expect(self.p, "phone_01", "seed", self.stamp)
+        self.session.echoes["u1"] = "phone_01"
+        append(self.log.paths[CLAUDE], human(1, [dict(type="text", text="a seed"), dict(type="text", text="seed")]))
+        snap = await self.read(limit=10)
+        self.assertEqual(self.users(snap), [("u1:0", None), ("u1:1", "phone_01")])
+        await self.feeds.update(self.p, self.feeds.active)
+        self.assertEqual(len(self.frames), 1)
+
+    async def test_record_nonce_evidence(self):
+        from readers import Reader
+
+        self.prepare(AGY)
+        reader = Reader(self.p, None)
+        rows = [dict(kind="user", id=f"{i}:user", text="seed", nonce=key, at=self.stamp)
+                for i, key in enumerate(("mac_only", "x", "phone_01"))]
+        self.feeds.expect(self.p, "phone_01", "seed", self.stamp)
+        marked = self.feeds.mark(self.tid, reader, "gen", rows)
+        self.assertEqual([r.get("nonce") for r in marked], [None, None, "phone_01"])
+
+    async def test_same_words_split_over_pages(self):
+        self.prepare(CLAUDE)
+        self.feeds.expect(self.p, "phone_01", "seed", self.stamp)
+        self.feeds.expect(self.p, "phone_02", "seed", self.stamp)
+        self.session.echoes["u1"] = "phone_01"
+        origin = dict(kind="plugin", name="herdr-link", asUser=True)
+        append(self.log.paths[CLAUDE], human(1, [dict(type="text", text="seed "),
+                                              dict(type="text", text="seed")], origin=origin))
+        snap = await self.read(limit=1)
+        self.assertEqual(self.users(snap, await self.page(snap)), [("u1:0", "phone_01"), ("u1:1", "phone_02")])
+
+    async def test_screen_files(self):
+        self.prepare(CLAUDE)
+        self.feeds.expect(self.p, "phone_01", "", self.stamp)
+        self.feeds.expect(self.p, "phone_02", "", self.stamp)
+        append(self.log.paths[CLAUDE], human(1, '"/link-files/2026-01-01/leaf.pdf"', timestamp=self.stamp),
+               human(2, "[Image #1]", timestamp=self.stamp))
+        self.assertEqual(self.users(await self.read(limit=10)), [("u1:0", "phone_01"), ("u2:0", "phone_02")])
+
+    async def test_client_id_cannot_duplicate_a_confirmed_nonce(self):
+        self.prepare(AGY)
+        self.feeds.expect(self.p, "phone_01", "seed", self.stamp)
+        mac, _ = self.write(1, "seed", "phone_01")
+        first = await self.read(limit=10)
+        phone, key = self.write(2, "seed")
+        self.session.echoes[key] = "phone_01"
+        self.assertEqual(self.users(first, await self.read()), [(mac, None), (phone, "phone_01")])
+
+    async def test_correction_in_flight_on_close(self):
+        self.prepare(AGY)
+        self.feeds.expect(self.p, "phone_01", "seed", self.stamp)
+        ident, key = self.write(1, "different")
+        first = await self.read(limit=10)
+        self.session.echoes[key] = "phone_01"
+        await self.read()  # queued for the old owner, discarded on close
+        self.feeds.close()
+        resumed = await self.read(limit=10, resume=first)
+        self.assertEqual(self.users(first, resumed), [(ident, "phone_01")])
+        self.assertEqual((await self.read(limit=10, resume=resumed))["items"], [])
+
+    async def test_page_displaces_a_guess(self):
+        self.prepare(AGY)
+        self.feeds.expect(self.p, "phone_01", "seed", self.stamp)
+        phone, key = self.write(1, "seed")
+        mac, _ = self.write(2, "seed")
+        snap = await self.read(limit=1)
+        self.assertEqual(self.users(snap), [(mac, "phone_01")])
+        self.session.echoes[key] = "phone_01"
+        await self.page(snap)
+        self.assertEqual(self.users(*self.frames), [(phone, "phone_01"), (mac, None)])
+        self.assertEqual([f["type"] for f in self.frames], ["feed.snapshot", "feed.delta", "feed.page"])
+
+    async def test_two_late_echoes_while_busy(self):
+        for agent in (AGY, CODEX, CLAUDE):
+            with self.subTest(agent=agent):
+                self.prepare(agent)
+                self.feeds.expect(self.p, "phone_01", "seed", self.stamp)
+                self.feeds.expect(self.p, "phone_02", "seed", self.stamp)
+                mac, _ = self.write(1, "seed")
+                first, key = self.write(2, "seed")
+                initial = await self.read(limit=4)
+                self.session.echoes[key] = "phone_01"
+                second, key = self.write(3, "seed")
+                self.session.echoes[key] = "phone_02"
+                self.answer(4)
+                delta = await self.read()
+                self.assertEqual(self.users(initial, delta), [(mac, None), (first, "phone_01"), (second, "phone_02")])
+                before = len(self.frames)
+                for _ in range(5):
+                    await self.feeds.update(self.p, self.feeds.active)
+                self.assertEqual(len(self.frames), before)
+
+    async def test_known_ledger_send(self):
+        from ledger import Ledger
+
+        for agent in (AGY, CODEX):
+            with self.subTest(agent=agent):
+                self.prepare(agent)
+                expected = []
+                for i, (root, kind, target) in enumerate((
+                        ("phone", "send", self.tid), ("desk", "send", self.tid),
+                        ("desk", "send", "term_other"), ("phone", "stop", self.tid)), 1):
+                    nonce = f"client_{i}"
+                    with patch.dict(os.environ, HERDR_LINK_STATE=str(self.log.home / root)), closing(Ledger()) as db:
+                        db.reserve(dict(nonce=nonce, id=target, type=kind))
+                        db.finish(dict(nonce=nonce, id=target, status="delivered"), "")
+                    ident, key = self.write(i, "seed", nonce)
+                    expected.append((ident, nonce if i <= 2 else None))
+                snap = await self.read(limit=10)
+                self.assertEqual(self.users(snap), expected)
+                self.assertNotIn("client_3", str(snap))
+                with patch("sqlite3.connect", side_effect=AssertionError("cached verdict")):
+                    again = await self.read(limit=10)
+                    self.assertEqual(self.users(again), expected)
+
+    async def test_trajectory_switch(self):
+        from readers import Reader
+        from sessions import Sessions
+
+        self.prepare(AGY)
+        manager = Sessions(self.session.inbox)
+        manager.panes[self.tid] = self.session
+        self.session.conversation = "garden"
+        self.session.echoes["1:user"] = "phone_01"
+        self.feeds.expect(self.p, "phone_01", "", self.stamp)
+        self.write(1, "picture")
+        snap = await self.read(limit=10)
+        self.assertEqual(self.users(snap), [("1:user", "phone_01")])
+        other = dict(self.p, shown=True, agent_session=ref(AGY, "orchard"))
+        self.session.inbox.panes = {self.tid: other}
+        manager.update(self.session.inbox.panes)
+        self.assertFalse(self.session.echoes)
+        row = dict(id="1:user", kind="user", text="", pictures=[dict(w=2, h=1)])
+        fresh, = self.feeds.mark(self.tid, Reader(other, None), "other", [row])
+        self.assertNotIn("nonce", fresh)
+        self.assertEqual(fresh["pictures"], row["pictures"])
 
 
 def agy_smoke(roots):

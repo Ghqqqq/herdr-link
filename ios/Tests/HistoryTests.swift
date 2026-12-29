@@ -326,12 +326,15 @@ import XCTest
     /// panel asks, instead of something starting elsewhere.
     func testHoldingNeverStartsInAnotherFolder() throws {
         let before = UserDefaults.standard.data(forKey: Launches.placeKey), kind = UserDefaults.standard.string(forKey: "lastAssistant")
+        let agent = UserDefaults.standard.string(forKey: "lastAgent")
         defer {
             UserDefaults.standard.set(before, forKey: Launches.placeKey)
             UserDefaults.standard.set(kind, forKey: "lastAssistant")
+            UserDefaults.standard.set(agent, forKey: "lastAgent")
         }
         UserDefaults.standard.removeObject(forKey: Launches.placeKey)
         UserDefaults.standard.removeObject(forKey: "lastAssistant")
+        UserDefaults.standard.removeObject(forKey: "lastAgent")
         let (rig, app) = try rig()
         func at(_ path: String, _ id: String, last: Int64 = 1) -> SessionCard {
             var card = rig.card(id)
@@ -341,6 +344,7 @@ import XCTest
         let shop = at("~/shop/api", "s"), blog = at("~/blog/api", "b", last: 9), web = at("~/web", "w", last: 5)
         rig.current.inbox([shop, blog, web])
         XCTAssertEqual(app.launches.quick?.folder.like, "b", "Nothing has ever started: the latest one")
+        XCTAssertEqual(app.launches.quick?.kind, .claude)
         XCTAssertNil(app.launches.start(.claude, in: Launches.Folder(shop), app: app))
         let plan = try XCTUnwrap(app.launches.quick)
         XCTAssertEqual(plan.folder.like, "s")

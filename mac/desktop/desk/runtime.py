@@ -19,6 +19,8 @@ import threading
 import time
 import unicodedata as ud
 
+import conversations
+
 ROOT = Path(__file__).resolve().parent
 BASE = Path.home()
 SOCK = os.getenv("HERDR_SOCKET_PATH") or str(BASE / ".config/herdr/herdr.sock")
@@ -61,7 +63,7 @@ def live(p):
 
 def _companions(s):
     import live_window
-    pages=live_window.scan(resolve(s),live_window.records())
+    pages=live_window.scan(s,live_window.records())
     s["panes"]=[p for p in s["panes"] if p.get("pane_id") not in pages]
 
 def resolve(s):
@@ -75,8 +77,43 @@ def resolve(s):
         p["agent"]=p.get("agent") or a.get("agent")
         p["agent_status"]=a.get("agent_status",p.get("agent_status","unknown"))
         p["launch_pending"]=a.get("launch_pending",p.get("launch_pending",False))
-        p["agent_session"]=a.get("agent_session") or p.get("agent_session")
+        p["agent_session"]=p.get("desk_session") or a.get("agent_session") or p.get("agent_session")
+        if a.get("foreground_process_group_id"):
+            p["foreground_process_group_id"]=a["foreground_process_group_id"]
         p["key"]=recipient(p)
+    return s
+
+
+def verified(s, book=None, owner=None):
+    """Replace Herdr's reference only with a provider's word for this foreground group."""
+    if book is None:
+        book=conversations.read(SOCK)
+    if not book:
+        return s
+    until=time.monotonic()+.4
+    for p in s["panes"]:
+        pid, tid=p.get("pane_id"),p.get("terminal_id")
+        row=book.get(tid)
+        if not row or owner is not None and pid!=owner:
+            continue
+        pane,kind,group,sid=row
+        if (pane,kind)!=(pid,norm(p.get("agent"))):
+            continue
+        p["desk_pending"]=True
+        if not sid or p.get("launch_pending") or p.get("agent_status")=="stopped":
+            continue
+        if p.get("foreground_process_group_id") not in (None,group) or (left:=until-time.monotonic())<=0:
+            continue
+        try:
+            info=api("pane.process_info",pane_id=pid,timeout=left)["process_info"]
+            current=info.get("foreground_process_group_id")
+            if (info.get("pane_id",pid)==pid and info.get("terminal_id",tid)==tid
+                    and type(current) is int and current==group and current!=info.get("shell_pid")):
+                p["desk_session"]=p["agent_session"]=dict(kind="id",value=sid)
+                p["key"]=recipient(p)
+                p["desk_pending"]=False
+        except (OSError,DeskError,ValueError,KeyError,AttributeError):
+            pass
     return s
 
 SAID=("terminal_id","agent","agent_session","agent_status","cwd","foreground_cwd","label","workspace_id","tab_id")
@@ -134,9 +171,9 @@ def tell_apart(path,others):
 class DeskError(Exception):
     pass
 
-def api(method,**params):
+def api(method,*,timeout=None,**params):
     """One request. The time limit holds for all of it, however slowly the answer drips in."""
-    end=time.monotonic()+(10 if method=="agent.start" else LIMIT)
+    end=time.monotonic()+(timeout if timeout is not None else 10 if method=="agent.start" else LIMIT)
     with socket.socket(socket.AF_UNIX,socket.SOCK_STREAM) as s:
         def left():
             rest=end-time.monotonic()
@@ -162,8 +199,9 @@ def snapshot():
     s=api("session.snapshot")["snapshot"]
     if not all(isinstance(s.get(k),list) and all(isinstance(x,dict) for x in s[k]) for k in ("panes","tabs","workspaces")):
         raise ValueError("shape")
+    verified(resolve(s))
     _companions(s)
-    return resolve(s)
+    return s
 
 def look():
     """Which panes exist and where the user is, with the time at which this was asked."""

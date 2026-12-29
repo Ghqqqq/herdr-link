@@ -24,7 +24,7 @@ private struct TerminalBody: View {
     @AppStorage("consoleFont") private var chosenSize = 0
     @Environment(\.dynamicTypeSize) private var type
 
-    private var card: SessionCard? { app.store.sessions.first { $0.id == session.id } }
+    private var card: SessionCard? { app.store.card(session.id) }
     /// A terminal that the inbox does not list yet is treated like a shell when it was opened as one.
     private var isShell: Bool { card.map { $0.agent == .shell } ?? app.router.route.isShell }
     private var isOpen: Bool { app.router.route.session == session.id && app.router.route.showsTerminal }

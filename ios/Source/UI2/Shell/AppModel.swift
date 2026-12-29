@@ -268,7 +268,7 @@ import SwiftUI
 
     /// Nothing is known of this one but its address.
     func isNew(_ mac: AppStore) -> Bool {
-        mac.pairedAddress != nil && mac.inboxAt == nil && mac.sessions.isEmpty && mac.focus == nil && !mac.holdsWords
+        mac.pairedAddress != nil && !mac.hasInbox && mac.sessions.isEmpty && mac.focus == nil && !mac.holdsWords
     }
 
     /// The clock stands on the last column when that is alone, or on a Duo when
@@ -288,7 +288,11 @@ import SwiftUI
     var scheme: ColorScheme? { options.appearance ?? phone.look.scheme }
 
     /// Unread sessions, for the sky, the title and the rows.
-    var unread: Set<SessionID> { Set(store.sessions.lazy.map(\.id).filter(store.isUnread)) }
+    var unread: Set<SessionID> {
+        store.all.reduce(into: []) { result, mac in
+            for card in mac.sessions where mac.isUnread(card) { result.insert(card.id) }
+        }
+    }
 
     /// The Mac of the session that is open. Without one, the one that was open last.
     var current: AppStore { router.route.session.map { store.of($0) } ?? store.front }

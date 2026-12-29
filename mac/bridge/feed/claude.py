@@ -97,6 +97,11 @@ def _images(blocks, path):
     return collect(sources())
 
 
+def _link(origin):
+    return (origin.get("kind") == "plugin" and origin.get("name") == "herdr-link"
+            and origin.get("asUser") is True)
+
+
 def _result(display, part, result, detail, declined):
     key = string(part.get("tool_use_id"))
     failed = part.get("is_error") or result.get("isError")
@@ -151,7 +156,13 @@ def decode(row, pos, display, sid, detail=False, *, workers):
             data["at"] = at
         event.parts.append(Part(data, key))
 
-    def pasted(blocks, path):
+    def pasted(blocks, path, author):
+        if len(event.parts) > 1:
+            seen = set()
+            for i, part in enumerate(event.parts):
+                text = "\n".join(line.rstrip() for line in part.data["text"].splitlines()).strip()
+                part.data["_combined"] = (i, _link(author), text in seen)
+                seen.add(text)
         pictures = _images(blocks, path)
         if not pictures:
             return
@@ -199,15 +210,16 @@ def decode(row, pos, display, sid, detail=False, *, workers):
             return event
         prompt = queued.get("prompt")
         blocks = [{"type": "text", "text": prompt}] if isinstance(prompt, str) else array(prompt)
-        origin = obj(queued.get("origin")).get("kind")
+        author = obj(queued.get("origin", row.get("origin")))
+        origin = author.get("kind")
         if queued.get("commandMode") == "task-notification" and origin in (None, "task-notification"):
             add_notices(blocks)
-        elif queued.get("commandMode") == "prompt" and origin in (None, "human"):
+        elif queued.get("commandMode") == "prompt" and (origin in (None, "human") or _link(author)):
             for index, block in enumerate(blocks):
                 text = string(obj(block).get("text"))
                 if obj(block).get("type") == "text" and human(text):
                     add({"kind": "user", "text": display.text(text, user=True)}, index)
-            pasted(blocks, ("attachment", "prompt"))
+            pasted(blocks, ("attachment", "prompt"), author)
             if event.parts:
                 event.steer = True
                 event.state = "working"
@@ -250,7 +262,8 @@ def decode(row, pos, display, sid, detail=False, *, workers):
                     update.pictures = _images(array(part.get("content")), ("message", "content", i, "content"))
                     event.parts.append(update)
             return event
-        if (event.interrupt or ("origin" in row and obj(row["origin"]).get("kind") != "human")
+        origin = obj(row.get("origin"))
+        if (event.interrupt or ("origin" in row and origin.get("kind") != "human" and not _link(origin))
                 or row.get("rowSource") in ("hook", "task-notification", "system-reminder")
                 or row.get("promptSource") in ("hook", "task-notification", "system-reminder")
                 or row.get("isVisibleInTranscriptOnly") or row.get("sourceToolUseID")
@@ -265,7 +278,7 @@ def decode(row, pos, display, sid, detail=False, *, workers):
         elif kind == "assistant" and b.get("type") == "tool_use" and string(b.get("id")):
             add_call(b.get("name"), obj(b.get("input")), b["id"], index)
     if kind == "user":
-        pasted(blocks, ("message", "content"))
+        pasted(blocks, ("message", "content"), origin)
     if event.parts and not event.interrupt:
         event.state = "working"
     if message.get("stop_reason") == "end_turn":

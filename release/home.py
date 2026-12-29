@@ -82,10 +82,13 @@ class Home:
         # Allow exactly the launcher and its optional local worker, never a shell or an agent.
         page = ["-I", str(self.root / "desk/desk.py"), "page"]
         worker = ["-I", "-B", str(self.root / "desk/bridge/worker.py")]
+        # Since 3.4 the home starts it through its own script. An installation
+        # meets both, the home it replaces and the one it has just opened.
+        through = ["-I", "-B", str(self.root / "desk/desktop_bridge.py"), worker[-1]]
         require(pid == info["foreground_process_group_id"] and len(processes) in (1, 2) and
                 sum(proc["pid"] == pid for proc in processes) == 1 and
                 all(proc["name"].lower().startswith("python") and
-                    proc.get("argv", [])[1:] == (page if proc["pid"] == pid else worker)
+                    proc.get("argv", [])[1:] in ([page] if proc["pid"] == pid else [worker, through])
                     for proc in processes),
                 "首页进程已变化，拒绝关闭。")
         return len(processes) == 2

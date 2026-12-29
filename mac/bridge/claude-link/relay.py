@@ -158,6 +158,10 @@ class Relay:
 
 if __name__ == "__main__":
     try:
-        asyncio.run(Relay(Path(sys.argv[1])).run())
+        # A session can be older than the first bridge on this Mac.
+        folder = Path(sys.argv[1])
+        if folder.parent.is_dir():
+            folder.mkdir(mode=0o700, exist_ok=True)
+        asyncio.run(Relay(folder).run())
     except (OSError, ValueError, KeyError, TypeError, RecursionError):
         pass
