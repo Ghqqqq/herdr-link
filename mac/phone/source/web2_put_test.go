@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"fmt"
 	"net"
@@ -17,6 +18,7 @@ import (
 	"time"
 
 	"github.com/coder/websocket"
+	"golang.org/x/sys/unix"
 )
 
 // Real WebSocket, lease, TCP and bridge. HOME, state, and Herdr's (absent)
@@ -276,5 +278,121 @@ func TestWeb2PutNoLinks(t *testing.T) {
 	c.fail(t, "symlinks2", "failed")
 	if list, err := os.ReadDir(other); err != nil || len(list) != 0 {
 		t.Fatal("wrote through a symlink")
+	}
+}
+
+func TestWeb2PutRollbackMovesBeforeDelete(t *testing.T) {
+	c := newPutClient(t)
+	key := c.ready(t, "rollback", 8)
+	conn := c.connect(t, "put:"+key, "", '+')
+	file, err := os.Open(c.files(t, 1)[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer file.Close()
+	queue, err := unix.Kqueue()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unix.Close(queue)
+	watch := []unix.Kevent_t{{Ident: uint64(file.Fd()), Filter: unix.EVFILT_VNODE,
+		Flags: unix.EV_ADD, Fflags: unix.NOTE_RENAME | unix.NOTE_DELETE}}
+	if _, err := unix.Kevent(queue, watch, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	conn.CloseWrite()
+	c.fail(t, "rollback", "failed")
+	c.files(t, 0)
+	events := make([]unix.Kevent_t, 1)
+	if n, err := unix.Kevent(queue, nil, events, &unix.Timespec{Sec: 1}); err != nil || n != 1 ||
+		events[0].Fflags&unix.NOTE_RENAME == 0 {
+		t.Fatal("rollback deleted the original name in place", events, err)
+	}
+}
+
+func TestWeb2PutRollbackRechecksMovedFile(t *testing.T) {
+	for _, tc := range []string{"replaced", "edited"} {
+		t.Run(tc, func(t *testing.T) {
+			folder := t.TempDir()
+			dir, err := os.Open(folder)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer dir.Close()
+			path := filepath.Join(folder, ".put-test")
+			data := []byte("abcdefgh")
+			if err := os.WriteFile(path, data, 0600); err != nil {
+				t.Fatal(err)
+			}
+			proof := sha256.Sum256(data)
+			var info unix.Stat_t
+			if err := unix.Stat(path, &info); err != nil {
+				t.Fatal(err)
+			}
+			// Reuse the checked name or edit the checked inode before the move.
+			if tc == "replaced" {
+				if err := os.Rename(path, path+".saved"); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				data = []byte("useredit")
+			}
+			if err := os.WriteFile(path, data, 0600); err != nil {
+				t.Fatal(err)
+			}
+			if err := unix.UtimesNano(path, []unix.Timespec{info.Atim, info.Mtim}); err != nil {
+				t.Fatal(err)
+			}
+			discardPut(int(dir.Fd()), filepath.Base(path), "f_"+webKey(16), &info, proof[:])
+			if got, err := os.ReadFile(path); err != nil || !bytes.Equal(got, data) {
+				t.Fatal("lost file at rollback", err)
+			}
+		})
+	}
+}
+
+func TestWeb2PutInterrupted(t *testing.T) {
+	c := newPutClient(t)
+	block := strings.Repeat("a", 1<<20)
+	key := c.ready(t, "interrupted", len(block)+10)
+	conn := c.connect(t, "put:"+key, "", '+')
+	tmp := c.files(t, 1)[0]
+	if filepath.Base(tmp) != fmt.Sprintf(".put-%x", sha256.Sum256([]byte(key))) {
+		t.Fatal("unexpected staging name")
+	}
+	if _, err := conn.Write([]byte(block)); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		st, err := os.Stat(tmp)
+		if err != nil || time.Now().After(deadline) {
+			t.Fatal("no staged prefix", err)
+		}
+		if st.Size() == int64(len(block)) {
+			break
+		}
+		time.Sleep(time.Millisecond)
+	}
+	// The real worker committed the proof before the bytes became visible.
+	db := filepath.Join(filepath.Dir(c.root), "iphone-net", "ledger.db")
+	check := exec.Command("/opt/homebrew/bin/python3", "-I", "-B", "-c", `
+import hashlib, os, sqlite3, sys
+st = os.stat(sys.argv[2])
+with sqlite3.connect("file:" + sys.argv[1] + "?mode=ro", uri=True) as db:
+    row, = db.execute("select dev,ino,upto,proof from attachment_puts")
+    assert row == (st.st_dev, st.st_ino, st.st_size, hashlib.sha256(b"a"*st.st_size).digest())
+`, db, tmp)
+	if out, err := check.CombinedOutput(); err != nil {
+		t.Fatal(err, string(out))
+	}
+	// An edit on the very same inode must survive even immediate error cleanup.
+	if err := os.WriteFile(tmp, bytes.Repeat([]byte("b"), len(block)), 0600); err != nil {
+		t.Fatal(err)
+	}
+	conn.CloseWrite()
+	c.fail(t, "interrupted", "failed")
+	if got, err := os.ReadFile(tmp); err != nil || len(got) != len(block) || got[0] != 'b' {
+		t.Fatal("lost the edited file", err)
 	}
 }

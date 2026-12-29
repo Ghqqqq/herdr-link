@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 	"unicode/utf8"
@@ -22,13 +23,16 @@ import (
 const appBuild = "12"
 const closedByUser = 10
 const maxControlLine = 4096
+const hostTimeout = 45 * time.Second
 
 type controlState struct {
 	update
 	installState
-	Type    string `json:"type"`
-	Version string `json:"version"`
-	Build   string `json:"build"`
+	Type       string `json:"type"`
+	Version    string `json:"version"`
+	Build      string `json:"build"`
+	Progress   int64  `json:"progress"`
+	Generation string `json:"generation"`
 }
 
 type controlServer struct {
@@ -41,7 +45,10 @@ type controlServer struct {
 	path      string
 	commands  chan<- control
 	heartbeat time.Duration
+	started   time.Time
+	watchdog  *time.Timer
 	accepted  chan struct{}
+	quitting  atomic.Bool
 	workers   sync.WaitGroup
 	mu        sync.Mutex
 	latest    []byte
@@ -88,6 +95,12 @@ func listenControl(dir string, commands chan<- control, uid func(net.Conn) (stri
 	if err = syscall.Flock(int(lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
 		return nil, err
 	}
+	// A delayed launch can get here just after the old host committed close.
+	if _, err = os.Lstat(filepath.Join(dir, "closed")); err == nil {
+		return nil, os.ErrClosed
+	} else if !os.IsNotExist(err) {
+		return nil, err
+	}
 	path := filepath.Join(dir, "control.sock")
 	if prev, err := os.Lstat(path); err == nil {
 		if prev.Mode()&os.ModeSocket == 0 || !owned(prev) {
@@ -111,7 +124,7 @@ func listenControl(dir string, commands chan<- control, uid func(net.Conn) (stri
 	}
 	s := &controlServer{
 		lock: lock, listener: ln, file: file, path: path, commands: commands,
-		clients: make(map[*controlClient]struct{}), heartbeat: heartbeat, accepted: make(chan struct{}),
+		clients: make(map[*controlClient]struct{}), heartbeat: heartbeat, started: time.Now(), accepted: make(chan struct{}),
 	}
 	if err = os.Chmod(path, 0600); err != nil {
 		ln.Close()
@@ -170,12 +183,16 @@ func (s *controlServer) accept(uid func(net.Conn) (string, bool)) {
 		go func() {
 			defer s.workers.Done()
 			defer cancel()
-			readControls(ctx, conn, s.commands)
+			s.readControls(ctx, conn)
 		}()
 		go func() {
 			defer s.workers.Done()
 			defer func() {
 				cancel()
+				if s.quitting.Load() {
+					conn.SetWriteDeadline(time.Now().Add(250 * time.Millisecond))
+					_, _ = conn.Write([]byte("{\"type\":\"quit\"}\n"))
+				}
 				conn.Close()
 				s.mu.Lock()
 				delete(s.clients, client)
@@ -186,12 +203,26 @@ func (s *controlServer) accept(uid func(net.Conn) (string, bool)) {
 	}
 }
 
+// Only the host loop can renew this timer. Give its normal shutdown a chance
+// before handing a wedged child back to the menu's bounded retry schedule.
+func (s *controlServer) watchHost(cancel func(), exit func(int)) {
+	s.watchdog = time.AfterFunc(hostTimeout, func() {
+		cancel()
+		time.AfterFunc(5*time.Second, func() { exit(1) })
+	})
+}
+
 func (s *controlServer) publish(v update) {
-	raw, err := json.Marshal(controlState{v, s.install.snapshot(), "state", appVersion, appBuild})
+	// A writer can repeat its last heartbeat while the host loop is stuck.
+	progress := int64(time.Since(s.started)/(15*time.Second)) + 1
+	raw, err := json.Marshal(controlState{v, s.install.snapshot(), "state", appVersion, appBuild, progress, strconv.FormatInt(s.started.UnixNano(), 10)})
 	if err != nil {
 		return
 	}
 	raw = append(raw, '\n')
+	if s.watchdog != nil {
+		s.watchdog.Reset(hostTimeout)
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if bytes.Equal(s.latest, raw) {
@@ -230,7 +261,7 @@ func (c *controlClient) write(ctx context.Context, heartbeat time.Duration) {
 
 // Both inputs feed the same command queue. Only the private parent pipe
 // may use quit (session shutdown or an installer update, no marker).
-func readControls(ctx context.Context, r io.Reader, commands chan<- control) {
+func (s *controlServer) readControls(ctx context.Context, r io.Reader) {
 	in := bufio.NewReaderSize(r, maxControlLine+1)
 	for {
 		line, err := in.ReadSlice('\n')
@@ -243,27 +274,38 @@ func readControls(ctx context.Context, r io.Reader, commands chan<- control) {
 		}
 		switch v.Action {
 		case "login", "allow", "second.remove", "pause", "revoke", "check", "logout", "close", "network.system", "network.mixed", "install.open", "install.close":
+			done := ctx.Done()
+			// A stalled host can outlive the client and then exit before dispatch.
+			if v.Action == "close" {
+				_ = markClosed(filepath.Dir(s.path))
+				done = s.accepted
+			}
 			select {
-			case commands <- v:
-			case <-ctx.Done():
+			case s.commands <- v:
+			case <-done:
 				return
 			}
 		}
 	}
 }
 
-func readParent(ctx context.Context, r io.Reader, commands chan<- control) {
+// Parent EOF also stops the host. Only an explicit quit should keep the home from reopening it.
+func readParent(ctx context.Context, r io.Reader, commands chan<- control) bool {
 	in := bufio.NewScanner(r)
 	for in.Scan() {
 		var v control
 		if json.Unmarshal(in.Bytes(), &v) == nil {
+			if v.Action == "quit" {
+				return true
+			}
 			select {
 			case commands <- v:
 			case <-ctx.Done():
-				return
+				return false
 			}
 		}
 	}
+	return false
 }
 
 type controlActions struct {
@@ -307,7 +349,15 @@ func (h *hub) dispatch(c control, state string, actions controlActions) int {
 	return -1
 }
 
+func closeRequested(dir string) bool {
+	st, err := os.Lstat(filepath.Join(dir, "closed"))
+	return err == nil && st.Mode().IsRegular() && st.Size() == 0 && st.Mode().Perm() == 0600 && owned(st)
+}
+
 func markClosed(dir string) error {
+	if closeRequested(dir) {
+		return nil
+	}
 	f, err := os.CreateTemp(dir, ".tmp-")
 	if err != nil {
 		return err

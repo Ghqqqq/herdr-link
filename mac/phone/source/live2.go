@@ -26,6 +26,7 @@ const (
 	v2MacLimit   = 2 << 20
 	v2QueueLimit = 4 << 20
 	v2Heartbeat  = 18 * time.Second
+	v2Silence    = 8 * time.Second // the phone gives up after 12
 )
 
 type live2Config struct {
@@ -59,6 +60,7 @@ type bridgeWorker struct {
 	pendingRoute                 *bridgeInput
 	statusUnknown, lookupUnknown bool
 	current                      *live2Conn
+	heard                        time.Time // the last line it wrote
 	remote                       string
 	peer                         string
 	route                        string
@@ -77,6 +79,7 @@ type bridgeInput struct {
 type live2Conn struct {
 	worker       *bridgeWorker
 	id           uint64
+	opened       time.Time
 	peer, remote string
 	nodes        nodeAPI
 	nodeNonces   map[string]bool
@@ -92,28 +95,50 @@ type liveUpgrade struct {
 	peer string
 }
 
-func (g *browserGateway) allowV2(r *http.Request) (liveUpgrade, bool) {
+// The phone takes 403 for the end: it stops, asks the user to allow it again on
+// the Mac and forgets the permission of its own node. So 403 only says that the
+// owner has not allowed this device. Whatever may be different in a moment is 503.
+func (h *hub) refusal(remote string, result nodeAccess) int {
+	h.Lock()
+	defer h.Unlock()
+	if !h.Enabled || h.Owner == 0 || h.Device == "" {
+		return http.StatusForbidden
+	}
+	ip := remoteIP(remote).String()
+	if result != accessDenied || !h.online ||
+		h.authorizedLocked(h.Device) && h.peers[h.Device].IP == ip || h.authorizedLocked(h.Second) && h.peers[h.Second].IP == ip {
+		return http.StatusServiceUnavailable
+	}
+	return http.StatusForbidden
+}
+
+func (g *browserGateway) allowV2(r *http.Request) (liveUpgrade, int) {
 	if r.URL.ForceQuery || len(r.Header.Values("Origin")) != 0 ||
 		len(r.Header.Values("X-Herdr-Client")) != 1 || r.Header.Get("X-Herdr-Client") != "ios-v2" {
-		return liveUpgrade{}, false
+		return liveUpgrade{}, http.StatusForbidden
 	}
 	for _, site := range r.Header.Values("Sec-Fetch-Site") {
 		if site != "" && site != "same-origin" && site != "none" {
-			return liveUpgrade{}, false
+			return liveUpgrade{}, http.StatusForbidden
 		}
 	}
 	return g.allowLive(r, true)
 }
 
-func (g *browserGateway) allowLive(r *http.Request, v2 bool) (liveUpgrade, bool) {
+// 0 means that the socket may open.
+func (g *browserGateway) allowLive(r *http.Request, v2 bool) (liveUpgrade, int) {
 	h := g.owner
 	h.Lock()
 	generation := h.access
 	h.Unlock()
 	peer, result := g.check(r.Context(), r.RemoteAddr)
 	h.Lock()
-	defer h.Unlock()
-	return liveUpgrade{generation, peer}, result == accessAllowed && h.canAttachLocked(generation, peer, v2)
+	ok := result == accessAllowed && h.canAttachLocked(generation, peer, v2)
+	h.Unlock()
+	if !ok {
+		return liveUpgrade{}, h.refusal(r.RemoteAddr, result)
+	}
+	return liveUpgrade{generation, peer}, 0
 }
 
 func (h *hub) canAttachLocked(generation accessGeneration, peer string, v2 bool) bool {
@@ -394,6 +419,12 @@ func (w *bridgeWorker) detachLocked(c *live2Conn) {
 	if w.ctx.Err() != nil {
 		return
 	}
+	// A phone that waited this long and heard nothing met a process that hangs.
+	// The next socket would only wait again, so it gets a new one.
+	if w.heard.Before(c.opened) && time.Since(c.opened) >= v2Silence {
+		w.stopLocked()
+		return
+	}
 	w.eventLocked("conn.close", c.id)
 	// A stopped timer may already be waiting for the hub lock.
 	var timer *time.Timer
@@ -457,7 +488,7 @@ func (g *browserGateway) attachV2(c *live2Conn, remote string, upgrade liveUpgra
 			w.timer = nil
 		}
 		h.webSerial++
-		c.id, c.worker = h.webSerial, w
+		c.id, c.worker, c.opened = h.webSerial, w, time.Now()
 		c.peer, c.remote, c.nodes = upgrade.peer, remote, g.nodes
 		h.webPeer = c.peer
 		h.webCancel, h.webKind = c.cancel, "ios"
@@ -700,6 +731,9 @@ func (w *bridgeWorker) readOutput(out io.Reader) {
 	scanner := bufio.NewScanner(out)
 	scanner.Buffer(make([]byte, 64<<10), v2MacLimit+1)
 	for scanner.Scan() && w.ctx.Err() == nil {
+		w.h.Lock()
+		w.heard = time.Now()
+		w.h.Unlock()
 		m, kind := decodeLive2(scanner.Bytes())
 		var id uint64
 		if kind == "" || strings.HasPrefix(kind, "conn.") || strings.HasPrefix(kind, "preview.") || strings.HasPrefix(kind, "web.") || strings.HasPrefix(kind, "node.") ||
@@ -744,8 +778,39 @@ type live2Queue struct {
 }
 
 type live2FIFO struct {
-	messages [][]byte
+	messages []live2Queued
 	bytes    int
+}
+
+type live2Queued struct {
+	data []byte
+	page string
+}
+
+// An upsert must follow the page that introduced its item. Leave pictures
+// and pages from other conversations in their original queue.
+func (q *live2Queue) promotePages(id string, space int) bool {
+	for _, pending := range q.bulk.messages {
+		if pending.page == id {
+			space -= len(pending.data)
+			if space < 0 {
+				return false
+			}
+		}
+	}
+	keep := q.bulk.messages[:0]
+	for _, pending := range q.bulk.messages {
+		if pending.page == id {
+			q.control.messages = append(q.control.messages, pending)
+			q.control.bytes += len(pending.data)
+			q.bulk.bytes -= len(pending.data)
+		} else {
+			keep = append(keep, pending)
+		}
+	}
+	clear(q.bulk.messages[len(keep):])
+	q.bulk.messages = keep
+	return true
 }
 
 func (c *live2Conn) send(kind string, data []byte) {
@@ -760,11 +825,24 @@ func (c *live2Conn) send(kind string, data []byte) {
 	case "term.frame", "term.history", "feed.page", "feed.peek", "feed.detail", "feed.picture", "crew.detail", "look.picture":
 		fifo = &q.bulk
 	}
-	if len(data) > v2MacLimit || fifo.bytes+len(data) > v2QueueLimit {
+	space := v2QueueLimit - fifo.bytes - len(data)
+	if len(data) > v2MacLimit || space < 0 {
 		c.cancel()
 		return
 	}
-	fifo.messages = append(fifo.messages, data)
+	msg := live2Queued{data: data}
+	if kind == "feed.page" || kind == "feed.delta" && len(q.bulk.messages) > 0 {
+		var header struct{ ID string }
+		if json.Unmarshal(data, &header) == nil && header.ID != "" {
+			if kind == "feed.page" {
+				msg.page = header.ID
+			} else if !q.promotePages(header.ID, space) {
+				c.cancel()
+				return
+			}
+		}
+	}
+	fifo.messages = append(fifo.messages, msg)
 	fifo.bytes += len(data)
 	select {
 	case q.ready <- struct{}{}:
@@ -780,8 +858,8 @@ func (q *live2Queue) next(ctx context.Context) []byte {
 			fifo = &q.bulk
 		}
 		if len(fifo.messages) > 0 {
-			data := fifo.messages[0]
-			fifo.messages[0] = nil
+			data := fifo.messages[0].data
+			fifo.messages[0] = live2Queued{}
 			fifo.messages = fifo.messages[1:]
 			fifo.bytes -= len(data)
 			q.Unlock()

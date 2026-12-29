@@ -86,9 +86,10 @@ type update struct {
 	Info      string        `json:"info"`
 }
 type control struct {
-	Action  string `json:"action"`
-	ID      string `json:"id"`
-	Minutes int    `json:"minutes,omitempty"`
+	Action   string `json:"action"`
+	ID       string `json:"id"`
+	Expected string `json:"expected,omitempty"`
+	Minutes  int    `json:"minutes,omitempty"`
 }
 type hub struct {
 	v2              live2State
@@ -242,6 +243,10 @@ func (h *hub) change(r control) {
 }
 
 func (h *hub) changeLocked(r control) {
+	// A failed status lookup clears user, but the saved grant can still be paused or revoked.
+	if r.Expected != "" && (r.Expected != h.Device || (r.Action == "allow" && (r.ID != r.Expected || h.Owner != h.user))) {
+		return
+	}
 	next := h.permission
 	switch r.Action {
 	case "allow":
@@ -660,8 +665,8 @@ func runHost() int {
 		}
 	}
 	envknob.SetNoLogsNoSupport()
-	os.Setenv("TS_SSH_LOGIN_GRACE_TIME", "45s")
-	os.Setenv("TS_SSH_IDLE_TIMEOUT", "8h")
+	envknob.Setenv("TS_SSH_LOGIN_GRACE_TIME", "45s") // read at package init, os.Setenv comes too late
+	envknob.Setenv("TS_SSH_IDLE_TIMEOUT", "8h")
 	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
 	defer cancel()
 	home, err := os.UserHomeDir()
@@ -676,12 +681,17 @@ func runHost() int {
 	commands := make(chan control, 4)
 	controls, err := listenControl(dir, commands, controlUID, 15*time.Second)
 	if err != nil {
+		if err == os.ErrClosed {
+			return closedByUser
+		}
 		if err == syscall.EWOULDBLOCK {
 			return 3
 		}
 		return 2
 	}
 	defer controls.close()
+	controls.watchHost(cancel, os.Exit)
+	defer controls.watchdog.Stop()
 	h := &hub{root: dir, wake: make(chan struct{}, 1)}
 	if b, e := os.ReadFile(filepath.Join(dir, "access.json")); e == nil {
 		var p permission
@@ -702,7 +712,7 @@ func runHost() int {
 	defer network.close()
 	go func() {
 		defer cancel()
-		readParent(ctx, os.Stdin, commands)
+		controls.quitting.Store(readParent(ctx, os.Stdin, commands))
 	}()
 	actions := controlActions{
 		login:   func() { _ = lc.StartLoginInteractive(ctx) },
@@ -731,6 +741,10 @@ func runHost() int {
 	previous := ""
 	for {
 		snapshot := status(ctx, lc)
+		// Honor a lost Close without skipping a queued pause or revocation.
+		if closeRequested(dir) && len(commands) == 0 {
+			return closedByUser
+		}
 		if ctx.Err() != nil {
 			return 0
 		}
@@ -779,7 +793,8 @@ func runHost() int {
 		case <-ctx.Done():
 			return 0
 		case c := <-commands:
-			if c.Action == "pause" || c.Action == "revoke" || c.Action == "logout" || (c.Action == "allow" && c.ID != v.Chosen) {
+			if (c.Expected == "" || c.Expected == v.Chosen) &&
+				(c.Action == "pause" || c.Action == "revoke" || c.Action == "logout" || (c.Action == "allow" && c.ID != v.Chosen)) {
 				controls.closeInstall()
 			}
 			actions.install = func(c control) { controls.changeInstall(ctx, c, v, domain, ota, h) }

@@ -161,14 +161,23 @@ func (g *browserGateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	h.Set("Cross-Origin-Resource-Policy", "same-origin")
 	h.Set("Cross-Origin-Opener-Policy", "same-origin")
 	forbidden := func() { http.Error(w, "仅限这台 Mac 已授权的 iPhone。", http.StatusForbidden) }
+	// The device is right, only the moment is not.
+	refuse := func(status int) {
+		if status == http.StatusForbidden {
+			forbidden()
+			return
+		}
+		h.Set("Retry-After", "1")
+		http.Error(w, "Mac 正在确认这部手机，请稍候。", status)
+	}
 	if (r.Host != g.host && r.Host != g.host+":80") || r.Method != "GET" || r.URL.RawQuery != "" || r.URL.RawPath != "" || r.URL.IsAbs() || r.ContentLength != 0 {
 		forbidden()
 		return
 	}
 	if r.URL.Path == "/v2/live" {
-		generation, ok := g.allowV2(r)
-		if !ok {
-			forbidden()
+		generation, status := g.allowV2(r)
+		if status != 0 {
+			refuse(status)
 			return
 		}
 		g.upgradeV2(w, r, generation)
@@ -185,9 +194,9 @@ func (g *browserGateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			forbidden()
 			return
 		}
-		upgrade, ok := g.allowLive(r, false)
-		if !ok {
-			forbidden()
+		upgrade, status := g.allowLive(r, false)
+		if status != 0 {
+			refuse(status)
 			return
 		}
 		g.upgrade(w, r, native, upgrade)

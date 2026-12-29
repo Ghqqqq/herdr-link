@@ -1,6 +1,7 @@
 import AppKit
 import CFNetwork
 import Foundation
+import Security
 
 // Only decode fields the menu needs. Device names and addresses stay in Herdr.
 struct PeerStatus: Decodable {
@@ -44,6 +45,7 @@ struct PeerStatus: Decodable {
 
 final class Controller: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let marker = NSHomeDirectory() + "/.config/herdr/iphone-net/closed"
+    private let quitMarker = URL(fileURLWithPath: NSHomeDirectory() + "/.config/herdr/desk-state/phone-quit")
     private var bar: NSStatusItem!
     private var status = PeerStatus()
     private var child: Process?
@@ -63,7 +65,49 @@ final class Controller: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let menu = NSMenu()
         menu.delegate = self
         bar.menu = menu
+        let args = CommandLine.arguments
+        if !args.contains("--automatic") {
+            let requested = args.firstIndex(of: "--requested").map { Double(args.dropFirst($0+1).first ?? "") ?? 0 }
+            guard reopen(requested) else { return }
+        }
         start()
+    }
+
+    // A normal quit lasts for this login. A service close also survives a reboot.
+    private var session: Data {
+        var id: SecuritySessionId = 0
+        var boot = [CChar](repeating: 0, count: 64)
+        var size = boot.count
+        guard SessionGetInfo(callerSecuritySession, &id, nil) == 0,
+              sysctlbyname("kern.bootsessionuuid", &boot, &size, nil, 0) == 0 else { return Data() }
+        return Data("\(id) \(String(cString: boot))".utf8)
+    }
+
+    private var ended: Bool {
+        if FileManager.default.fileExists(atPath: marker) { return true }
+        guard FileManager.default.fileExists(atPath: quitMarker.path) else { return false }
+        guard let saved = try? Data(contentsOf: quitMarker), !saved.isEmpty else { return true }
+        let current = session
+        return current.isEmpty || current == saved
+    }
+
+    private func reopen(_ requested: TimeInterval? = nil) -> Bool {
+        for path in [quitMarker.path, marker] where FileManager.default.fileExists(atPath: path) {
+            if let requested {
+                let attrs = try? FileManager.default.attributesOfItem(atPath: path)
+                guard let date = attrs?[.modificationDate] as? Date, date.timeIntervalSince1970 < requested else {
+                    stopped = true
+                    NSApp.terminate(nil)
+                    return false
+                }
+            }
+            guard unlink(path) == 0 || errno == ENOENT else {
+                error = "无法启动内置连接组件，请检查文件权限。"
+                sync()
+                return false
+            }
+        }
+        return true
     }
 
     private var title: String {
@@ -151,9 +195,13 @@ final class Controller: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private func update(_ next: PeerStatus) {
         status = next
         error = ""
-        if closing && !next.info.isEmpty {
+        if next.info.hasPrefix("无法保存关闭状态") {
             closing = false
             error = "未能关闭，请检查文件权限。"
+        } else if next.info.contains("重启后授权可能恢复") {
+            error = "未能保存更改，重启后授权可能恢复。"
+        } else if next.info.hasPrefix("未能保存") {
+            error = next.info
         }
         if next.state == "Running" || next.state == "NeedsMachineAuth" { loginRequest = nil }
         if loginRequest != nil, let url = next.auth {
@@ -165,14 +213,18 @@ final class Controller: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     private func start() {
         guard child == nil, !stopped, !closing else { return }
+        if ended {
+            stopped = true
+            NSApp.terminate(nil)
+            return
+        }
         retry?.cancel()
         retry = nil
         error = ""
         status = PeerStatus()
         buffer = Data()
         sync()
-        guard let exe = Bundle.main.executableURL?.deletingLastPathComponent().appendingPathComponent("HerdrPeer"),
-              unlink(marker) == 0 || errno == ENOENT else {
+        guard let exe = Bundle.main.executableURL?.deletingLastPathComponent().appendingPathComponent("HerdrPeer") else {
             failed("无法启动内置连接组件，请检查文件权限。")
             return
         }
@@ -247,21 +299,27 @@ final class Controller: NSObject, NSApplicationDelegate, NSMenuDelegate {
         sync()
         let now = ProcessInfo.processInfo.systemUptime
         restarts.removeAll { now - $0 >= 600 }
-        guard restarts.count < 3 else { return }
+        let delay = restarts.count < 3 ? [1.0, 3, 10][restarts.count] : max(1, 600 - (now - restarts[0]))
+        retry?.cancel()
         let work = DispatchWorkItem { [weak self] in
             guard let self, !self.stopped, !self.closing, self.child == nil else { return }
             self.restarts.append(ProcessInfo.processInfo.systemUptime)
             self.start()
         }
         retry = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + [1, 3, 10][restarts.count], execute: work)
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
     }
 
-    @objc private func reconnect() { start() }
+    @objc private func reconnect() { if reopen() { start() } }
 
     private func send(_ action: String, _ id: String = "") {
+        var command = ["action":action, "id":id]
+        if action == "allow" || action == "pause" {
+            guard !status.chosen.isEmpty else { return }
+            command["expected"] = status.chosen
+        }
         guard child?.isRunning == true, let handle = input?.fileHandleForWriting,
-              let data = try? JSONSerialization.data(withJSONObject: ["action":action, "id":id]) else { return }
+              let data = try? JSONSerialization.data(withJSONObject: command) else { return }
         do { try handle.write(contentsOf: data + Data([10])) } catch {
             self.error = "本机组件连接已断开。"
             sync()
@@ -289,14 +347,23 @@ final class Controller: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows: Bool) -> Bool {
-        if child == nil { start() }
+        if child == nil && retry == nil { start() }
         return false
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        if !stopped {
+            if closing {
+                try? Data().write(to: URL(fileURLWithPath: marker), options: .atomic)
+            } else {
+                // The host can already be gone, leaving no pipe to tell the home.
+                try? FileManager.default.createDirectory(at: quitMarker.deletingLastPathComponent(), withIntermediateDirectories: true)
+                try? session.write(to: quitMarker, options: .atomic)
+                send("quit")
+            }
+        }
         stopped = true
         retry?.cancel()
-        if !closing { send("quit") } // Installer and session shutdown leave no marker.
         try? input?.fileHandleForWriting.close()
     }
 }

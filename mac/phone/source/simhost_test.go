@@ -390,8 +390,8 @@ func (s *simLink) ServeHTTP(rw http.ResponseWriter, r *http.Request) {
 		http.Error(rw, "fixture only", 403)
 		return
 	}
-	if _, ok := g.allowV2(r); !ok {
-		http.Error(rw, "refused", 403)
+	if _, status := g.allowV2(r); status != 0 {
+		http.Error(rw, "refused", status)
 		return
 	}
 	phone, err := websocket.Accept(rw, r, &websocket.AcceptOptions{CompressionMode: websocket.CompressionDisabled})

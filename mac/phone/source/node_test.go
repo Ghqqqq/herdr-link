@@ -292,8 +292,8 @@ func provisionalNode(t *testing.T, g *browserGateway, addr string) liveUpgrade {
 	r := httptest.NewRequest("GET", "/v2/live", nil)
 	r.Header.Set("X-Herdr-Client", "ios-v2")
 	r.RemoteAddr = addr
-	u, ok := g.allowV2(r)
-	if !ok {
+	u, status := g.allowV2(r)
+	if status != 0 {
 		t.Fatal("authorized phone denied")
 	}
 	return u

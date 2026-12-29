@@ -363,7 +363,8 @@ func TestV2DisconnectDuringUpgrade(t *testing.T) {
 			req.Header.Set("X-Herdr-Client", "ios-v2")
 			w := httptest.NewRecorder()
 			g.ServeHTTP(w, req)
-			if w.Code != http.StatusForbidden {
+			// The device stays allowed, only this upgrade is over.
+			if w.Code != http.StatusServiceUnavailable || w.Header().Get("Upgrade") != "" {
 				t.Fatalf("upgraded after disconnect, status %d", w.Code)
 			}
 		} else {
@@ -524,6 +525,37 @@ func TestV2SlowReader(t *testing.T) {
 	closedV2(t, c)
 	if live.worker.ctx.Err() != nil {
 		t.Fatal("slow reader killed the worker")
+	}
+}
+
+func TestV2PageBeforeDelta(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	c := &live2Conn{ctx: ctx, cancel: cancel, out: live2Queue{ready: make(chan struct{}, 1)}}
+	other := `{"type":"feed.page","id":"term_b"}`
+	page := `{"type":"feed.page","id":"term_a"}`
+	delta := `{"type":"feed.delta","id":"term_a"}`
+	c.send("feed.picture", []byte("picture"))
+	c.send("feed.page", []byte(other))
+	c.send("feed.page", []byte(page))
+	c.send("pong", []byte("first"))
+	c.send("feed.delta", []byte(delta))
+	for _, want := range []string{"first", page, delta, "picture", other} {
+		if got := string(c.out.next(ctx)); got != want {
+			t.Fatalf("want %s, got %s", want, got)
+		}
+	}
+	if c.out.bulk.bytes != 0 || c.out.control.bytes != 0 {
+		t.Fatal("promoted page counted in the wrong queue")
+	}
+	c.send("feed.page", []byte(page))
+	for range 3 {
+		c.send("inbox", make([]byte, 1<<20))
+	}
+	c.send("inbox", make([]byte, 1<<20-len(delta)))
+	c.send("feed.delta", []byte(delta))
+	if ctx.Err() == nil || c.out.control.bytes > v2QueueLimit || c.out.bulk.bytes != len(page) {
+		t.Fatal("page promotion exceeded the control queue limit")
 	}
 }
 
@@ -944,8 +976,8 @@ func TestV2UnknownWhoIs(t *testing.T) {
 	r.Header.Set("X-Herdr-Client", "ios-v2")
 	resp := httptest.NewRecorder()
 	g.ServeHTTP(resp, r)
-	if resp.Code != http.StatusForbidden {
-		t.Fatal("granted access while WhoIs unavailable")
+	if resp.Code != http.StatusServiceUnavailable {
+		t.Fatalf("WhoIs unavailable: got %d, the phone takes 403 for good", resp.Code)
 	}
 	status.Store(200)
 	waitV2(t, func() bool { h.Lock(); defer h.Unlock(); return !w.lookupUnknown })
