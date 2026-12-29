@@ -578,6 +578,33 @@ def switches():
         return []
 
 
+def refresh():
+    """The copy for sessions started by hand, which Claude loads by itself.
+
+    Only the user puts it there. From then on it follows this bridge. Claude
+    loads one of the two when a session started here brings its own.
+    """
+    target = Path(os.getenv("CLAUDE_CONFIG_DIR") or Path.home() / ".claude") / "skills/herdr-link"
+    source = Path(__file__).resolve().with_name("claude-link")
+    try:
+        if target.is_symlink() or json.loads((target / MOD_FILES[0]).read_bytes()).get("name") != "herdr-link":
+            return
+        for name in reversed(MOD_FILES):  # the manifest last
+            data = (source / name).read_bytes()
+            path = target / name
+            if path.is_symlink() or path.is_file() and path.read_bytes() == data:
+                continue
+            path.parent.mkdir(parents=True, exist_ok=True)
+            fresh = path.with_name(f".{path.name}.{secrets.token_hex(4)}")
+            try:
+                fresh.write_bytes(data)
+                fresh.replace(path)
+            finally:
+                fresh.unlink(missing_ok=True)
+    except (OSError, ValueError, AttributeError):
+        pass
+
+
 def _same_user(sock):
     if sys.platform == "darwin":
         # Darwin SOL_LOCAL = 0. struct xucred begins with version and uid.
@@ -601,6 +628,7 @@ class ClaudeLink(Provider):
 
     async def __aenter__(self):
         try:
+            await asyncio.to_thread(refresh)
             self.herdr_socket = await asyncio.to_thread(os.path.realpath, self.herdr_socket)
             if self.directory.is_absolute() and await asyncio.to_thread(_private, self.directory):
                 self.server = await asyncio.start_unix_server(self._accept, self.path, limit=LIMIT)

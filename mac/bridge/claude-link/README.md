@@ -13,8 +13,10 @@ and an accessible Link directory. It uses the directory override, the parent of
 the digest-named module copy, or the default directory, in that order. The relay
 watches the directory with macOS kqueue and waits for a listener without a startup
 deadline. It can join a bridge that starts later and ends when the module closes
-its stdin. A Claude session started by hand in Herdr uses the screen unless it
-loads a compatible module and a matching snapshot arrives.
+its stdin. For sessions started by hand, copy this folder to
+`~/.claude/skills/herdr-link`. Claude loads it from there in every session, outside
+Herdr it ends at once, and the bridge keeps that copy at its own version. Remove
+the folder to undo it. Claude loads only one when a launch brings its own copy.
 
 ## Conversation and actions
 

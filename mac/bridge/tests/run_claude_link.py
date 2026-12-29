@@ -371,8 +371,47 @@ class Previews(unittest.TestCase):
         self.assertTrue(all(s == "+" + line for s in q.diff.splitlines()[3:]))
 
 
+class HandCopy(unittest.TestCase):
+    def setUp(self):
+        self.home = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        self.enterContext(patch.dict(os.environ, CLAUDE_CONFIG_DIR=str(self.home)))
+        self.copy = self.home / "skills/herdr-link"
+        self.source = Path(claude_link.__file__).with_name("claude-link")
+
+    def files(self):
+        return {str(p.relative_to(self.copy)): p.read_bytes() for p in self.copy.rglob("*") if p.is_file()}
+
+    def test_only_follows_a_copy_the_user_has_made(self):
+        claude_link.refresh()
+        self.assertFalse(list(self.home.iterdir()))
+        manifest = self.copy / ".claude-plugin/plugin.json"
+        manifest.parent.mkdir(parents=True)
+        manifest.write_text('{"name": "something-else"}')
+        claude_link.refresh()
+        self.assertEqual(len(self.files()), 1)
+        manifest.write_text('{"name": "herdr-link", "version": "0.0.1"}')
+        (self.copy / "notes.txt").write_text("mine")
+        claude_link.refresh()
+        want = {name: (self.source / name).read_bytes() for name in claude_link.MOD_FILES}
+        self.assertEqual(self.files(), want | {"notes.txt": b"mine"})
+        stamps = [(self.copy / name).stat().st_mtime_ns for name in want]
+        claude_link.refresh()  # an unchanged file would reload every open session
+        self.assertEqual([(self.copy / name).stat().st_mtime_ns for name in want], stamps)
+
+    def test_never_writes_through_a_link(self):
+        other = self.home / "other"
+        (other / ".claude-plugin").mkdir(parents=True)
+        (other / ".claude-plugin/plugin.json").write_text('{"name": "herdr-link"}')
+        self.copy.parent.mkdir()
+        self.copy.symlink_to(other)
+        claude_link.refresh()
+        self.assertEqual(len(list(other.rglob("*"))), 2)
+
+
 class Link(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
+        # Never the copy of whoever runs this.
+        self.enterContext(patch.object(claude_link, "refresh"))
         tmp = tempfile.TemporaryDirectory(dir="/tmp")
         self.addCleanup(tmp.cleanup)
         self.directory = Path(tmp.name) / "link"
