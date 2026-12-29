@@ -23,23 +23,27 @@ struct SendTrouble: Equatable {
     var draft: String?
 
     /// nil: nothing to explain.
-    init?(_ item: FeedItem, recovery: Conversation.Recovery?) {
+    init?(_ item: FeedItem, recovery: Conversation.Recovery?, fallback: SessionCard.Fallback? = nil) {
         let isUnknown: Bool, own: String?
         switch item.delivery {
         case .failed(let reason): isUnknown = false; own = reason
         case .unknown: isUnknown = true; own = nil
         case .queued, .sending, .delivered, nil: return nil
         }
-        if item.recorded {
+        let told = item.deliveryMessage.flatMap { $0.isEmpty ? nil : $0 } ?? own.flatMap { $0.isEmpty ? nil : $0 }
+        reason = told ?? (!isUnknown && item.deliveryCode == "draft" ? "Mac 上的输入框里还有没发出的文字，这一条没有写进去" : "不确定有没有送达，先看一眼终端")
+        defer {
+            if fallback == .reopen { reason += (reason.hasSuffix("。") ? "" : "。") + SessionCard.Fallback.reopen.words }
+        }
+        if isUnknown { draft = item.refusal?.draft.flatMap { $0.isEmpty ? nil : $0 } }
+        if item.recorded || item.nonceEcho {
             // Both facts, and no way to say it twice.
             reason = "已经在会话里，只是没有等到 Mac 的送达确认"
             isQuiet = true
             return
         }
-        let told = item.deliveryMessage.flatMap { $0.isEmpty ? nil : $0 } ?? own.flatMap { $0.isEmpty ? nil : $0 }
-        reason = told ?? (item.deliveryCode == "draft" ? "Mac 上的输入框里还有没发出的文字，这一条没有写进去" : "不确定有没有送达，先看一眼终端")
-        if recovery == .retry, let refusal = item.refusal {
-            screen = refusal.screen ?? []
+        if !isUnknown, recovery == .retry, let refusal = item.refusal {
+            screen = refusal.preview
             draft = refusal.draft.flatMap { $0.isEmpty ? nil : $0 }
             let ways = refusal.ways(item.deliveryCode)
             if !ways.isEmpty || !screen.isEmpty {
@@ -56,6 +60,10 @@ struct SendTrouble: Equatable {
         case .draftOnly: steps = isUnknown ? [.putBack, .discard, .terminal] : [.putBack, .discard]
         case nil: steps = [.terminal]
         }
+    }
+
+    static func warning(_ title: String) -> String {
+        "Mac 上可能已经有这一条。再发到「\(title)」可能会重复。"
     }
 
     private static func sentence(_ ways: [SendWay]) -> String {

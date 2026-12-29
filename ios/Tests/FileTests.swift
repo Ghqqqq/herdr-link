@@ -146,6 +146,34 @@ final class FileTests: XCTestCase {
 
     private let token = "f_" + String(repeating: "a", count: 32)
 
+    @MainActor func testSendingKeepsTheUploadThatBeganInTheDraft() throws {
+        let rig = Rig(), (store, chat) = try online(rig), picture = file(UUID().uuidString)
+        let mac = rig.current
+        mac.emit(HostMessage(type: "web.ready", nonce: mac.sent("web.open").last?.nonce, port: 43_120, ticket: String(repeating: "a", count: 48)))
+        try put(store, picture, in: rig.id)
+        let first = try XCTUnwrap(mac.sent("file.put").first)
+        XCTAssertTrue(chat.send(.submit))
+        XCTAssertEqual(mac.sent("file.put"), [first])
+        mac.emit(HostMessage(type: "file.error", nonce: first.nonce, code: "full"))
+        XCTAssertEqual(chat.items.first?.delivery, .failed(FileDesk.Problem.full.words))
+    }
+
+    @MainActor func testAnUnsupportedUploadReleasesTheFollowingMessage() throws {
+        for features in [[], ["files"], ["web"]] {
+            let rig = Rig(), (store, chat) = try online(rig)
+            try put(store, file(UUID().uuidString), in: rig.id)
+            XCTAssertTrue(chat.send(.submit))
+            chat.draft = "还有"
+            XCTAssertTrue(chat.send(.submit))
+            rig.current.closed?(nil)
+            rig.current.emit(HostMessage(type: "welcome", features: features))
+            rig.current.inbox([rig.card()])
+            guard case .failed = chat.items.first?.delivery else { XCTFail("Still waiting for an unavailable upload"); continue }
+            XCTAssertTrue(rig.current.sent("file.put").isEmpty)
+            XCTAssertEqual(rig.current.sent("send").map(\.text), ["还有"])
+        }
+    }
+
     @MainActor func testDraftUploadFullBeforeSendDoesNotBlockFollowingText() throws {
         for (code, problem) in [("full", FileDesk.Problem.full), ("too_large", .large)] {
             let rig = Rig(), (store, chat) = try online(rig), picture = file(UUID().uuidString)
@@ -414,12 +442,14 @@ final class FileTests: XCTestCase {
         XCTAssertEqual(rig.current.sent("send").map(\.text), ["看看", "还有"])
         let (small, large) = (await isThere(store, picture), await isThere(store, paper))
         XCTAssertTrue(small, "The conversation shows it")
-        XCTAssertFalse(large)
+        XCTAssertTrue(large, "The assistant may still have it in its queue")
         // The Mac does not say whose message it is.
         let row = FeedItem(id: "u9", kind: .user, at: rig.clock.now.linkMilliseconds, text: "[Image #1] \"/x/link-files/2026-12-27/b-0123456789ab.pdf\" 看看")
         rig.current.emit(HostMessage(type: "feed.snapshot", id: rig.id, gen: "g", cursor: "1", items: [row], hasMore: false, turn: .idle))
         XCTAssertEqual(chat.items.filter { $0.id == "u9" }.map(\.nonce), [sent.nonce])
         XCTAssertEqual(chat.items.filter { $0.text?.contains("看看") == true }.count, 1)
+        let recorded = await isThere(store, paper)
+        XCTAssertFalse(recorded)
         rig.current.emit(HostMessage(type: "feed.snapshot", id: rig.id, gen: "g", cursor: "1", items: [row], hasMore: false, turn: .idle))
         XCTAssertEqual(chat.items.first?.nonce, sent.nonce, "Also when it comes again")
     }
@@ -624,6 +654,60 @@ extension FileTests {
             rig.current.snapshot(rig.id, items: [first, later])
             XCTAssertEqual(chat.items, [first, exact])
             XCTAssertEqual(rig.current.sent("send").count, 1)
+        }
+    }
+}
+
+extension FileTests {
+    @MainActor func testDocumentLeavesWithTheUnrecordedDelivery() throws {
+        let rig = Rig(), (store, chat) = try online(rig)
+        let paper = file(UUID().uuidString, 500, "application/pdf")
+        try put(store, paper, in: rig.id)
+        XCTAssertTrue(chat.send(.submit))
+        store.brought(paper.id, as: token)
+        let sent = try XCTUnwrap(rig.current.sent("send").first)
+        rig.current.result(sent)
+        store.scene(.background)
+        rig.clock.advance(86_399_999)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: store.place(of: paper).path))
+        rig.clock.advance(1)
+        XCTAssertTrue(chat.items.isEmpty)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: store.place(of: paper).path))
+    }
+
+    @MainActor func testDroppedFilesSurviveDeliveryAndRestartForAnotherUpload() throws {
+        for retry in [false, true] {
+            let rig = Rig(), (store, chat) = try online(rig)
+            let files = [file(UUID().uuidString), file(UUID().uuidString, 500, "application/pdf")]
+            for file in files { try put(store, file, in: rig.id) }
+            chat.draft = "看看"
+            XCTAssertTrue(chat.send(.submit))
+            store.brought(files[0].id, as: token)
+            store.brought(files[1].id, as: "f_2")
+            let sent = try XCTUnwrap(rig.current.sent("send").first)
+            let nonce = try XCTUnwrap(sent.nonce)
+            rig.current.result(sent)
+            let next = rig.make(), open = next.conversation(rig.id)
+            greet(rig)
+            let late = try XCTUnwrap(HostMessage.decode(#"{"type":"result","id":"term_a","nonce":"\#(nonce)","status":"rejected","code":"dropped","late":true}"#))
+            rig.current.emit(late)
+            XCTAssertEqual(open.items.first?.delivery, .failed("打断时它还在排队，没有被读到"))
+            for file in files { XCTAssertEqual(try Data(contentsOf: next.place(of: file)), Data(count: file.size)) }
+            if retry {
+                XCTAssertTrue(open.retry(nonce))
+            } else {
+                XCTAssertTrue(open.putBack(nonce))
+                XCTAssertEqual(next.files(in: rig.id), files)
+                XCTAssertTrue(open.send(.submit))
+            }
+            rig.current.emit(late)
+            XCTAssertEqual(next.filesToBring, files)
+            XCTAssertTrue(rig.current.sent("send").isEmpty)
+            next.brought(files[0].id, as: "f_3")
+            next.brought(files[1].id, as: "f_4")
+            let again = try XCTUnwrap(rig.current.sent("send").first)
+            XCTAssertEqual(again.files, ["f_3", "f_4"])
+            XCTAssertNotEqual(again.nonce, nonce)
         }
     }
 }

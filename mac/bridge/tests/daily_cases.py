@@ -1,8 +1,13 @@
 """Fake Herdr with the real worker, input arbiter, ledger and recognizers."""
+import asyncio
 from contextlib import contextmanager
 import json
+from pathlib import Path
 import re
+import tempfile
 import time
+import unittest
+from unittest.mock import patch
 
 from run_worker import HERE, TID, Phone, clock, eventually, fixture, pane, stamp
 from trust_screens import trust_screen
@@ -17,6 +22,102 @@ def editor(agent, text=""):
     cursor = "\x1b[7m \x1b[0m" if agent == "claude" else ""
     return "\n".join(["\x1b[2m" + rail + "\x1b[0m",
                       marker + text.replace("\n", "\n  ") + cursor, rail, status])
+
+
+class ClockedSend(unittest.IsolatedAsyncioTestCase):
+    """Advance the loop to each timer, including those racing screen events."""
+    async def asyncSetUp(self):
+        import arbiter
+        import herdr
+        import ledger
+        import screen
+        from run_sessions import Bridge
+
+        self.ms = 0
+        self.wall = 1_800_000_000_000
+        loop = asyncio.get_running_loop()
+        loop.set_debug(False)
+        select = loop._selector.select
+
+        def advance(delay):
+            if delay:
+                self.ms += max(1, round(delay * 1000))
+            return select(0)
+
+        self.enterContext(patch.object(loop._selector, "select", advance))
+        self.enterContext(patch.object(time, "monotonic", lambda: 1000 + self.ms / 1000))
+        self.enterContext(patch.object(time, "time_ns", lambda: (self.wall + self.ms) * 1_000_000))
+        for module in (arbiter, herdr, ledger, screen):
+            self.enterContext(patch.object(module, "elapsed", lambda: self.ms))
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.state = root / "state"
+        self.enterContext(patch.object(arbiter, "directory", lambda: root))
+        self.foreground = herdr.foreground
+        self.enterContext(patch.object(herdr, "foreground", lambda p, *args: self.group))
+        self.enterContext(patch.object(herdr, "resolve", lambda tid: self.panes[tid].copy()))
+        self.enterContext(patch.object(herdr, "api", self.api))
+        self.w = Bridge(self.state)
+        self.addCleanup(self.w.ledger.close)
+        self.notices = []
+        self.w.send = lambda m: self.notices.append((self.ms, m))
+        self.expect = self.enterContext(patch.object(self.w.feeds, "expect"))
+        self.count = 0
+        self.window()
+
+    def window(self, agent="codex", rows=30):
+        import herdr
+        herdr._quiet_frame.cache_clear()
+        self.panes = herdr._panes(dict(panes=[pane(tid, agent) for tid in (TID, "term_other")]))
+        self.p = self.panes[TID]
+        self.p["scroll"]["viewport_rows"] = rows
+        self.group = 77
+        self.w.inbox.apply(self.panes.copy(), set())
+        self.w.inbox.check_screens.clear()
+        self.w.inbox.resync.clear()
+        self.effects, self.reads, self.drafts = [], [], {}
+        self.paint = lambda tid: editor(agent, self.drafts.get(tid, ""))
+        self.on_key = None
+        self.notices.clear()
+
+    def api(self, method, *, pane_id, before_send=None, guard=None, **params):
+        tid = next(k for k, p in self.panes.items() if p["pane_id"] == pane_id)
+        if method == "pane.read":
+            self.reads.append((self.ms, tid, bool(self.effects)))
+            return dict(read=dict(format="ansi", text=self.paint(tid)))
+        with guard():
+            before_send()
+            if method == "pane.send_text":
+                text = params["text"]
+                self.assertTrue(text.startswith("\x1b[200~") and text.endswith("\x1b[201~"))
+                effect = text[6:-6]
+                self.drafts[tid] = self.drafts.get(tid, "") + effect
+            else:
+                self.assertEqual(method, "pane.send_keys")
+                effect = params["keys"]
+                self.drafts[tid] = ""
+            self.effects.append((self.ms, tid, effect))
+            if self.on_key:
+                self.on_key(effect)
+        return {}
+
+    @property
+    def keys(self):
+        return [key for _, _, key in self.effects]
+
+    def op(self, text="mine", tid=TID, **fields):
+        from run_sessions import Action, action, herdr, now
+        self.count += 1
+        data = dict(type="send", mode="submit", text=text, nonce=f"message_{self.count}",
+                    id=tid, madeAt=now(), agent=self.panes[tid]["kind"], key=herdr.recipient(self.panes[tid]))
+        data.update(fields)
+        return Action(self.w, action(data))
+
+    async def execute(self, op):
+        self.w.acting.add(op)
+        try:
+            return await op.execute()
+        finally:
+            self.w.acting.discard(op)
 
 
 def captured(agent, name):
@@ -200,7 +301,7 @@ def send_drafts():
 
 
 def send_sure():
-    with scripted("codex") as (phone, server, effects, frames):
+    with scripted("agy") as (phone, server, effects, frames):
         odd = "\n".join([f"show {i}" for i in range(18)] + ["new prompt > "])
         server.change(status="idle", text=odd)
         refused = phone.act("send", "rejected", "unavailable", text="message")
@@ -212,23 +313,31 @@ def send_sure():
         server.foreground[TID] = "claude"
         phone.act("send", "rejected", "changed", text="message", sure=True)
         server.foreground.clear()
-        for unsafe in (trust_screen("codex"), captured("codex", "model-open"), "[sudo] password for ivy:"):
+        for unsafe in (trust_screen("agy"), captured("agy", "model-open"), "[sudo] password for ivy:"):
             server.change(status="idle", text=unsafe)
             phone.act("send", "rejected", "prompt_pending", text="ignored", sure=True)
-        server.change(status="idle", text=editor("codex", "local"))
+        server.change(status="idle", text=editor("agy", "local"))
         phone.act("send", "rejected", "draft", text="ignored", sure=True)
         assert not effects
         server.change(status="idle", text=odd)
-        phone.act("send", "unknown", "unavailable", text="invisible", sure=True)
+        start = clock()
+        phone.outcome(phone.issue("send", text="invisible", sure=True), "unknown", "unavailable", timeout=9)
+        assert 7.95 <= clock()-start < 8.5
         assert effects == ["\x1b[200~invisible\x1b[201~"]
         frames.extend([("idle", odd + "message"), ("idle", odd)])
         req = dict(text="message", nonce="same_nonce", madeAt=stamp())
         phone.act("send", sure=True, **req)
         phone.act("send", "rejected", "mismatch", **req)
         assert effects[1:] == ["\x1b[200~message\x1b[201~", ["enter"]]
-        frames.append(("blocked", trust_screen("codex")))
+        frames.append(("blocked", trust_screen("agy")))
         phone.act("send", "unknown", "prompt_pending", text="do not confirm", sure=True)
         assert effects[-1] == "\x1b[200~do not confirm\x1b[201~"
+    # A question of Codex can be cut so that nothing of it shows but the row it
+    # takes text in. There the main editor has to be seen, even for this.
+    with scripted("codex") as (phone, server, effects, frames):
+        server.change(status="idle", text="\n".join([f"show {i}" for i in range(18)] + ["new prompt > "]))
+        phone.act("send", "rejected", "prompt_pending", text="message", sure=True)
+        assert not effects
 
 
 def menu_answers():

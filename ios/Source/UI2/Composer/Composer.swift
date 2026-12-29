@@ -261,6 +261,13 @@ struct Composer: View {
         // An empty page has nothing to be large for.
         .onChange(of: chat.draft.isEmpty) { _, empty in if empty, isTall { Motion.expand.run { isTall = false } } }
         .onChange(of: chat.draftTarget) { isLeft = false }
+        .confirmationDialog("还要发送吗？", isPresented: Binding(get: { chat.sendCheck != nil }, set: { if !$0 { chat.sendCheck = nil } }),
+                            titleVisibility: .visible, presenting: chat.sendCheck) { check in
+            Button(check.action == .interrupt ? "打断并发送" : check.action == .fill ? "仍然填入" : "再发一次") { confirm(check) }
+            Button("不发", role: .cancel) {}
+        } message: { check in
+            Text(SendTrouble.warning(app.actions.title(check.card)))
+        }
     }
 
     /// What the card above shows, also while the Mac cannot be asked.
@@ -411,6 +418,22 @@ struct Composer: View {
         if rules.send != nil { submit(rules) }
     }
 
+    private func confirm(_ check: Conversation.SendCheck) {
+        let accepted = chat.confirm(check) {
+            let rules = rules
+            switch check.action {
+            case .interrupt: interrupt()
+            case .fill:
+                if rules.send == .message, app.canAct, chat.send(.fill) { Haptic.send.play(); sent() }
+            case .message:
+                if rules.send == .message { submit(rules) }
+                else if rules.sendAsMessage(check.text, in: chat, on: app.store.of(chat.id)) { Haptic.send.play(); sent() }
+            case .answer: if rules.send == .answer { submit(rules) }
+            }
+        }
+        if !accepted { app.toaster.show("内容或会话变了，请再看一眼", in: .session) }
+    }
+
     /// “/resume” alone: the phone has that list itself, with everything in it and a search.
     private func opensPast(_ text: String) -> Bool {
         guard app.history.opens(for: text, from: card, in: pane.column) else { return false }
@@ -431,13 +454,13 @@ struct Composer: View {
                 // The card needs the room.
                 if command.asks, chat.draft == command.name { focus.dismiss() }
             }
-            asking = nil
             // The core looks once more for whom it is.
             guard chat.send(.submit) else { return }
+            asking = nil
             Haptic.send.play()
             sent()
         case .answer:
-            guard let card, let prompt = card.prompt else { return }
+            guard let card, let prompt = card.prompt, chat.accepts(.answer) else { return }
             // The store takes the text out of the draft once it accepts the answer.
             let text = chat.draft.trimmingCharacters(in: .newlines)
             if chat.draft != text { chat.draft = text }

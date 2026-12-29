@@ -42,6 +42,7 @@ def state_hash(root):
         name = file.relative_to(root).as_posix()
         require(not file.is_symlink(), "私网目录有链接，已停止。")
         if (name in VOLATILE or re.fullmatch(r"\.tmp-[0-9]+", name)
+                or name.startswith("trouble/")  # what went wrong lately, written at any time
                 or re.fullmatch(r"profile-data/[^/]+/netmap-cache/.*", name)):
             continue
         if file.is_file():

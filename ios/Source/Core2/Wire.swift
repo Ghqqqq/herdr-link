@@ -123,6 +123,7 @@ struct HostMessage: Decodable {
     var diff: Bool?
     var truncated: Bool?
     var status: String?
+    var late: Bool?
     var created: Bool?
     var code: String?
     var message: String?

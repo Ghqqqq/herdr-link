@@ -43,6 +43,7 @@ MESSAGES = {
     "bottom": "无法确认终端底部的当前画面，请在终端中查看。",
     "one_line": "此处只能输入一行，请去掉换行。",
     "not_sent": "会话已创建，第一条消息未发送。",
+    "dropped": "打断时它还在排队，没有被读到。",
     "at_work": "会话刚刚开始工作，没有关闭。请再确认一次。",
     "still_open": "没有关闭，请在 Mac 上查看这个会话。",
 }
@@ -226,6 +227,8 @@ def result(nonce, status, code="", tid=None, *, kind=None, screen=None, draft=No
             # The terminal can be blocked while its live bottom is
             # unreadable. Never substitute scrollback or invent a key.
             record.setdefault("screen", [])
+    if code == "dropped":
+        record["late"] = True  # the only result that follows a delivered one
     if code == "one_line":
         record["code"] = "invalid"
     if code == "ticks_changed":

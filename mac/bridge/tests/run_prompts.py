@@ -1599,11 +1599,13 @@ class OrdinaryUse(unittest.TestCase):
             view = repaint(original, "\x1b[7mP\x1b[0m\x1b[2m" + hint[1:] + "\x1b[0m", dim)
             self.assertFalse(holds("claude", view, hint))
             self.submit("claude", replace(view, focused=False), input_screen(data["ascii"]), "A tiny note.")
-            self.assertEqual(prompts.draft("claude", repaint(view, "Queued ·", "Finished ·")), hint)
-            for literal in (hint, "local " + dim, dim.replace("queued", "other")):
+            # The entire field is dim even if the queued row has left the viewport.
+            self.assertEqual(prompts.draft("claude", repaint(view, "Queued ·", "Finished ·")), "")
+            self.assertEqual(prompts.draft("claude", repaint(view, dim, dim.replace("queued", "other"))), "")
+            for literal in (hint, "local " + dim):
                 self.assertEqual(prompts.draft("claude", repaint(view, dim, literal)), herdr.parser_text(literal))
         self.assertEqual(prompts.draft("claude", repaint(input_screen(data["ascii"]),
-                                                        "A tiny note.\x1b[0m\x1b[7m \x1b[0m", dim)), hint)
+                                                        "A tiny note.\x1b[0m\x1b[7m \x1b[0m", dim)), "")
 
 
 class ComposerTests(unittest.TestCase):
@@ -1708,14 +1710,15 @@ class ComposerTests(unittest.TestCase):
                      " · 1 shell · ⧉ 花园的计划 · ← 1 agent · ↓ to manage", " · ⧉ Garden plan", " · ⧉ 花园…", " · ⧉…",
                      " · ⧉ Garden · spring · 2027 · ← for agents", " · ⧉ How to enter the garden?",
                      # Nobody knows what a later one adds. It names no key, so it is a remark.
-                     " · something nobody knows", " · 1 shell · ☂ 花园 · ← 1 agent", " · something nobody knows · ⧉ Garden"):
+                     " · something nobody knows", " · something nobody kno…", " · 1 shell · ☂ 花园 · ← 1 agent",
+                     " · something nobody knows · ⧉ Garden"):
             self.assertEqual(editor(mode + more), "", more)
         for more in (" · esc to stop", " · esc to st…", " · enter to return", " · return to team lead", " · tab to amend",
                      " · enter to confirm", " · ⧉ Garden · esc to stop", " · ⧉ Garden · enter to confirm", " · ⧉ esc to cancel",
-                     " · x to delete", " · 2 selected: d", " · press y", " · remove?", " · 1. Yes", " · something nobody kno…", " · y"):
+                     " · x to delete", " · 2 selected: d", " · press y", " · remove?", " · 1. Yes", " · y"):
             self.assertIsNone(editor(mode + more), more)
-        for alone in ("something nobody knows", "? for shortcuts · something nobody knows"):
-            self.assertIsNone(editor(alone), alone)  # without the mode it can be any page
+        self.assertIsNone(editor("something nobody knows"))
+        self.assertEqual(editor("? for shortcuts · something nobody knows"), "")
 
     def test_folder_trust(self):
         app = "/Users/me/work/a-very-long-repository-name-with-even-more-components/app"
@@ -1873,7 +1876,8 @@ class ComposerTests(unittest.TestCase):
         mode = "⏵⏵ bypass permissions on"
         agents = ("", "⏺ main", "◯ general-purpose  wait one          4s · ↓ 27.0k tokens")
         status = (mode + " · 4 background tasks · esc to interrupt · ← 1 agent · ↓ to manage", *agents)
-        notes = [("⚠ fugato-live: Codex · 2 running",), ("● Frege, Curie, Euler · 4m · Tarski asks Claude",),
+        notes = [("",), tuple("note %d" % i for i in range(9)),
+                 ("⚠ fugato-live: Codex · 2 running",), ("● Frege, Curie, Euler · 4m · Tarski asks Claude",),
                  ("○ Tarski queued",), ("Boole blocked · /fugato-live",), ("~/proj  main  Opus 5.6  $1.20", "ctx 41%", "● 5 workers · 5m"),
                  ("⚠ fugato-live: Codex · 2 running" + " " * 30 + "new task? /clear to save 756.4k tokens",)]
         for above in notes:
@@ -1887,7 +1891,7 @@ class ComposerTests(unittest.TestCase):
                     self.assertTrue(holds("claude", self.claude(*above, *below, field="❯\xa0hello there"), "hello there"))
             self.assertTrue(prompts.away("claude", self.claude(*above, mode + " · 5 background tasks · enter to view tasks", *agents, cursor=False)))
         for above in (("❯ /compact  Compact",), ("1. Yes", "2. No"), ("Delete everything?",), ("esc to cancel",), ("Esc to stop",),
-                      ("+ notes.md",), ("◯ main",), ("enter to confirm",), ("",), tuple("note %d" % i for i in range(9))):
+                      ("+ notes.md",), ("◯ main",), ("enter to confirm",)):
             with self.subTest(bad=above[0]):
                 self.assertIsNone(composer("claude", self.claude(*above, mode + " (shift+tab to cycle)")))
         # A note alone is no status.
@@ -2247,7 +2251,8 @@ class ComposerTests(unittest.TestCase):
         for key, data in frames.items():
             agent, *_, case = key.split("-")
             text = ("/he" if agent == "claude" else "/comp") if case == "partial" else commands[case]
-            exact = case not in ("partial", "fooonly")
+            # Even an exact Codex mention consumes Enter to insert the suggestion.
+            exact = case not in ("partial", "fooonly") and key != "codex-at"
             screen = input_screen(data)
             with self.subTest(key=key):
                 self.assertIsNone(parse(agent, screen))
@@ -4450,6 +4455,578 @@ class CommandScreens(unittest.TestCase):
                     for other in (text.replace("头", "别"), text[1:], text + " extra", text[:-1],
                                   text[-1] + text[1:-1] + text[0]):
                         self.assertFalse(holds(agent, view, other))
+
+
+class EditorChrome(unittest.TestCase):
+    """Keyboard ownership must survive a repaint of unrelated status items."""
+
+    def editor(self, agent, *footer, text="", above=(), width=119, usage=""):
+        marker = {"claude": "❯\xa0", "agy": "> ", "codex": "› "}[agent]
+        cursor = "\x1b[7m \x1b[0m" if agent == "claude" else ""
+        top = "─" * width
+        bottom = "─" * (width - prompts._input_width(usage)) + usage
+        rows = [*above, "\x1b[2m" + top + "\x1b[0m", marker + text.replace("\n", "\n  ") + cursor,
+                "\x1b[2m" + bottom + "\x1b[0m", *footer]
+        return lab_frame(rows, width, len("\n".join(rows).split("\n")))
+
+    def free(self, agent, view, value=""):
+        self.assertEqual(composer(agent, view), value)
+        self.assertTrue(clear(agent, view))
+        self.assertFalse(looks_open(agent, view))
+        self.assertEqual(prompts.draft(agent, view), value)
+        if value:
+            self.assertTrue(holds(agent, view, value))
+
+    def taken(self, agent, view):
+        self.assertIsNone(composer(agent, view))
+        self.assertFalse(clear(agent, view))
+        self.assertFalse(holds(agent, view, "hello"))
+        self.assertTrue(looks_open(agent, view))
+        self.assertFalse(prompts.safe_to_paste(agent, view))
+
+    def test_claude_status(self):
+        mode = "⏵⏵ bypass permissions on"
+        for hint in ("/goal active", "/goal paused", "/rc active", "/rc failed", "account memory: off",
+                     "memory paused", "MR !23", "◆ release? · /tmp/a", "fast mode (cooling down)",
+                     "account memory: read-only", "← 3 agents (2 waiting for input)", "-- INSERT --",
+                     "enter to interrupt and send · ctrl+x then enter to queue",
+                     "ctrl+b ctrl+b to run in background · alt+p to toggle thinking"):
+            for status in (hint, mode + " · " + hint, "? for shortcuts · " + hint):
+                with self.subTest(status=status):
+                    self.free("claude", self.editor("claude", status))
+        for line in ("/tmp/工作树 · main", "Are the tests ready?", "文档？", "custom · alt+o to open",
+                     "Build 1 to 5", "Esc", "Press ctrl+x y to detach", "Enter", "new shortcut · tab to inspect"):
+            rows = (line, mode + "       wrong model?     Esc again to clear", "        What's next?",
+                    "workflow · ▰▰▱ · 3 agents · 7s", "Using another model until you pick one with /model")
+            self.free("claude", self.editor("claude", *rows, text="hello"), "hello")
+        self.free("claude", self.editor("claude", mode + " · ← 1 agent    ● high · /effort"))
+        for hint in ("Press up to edit queued messages, Enter to send them now", "Try a different task",
+                     "How does this work?", "You can start typing — messages send once the session is ready"):
+            dim = "\x1b[2m" + hint + "\x1b[0m"
+            view = ComposerTests().claude(mode, field="❯\xa0" + dim, cursor=False)
+            view = replace(view, text=herdr.parser_text(view.ansi), focused=False)
+            self.free("claude", view)
+            self.free("claude", repaint(view, "\x1b[2m", "\x1b[0;2m"))
+            self.assertFalse(holds("claude", view, hint))
+            self.free("claude", repaint(view, dim, hint), hint)
+            self.assertEqual(prompts.draft("claude", repaint(view, dim, "own " + dim)), "own " + hint)
+
+    def test_agy_status(self):
+        for status in (("? for shortcuts",), ("Gemini Flash",), ("Orchestrator (Argon)",),
+                       ("Custom model",), ("Claude Haiku 5.5",), ("GPT-6.3",), ("New model · extra-low",),
+                       ("esc to cancel      accept-edits · Gemini Neon · high · ⚑ 1 needs you · alt+[ agents",),
+                       ("1 subagent · /agents     2 tasks · /tasks", "Gemini Neon · high", "1 artifact generated"),
+                       ("AI: 38 (/credits to add more)", "Quota available · 40% (3h)", "Gemini 4 Argon"),
+                       ("-- INSERT -- · Sandbox Mode · My Space · shared", "Orchestrator · Default (Gemini Pro)"),
+                       ("Press ctrl+r to review pending artifacts…", "   ? for shortcuts        Gemini…"),
+                       ("press esc again to search in the conversation", "? for shortcuts"),
+                       ("Shared room: press Esc again within 8s to stop the active turn for all controllers.",
+                        "Press ctrl+c or ctrl+d twice to exit.", "Press up to edit queued messages"),
+                       ("⚠ Statusline error: no data", "accept-edits · Gemini Flash"),
+                       ("  ╭──────────╮", "  │ 自选 🌾  │", "  ╰──────────╯")):
+            with self.subTest(status=status):
+                self.free("agy", self.editor("agy", *status))
+        for usage in (" ctx 42% ─", " ctx 42% · Quota 75% (1h) ───", " ctx 42%"):
+            view = self.editor("agy", "Gemini Flash", text="hello", usage=usage)
+            self.free("agy", view, "hello")
+            self.assertIsNone(composer("agy", repaint(view, usage, usage + "─")))
+        for mode in ("auto", "accept-edits", "plan"):
+            view = self.editor("agy", mode + " · Gemini Neon · high", text="hello")
+            self.free("agy", replace(view, ansi=""), "hello")
+        for status in ("Delta X".rjust(119), "⚡ 工程 · 3m", "press esc again to browse or rewind",
+                       "Press ctrl+r to review pending artifacts…", "Press ctrl+c or ctrl+d twice to exit."):
+            self.free("agy", self.editor("agy", "\x1b[2m" + status + "\x1b[0m"))
+        self.taken("agy", self.editor("agy", "Gemini Flash", usage=" ctx 42%  enter select ─"))
+        stacked = self.editor("agy", "2 tasks · /tasks", "Gemini Flash", "AI: 42", text="/tmp/report")
+        self.assertTrue(holds("agy", stacked, "/tmp/report"))
+        self.assertFalse(holds("agy", stacked, "/tmp"))
+
+    def test_agy_accept_edits_approval(self):
+        # agy 1.6.5, isolated lab, 119 columns. Only the command text is changed.
+        panel = ["Command", "─" * 119, "", "Requesting permission for:", "   sleep 9", "",
+                 "Run this command?", "> 1. Yes, run command",
+                 "  2. Yes, and always allow in this conversation for commands that start with 'sleep'",
+                 "  3. Yes, and always allow for commands that start with 'sleep' (Persist to settings.json)",
+                 "  4. No, cancel", "", "  ↑/↓ Navigate · tab Amend · ctrl+g edit/expand command"]
+        for mode in ("accept-edits", "plan", "auto"):
+            right = mode + " · Gemini Neon · high · ⚑ 1 needs you · alt+[ agents"
+            status = "esc to cancel".ljust(119 - len(right)) + right
+            view = lab_frame([*panel, status], 119, 40)
+            self.taken("agy", view)
+            parsed = parse("agy", view)
+            self.assertIsNotNone(parsed)
+            self.assertEqual(parsed.prompt["detail"], "sleep 9")
+            self.assertEqual([o["role"] for o in parsed.prompt["options"]],
+                             ["accept", "accept_more", "accept_more", "reject"])
+            self.assertEqual(parsed.actions, {k: [Step(text=k)] for k in "1234"})
+            for bad in (panel[:-1], panel[1:], panel[:7] + panel[8:], panel + ["enter to accept"]):
+                self.assertIsNone(parse("agy", lab_frame([*bad, status], 119, 40)))
+
+    def test_agy_media(self):
+        collapsed = "▸ 📎 1 media attached (a (copy).png, 11 KB)  (alt+o to expand)"
+        expanded = "▾ 📎 2 media attached  (ctrl+o to collapse)"
+        files = ["  [attachment: one.png]", "  [attachment: two.png · 3 KB]"]
+        for above, count in (([collapsed], 1), ([expanded, *files], 2), ([expanded, *files, "older"], 0)):
+            view = self.editor("agy", "accept-edits · Gemini Flash", above=above, text="hello")
+            with self.subTest(count=count):
+                self.assertEqual(prompts.agy_media(view), count)
+                self.assertEqual(composer("agy", view), "hello")
+                self.assertTrue(holds("agy", view, "hello"))
+                if count:
+                    self.assertEqual(prompts.draft("agy", view), f"已附加 {count} 个文件\nhello")
+        for above in ([expanded, files[0]], files, [expanded], [collapsed, *files]):
+            view = self.editor("agy", "Gemini Flash", above=above)
+            self.assertIsNone(prompts.agy_media(view))
+            self.assertIsNone(composer("agy", view))
+
+    def test_codex_streaming_narrow_and_padded(self):
+        helper = ComposerTests()
+        for status, text, width in [(("  GPT-6.3 Astra low · /tmp/project", "  tab to queue message · esc to interrupt"),
+                                     "hello", 119),
+                                    (("  GPT-6.3 Astra low · /tmp/project/subdir/", "  another/subdir · A conversation with a",
+                                      "  long title", "  ← for agents     ⚠ 1 warning · f2 to view"), "hello", 44),
+                                    (("  tab to queue",), "\n".join(f"line {i}" for i in range(40)), 120)]:
+            raw, plain = helper.filled(*text.split("\n"), width=width, status=status,
+                                       above=("a streaming response without a gap",))
+            for cols in (width, 119, 120):
+                with self.subTest(width=width, cols=cols):
+                    self.free("codex", Screen(plain, prompts.unfill(raw), cols, 60, False), text)
+        text = "\n".join("第%d行 🌿" % i for i in range(40)).ljust(1001)
+        chip = "\x1b[38;5;6m[Pasted Content 1001 chars]\x1b[0m"
+        raw, plain = helper.filled(chip + helper.GROUND, width=119,
+                                   status=("  GPT-6.3 Astra low", "  tab to queue message · esc to interrupt"))
+        view = Screen(plain, prompts.unfill(raw), 120, 40, False)
+        self.assertTrue(holds("codex", view, text))
+        for other in (text.rstrip(), text[:-1], text + " ", text.encode().hex()):
+            self.assertFalse(holds("codex", view, other))
+
+    def test_codex_override_needs_main_field(self):
+        for answer in ("\n" + "  A lengthy prompt. A lengthy prompt.\n" * 5 + "  visible answer",
+                       "\n  2 of\n  Secon\n  d\n  › x\n  ente…\n  ⌃]…"):
+            before = frame(answer, 40)
+            self.assertFalse(prompts.safe_to_paste("codex", before))
+            self.assertFalse(prompts.paste_seen("codex", before, frame(answer + "z", 40), "z"))
+        for action in ("resume", "fork", "restore"):
+            for esc in ("new", "exit", "clear"):
+                before = frame(f"  Type to search\n  › First\n    Second\n enter {action}   esc {esc}   ⌃c quit\n"
+                               " ⌃o dense   ⌃t preview   ↑/↓ browse", 38)
+                self.assertTrue(prompts.page("codex", before))
+                self.assertIsNone(prompts.navigation("codex", None, before))
+                self.assertIsNone(prompts.navigation("codex", None, before, command=True))
+                self.assertFalse(prompts.safe_to_paste("codex", before))
+                self.assertFalse(prompts.paste_seen("codex", before, repaint(before, "Second", "match"), "match"))
+        empty = self.editor("codex", "? for shortcuts")
+        self.assertFalse(prompts.paste_seen("codex", empty, self.editor("codex", "? for shortcuts", above=("z",)), "z"))
+        new = self.editor("codex", "? for shortcuts", text="hello")
+        self.assertTrue(prompts.paste_seen("codex", empty, new, "hello"))
+        first = self.editor("codex", "? for shortcuts", text="[Image #1]")
+        for gap in ("", " "):
+            pair = self.editor("codex", "? for shortcuts", text="[Image #1]" + gap + "[Image #2]")
+            self.assertTrue(prompts.paste_seen("codex", first, pair, "[Image #2]"))
+            self.assertFalse(prompts.paste_seen("codex", first, pair, "[Image #1]"))
+        self.assertFalse(prompts.paste_seen("codex", new, self.editor("codex", "? for shortcuts",
+                                                                   text="hello z"), "z"))
+        self.assertFalse(prompts.paste_seen("codex", replace(empty, codex_side=True), new, "hello"))
+        folded = self.editor("codex", "? for shortcuts",
+                             above=("• Queued follow-up inputs", "  ? 1 question · 3s", "    ⇧← to answer"))
+        self.assertEqual(composer("codex", folded), "")
+        self.assertTrue(looks_open("codex", folded))
+        self.assertFalse(clear("codex", folded))
+        self.assertFalse(prompts.paste_seen("codex", folded, new, "hello"))
+        for rows, text in (("a", "\n".join(str(i) for i in range(40))),
+                           ("> local\n> first\n> last", "> local\nfirst\nlast"), ("[Image #1]", "/tmp/demo.png")):
+            self.assertFalse(holds("codex", self.editor("codex", "? for shortcuts", text=rows), text))
+        self.assertFalse(prompts.joined("codex", self.editor("codex", "? for shortcuts",
+                                                           text="> local\n> first\n> last"), "> local", "\nfirst\nlast"))
+        short = self.editor("codex", "? for shortcuts", width=70, text="文"*33 + "\n" + "文")
+        self.assertTrue(holds("codex", replace(short, cols=80), "文"*34))
+        self.assertFalse(holds("codex", self.editor("codex", "? for shortcuts", width=80,
+                                                  text="文"*33 + "\n" + "文"), "文"*34))
+
+    def test_codex_braille_and_insert_only(self):
+        for dot in "⠁⠂⠄⠈⠐⠠⡀⢀⣿":
+            for text in (dot, "hello" + dot):
+                raw, plain = ComposerTests().filled(text)
+                view = Screen(plain, prompts.unfill(raw), 60, 12, False)
+                self.free("codex", view, text)
+                self.assertFalse(holds("codex", view, "hello"))
+            hint = "\x1b[2mAsk Codex to do anything\x1b[0m" + ComposerTests.GROUND
+            raw, plain = ComposerTests().filled(hint, dot)
+            view = Screen(plain, prompts.unfill(raw), 60, 12, False)
+            self.assertNotEqual(composer("codex", view), "")
+            self.assertIn(dot, view.text)
+        for value, popup in (("$stat", "enter insert · esc close"),
+                             ("finish with $", "enter insert · esc close"),
+                             ("@demo", "enter/tab insert · esc close · ↑/↓ select · ←/→ filter")):
+            view = self.editor("codex", "  GPT-test default", text=value, above=("  Mentions", "› demo", "", popup))
+            self.taken("codex", view)
+            self.assertFalse(holds("codex", view, value))
+        for width in range(40, 201):
+            model = "  GPT-test default · /" + "x" * (width - 24)
+            for key in "/?":
+                view = self.editor("codex", model, "  \x1b[38;5;6m" + key + "\x1b[0m", width=width)
+                self.assertIsNone(composer("codex", view))
+                self.assertFalse(prompts.safe_to_paste("codex", view))
+
+    def test_codex_native_hints(self):
+        for status in ("esc esc to edit previous message", "⌃c again to quit", "Luna Reserve default · /tmp/project",
+                       "100% context left", "1.5K used", "Plan mode (⇧tab to cycle)", "∞ Sleeping", "∞ Persistent",
+                       "Persistent (2m)", "Goal paused (/goal resume)", "Pursuing goal (2m)", "Goal achieved",
+                       "IDE", "IDE context", "INSERT", "⚠ 3 warnings · f2 to view", "esc latest",
+                       "Context 24% left", "Context 90% used", "6K window", "1M in", "4.2K out",
+                       "profile: run", "provider: example", "PR #14", "No changes", "+24 -0", "5.2 credits",
+                       "Daybreak off", "raw output", "Main [default]", "ctrl+/ for side", "Side starting...",
+                       "+ react to latest", "Tasks 2/5", "5h 90% left", "Weekly 89% left", "~$0.12", "0.180.0",
+                       "Read Only", "Workspace", "Full Access", "Custom permissions", "Permissions unknown",
+                       "Approve for me", "Ask for approval", "Approval mode unknown", "Standard", "ultrafast",
+                       "Copied selection to clipboard", "Copy failed: no clipboard", "Try pasting.",
+                       "Message received. Ignored one interrupt.", "Replay from /usage", "Watch later from /usage",
+                       "New activity", "Earlier messages available.", "Loading earlier messages…", "Retry history: ⌥<"):
+            with self.subTest(status=status):
+                view = self.editor("codex", status.rjust(72), text="hello")
+                self.free("codex", repaint(view, "› ", "» "), "hello")
+        for width in range(40, 201):
+            hint = "tab to queue" + (" message" if width >= 42 else "") + " · esc to interrupt"
+            view = self.editor("codex", hint, width=width, text="hello")
+            self.assertTrue(holds("codex", view, "hello"))
+            self.assertFalse(looks_open("codex", view))
+        for width in (12, 26):
+            hint = "Ask Codex to do anything"[:width-3]
+            view = self.editor("codex", "  ? for shortcuts", text="\x1b[2m" + hint + "\x1b[0m", width=width)
+            self.free("codex", view)
+            self.free("codex", repaint(view, "\x1b[2m" + hint + "\x1b[0m", hint), hint)
+        for ending in ("Shell mode · Plan mode", "tab to queue message · Shell mode · esc to interrupt"):
+            view = repaint(self.editor("codex", ending, text="ls"), "› ", "! ")
+            self.assertTrue(holds("codex", view, "!ls"))
+            self.assertIsNone(composer("codex", view))
+        # Native model, path, branch, host and title are user-defined strings.
+        for text in ("Mercury", "workstation", "branch/dev", "/tmp/project", "看不懂的标题？"):
+            status = "  \x1b[0m\x1b[38;2;171;223;167m" + text + "\x1b[0m"
+            self.free("codex", self.painted([], [], ["› hello"], [status], "↑ Loading…"), "hello")
+            self.free("codex", self.editor("codex", status))
+        self.assertIsNone(composer("codex", self.editor("codex", "unknown widget")))
+
+    def test_cut_controls(self):
+        for agent in ("claude", "agy", "codex"):
+            for key in ("Enter", "Esc", "7", "x"):
+                view = self.editor(agent, "? for shortcuts", "pending · " + key, "  to dismiss")
+                with self.subTest(key=key, agent=agent):
+                    self.taken(agent, view)
+        for query in ("\x1b[0m  \x1b[38;5;6m?needle", "  \x1b[1;38;5;6m/", "  \x1b[0;36m?"):
+            with self.subTest(query=query):
+                self.taken("codex", self.editor("codex", "  GPT-test", query))
+        for popup in ("enter/tab ins…", "enter/tab ins", "  enter ins…", "↑/↓ select · ←/→ filt…",
+                      "› status   [Skill]", "› editor   [Plugin]   description", "  Type to search mentions"):
+            with self.subTest(popup=popup):
+                self.taken("codex", self.editor("codex", "  GPT-test", above=(popup,), text="$stat"))
+        for control in ("esc to st…", "esc to stop", "↓ to return to team lead"):
+            self.assertTrue(prompts.elsewhere("claude", self.editor("claude", "? for shortcuts", control)))
+        for text in ("hello", ""):
+            view = replace(self.editor("codex", "  ? for shortcuts", text=text), codex_side=True)
+            self.assertIsNone(composer("codex", view))
+            self.assertFalse(holds("codex", view, text))
+
+    def test_codex_voice(self):
+        for line in (" voice ◌ connecting            /voice stop",
+                     " voice ● listening   f9 mute   /voice stop", " voice ◌ muted   f9 unmute   /voice stop"):
+            for meters in ([], ["   mic ▁▁██  codex ▁▄▇▇"]):
+                voice = [line, *meters, ""]
+                view = self.painted([], voice, ["› hello"], ["  ? for shortcuts"], "remark")
+                self.free("codex", view, "hello")
+                for broken in (voice[:-1], [" voice ● listening", ""], [line, "lost text", ""]):
+                    self.assertIsNone(composer("codex", self.painted([], broken, ["› hello"],
+                                                                  ["  ? for shortcuts"], "remark")))
+
+    def test_keyboard_owners(self):
+        hints = {
+            "claude": ("⏸ manual mode on", ["-- VISUAL LINE --", "esc to sto…", "resume subagent",
+                                          "return to team lead", "tap to send", "listening…", "◯ main"]),
+            "agy": ("Gemini Neon · high", ["-- V-LINE --", "Read-only · type follow-up + Enter · Esc to search",
+                                          "Keyboard: ↑/↓ Navigate  enter Open  esc Close", "Recording…"]),
+            "codex": ("GPT-6.3 Astra low", ["NORMAL", "REPLACE", "Side from main thread · ⌃/ to switch",
+                                           "Browsing transcript · ↑↓/jk scroll", "Find: example", "Paste pending.",
+                                           "child-0 [worker]", "Ctrl+X waiting for chord", "⌃r reconnect · ⌃c quit",
+                                           "Side 2/3 · from parent (test)", "Side 1/2 from main", "⎇ · `root/a`",
+                                           "child [reviewer]", "Agent", "Side 2/3 from par…"]),
+        }
+        for agent, (status, cases) in hints.items():
+            for danger in cases + ["-- NORMAL --", "-- VISUAL --", "enter to reparent", "Esc to jump",
+                                   "press k to inspect", "4 to retry", "x to delete", "Enter to…", "Esc to…",
+                                   "x: inspect", "5 · choose", "[k] retry", "k inspect", "3 approve", "j/k move",
+                                   "-- NORMA…", "-- VISUA…", "Dictating…", "Recording · esc to finish",
+                                   "↑/↓ Navig…", "en\u200dter to send elsewhere",
+                                   "reverse-i-search: term", "1. Yes", "↑/↓ Navigate · tab Amend"]:
+                for footer in ((status + " · " + danger,), (danger, status), (status + "     " + danger,)):
+                    with self.subTest(agent=agent, footer=footer):
+                        self.taken(agent, self.editor(agent, *footer, text="hello"))
+            for value in ("x\u200by", "enter\u202eto confirm", "\u2066esc to cancel"):
+                self.assertIsNone(composer(agent, self.editor(agent, value, status)))
+                self.assertIsNone(composer(agent, self.editor(agent, status, text=value)))
+            for extra in ("\u200b", "\u200c", "\u2028", "\u2029", "\u202e", "\ufeff"):
+                view = self.editor(agent, status, above=("• a" + extra + "quote",), text="hello")
+                self.free(agent, view, "hello")
+        for agent, note in (("claude", "How is Claude doing this session? (optional)"),
+                            ("claude", "How was Claude's recollection?"), ("agy", "How's the CLI experience so far?")):
+            self.taken(agent, self.editor(agent, "? for shortcuts", above=(note, " 1: Bad  2: Fine  3: Good  0: Dismiss", "")))
+        for agent, rows in (("claude", ["Claude ended this conversation. Start a new session (or /clear) to continue."]),
+                            ("codex", ["  Press a number to choose · esc to dismiss · type to continue"]),
+                            ("codex", [" voice ● listening      f9 mute     /voice stop", "   mic ▁▁▁  codex ▁▁▁", ""]),
+                            ("codex", ["  n · new   s · from settings   e · edit   d · delete   esc · close", ""]),
+                            ("codex", ["› item  [Skill]", "", "  enter insert · esc close", ""])):
+            self.taken(agent, self.editor(agent, "? for shortcuts", above=rows))
+        for field in ("Input disabled until setup completes.", "Viewing sub-agent — direct input is disabled"):
+            self.taken("codex", self.editor("codex", "? for shortcuts", text=field))
+        self.taken("codex", self.editor("codex", "? for shortcuts", above=("  en\u200bter insert · esc close",)))
+        hidden = self.editor("codex", "\x1b[38;6m? for shortcuts\x1b[0m")
+        self.assertIsNone(composer("codex", hidden))
+        self.assertFalse(clear("codex", hidden))
+        self.assertFalse(prompts.safe_to_paste("codex", hidden))
+
+    @staticmethod
+    def remark(rng, width):
+        words = ("🌿", "🧑‍💻", "新进度", "计划？", "⧉", "alt+o", "what now?", "/tmp/a", "quota: 3%",
+                 "⚑ 1 needs you", "/goal active", "⟡", "⟨試験⟩", "·", "v9.3", "updated", "ctl: [ok]")
+        row = " ".join(rng.choices(words, k=rng.randint(1, 18)))
+        row += " " + "".join(rng.choices("qpxwui", k=rng.randint(3, 16)))
+        if prompts._input_width(row) > width:
+            row = row[:width]
+            while prompts._input_width(row) >= width or row.endswith("\u200d"):
+                row = row[:-1]
+            row += "…"
+        return row
+
+    def test_generated_editors(self):
+        rng = random.Random(354165)
+        for width in range(40, 201):
+            for agent in ("claude", "codex", "agy"):
+                with self.subTest(width=width, agent=agent):
+                    left = self.remark(rng, width)
+                    right = self.remark(rng, width - 19)
+                    footer = (left, "? for shortcuts    " + right, self.remark(rng, width))
+                    text = rng.choice(("", "hello", "你好 🌿"))
+                    self.free(agent, self.editor(agent, *footer, width=width, text=text), text)
+
+        for agent in ("claude", "agy", "codex"):
+            for name, data in inputs(agent):
+                if data.get("unsafe"):
+                    continue
+                view = input_screen(data)
+                with self.subTest(agent=agent, name=name):
+                    bottom = max(i for i, s in enumerate(view.text.split("\n")) if s.startswith("─────"))
+                    rows = view.ansi.rstrip("\n").split("\n")
+                    rows.insert(bottom+1, self.remark(rng, view.cols))
+                    rows[-1] += "    " + self.remark(rng, view.cols)
+                    rows.append(self.remark(rng, view.cols))
+                    raw = "\n".join(rows)
+                    changed = replace(view, ansi=raw, text=herdr.parser_text(raw), rows=len(rows))
+                    self.assertEqual(composer(agent, changed), composer(agent, view))
+                    self.assertEqual(prompts.draft(agent, changed), prompts.draft(agent, view))
+                    self.assertTrue(clear(agent, changed))
+                    self.assertFalse(looks_open(agent, changed))
+                    if "paste" in data:
+                        # Whitespace only and a literal chip have no proof.
+                        pasted = unpack(data["paste"])
+                        self.assertEqual(holds(agent, changed, pasted), holds(agent, view, pasted))
+
+    def dialogs(self):
+        root = HERE / "prompt_screens"
+        for path in root.glob("*.txt"):
+            for name, width, text in re.findall(r"^# (\w+) (\d+)\n(.*?)(?=^# |\Z)", path.read_text(), re.M | re.S):
+                yield path.stem, name, frame(text.rstrip("\n"), int(width))
+        for (agent, name), view in {**SCREENS, **LAB}.items():
+            if (agent, name) != ("agy", "running"):
+                yield agent, name, view
+        for name in sorted(set(REAL) - FREE_SCREENS):
+            yield name.split("-")[0], name, REAL[name]
+        for path in sorted((root / "plans").glob("*.json")):
+            yield "claude", path.stem, captured(path)
+        for agent in ("claude", "agy", "codex"):
+            for name, data in inputs(agent):
+                if data.get("unsafe"):
+                    yield agent, name, input_screen(data)
+        for name, data in inputs("writein"):
+            yield "claude", name, input_screen(data)
+        for name, data in inputs("commands"):
+            if name != "claude-hash":  # literal #test, without completions
+                yield name.split("-")[0], name, input_screen(data)
+        for path in sorted((root / "startup").glob("*.json")):
+            for entry in json.loads(path.read_bytes()):
+                raw = entry["ansi"]
+                if entry["at"] >= {"claude-repo": .10, "codex-repo": .85, "agy-new": .21}[path.stem]:
+                    yield path.stem.split("-")[0], path.stem, Screen(herdr.parser_text(raw), raw, 120, 40, False)
+        for path in (root / "claude-background-agent.ansi", root / "ghostty/codex-status.ansi",
+                     root / "ghostty/codex-diff.ansi"):
+            raw = path.read_text()
+            yield path.stem.split("-")[0], path.stem, Screen(herdr.parser_text(raw), raw, 148, 60, False)
+        yield "codex", "viewer", viewer_screen()
+        # Includes open menus, model-switch backdrops, pending questions and pages.
+        # Exclude captures of editors before/after the dialog, by fixture identity.
+        editors = {
+            "ask/agy": "long-3 own-4-after own-5-done ownm-5-after ownm-6-later",
+            "ask/claude": "long-4-done", "ask/codex": "4-after one-5-sent one-6-done",
+            "pages/codex": "plan", "pages2": "agy-resume",
+            "engine/claude": "after-esc editor-called-draft wide-13-after-s wide-15-effort-only "
+                             "wide-17-after-esc wide-7-switched narrow-low narrow-xhigh",
+            "engine/claude-solid": "editor-60 editor late-closed-147 late-closed mid-set-147 mid-set",
+            "engine/claude-notes": "send-6 send-6-typed send-12 send-12-typed before after",
+            "engine/claude-midturn": "mid-end mid-set mid-switched unread-1 unread-2",
+            "engine/codex": "after-esc",
+        }
+        for folder in ("menus", "pages", "ask", "engine", ""):
+            for path in sorted((root / folder).glob("*.json")):
+                if not folder and path.stem == "codex-viewer":
+                    continue
+                key = str(path.relative_to(root).with_suffix(""))
+                for name, rows in json.loads(path.read_bytes()).items():
+                    agent = (name if key == "pages2" else path.stem).split("-")[0]
+                    if key == "small-queue":
+                        agent = "codex"
+                    if name in editors.get(key, "").split():
+                        continue
+                    if folder == "menus" and name.split("-")[0] in CommandScreens.editors[agent]:
+                        continue
+                    if isinstance(rows, dict):
+                        rows = rows["rows"]
+                    raw = "\n".join(rows)
+                    if agent == "codex":
+                        raw = prompts.unfill(raw)
+                    elif agent == "claude":
+                        raw, _ = prompts.undock(raw)
+                    yield agent, (key, name), Screen(herdr.parser_text(raw), raw, 148, len(rows), False)
+
+    def test_generated_dialogs(self):
+        rng = random.Random(180354)
+        for agent, name, view in self.dialogs():
+            with self.subTest(agent=agent, name=name):
+                if looks_open(agent, view):
+                    self.assertFalse(prompts.safe_to_paste(agent, view))
+                note = self.remark(rng, rng.randint(40, 200))
+                raw = "  " + note + "\n" + view.ansi.rstrip("\n") + "    " + note + "\n  " + note
+                changed = replace(view, text=herdr.parser_text(raw), ansi=raw, rows=view.rows + 3)
+                # A folded question retains an editor for the answer workflow.
+                self.assertFalse(clear(agent, changed))
+                if not (agent == "codex" and "⇧←" in view.text):
+                    self.assertIsNone(composer(agent, changed))
+                self.assertFalse(holds(agent, changed, "hello"))
+                # Preserve the actual control rows on another repaint, even
+                # with a genuine passive status item after them.
+                raw = note + "\n" + view.ansi.rstrip("\n") + "\n  ? for shortcuts    " + note
+                changed = replace(view, text=herdr.parser_text(raw), ansi=raw, rows=view.rows + 2)
+                self.assertFalse(clear(agent, changed))
+                self.assertFalse(holds(agent, changed, "hello"))
+
+    @staticmethod
+    def widgets(rows):
+        """Insta strips the paint. Rebuild candidate bottom panes independently
+        of recognition, including menus that share the chevron and padding."""
+        for i, line in enumerate(rows):
+            if not re.match(r"^[›»!](?: |[⠁-⣿]|$)", line):
+                continue
+            j = i + 1
+            while j < len(rows) and rows[j].startswith("  ") and rows[j].strip():
+                j += 1
+            if j == len(rows) or rows[j].strip(" ⠁⠂⠄⠈⠐⠠⡀⢀"):
+                continue
+            k = j + 1
+            while k < len(rows) and not rows[k].strip():
+                k += 1  # Widget slack isn't an extra newline in the draft.
+            end = k
+            while end < len(rows) and rows[end].startswith("  ") and rows[end].strip():
+                end += 1
+            if end == k:
+                continue
+            top = i
+            if i >= 2 and not rows[i-1].strip():
+                voice = i-3 if rows[i-2].startswith("   mic ") else i-2
+                if voice >= 0 and rows[voice].startswith(" voice "):
+                    top = voice
+            # Consecutive voice states in the same snapshot have captions.
+            before = [] if top < i and top and rows[top-1].endswith(":") else rows[max(0, top-9):top]
+            yield before, rows[top:i], rows[i:j], rows[k:end]
+
+    def painted(self, before, voice, field, status, note):
+        placeholder = "Ask Codex to do anything"
+        first = field[0].rstrip()
+        guess = re.sub("[⠁⠂⠄⠈⠐⠠⡀⢀]", " ", first[2:]).rstrip()
+        width = max(map(len, field + status))
+        if guess and placeholder.startswith(guess) and len(guess) < len(placeholder):
+            width = len(guess) + 3
+        elif len(field[0]) == len(first):
+            width = max(80, width)
+        ground = ComposerTests.GROUND
+        rows = [*voice, *field]
+        painted = []
+        for row in ["", *rows, ""]:
+            body = row.rstrip()
+            pad = " " * (width - prompts._input_width(body))
+            if body == first and guess and placeholder.startswith(guess):
+                body = body[:2] + "\x1b[2m" + body[2:] + "\x1b[22m"
+            body = re.sub(r"\[Pasted Content \d+ chars\]", lambda m: "\x1b[38;5;6m" + m[0] + "\x1b[39m", body)
+            painted.append(ground + body + pad + "\x1b[0m")
+        footer = []
+        for row in status:
+            if re.match(r"^  [/?](?! )", row):
+                row = "  \x1b[38;5;6m" + row[2] + "\x1b[0m" + row[3:]
+            footer.append(row.rstrip())
+        raw = prompts.unfill("\n".join([note, *before, *painted, *footer, "  " + note]))
+        return Screen(herdr.parser_text(raw), raw, width, len(raw.split("\n")), False)
+
+    def test_codex_snapshots(self):
+        # Optional release source beside the worktree. No download or CLI required.
+        root = Path(os.environ.get("CODEX_TUI_0180", HERE.parents[3] / "ref/codex-0.180.0/codex-rs/tui"))
+        if not root.is_dir():
+            return
+        rng = random.Random(1800)
+        files = sorted(root.rglob("*.snap"))
+        self.assertEqual(len(files), 1662)
+        # Snapshot expectations use the fixture's controls and captions, never
+        # the recognizer's patterns. Check every raw panel too (including crops).
+        status_label = re.compile(
+            r"GPT-|Luna Reserve|test-model-a|MODEL · ~/project|context left|for shortcuts|"
+            r"Plan mode|tab to queue|again to quit|edit previous message|Copied \d+ chars|Shell mode", re.I)
+        control = re.compile(
+            r"reverse-i|close|back\b|Find:|waiting for chord|↑ previous|NORMAL|REPLACE|"
+            r"Side from|child-\d+|⌃c quit|reconnect|Paste pending|› \d+\.")
+        good = busy = inserts = 0
+        for path in files:
+            name = path.stem.split("__")[-1]
+            text = path.read_text().split("---\n", 2)[-1].rstrip()
+            rows = [m[1] if (m := re.fullmatch(r'"(.*)"(?: Hidden by multi-width symbols: .*)?', s)) else s
+                    for s in text.splitlines()]
+            note = self.remark(rng, rng.randint(40, 200))
+            raw = lab_frame([note, *rows, note], 120, len(rows)+2)
+            self.assertIsNone(composer("codex", raw), name)
+            for before, voice, field, footer in self.widgets(rows):
+                top = "\n".join(before)
+                status = " ".join(s.strip() for s in footer)
+                value = field[0][2:].rstrip()
+                insert = re.search(r"enter(?:/tab)? insert", top)
+                blocked = (insert or "Press a number to choose" in top or "esc · close" in top
+                           or control.search(status) or value.startswith(("Viewing sub-agent", "Input disabled")))
+                with self.subTest(name=name, footer=status[:60]):
+                    view = self.painted(before, voice, field, footer, note)
+                    if blocked or not status_label.search(status) or value.startswith(("/", "@", "!")) or field[0][0] == "!":
+                        busy += 1
+                        self.assertIsNone(composer("codex", view))
+                        self.assertFalse(clear("codex", view))
+                        if insert:
+                            inserts += 1
+                            self.assertFalse(holds("codex", view, value))
+                            self.assertFalse(prompts.safe_to_paste("codex", view))
+                        continue
+                    good += 1
+                    ghost = re.sub("[⠁⠂⠄⠈⠐⠠⡀⢀]", " ", value).rstrip()
+                    if "Ask Codex to do anything".startswith(ghost):
+                        self.free("codex", view)
+                    else:
+                        self.assertTrue(clear("codex", view))
+                        self.assertFalse(looks_open("codex", view))
+                        self.assertTrue(composer("codex", view).startswith(value))
+                        if len(field) == 1 and "[Pasted Content" not in value:
+                            self.assertTrue(holds("codex", view, value))
+        self.assertGreater(good, 250)
+        self.assertGreater(busy, 200)
+        self.assertGreaterEqual(inserts, 14)
 
 
 def swap_rows(text):

@@ -27,6 +27,7 @@ def paste(text):
 
 
 CODEX_COMMANDS = {c["name"] for c in builtin_commands.USUAL["codex"] + builtin_commands.OTHER["codex"]}
+CODEX_PASTE_LIMIT = 1000  # LARGE_PASTE_CHAR_THRESHOLD, in Unicode characters
 
 
 def codex_path(text):
@@ -38,10 +39,10 @@ def codex_path(text):
             or os.path.exists(word))
 
 
-def full_size_path(view, text):
+def full_size_path(view, text, agent="codex"):
     # The escape can put a valid 16 KiB message one byte over holds' limit.
     # Check the folded paste's own count, as for a folded attachment caption.
-    return len(text.encode()) > 16384 and prompts.joined("codex", view, "", text)
+    return len(text.encode()) > 16384 and prompts.joined(agent, view, "", text)
 
 
 # As in terminal.write_keys, send modified keys as their terminal bytes.
@@ -162,6 +163,9 @@ class ScreenAction:
         self.issued = False
         self.tick_issued = False
         self.text_issued = False
+        self.wait_until = self.paste_until = None
+        self.told_waiting = False
+        self.saw_paste = False
         self.message = data.get("text", "")
         self.unpadded = None
         self.check_editor = None
@@ -182,6 +186,7 @@ class ScreenAction:
         self.answered = None
         self.answering_question = False
         self.group = None
+        self.input_process = None
         if self.kind == "stop":
             self.leave_queue = None
             observed = self.inbox.panes.get(self.tid, {})
@@ -213,6 +218,8 @@ class ScreenAction:
         # Called on the writing thread after the last look, including Esc
         # from leave_viewer and the unreserved queue/startup helpers.
         self.connected()
+        if self.kind == "send":
+            self.check_time()
         if self.inbox is not None:
             session = self.inbox.sessions.panes.get(self.target or self.tid)
             if session:
@@ -227,9 +234,10 @@ class ScreenAction:
     async def write(self, method, *, commits=True, mark=None, tick=False, guard=None, **params):
         self.connected()
         submitted = None
+        attempted = False
 
         def before_send():
-            nonlocal submitted
+            nonlocal submitted, attempted
             # The socket is already connected. Do the final observations on
             # the writing thread so no executor queue can age the check.
             if method in ("pane.send_keys", "pane.send_text"):
@@ -238,13 +246,19 @@ class ScreenAction:
                 self.connected()
             if self.erase_until is not None:
                 require(elapsed() < self.erase_until, "draft")
-            if self.kind == "send" and not self.issued:
-                self.check_time()
             if method == "agent.start":
                 require(time.monotonic() < self.start_deadline, "busy")
             if method == "pane.send_text" and (self.kind == "send" or self.first):
                 if self.first:
                     require(time.monotonic() < self.deadline and elapsed() < self.until, "busy")
+                if self.last_target["kind"] != "shell":
+                    if self.paste_until is None:
+                        self.paste_until = elapsed() + 8000
+                    self.saw_paste = False
+                    self.counted = (self.last_target["kind"] == "codex" and
+                                    len(params["text"]) - len(paste("")) > CODEX_PASTE_LIMIT)
+                    self.weak_until = elapsed() + 550  # usual 300 ms and one fresh guard
+                    self.before_paste = self.last_view
                 self.text_issued = True
                 self.pasted_at = now()
             if mark:
@@ -267,6 +281,7 @@ class ScreenAction:
                     self.committed_at = now()
             self.issued |= commits
             self.tick_issued |= tick
+            attempted = True
 
         def issue():
             if method in ("tab.create", "workspace.create"):
@@ -282,7 +297,18 @@ class ScreenAction:
                     params["cwd"] = self.resume.launch_folder()
                 self.cwd = params["cwd"]
                 self.scope = herdr.startup_scope(self.cwd) if self.full_access else None
-            reply = herdr.api(method, before_send=before_send, guard=guard, **params)
+            try:
+                reply = herdr.api(method, before_send=before_send, guard=guard, **params)
+            except Reject as exc:
+                # Only a refusal before sendall can be a repaint.
+                if attempted and (self.kind == "send" or self.first):
+                    raise herdr.ApiError() from exc
+                raise
+            except (OSError, herdr.ApiError) as exc:
+                # The last look failed and nothing has left. A slow Mac is no edit.
+                if self.kind == "send" and not attempted:
+                    raise Redraw("unavailable") from exc
+                raise
             if submitted:
                 submitted["group"] = self.group
             return reply
@@ -295,8 +321,15 @@ class ScreenAction:
             await asyncio.gather(operation, return_exceptions=True)
             raise
 
+    def untouched(self):
+        return not (self.issued or self.text_issued or self.viewer_keys or self.dismissing)
+
     def check_time(self):
         require(-300_000 <= now() - self.data["madeAt"] <= 43_200_000, "expired")
+        if self.wait_until is not None and self.untouched():
+            require(elapsed() < self.wait_until, self.wait_code)
+        if self.paste_until is not None and not self.erase_until:
+            require(elapsed() < self.paste_until, "bottom")
 
     def check_recipient(self, p):
         # An unknown program cannot be written to, but it can be closed.
@@ -360,7 +393,7 @@ class ScreenAction:
                 fresh = herdr.screen(current, bottom=True)
                 if prompts.codex_viewer(fresh) != viewer:
                     raise Redraw("prompt_pending")
-                require(herdr.foreground(current) == group, "changed")
+                require(self.input_group(current) == group, "changed")
                 latest = herdr.resolve(self.tid)
                 self.check_target(p, latest)
                 herdr.confirm_recipient(latest, fresh)
@@ -374,13 +407,26 @@ class ScreenAction:
         herdr.api("pane.send_keys", pane_id=p["pane_id"], keys=["esc"], guard=guard, before_send=self.check_input)
         raise Redraw("prompt_pending")
 
+    def input_group(self, p):
+        if self.kind != "send" and not self.first:
+            return herdr.foreground(p)
+
+        def pin(proc):
+            identity = proc.get("pid"), proc.get("started_at")
+            require(self.input_process in (None, identity), "changed")
+            self.input_process = identity
+
+        return herdr.foreground(p, None, pin)
+
     def no_prompt(self, initial, record=None, dismiss=None, *, submitted=False):
         self.navigation = None
         tid = initial["terminal_id"]
         p = herdr.resolve(tid) if self.group is not None else initial
         self.check_target(initial, p)
         if self.group is None:
-            self.group = herdr.foreground(p)
+            self.group = self.input_group(p)
+        elif self.kind == "send" and (self.wait_until is not None or self.text_issued):
+            require(self.input_group(p) == self.group, "changed")
         if self.start_group is not None:
             require(self.group == self.start_group, "changed")
         started = elapsed()
@@ -389,7 +435,11 @@ class ScreenAction:
         command = navigating and (not self.text_issued or submitted) and self.inbox.command_active(p)
         try:
             inspect = self.inbox.inspect_command if command else herdr.inspect_dialog
-            parsed, pending, stamp, view = inspect(p, record=record)
+            if record is None and self.kind == "send" and self.untouched():
+                with arbiter.record(tid, background=True) as locked:
+                    parsed, pending, stamp, view = inspect(p, record=locked)
+            else:
+                parsed, pending, stamp, view = inspect(p, record=record)
         except Reject as exc:
             if str(exc) == "bottom" and p["agent_status"] == "blocked":
                 raise Redraw("prompt_pending")
@@ -398,6 +448,9 @@ class ScreenAction:
         require(view.text.strip(), "bottom")
         if p["kind"] == "codex" and view.codex_side:
             self.leave_viewer(p, view, record, self.group)
+        if (self.kind == "send" or self.first) and p["kind"] != "shell":
+            require(not prompts.elsewhere(p["kind"], view) and
+                    not (self.text_issued and prompts.away(p["kind"], view)), "prompt_pending")
         if self.kind == "engine.set" and p["kind"] == "claude":
             if not self.saved:
                 self.remember_screen(view)
@@ -462,6 +515,18 @@ class ScreenAction:
         elif parsed or self.navigation is not None:
             raise Reject("prompt_pending")
         elif pending or (not self.page and p["agent_status"] == "blocked" and not self.editor_status(p)):
+            if self.text_issued and pending:
+                raise Reject("prompt_pending")
+            if (self.kind == "send" or self.first) and p["kind"] != "shell":
+                # A stale blocked status cannot hide a visible local edit.
+                self.last_draft = prompts.draft(p["kind"], view)
+                if self.last_draft is not None:
+                    if self.text_issued and not self.erase_until:
+                        self.verify_paste(p, view)
+                    elif self.check_editor:
+                        self.check_editor(p, view)
+                    else:
+                        require(not self.last_draft, "prompt_pending")
             raise Redraw("prompt_pending")
         elif self.kind == "stop":
             require(self.requested_turn and turn(p) == self.requested_turn and self.group == self.run_group, "not_running")
@@ -486,26 +551,17 @@ class ScreenAction:
                     self.before_paste = view
                     self.last_draft = prompts.draft(p["kind"], view)
                     require(not self.last_draft, "draft")
-            if self.check_editor:
+            if self.text_issued and not self.erase_until:
+                self.verify_paste(p, view)
+            elif self.check_editor:
                 self.check_editor(p, view)
-            elif self.text_issued:
-                if not (prompts.holds(p["kind"], view, self.message) or self.unpadded and (
-                        prompts.holds(p["kind"], view, self.unpadded) or full_size_path(view, self.message))):
-                    if self.kind == "send" and p["kind"] == "claude":
-                        self.last_draft = prompts.draft("claude", view)
-                        if self.last_draft == "":
-                            # Still showing the pre-paste ghost. Wait for
-                            # paint, never repeat the paste or accept an
-                            # identical queued message above the rails.
-                            raise Redraw("draft")
-                    raise Reject("bottom" if prompts.composer(p["kind"], view) is None else "draft")
             elif not self.data.get("sure") or self.data.get("close"):
                 self.last_draft = prompts.draft(p["kind"], view)
                 require(self.last_draft is not None, "bottom")
                 require(self.last_draft == "", "draft")
         # A slow read or a wait for another observer can outlive the
         # recipient or the turn. Verify both on the writing thread.
-        require(herdr.foreground(p) == self.group, "changed")
+        require(self.input_group(p) == self.group, "changed")
         latest = herdr.resolve(tid)
         self.check_target(initial, latest)
         if not herdr.same_viewport(p, latest):
@@ -544,11 +600,12 @@ class ScreenAction:
         self.inbox.request_screen(self.tid)
 
     async def guarded_write(self, p, method, *, dismiss=None, early=None, **params):
-        prepare = self.group is None
+        prepare = self.group is None or self.kind == "send" and self.untouched()
         closing = prepare and (self.page or self.data.get("close"))
         dismissed, count, retry = None, 0, 0
         normal, proof = early or (time.monotonic(), None)
         deadline = normal + 2
+        verifying = self.paste_until is not None and not self.erase_until
         redrawing = False
 
         @contextmanager
@@ -557,9 +614,13 @@ class ScreenAction:
             # Repeat only the look, with the socket already connected.
             until = elapsed() + 2000
             for _ in range(4):
-                with arbiter.record(p["terminal_id"]) as record:
+                passive = self.kind == "send" and self.untouched()
+                with arbiter.record(p["terminal_id"], background=passive) as record:
                     require(elapsed() < until, "busy")
                     started = self.no_prompt(p, record, dismiss)
+                    if passive and not herdr.same_viewport(p, self.last_target):
+                        # Recompute the paste for the new window height.
+                        raise Redraw("bottom")
                     # Codex can briefly drop its title while painting a paste.
                     # An inconclusive early look leaves the normal guard due.
                     if (proof and self.last_target.get("codex_choices")
@@ -572,8 +633,11 @@ class ScreenAction:
                     checked = elapsed()
                     require(checked < until, "busy")
                     if checked - started > 250:
+                        require(not passive, "busy")
                         continue
-                    if redrawing or dismiss is not None:
+                    if verifying:
+                        require(checked < self.paste_until, "bottom")
+                    elif redrawing or dismiss is not None:
                         require(time.monotonic() < deadline, "prompt_pending" if dismiss is not None else "bottom")
                     if not self.page:
                         yield
@@ -591,25 +655,40 @@ class ScreenAction:
 
         while True:
             self.connected()
+            if self.kind == "send":
+                self.check_time()
             try:
                 if prepare or redrawing:
-                    await self.worker.io(self.no_prompt, p)
+                    try:
+                        await self.worker.io(self.no_prompt, p)
+                    except (OSError, herdr.ApiError) as exc:
+                        if not verifying:
+                            raise
+                        raise Redraw("unavailable") from exc
                     closing = False  # the editor has been seen, no more Esc
                     if self.page:
                         return
                 if prepare:
+                    child = self.inbox.process_cache.get(self.tid, (0, None))[1]
+                    if isinstance(child, tuple) and not await self.worker.io(herdr.stopped_child, *child):
+                        # Brought back since the last scan, which is up to five seconds old.
+                        self.inbox.process_cache.pop(self.tid, None)
                     require(self.inbox.state(p) != "stopped", "not_running")
                     if self.first:
                         await self.worker.persist("stage", self.nonce, self.target, True)
                     prepare = False
                 return await self.write(method, pane_id=p["pane_id"], guard=guard, **params)
+            except (OSError, herdr.ApiError) as exc:
+                if self.kind == "send" and self.untouched():
+                    raise Redraw("unavailable") from exc
+                raise
             except Reject as exc:
                 if (self.kind == "send" and not self.issued and not self.check_editor
                         and str(exc) == "draft" and self.last_draft
                         and herdr.awaiting_clear(p, self.inbox.submission_key(p), self.group, self.last_draft)):
                     # Enter was acknowledged but the old text is still painted.
                     exc = Redraw("draft")
-                if proof and str(exc) in ("bottom", "draft", "prompt_pending"):
+                if proof and (str(exc) == "bottom" or isinstance(exc, Redraw)):
                     # The last look differed. No key was issued. Restore
                     # the ordinary repaint wait and the full guard.
                     await asyncio.sleep(max(0, normal - time.monotonic()))
@@ -644,14 +723,21 @@ class ScreenAction:
                             retry = time.monotonic() + .45
                             self.inbox.request_screen(self.tid)
                     exc = Redraw("prompt_pending")
+                if self.kind == "send" and self.untouched() and (
+                        str(exc) in ("bottom", "busy") or isinstance(exc, Redraw)):
+                    raise Redraw(str(exc)) from exc
                 # Only retry passive observations. A parsed prompt, a
                 # changed recipient or any write failure is final.
-                remaining = deadline - time.monotonic()
-                if remaining <= 0 or (str(exc) != "bottom" and not isinstance(exc, Redraw)):
+                remaining = (self.paste_until - elapsed()) / 1000 if verifying else deadline - time.monotonic()
+                if remaining <= 0 or not (str(exc) == "bottom" or isinstance(exc, Redraw)
+                                          # Under load a look takes too long or waits for another
+                                          # bridge. Giving up here would leave the text without Enter.
+                                          or verifying and str(exc) == "busy"):
                     raise
                 redrawing = True
+                self.weak_until = 0
                 await asyncio.sleep(min(.06, remaining))
-                if time.monotonic() >= deadline:
+                if (verifying and elapsed() >= self.paste_until or not verifying and time.monotonic() >= deadline):
                     raise
 
     def match_draft(self, current, view, expected):
@@ -706,40 +792,74 @@ class ScreenAction:
         finally:
             self.check_editor = self.erase_until = None
 
-    async def sure_look(self, p, unpadded=None):
-        """Also used after attachment pastes. Keep this check through sendall."""
-        def visible(current, view):
-            before, kind = self.before_paste, current["kind"]
-            require(before and (prompts.paste_seen(kind, before, view, self.message)
-                    or unpadded and (prompts.paste_seen(kind, before, view, unpadded)
-                                     or full_size_path(view, self.message) and prompts.draft(kind, before) == "")),
-                    "unavailable")
+    def override_seen(self, agent, view, text, unpadded):
+        before = self.before_paste
+        return (elapsed() < self.weak_until and before and
+                (prompts.paste_seen(agent, before, view, text) or
+                 unpadded and prompts.paste_seen(agent, before, view, unpadded)))
 
-        self.check_editor = visible
-        await self.worker.io(self.no_prompt, p)
+    def verify_paste(self, p, view):
+        agent = p["kind"]
+        before = self.before_paste
+        readable = self.data.get("sure") and prompts.draft(agent, view) is not None
+        if readable:
+            self.weak_until = 0
+        try:
+            if self.counted:
+                # A literal or clipped echo without the counted fold
+                # cannot prove the spaces or an escaped leading slash.
+                require(prompts.placeholder(prompts.draft(agent, view) or ""), "draft")
+            if self.check_editor:
+                self.check_editor(p, view)
+            elif self.data.get("sure") and not readable:
+                # The explicit override can use a cursor change on the
+                # ordinary first look, never after an inconclusive one.
+                require(self.override_seen(agent, view, self.message, self.unpadded), "unavailable")
+            else:
+                require(prompts.holds(agent, view, self.message) or
+                        not self.counted and self.unpadded and prompts.holds(agent, view, self.unpadded) or
+                        full_size_path(view, self.message, agent), "draft")
+        except Reject as exc:
+            if str(exc) not in ("bottom", "draft", "unavailable"):
+                raise
+            self.last_draft = prompts.draft(agent, view)
+            # A stale paint of the previous piece is possible only up
+            # to the first proof. A later disappearance is an edit.
+            if self.last_draft is None:
+                raise Redraw("unavailable" if self.data.get("sure") else "bottom") from exc
+            if not self.saw_paste and before and self.last_draft == (prompts.draft(agent, before) or ""):
+                raise Redraw(str(exc)) from exc
+            if str(exc) == "bottom":
+                raise Reject("unavailable") from exc
+            raise
+        self.saw_paste = True
 
-    async def paste_look(self, p):
-        sample = time.monotonic()
-        normal = sample + .3
+    async def paste_look(self, p, *, quick=False):
+        normal = time.monotonic() + .3
         before, stamp = self.last_target, self.last_stamp
+        if not quick:
+            await asyncio.sleep(.3)
         while True:
+            self.connected()
+            if self.kind == "send":
+                self.check_time()
+            require(elapsed() < self.paste_until, "bottom")
             try:
                 await self.worker.io(self.no_prompt, p)
-            except Reject as exc:
-                if str(exc) not in ("draft", "bottom", "prompt_pending", "busy"):
+            except (Reject, OSError, herdr.ApiError) as exc:
+                if isinstance(exc, Reject) and not isinstance(exc, Redraw) and str(exc) not in ("bottom", "busy"):
                     raise
-                # The empty editor can outlive the usual 300 ms. Retry
-                # only the look, within the normal redraw budget.
-                if str(exc) == "draft" and self.last_view and prompts.draft(p["kind"], self.last_view) == "":
-                    now = time.monotonic()
-                    sample = max(sample + .05, now)
-                    if sample >= normal + 2:
-                        raise
-                    await asyncio.sleep(sample - now)
-                    continue
-                break
-            except (OSError, ValueError, herdr.ApiError):
-                break
+                self.weak_until = 0
+                remaining = self.paste_until - elapsed()
+                if remaining <= 0:
+                    raise
+                await asyncio.sleep(min(.06, remaining / 1000))
+                if elapsed() >= self.paste_until:
+                    raise
+                continue
+            require(elapsed() < self.paste_until, "bottom")
+            if not quick:
+                return
             view, latest = self.last_view, self.last_target
             if (self.last_stamp == stamp and not view.panel and not view.codex_side
                     and herdr.identity(before) == herdr.identity(latest) and herdr.same_viewport(before, latest)
@@ -748,18 +868,17 @@ class ScreenAction:
                 # The second, identical sample must be the locked Enter guard.
                 await asyncio.sleep(.04)
                 return normal, (view, latest, stamp)
-            break
-        await asyncio.sleep(max(0, normal - time.monotonic()))
-        return normal, None
+            await asyncio.sleep(max(0, normal - time.monotonic()))
+            return
 
     async def send(self, p):
         mac = self.data.get("mac")
         attachments = self.data.get("files") or files.media_draft(p["kind"], mac)
         join = mac and mac["do"] == "join"
-        caption = self.message
-        if join:
-            self.message = typed(mac["text"] + "\n" + caption)
-        elif mac and not attachments:  # files.send validates tokens before touching a draft
+        caption = self.data["text"]
+        self.message = typed(mac["text"] + "\n" + caption) if join else caption
+        self.unpadded = None
+        if mac and not join and not attachments:  # files.send validates tokens before touching a draft
             await self.empty_editor(p, mac["text"])
         # Codex parses a leading slash as a command, then drops the escape
         # space from the echo. Only the phone's part may gain this space.
@@ -768,6 +887,14 @@ class ScreenAction:
             caption = " " + caption
             self.message = mac["text"] + "\n" + caption if join else caption
         text = self.message
+        if p["kind"] == "codex" and caption and "\n" in text and text.count("\n") + 1 > herdr.viewport_rows(p) - 5:
+            # Two rules and up to three status rows. Codex folds above
+            # 1000 Unicode characters, expands the paste and trims on submit.
+            caption = caption.ljust(CODEX_PASTE_LIMIT + (0 if join and not attachments else 1))
+        elif p["kind"] in ("claude", "agy") and (len(caption) - len(caption.rstrip("\\"))) % 2:
+            # Backslash + Return inserts a newline in these two editors.
+            caption += " "
+        self.message = mac["text"] + "\n" + caption if join else caption
         submit = self.data.get("mode", "submit") == "submit"
 
         def mark(at):
@@ -781,30 +908,26 @@ class ScreenAction:
             return await files.send(self, p, mark, caption)
         # Append, preserving every local character even if the paste
         # fails. A cursor in the middle cannot pass the combined check.
-        addition = "\n" + caption if join else text
+        addition = "\n" + caption if join else caption
         if join:
             self.check_editor = lambda current, view: self.match_draft(current, view, mac["text"])
         await self.guarded_write(p, "pane.send_text", text=paste(addition))
         early = None
         if submit or join or self.data.get("sure"):
-            if (self.kind == "send" and p["kind"] != "shell" and not mac
-                    and not self.data.get("sure") and not self.data.get("close")
-                    and len(text.encode()) <= 800 and text.isprintable() and not text.lstrip().startswith(("/", "!"))
-                    and "@" not in text and "[Image #" not in text and not prompts.placeholder(text)
-                    and not self.inbox.command_active(self.last_target)):
-                early = await self.paste_look(p)
-            else:
-                await asyncio.sleep(.046 if p["kind"] == "shell" else .3)
-            if self.data.get("sure"):
-                await self.sure_look(p, self.unpadded)
             if join:
                 def combined(current, view):
                     require(prompts.joined(current["kind"], view, mac["text"], addition)
-                            or self.unpadded and prompts.joined(current["kind"], view, mac["text"],
-                                                                "\n" + self.data["text"]), "draft")
+                            or not self.counted and self.unpadded and prompts.joined(
+                                current["kind"], view, mac["text"], "\n" + self.data["text"]), "draft")
                 self.check_editor = combined
-                if not submit:
-                    await self.worker.io(self.no_prompt, p)
+            if p["kind"] == "shell":
+                await asyncio.sleep(.046)
+            else:
+                quick = (self.kind == "send" and not mac and not self.data.get("sure") and not self.data.get("close")
+                         and len(text.encode()) <= 800 and text.isprintable() and not text.lstrip().startswith(("/", "!"))
+                         and "@" not in text and "[Image #" not in text and not prompts.placeholder(text)
+                         and not self.inbox.command_active(self.last_target))
+                early = await self.paste_look(p, quick=quick)
         if submit:
             await self.guarded_write(p, "pane.send_keys", keys=["enter"], mark=mark, early=early)
             if p["kind"] == "codex" and re.fullmatch(r"/[\w:-]+(?: .*)?", text) and not join:

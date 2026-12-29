@@ -434,6 +434,27 @@ class Resolver(unittest.TestCase):
         self.screens[TID] = "  GPT-6.3 high · ~/we\n  st/grove · Find peaches"
         self.assertEqual(self.current()["agent_session"], ref("codex", "west"))
 
+    def test_project_or_truncated_folder_needs_the_full_status_path(self):
+        project = self.home / "grove"
+        (project / ".git").mkdir(parents=True)
+        for sid, leaf, label in (("short", "shed", "grove"),
+                                 ("long", "abcdefghijklmnopqrstuvwxy", "abcdefghijklmnopqrstu...")):
+            with self.subTest(label=label):
+                cwd = project / leaf
+                cwd.mkdir()
+                store(self.root, sid, name=sid, cwd=cwd)
+                self.screens[TID] = ""
+                self.now += 3
+                self.assertIsNone(self.current(sid + " | " + label)["agent_session"])
+                self.now += 3
+                status = "  GPT-6.3 high · ~/grove/" + leaf + " · " + sid
+                self.screens[TID] = status
+                p = self.current()
+                self.assertEqual(p["agent_session"], ref("codex", sid))
+                sessions.confirm(p, status)
+                with self.assertRaisesRegex(herdr.Reject, "changed"):
+                    sessions.confirm(p, status.replace("grove", "other"))
+
     def test_wrapped_status_above_hint(self):
         for sid in ("east", "west"):
             store(self.root, sid, cwd=self.home / sid / "grove")

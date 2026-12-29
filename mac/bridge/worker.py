@@ -20,10 +20,11 @@ from engines import Change, Engines
 from crews import Crews
 from feeds import Feeds, validate as feed_request
 from inbox import Inbox
-from ledger import Ledger
+from ledger import Ledger, folder
 import looks
 from pictures import Pictures
 from terminal import Terminal, size
+import trouble
 from wire import (ACTIONS, DOWN, MESSAGES, NONCE, UP, Reject, action, encode, error,
                   integer, nonce, now, require, result, terminal_id, token)
 
@@ -285,9 +286,25 @@ class Worker:
                 features.append("crew")
             self.send(dict(type="welcome", epoch=self.epoch, features=features, serverAt=now()))
             self.inbox.connect()
+            self.tell_dropped("dropped")
         else:
             self.route = metrics
             self.inbox.changed.set()
+
+    def tell_dropped(self, method, *args):
+        async def run():
+            serial = self.serial
+            try:
+                records = await self.persist(method, *args)
+            except Exception:
+                return
+            for record in records if isinstance(records, list) else [records]:
+                if record and self.serial == serial:
+                    self.send(record)
+
+        task = asyncio.create_task(run())
+        self.pending.add(task)
+        task.add_done_callback(self.pending.discard)
 
     def spawn(self, serial, operation, key=""):
         async def run():
@@ -559,6 +576,7 @@ class Worker:
 
 
 async def main():
+    trouble.start(folder())
     await Worker().run()
 
 

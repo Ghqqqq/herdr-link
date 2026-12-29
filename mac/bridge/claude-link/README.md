@@ -13,7 +13,9 @@ and an accessible Link directory. It uses the directory override, the parent of
 the digest-named module copy, or the default directory, in that order. The relay
 watches the directory with macOS kqueue and waits for a listener without a startup
 deadline. It can join a bridge that starts later and ends when the module closes
-its stdin. For sessions started by hand, copy this folder to
+its stdin. A relay that ends or cannot start is opened again for as long as the
+session lives, and the relay asks a listener that did not answer again. Both wait
+longer each time, up to 30 seconds, and start anew after a healthy minute. For sessions started by hand, copy this folder to
 `~/.claude/skills/herdr-link`. Claude loads it from there in every session, outside
 Herdr it ends at once, and the bridge keeps that copy at its own version. Remove
 the folder to undo it. Claude loads only one when a launch brings its own copy.
@@ -23,7 +25,8 @@ the folder to undo it. Claude loads only one when a launch brings its own copy.
 The relay checks the bridge's Herdr server path in the version 2 handshake. Each
 connection requests its own full snapshot. The provider requires exactly one
 matching peer for the pane, with the same Claude session ID and process ID or
-group where those fields are available on both sides. The module supplies the
+group where those fields are available on both sides. A window that moved to another
+workspace has a new pane ID and is known by its process and group. The module supplies the
 conversation ID and working directory. An ambiguous match or a lost connection
 leaves the pane on the screen path until a matching snapshot is available.
 
@@ -39,7 +42,18 @@ submission is still pending at 400 ms, the module acknowledges it as admitted.
 Several submissions can wait at once, each with its own nonce. A matching
 plugin-origin `session.append` can associate that nonce with a transcript UUID.
 A submission may have no such echo. The snapshot covers module submissions only,
-so the backend does not advertise a complete queue to the phone.
+so the backend does not advertise a complete queue to the phone. `dropped` names the
+submissions that Claude gave up after they were acknowledged.
+
+After Esc at the Mac Claude refuses every prompt and command of a module until
+somebody submits something at the terminal. The snapshot says so with `held`, and
+the backend offers neither sends nor model changes, so that the terminal carries
+them. A module that was loaded after that Esc learns it from the first refusal. The
+result has `untaken`, and the backend raises `Reject("terminal")`: Claude has none of
+the text, and typing it cannot send it twice. An older module says `unavailable`.
+
+After 30 seconds without any relay, `ClaudeLink.unavailable` has `no module` for a
+window whose session would load the module if it were opened again.
 
 ## Prompts and controls
 

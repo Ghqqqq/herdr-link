@@ -849,6 +849,11 @@ class Phone:
 
     def outcome(self, key, status="delivered", code="", timeout=3):
         msg = self.get("result", lambda m: m["nonce"] == key, timeout)
+        if status != "pending" and (msg["status"], msg["code"]) == ("pending", "waiting"):
+            assert msg["message"] and msg["id"]
+            # At most 6.5 seconds of the pre-paste wait remain. The
+            # next result must be final, with no second waiting notice.
+            msg = self.get("result", lambda m: m["nonce"] == key, timeout=7)
         assert (msg["status"], msg["code"]) == (status, code), (msg["status"], msg["code"])
         if status not in ("delivered", "pending"):
             assert msg["message"]
@@ -1135,9 +1140,12 @@ def blank_timeout():
     with fixture() as (phone, server):
         server.screens[SHELL] = ""
         start = clock()
-        msg = phone.act("send", "rejected", "unavailable", id=SHELL, text="never")
+        key = phone.issue("send", id=SHELL, text="never")
+        assert phone.outcome(key, "pending", "waiting")["message"]
+        assert 1.49 <= clock() - start < 1.9
+        msg = phone.outcome(key, "rejected", "unavailable", timeout=7)
         elapsed = clock() - start
-        assert 1.98 <= elapsed < 2.4 and "底部" in msg["message"]
+        assert 7.98 <= elapsed < 8.4 and "底部" in msg["message"]
         assert not server.effects
         return f"rejected after {elapsed:.2f}s"
 
@@ -1184,17 +1192,19 @@ def picker_redraw():
         time.sleep(.55)
         assert len(server.effects) == 1
         server.screens[TID] = "ready"
-        phone.outcome(key)
-        assert [item["text"] for item in server.items[TID] if item["kind"] == "user"] == ["once"]
+        # After the paste even a dialog without buttons owns the keys.
+        phone.outcome(key, "unknown", "prompt_pending")
+        assert not [item for item in server.items[TID] if item["kind"] == "user"]
+        assert server.drafts.pop(TID) == "once"
         server.change(status="working", text="running")
         phone.wait_card(state="working")
         server.screens[TID] = "picker:partial"
         key = phone.issue("stop")
         time.sleep(.35)
-        assert len(server.effects) == 2
+        assert len(server.effects) == 1
         server.screens[TID] = "running"
         phone.outcome(key)
-        assert [p["keys"] for m,p,_ in server.effects if m == "pane.send_keys"] == [["enter"], ["esc"]]
+        assert [p["keys"] for m,p,_ in server.effects if m == "pane.send_keys"] == [["esc"]]
 
 
 def vanished_pane():

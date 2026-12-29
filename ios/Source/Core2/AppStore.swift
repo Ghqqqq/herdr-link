@@ -62,6 +62,7 @@ import SwiftUI
     private(set) var isRestoring = true
     private(set) var storageIssue: String?
     private(set) var launchIssues: [LaunchIssue] = []
+    private(set) var restoredStarts: [String: LaunchIntent] = [:]
     /// What the Mac can do. What it said last counts while it is away.
     private(set) var abilities: Set<String> = []
     var hasHistory: Bool { abilities.contains("history") }
@@ -181,6 +182,8 @@ import SwiftUI
     /// know these yet, so nobody may ask it what has become of them.
     @ObservationIgnored private var storing = Set<String>()
     @ObservationIgnored private var awaitingResult: [String: LinkTimer] = [:]
+    // Polls belong to a connection. The limit on an action survives it.
+    @ObservationIgnored private var actionDeadlines: [String: LinkTimer] = [:]
     @ObservationIgnored private var actions: [String: Pending] = [:]
     @ObservationIgnored private var launchHandles: [String: Pending] = [:]
     @ObservationIgnored private var preparingLaunch = Set<String>()
@@ -315,10 +318,15 @@ import SwiftUI
                 saved.outbox[index].delivery = .failed("还没等到打断的结果，这一条没有发出去")
                 isolated = true
             }
+            saved.lostLaunchRecipients()
             self.record = saved
+            self.restoredStarts = (saved.launches ?? [:]).filter { !$0.value.created && $0.value.overdue != true }
             self.noteOutgoing()
             self.taskDraft = saved.taskDraft ?? ""
-            for nonce in (saved.answers ?? [:]).keys { self.actions[nonce] = Pending() }
+            for nonce in (saved.answers ?? [:]).keys {
+                self.actions[nonce] = Pending()
+                self.watchAction(nonce)
+            }
             self.drafts = Set(saved.drafts.compactMap { $0.value.isEmpty ? nil : $0.key })
             self.launchIssues = saved.launchIssues ?? []
             self.cleared = saved.cleared ?? [:]
@@ -540,7 +548,9 @@ import SwiftUI
         nodeDeadline = nil
         for pending in actions.values { pending.settle(.unknown) }
         actions.removeAll()
+        actionDeadlines.removeAll()
         launchHandles.removeAll()
+        restoredStarts.removeAll()
         closes.removeAll()
         launchIssues = []
         abilities = []
@@ -858,6 +868,7 @@ import SwiftUI
 
     private func disconnected() {
         hasFreshInbox = false
+        record.lostLaunchRecipients()
         nodeDeadline = nil
         usingWay = nil
         node.detached()
@@ -1001,6 +1012,7 @@ import SwiftUI
             feed?.receive(event)
             peekIfIdle()
         case "result":
+            if event.late == true { dropped(event); return }
             result(event)
             peekIfIdle()
         case "history", "engine", "look.picture", "usage": finishCall(event.nonce, event)
@@ -1032,6 +1044,7 @@ import SwiftUI
             greetFiles(event)
             hasWeb = event.features?.contains("web") == true
             openWeb()
+            desk.advance()
             greet(Set(event.features ?? []))
         case "web.ready", "web.error", "web.ports", "web.file.ready", "web.file.error": receivedWeb(event)
         default: break
@@ -1184,6 +1197,8 @@ extension AppStore {
         }
         record.outbox.append(item)
         conversation(item.id).update(item)
+        // An upload stays wanted throughout the move from draft to outbox.
+        if item.files != nil { publishFiles() }
         if item.active, item.afterStop != true, canStartSend(in: item.id) {
             pump(item.id)
             // It waits for files, its own or those of the one before. That has to be on the disk.
@@ -1232,25 +1247,29 @@ extension AppStore {
         case .failed, .unknown: break
         default: return nil
         }
-        guard let card = sessions.first(where: { $0.id == id }), card.canReceiveDraft, card.agent == item.agent,
-              !(item.delivery == .unknown && item.nonceEcho == true) else { return .draftOnly }
+        guard let card = card(id), card.canReceiveDraft, card.agent == item.agent,
+              item.nonceEcho != true, item.needsAdoption != true else { return .draftOnly }
         if card.key != item.key { return card.key == nil ? .draftOnly : .retarget }
         // A changed reply can precede the replacement inbox. Don't offer a
         // blind retry against the card the Mac just rejected.
         return item.deliveryCode == "changed" && item.replayKey == nil ? .draftOnly : .retry
     }
 
-    func retry(_ nonce: String, in id: SessionID, target: SessionCard? = nil, by way: SendWay? = nil) -> Bool {
+    func retry(_ nonce: String, in id: SessionID, target: SessionCard? = nil, by way: SendWay? = nil, confirmed: Bool = false) -> Bool {
         guard let index = record.outbox.firstIndex(where: { $0.id == id && $0.nonce == nonce }),
               let card = sessions.first(where: { $0.id == id }) else { return false }
         switch recovery(nonce, in: id) {
         case .retry: guard target == nil else { return false }
         case .retarget:
-            guard let target, target.id == id, target.agent == card.agent, target.key == card.key else { return false }
+            guard let target, target.id == id, target.agent == card.agent, target.key == card.key,
+                  !record.outbox[index].isUncertain || confirmed else { return false }
         case .draftOnly, nil: return false
         }
         let refusal = record.outbox[index].refusal
-        if let way { guard refusal?.ways(record.outbox[index].deliveryCode).contains(way) == true else { return false } }
+        if let way {
+            guard case .failed = record.outbox[index].delivery,
+                  refusal?.ways(record.outbox[index].deliveryCode).contains(way) == true else { return false }
+        }
         let old = record.outbox.remove(at: index)
         stopChecking(nonce)
         conversations[id]?.removeLocal(nonce)
@@ -1283,7 +1302,8 @@ extension AppStore {
 
     func recoverText(_ nonce: String, in id: SessionID, putBack: Bool) -> Bool {
         guard recovery(nonce, in: id) != nil,
-              let index = record.outbox.firstIndex(where: { $0.id == id && $0.nonce == nonce }) else { return false }
+              let index = record.outbox.firstIndex(where: { $0.id == id && $0.nonce == nonce }),
+              !putBack || record.outbox[index].nonceEcho != true else { return false }
         let item = record.outbox.remove(at: index)
         stopChecking(nonce)
         let chat = conversation(id)
@@ -1301,9 +1321,17 @@ extension AppStore {
         return true
     }
 
+    private func holdsFirstMessage(in id: SessionID) -> Bool {
+        record.launches?.values.contains { $0.session == id && $0.awaitingSubmission == true && $0.overdue != true } == true
+    }
+
+    func firstSend(in id: SessionID) -> String? {
+        if holdsFirstMessage(in: id) { return nil }
+        return record.outbox.first { $0.id == id && $0.active }?.nonce
+    }
+
     private func canStartSend(in id: SessionID) -> Bool {
-        delivers && inFlight[id] == nil && !closes.values.contains { $0.id == id } &&
-            record.launches?.values.contains(where: { $0.session == id && $0.awaitingSubmission == true }) != true
+        delivers && inFlight[id] == nil && !closes.values.contains { $0.id == id } && !holdsFirstMessage(in: id)
     }
 
     private func pump(_ id: SessionID) {
@@ -1399,12 +1427,14 @@ extension AppStore {
         let overdue = (record.launches ?? [:]).filter { ($0.value.warnAt ?? .max) <= now }
         for (nonce, launch) in overdue {
             record.launches?[nonce]?.overdue = true
+            if restoredStarts[nonce] != nil { restoredStarts[nonce] = nil }
             actions[nonce]?.launchOverdue()
             if let index = record.outbox.firstIndex(where: { $0.nonce == nonce }) {
                 record.outbox[index].delivery = .unknown
                 record.outbox[index].deliveryMessage = "第一条消息尚未确认，重试可能会重复发送"
                 let item = record.outbox[index]
                 conversations[item.id]?.update(item)
+                expired.insert(item.id)
             } else {
                 reportLaunch(launch, nonce: nonce, delivery: .unknown)
             }
@@ -1414,7 +1444,7 @@ extension AppStore {
             guard let expiry = item.expiresAt, expiry <= now else { continue }
             expired.insert(item.id)
             if item.delivery == .delivered {
-                record.outbox.remove(at: index)
+                removeDelivery(at: index)
                 conversations[item.id]?.removeLocal(item.nonce)
                 continue
             }
@@ -1475,7 +1505,7 @@ extension AppStore {
         if row.nonce == nil {
             if let index = record.outbox.firstIndex(where: { $0.id == id && $0.echoID == row.id && matchesFeed($0) }) {
                 let matched = record.outbox[index]
-                if matched.delivery == .delivered { record.outbox.remove(at: index) }
+                if matched.awaitsRecord { removeDelivery(at: index) }
                 return matched.nonce
             }
             if record.textEchoes?[id]?[row.id] != nil { return nil }
@@ -1483,9 +1513,9 @@ extension AppStore {
         guard let index = record.outbox.firstIndex(where: { item in
             guard item.id == id, !preparing.contains(item.nonce), let sent = item.attemptedAt else { return false }
             if let nonce = row.nonce { return nonce == item.nonce }
-            if case .failed = item.delivery { return false }
+            if case .failed = item.delivery, !item.awaitsRecord { return false }
             guard item.isLaunch != true, item.echoID == nil, item.delivery != .unknown, matchesFeed(item),
-                  !older || item.delivery == .delivered else { return false }
+                  !older || item.awaitsRecord else { return false }
             guard let at = row.at, at >= sent, let text = row.text else { return false }
             let said = item.files == nil ? text : FileMarks.words(text)
             return said == item.text || comparableText(said) == comparableText(item.text)
@@ -1518,8 +1548,8 @@ extension AppStore {
         }
         // The feed controls presentation. Only a final result releases the
         // session's send slot, even when we already know the exact nonce.
-        if item.delivery == .delivered {
-            record.outbox.remove(at: index)
+        if item.awaitsRecord {
+            removeDelivery(at: index)
         } else {
             record.outbox[index].echoID = row.id
             if row.nonce != nil { record.outbox[index].nonceEcho = true }
@@ -1552,6 +1582,7 @@ extension AppStore {
     private func stopChecking(_ nonce: String) {
         queriedSends.remove(nonce)
         awaitingResult[nonce] = nil
+        actionDeadlines[nonce] = nil
         backoff[nonce] = nil
     }
 
@@ -1576,6 +1607,31 @@ extension AppStore {
         }
     }
 
+    // A correction belongs to a finished send. A later one may own the slot now.
+    private func dropped(_ event: HostMessage) {
+        guard event.status == "rejected", event.code == "dropped", let id = event.id, let nonce = event.nonce,
+              let index = record.outbox.firstIndex(where: { $0.id == id && $0.nonce == nonce }) else { return }
+        var item = record.outbox[index]
+        guard item.isLaunch != true, item.delivery == .delivered, item.echoID == nil,
+              item.nonceEcho != true, record.sent?[nonce]?.row == nil else { return }
+        let reason = "打断时它还在排队，没有被读到"
+        item.delivery = .failed(reason)
+        item.deliveryMessage = reason
+        item.deliveryCode = event.code
+        item.duplicateRisk = nil
+        record.outbox[index] = item
+        conversations[id]?.update(item)
+        persist()
+        scheduleExpiry()
+    }
+
+    // Until the record arrives or the local row expires, a discard can still
+    // return the documents to the editor. Pictures stay for the conversation.
+    private func removeDelivery(at index: Int) {
+        let item = record.outbox.remove(at: index)
+        throwAway(item.files?.filter { !$0.isPicture })
+    }
+
     private func result(_ event: HostMessage) {
         if finishCall(event.nonce, event) { return }
         guard let nonce = event.nonce, let status = event.status else { return }
@@ -1588,9 +1644,18 @@ extension AppStore {
         if let index, let id = event.id, id != record.outbox[index].id { return }
         if status == "pending" {
             guard isOutstanding(nonce) else { return }
-            if let index, record.outbox[index].checkingOutcome != true {
-                record.outbox[index].checkingOutcome = true
-                persist()
+            if let index {
+                var changed = record.outbox[index].checkingOutcome != true
+                if changed { record.outbox[index].checkingOutcome = true }
+                if event.code == "waiting", record.outbox[index].delivery == .sending,
+                   let message = event.message, !message.isEmpty, record.outbox[index].deliveryMessage != message {
+                    record.outbox[index].deliveryCode = event.code
+                    record.outbox[index].deliveryMessage = message
+                    let item = record.outbox[index]
+                    conversations[item.id]?.update(item)
+                    changed = true
+                }
+                if changed { persist() }
             }
             scheduleCheck(nonce)
             return
@@ -1638,15 +1703,12 @@ extension AppStore {
         else { item.deliveryMessage = event.message }
         item.deliveryCode = event.code
         item.refusal = status == "rejected" ? Refusal(screen: event.screen, draft: event.draft, canClose: event.canClose) : nil
+        if status == "unknown", let draft = event.draft { item.refusal = Refusal(draft: draft, readOnly: true) }
         if goPast(item, at: index) { return }
-        if item.delivery == .delivered {
-            item.deliveredAt = clock.now.linkMilliseconds
-            // Pictures stay for the conversation.
-            throwAway(item.files?.filter { !$0.isPicture })
-        }
+        if item.delivery == .delivered { item.deliveredAt = clock.now.linkMilliseconds }
         let rows = conversations[id]?.items ?? cache.feeds[id]?.items ?? []
         if item.delivery == .delivered, item.echoID != nil, matchesFeed(item), rows.contains(where: item.matches) {
-            record.outbox.remove(at: index)
+            removeDelivery(at: index)
             conversations[id]?.removeLocal(nonce)
         } else {
             if item.delivery != .delivered && item.nonceEcho != true { item.echoID = nil }
@@ -1682,6 +1744,7 @@ extension AppStore {
     }
 
     private func finishLaunch(_ nonce: String) {
+        if restoredStarts[nonce] != nil { restoredStarts[nonce] = nil }
         stopChecking(nonce)
         checkingLaunch.remove(nonce)
         actions[nonce] = nil
@@ -1752,6 +1815,7 @@ extension AppStore {
         }
         var launch = intent
         if let id = event.id, !id.isEmpty, status != "pending" || event.created == true { launch.session = id }
+        if launch.session != nil, restoredStarts[nonce] != nil { restoredStarts[nonce] = nil }
         let handle = actions[nonce] ?? launchHandles[nonce]
         let queried = checkingLaunch.remove(nonce) != nil
         if launch.created && launch.awaitingSubmission != true && status == "delivered" &&
@@ -1804,10 +1868,11 @@ extension AppStore {
                 chat.removeLocal(nonce)
                 if draft {
                     finishLaunch(nonce)
-                    let current = card(id)
+                    let current = launch.needsAdoption == true ? nil : card(id)
                     var owner = original?.recipient ?? (current?.agent == launch.kind ? DraftRecipient(current) :
                         DraftRecipient(agent: launch.kind, key: nil, title: current?.title))
-                    if original?.awaitingRecipient == true || (original == nil && current == nil) { owner.awaitingFirstCard = true }
+                    if original == nil && launch.needsAdoption == true { owner.mixed = true }
+                    else if original?.awaitingRecipient == true || (original == nil && current == nil) { owner.awaitingFirstCard = true }
                     mergeDraft(text, in: id, for: owner)
                     handle?.returnedToDraft()
                     persist()
@@ -1816,11 +1881,12 @@ extension AppStore {
                     return
                 }
             } else {
-                let recipient = sessions.first { $0.id == id && $0.agent == launch.kind && $0.canReceiveDraft }
+                let recipient = launch.needsAdoption == true ? nil : sessions.first { $0.id == id && $0.agent == launch.kind && $0.canReceiveDraft }
                 var item = index.map { record.outbox[$0] } ??
                     OutgoingItem(id: id, nonce: nonce, text: text, mode: .submit, madeAt: launch.madeAt,
                                  attemptedAt: launch.madeAt, isLaunch: true, agent: launch.kind, key: recipient?.key,
-                                 awaitingRecipient: recipient == nil ? true : nil,
+                                 awaitingRecipient: recipient == nil && launch.needsAdoption != true ? true : nil,
+                                 needsAdoption: launch.needsAdoption,
                                  title: card(id)?.title)
                 item.delivery = delivery
                 item.deliveryMessage = event.message
@@ -1946,6 +2012,7 @@ extension AppStore {
         if let text = message.text, record.drafts[id] == text {
             updateDraft("", for: id)
         }
+        watchAction(nonce)
         storing.insert(nonce)
         persist { [weak self] success in
             self?.storing.remove(nonce)
@@ -1956,7 +2023,6 @@ extension AppStore {
                 self.finishAnswer(nonce, state: .rejected(success ? changed : LinkIssue.storage.localizedDescription))
                 return
             }
-            self.watchAction(nonce)
             self.connection.send(message, ping: true)
         }
         return pending
@@ -2111,14 +2177,14 @@ extension AppStore {
     }
 
     private func watchAction(_ nonce: String) {
-        awaitingResult[nonce] = clock.after(15) { [weak self] in
+        actionDeadlines[nonce] = clock.after(15) { [weak self] in
             if self?.record.answers?[nonce] != nil {
                 self?.finishAnswer(nonce, state: .unknown)
                 return
             }
             self?.actions.removeValue(forKey: nonce)?.settle(.unknown)
             if let id = self?.interrupted.first(where: { $0.value.nonce == nonce })?.key { self?.interrupted[id] = nil }
-            self?.awaitingResult[nonce] = nil
+            self?.stopChecking(nonce)
             self?.endClose(nonce, isDone: false)
             self?.peekIfIdle()
         }
@@ -2311,7 +2377,7 @@ extension AppStore {
     /// Claude puts the text of a turn that was stopped early back into its editor. It stands in the
     /// conversation already, so the message goes past it: at once, one time, and it is no draft here.
     private func goPast(_ item: OutgoingItem, at index: Int) -> Bool {
-        guard let stop = interrupted.removeValue(forKey: item.id), stop.confirmed, stop.agent == item.agent, stop.key == item.key,
+        guard let stop = interrupted.removeValue(forKey: item.id), !item.isUncertain, stop.confirmed, stop.agent == item.agent, stop.key == item.key,
               let row = lastSaid(in: item.id), row.id == stop.prompt, row.text == stop.text,
               item.mac == nil, let draft = item.refusal?.draft,
               item.refusal?.ways(item.deliveryCode).contains(.aside) == true,
@@ -2551,6 +2617,8 @@ extension AppStore {
     }
 
     func draftAgent(in id: SessionID) -> AgentKind? { record.recipients?[id]?.agent }
+
+    func uncertainDraft(in id: SessionID) -> Bool { record.recipients?[id]?.isUncertain == true }
 
     func draftTarget(in id: SessionID) -> DraftTarget {
         guard let current = card(id), current.canReceiveDraft else { return .shell }
@@ -2840,7 +2908,6 @@ extension AppStore {
         guard let files = item.files else { return }
         record.sent = (record.sent ?? [:]).merging([item.nonce: SentFiles(id: item.id, files: files)]) { $1 }
         if fromDraft, record.attached?[item.id]?.map(\.id) == files.map(\.id) { record.attached?[item.id] = nil }
-        publishFiles()
     }
 
     private func publishFiles() {

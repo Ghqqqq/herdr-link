@@ -24,6 +24,7 @@ struct OutgoingItem: Codable, Equatable {
     var restoredDraft: Bool?
     var launchConfirmed: Bool?
     var awaitingRecipient: Bool?
+    var needsAdoption: Bool?
     var title: String?
     // A resolved recipient can be used for recovery, but a replay of a
     // previously attempted nonce must retain the exact original payload.
@@ -43,6 +44,7 @@ struct OutgoingItem: Codable, Equatable {
 
     var recipient: DraftRecipient {
         var owner = DraftRecipient(agent: agent, key: key, title: title)
+        if needsAdoption == true { owner.mixed = true }
         if isUncertain { owner.isUncertain = true }
         return owner
     }
@@ -56,7 +58,7 @@ struct OutgoingItem: Codable, Equatable {
         FeedItem(id: "local-" + nonce, kind: .user, at: madeAt, text: text, nonce: nonce, delivery: delivery,
                  mayDuplicate: delivery == .unknown || duplicateRisk == true, deliveryMessage: deliveryMessage,
                  deliveryCode: deliveryCode, refusal: refusal, isCommand: isCommand == true, afterStop: afterStop == true,
-                 sentAt: deliveredAt ?? attemptedAt)
+                 sentAt: deliveredAt ?? attemptedAt, nonceEcho: nonceEcho == true)
     }
 
     func matches(_ row: FeedItem) -> Bool {
@@ -84,6 +86,9 @@ struct OutgoingItem: Codable, Equatable {
 
     var active: Bool { isLaunch != true && (delivery == .queued || delivery == .sending) }
 
+    // Even after the assistant reports a discard, its record takes precedence.
+    var awaitsRecord: Bool { delivery == .delivered || deliveryCode == "dropped" && deliveredAt != nil }
+
     var expiresAt: Int64? {
         if isLaunch == true && launchConfirmed != true { return nil }
         if active { return madeAt + 12 * 60 * 60 * 1000 }
@@ -110,6 +115,7 @@ struct LaunchIntent: Codable {
     // Explicit pending/created differs from a legacy early delivered reply.
     var awaitingSubmission: Bool?
     var overdue: Bool?
+    var needsAdoption: Bool?
     /// What the user saw when the order was given. Nil for a shell and for older records.
     var access: LaunchAccess?
     /// Name of the old conversation that it goes on with.
@@ -219,6 +225,27 @@ struct PhoneRecord: Codable {
     var sentRecipients: [String: DraftRecipient]?
 
     func hasFiles(_ id: SessionID) -> Bool { attached?[id]?.isEmpty == false }
+
+    // After a gap, the first card we see can already be a replacement.
+    mutating func lostLaunchRecipients() {
+        for nonce in (launches ?? [:]).keys where launches?[nonce]?.text != nil {
+            launches?[nonce]?.needsAdoption = true
+        }
+        for index in outbox.indices where outbox[index].isLaunch == true && outbox[index].key == nil {
+            outbox[index].awaitingRecipient = nil
+            outbox[index].needsAdoption = true
+        }
+        for id in (recipients ?? [:]).keys where recipients?[id]?.awaitingFirstCard == true {
+            recipients?[id]?.awaitingFirstCard = nil
+            recipients?[id]?.mixed = true
+        }
+        for (id, drafts) in returned ?? [:] {
+            for index in drafts.indices where drafts[index].recipient?.awaitingFirstCard == true {
+                returned?[id]?[index].recipient?.awaitingFirstCard = nil
+                returned?[id]?[index].recipient?.mixed = true
+            }
+        }
+    }
 
     mutating func attach(_ files: [Attachment], to id: SessionID, for recipient: DraftRecipient? = nil) {
         guard !files.isEmpty else { return }

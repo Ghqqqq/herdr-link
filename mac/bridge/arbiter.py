@@ -83,7 +83,7 @@ def prune(tids):
 
 
 @asynccontextmanager
-async def creation_gate(worker, *, creating=False):
+async def creation_gate(worker, *, creating=False, try_only=False):
     # tab.create can publish a pane.created event before it returns the
     # terminal id. Fence that gap until the per-terminal lock is held.
     with await worker.io(open_file, "@launch", ".creating") as file:
@@ -94,13 +94,13 @@ async def creation_gate(worker, *, creating=False):
                 fcntl.flock(file, mode | fcntl.LOCK_NB)
                 break
             except BlockingIOError:
-                require(time.monotonic() < deadline, "busy")
+                require(not try_only and time.monotonic() < deadline, "busy")
                 await asyncio.sleep(.01)
         yield
 
 
 @asynccontextmanager
-async def hold(worker, tid, *, immediate=False, generation=None, newborn=False):
+async def hold(worker, tid, *, immediate=False, generation=None, newborn=False, try_only=False):
     """Never sleep on a file lock in the Herdr executor."""
     deadline = time.monotonic() + 3
     local = worker.lock("terminal", tid)
@@ -109,8 +109,9 @@ async def hold(worker, tid, *, immediate=False, generation=None, newborn=False):
     try:
         async with asyncio.timeout_at(deadline):
             if not newborn and not immediate:
-                async with creation_gate(worker):
+                async with creation_gate(worker, try_only=try_only):
                     pass
+            require(not try_only or not local.locked(), "busy")
             await local.acquire()
     except TimeoutError:
         raise Reject("busy")
@@ -127,7 +128,7 @@ async def hold(worker, tid, *, immediate=False, generation=None, newborn=False):
                     lock(file)
                     break
                 except BlockingIOError:
-                    if immediate:
+                    if immediate or try_only:
                         raise Reject("busy")
                     await asyncio.sleep(.02)
             if immediate:
@@ -161,7 +162,7 @@ async def stop_claim(worker, tid, turn):
 
 
 @asynccontextmanager
-async def active(worker, tid):
+async def active(worker, tid, *, try_only=False):
     """Shared presence marker. Other actions can proceed during confirmation."""
     with await worker.io(open_file, tid, ".active") as file:
         # A manual key already at the socket may be finishing its write.
@@ -171,7 +172,7 @@ async def active(worker, tid):
                 lock(file, fcntl.LOCK_SH)
                 break
             except BlockingIOError:
-                require(time.monotonic() < deadline, "busy")
+                require(not try_only and time.monotonic() < deadline, "busy")
                 await asyncio.sleep(.001)
         require(os.pwrite(file.fileno(), secrets.token_bytes(16), 0) == 16, "unavailable")
         yield

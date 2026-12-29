@@ -32,9 +32,13 @@ def private_file(path):
     return fd
 
 
+def folder():
+    return Path(os.getenv("HERDR_LINK_STATE") or Path.home() / ".config/herdr/iphone-net")
+
+
 class Ledger:
     def __init__(self):
-        root = Path(os.getenv("HERDR_LINK_STATE") or Path.home() / ".config/herdr/iphone-net")
+        root = folder()
         root.mkdir(parents=True, exist_ok=True, mode=0o700)
         info = root.lstat()
         if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid():
@@ -190,6 +194,19 @@ class Ledger:
             if "engine" in record:
                 self.db.execute("INSERT OR REPLACE INTO engines VALUES (?,?)",
                                 (record["nonce"], json.dumps(record["engine"])))
+
+    def drop(self, nonce):
+        """The assistant had only queued this message and threw it away."""
+        with self.db:
+            updated = self.db.execute("UPDATE actions SET status='rejected',code='dropped',updated=? "
+                                      "WHERE nonce=? AND kind='send' AND status='delivered'", (self.time(), nonce))
+        return self.lookup(nonce) if updated.rowcount else None
+
+    def dropped(self):
+        """For a phone that was away when it happened."""
+        return [self.lookup(n) for n, in self.db.execute(
+            "SELECT nonce FROM actions WHERE status='rejected' AND code='dropped' AND updated>? ORDER BY rowid",
+            (self.time() - 86_400_000,)).fetchall()]
 
     def complete(self, record, code, action):
         digest = self.digest(action)

@@ -2578,7 +2578,8 @@ extension Core2Tests {
     }
 
     @MainActor func testUncertaintySurvivesADeferredReturnToDraftBeforeRemoval() throws {
-        for answer in [false, true] {
+        for status in ["answer", "unknown", "recorded"] {
+            let answer = status == "answer"
             let rig = Rig()
             let store = try rig.online()
             let chat = store.conversation(rig.id)
@@ -2595,19 +2596,20 @@ extension Core2Tests {
             let request = try XCTUnwrap(rig.current.sent(answer ? "answer" : "send").first)
             chat.isComposing = true
             chat.draft = "新输入"
-            if answer {
-                rig.current.result(request, "unknown")
-            } else {
+            if status == "recorded" {
                 let row = FeedItem(id: "record", kind: .user, text: request.text, nonce: request.nonce)
                 rig.current.snapshot(rig.id, items: [row])
                 rig.current.result(request, "rejected")
-                XCTAssertTrue(chat.putBack(try XCTUnwrap(request.nonce)))
+                XCTAssertFalse(chat.putBack(try XCTUnwrap(request.nonce)))
+            } else {
+                rig.current.result(request, "unknown")
+                if !answer { XCTAssertTrue(chat.putBack(try XCTUnwrap(request.nonce))) }
             }
             let target = rig.card("target")
             rig.current.inbox([target])
             XCTAssertEqual(store.leftovers.first?.isUncertain, true)
             chat.isComposing = false
-            XCTAssertEqual(chat.draft, "原文\n新输入")
+            XCTAssertEqual(chat.draft, status == "recorded" ? "新输入" : "原文\n新输入")
             XCTAssertFalse(store.moveLeftover(rig.id, to: target))
             let restored = rig.make()
             rig.current.inbox([target])
@@ -3471,5 +3473,400 @@ extension Core2Tests {
         XCTAssertGreaterThan(count.changes, 0)
         let notice = LinkNotice(link: .waiting(since: rig.clock.now), inboxAt: store.inboxAt)
         XCTAssertTrue(notice?.text.contains(Words.clock(rig.clock.now)) == true)
+    }
+}
+
+@MainActor final class SendRepairTests: XCTestCase {
+    func testReturningOrRetargetingAnUncertainSendCannotWriteWithoutAsking() throws {
+        for putBack in [true, false] {
+            let rig = Rig(), store = try rig.online(), chat = store.conversation(rig.id)
+            chat.draft = "再看一眼"
+            XCTAssertTrue(chat.send(.submit))
+            let sent = try XCTUnwrap(rig.current.sent("send").first)
+            let nonce = try XCTUnwrap(sent.nonce)
+            rig.current.result(sent, "unknown")
+            if putBack {
+                XCTAssertTrue(chat.putBack(nonce))
+                XCTAssertFalse(chat.send(.submit))
+                XCTAssertEqual(chat.draft, sent.text)
+            } else {
+                var replacement = rig.card()
+                replacement.key = "other"
+                rig.current.inbox([replacement])
+                XCTAssertFalse(chat.retarget(nonce, to: replacement))
+            }
+            XCTAssertEqual(rig.current.sent("send"), [sent])
+            if putBack {
+                let check = try XCTUnwrap(chat.sendCheck)
+                XCTAssertTrue(SendTrouble.warning(check.card.title).contains("可能会重复"))
+                XCTAssertTrue(chat.confirm(check) { XCTAssertTrue(chat.send(.submit)) })
+                XCTAssertFalse(chat.confirm(check) { XCTFail("Confirmed twice") })
+            } else {
+                XCTAssertTrue(chat.retarget(nonce, to: try XCTUnwrap(store.card(rig.id)), confirmed: true))
+                XCTAssertEqual(rig.current.sent("send").last?.key, "other")
+            }
+            XCTAssertEqual(rig.current.sent("send").count, 2)
+            XCTAssertNotEqual(rig.current.sent("send").last?.nonce, nonce)
+            XCTAssertEqual(chat.items.last?.mayDuplicate, true)
+        }
+    }
+
+    func testConfirmationBelongsToTheShownDraftAndConversationAfterRelaunch() throws {
+        let rig = Rig(), store = try rig.online(), chat = store.conversation(rig.id)
+        chat.draft = "看看"
+        chat.send(.submit)
+        let sent = try XCTUnwrap(rig.current.sent("send").first)
+        rig.current.result(sent, "unknown")
+        XCTAssertTrue(chat.putBack(try XCTUnwrap(sent.nonce)))
+        let restored = rig.make(), editor = restored.conversation(rig.id)
+        rig.current.inbox([rig.card()])
+        XCTAssertFalse(editor.send(.submit))
+        let check = try XCTUnwrap(editor.sendCheck)
+        editor.draft += "别的"
+        XCTAssertFalse(editor.confirm(check) { XCTFail("New words") })
+        editor.draft = "看看"
+        try rig.current.recipient("codex", key: "new")
+        XCTAssertTrue(editor.adoptDraft())
+        XCTAssertFalse(editor.confirm(check) { XCTFail("New target") })
+        XCTAssertFalse(editor.send(.fill))
+        XCTAssertNil(editor.sendAfterStop())
+        XCTAssertTrue(rig.current.sent("send").isEmpty)
+    }
+
+    func testAnExactEchoStillCountsAfterTheMacStopsShowingIt() throws {
+        let rig = Rig(), store = try rig.online(), chat = store.conversation(rig.id)
+        chat.open()
+        chat.draft = "看看"
+        XCTAssertTrue(chat.send(.submit))
+        let sent = try XCTUnwrap(rig.current.sent("send").first)
+        let nonce = try XCTUnwrap(sent.nonce)
+        rig.current.snapshot(rig.id, items: [.init(id: "echo", kind: .user, text: sent.text, nonce: nonce)])
+        rig.current.result(sent, "rejected")
+        rig.current.snapshot(rig.id, gen: "new")
+        let row = try XCTUnwrap(chat.items.first)
+        XCTAssertEqual(SendTrouble(row, recovery: chat.recovery(nonce))?.steps, [])
+        XCTAssertFalse(chat.retry(nonce))
+        XCTAssertFalse(chat.putBack(nonce))
+        XCTAssertEqual(rig.current.sent("send"), [sent])
+    }
+
+    func testUnreadablePreviewsCannotAuthorizeSure() throws {
+        for screen in [[], [""], [" ", "\t", "　"], ["\u{200B}"]] {
+            let rig = Rig(), store = try rig.online(), chat = store.conversation(rig.id)
+            chat.draft = "看看"
+            chat.send(.submit)
+            let nonce = try XCTUnwrap(rig.current.sent("send").first?.nonce)
+            rig.current.emit(HostMessage(type: "result", nonce: nonce, status: "rejected", code: "unavailable", screen: screen))
+            let row = try XCTUnwrap(chat.items.first)
+            let shown = try XCTUnwrap(SendTrouble(row, recovery: chat.recovery(nonce)))
+            XCTAssertTrue(shown.screen.isEmpty)
+            XCTAssertFalse(shown.steps.contains(.go(.sure)))
+            XCTAssertFalse(chat.retry(nonce, by: .sure))
+        }
+    }
+
+    func testUnknownAfterTypingKeepsTheMacDraftForReadingOnly() throws {
+        let rig = Rig(), store = try rig.online(), chat = store.conversation(rig.id)
+        chat.draft = "看看"
+        chat.send(.submit)
+        let nonce = try XCTUnwrap(rig.current.sent("send").first?.nonce)
+        rig.current.emit(HostMessage(type: "result", nonce: nonce, status: "unknown", code: "draft", message: "请先核对", draft: "还在这里"))
+        let row = try XCTUnwrap(chat.items.first)
+        let shown = try XCTUnwrap(SendTrouble(row, recovery: chat.recovery(nonce)))
+        XCTAssertEqual(shown.draft, "还在这里")
+        XCTAssertEqual(row.refusal?.ways("draft"), [])
+        XCTAssertEqual(shown.reason, "请先核对")
+        XCTAssertEqual(shown.steps, [.again(twice: true), .putBack, .terminal])
+        XCTAssertFalse(chat.retry(nonce, by: .join))
+        XCTAssertFalse(chat.retry(nonce, by: .aside))
+        XCTAssertTrue(chat.draft.isEmpty)
+    }
+
+    func testAStopThatStaysPendingReleasesItsHeldTextWithoutSending() async throws {
+        let rig = Rig(), store = try rig.online(), chat = store.conversation(rig.id)
+        var card = rig.card()
+        card.state = .working
+        card.turn = .working
+        rig.current.inbox([card])
+        rig.current.answerPings()
+        let actions = Actions(store: store, toaster: Toaster())
+        chat.draft = "先停下"
+        XCTAssertTrue(actions.interrupt(card, with: chat))
+        let stop = try XCTUnwrap(rig.current.sent("stop").first)
+        rig.current.result(stop, "pending")
+        rig.clock.advance(15_000)
+        for _ in 0..<50 where actions.stopping.contains(rig.id) { await Task.yield() }
+        XCTAssertFalse(actions.stopping.contains(rig.id))
+        XCTAssertEqual(chat.items.first?.afterStop, false)
+        guard case .failed = chat.items.first?.delivery else { return XCTFail("Held text stayed locked") }
+        XCTAssertEqual(rig.current.sent("stop"), [stop])
+        XCTAssertTrue(rig.current.sent("send").isEmpty)
+    }
+
+    func testPendingAndReconnectCannotExtendAnAnswerOrStop() throws {
+        for answer in [true, false] {
+            for reconnect in [true, false] {
+                let rig = Rig(), store = try rig.online()
+                rig.current.answerPings()
+                var card = rig.card()
+                let prompt = Prompt(id: "ask", fp: "fp", kind: .choice, title: "哪一个？", options: [], freeText: true, assurance: .checked)
+                card.state = answer ? .needsYou : .working
+                if answer { card.prompt = prompt }
+                rig.current.inbox([card])
+                let pending = answer ? store.answer(prompt, in: rig.id, with: .text("第一个")) : store.stop(card)
+                let kind = answer ? "answer" : "stop"
+                let sent = try XCTUnwrap(rig.current.sent(kind).first)
+                rig.clock.advance(1_000)
+                if reconnect {
+                    rig.current.closed?(nil)
+                    rig.current.welcome()
+                } else {
+                    rig.current.result(sent, "pending")
+                }
+                rig.current.answerPings()
+                rig.clock.advance(13_999)
+                XCTAssertEqual(pending.state, .sending)
+                XCTAssertFalse(rig.current.sent("outcome").isEmpty)
+                rig.clock.advance(1)
+                XCTAssertEqual(pending.state, .unknown)
+                XCTAssertEqual(rig.sockets.flatMap { $0.sent(kind) }, [sent])
+                if answer { XCTAssertEqual(store.conversation(rig.id).draft, "第一个") }
+                rig.current.result(sent)
+                XCTAssertEqual(pending.state, .unknown)
+            }
+        }
+    }
+
+    func testAColdLaunchStaysVisibleUntilCreationAndCannotBlockForever() throws {
+        let rig = Rig(), store = try rig.online()
+        _ = store.launch(.codex, like: nil, text: "先看看")
+        let nonce = try XCTUnwrap(rig.current.sent("launch").first?.nonce)
+        store.scene(.background)
+        rig.clock.advance(3_000)
+        let restored = rig.make(), launches = Launches(store: restored)
+        XCTAssertEqual(launches.running.map(\.text), ["先看看"])
+        rig.current.welcome()
+        let id = "term_started"
+        rig.current.emit(HostMessage(type: "result", id: id, nonce: nonce, status: "pending", created: true))
+        XCTAssertTrue(launches.running.isEmpty)
+        rig.current.inbox([rig.card(id)])
+        restored.scene(.background)
+        rig.clock.advance(86_400_000)
+        restored.scene(.active)
+        rig.current.welcome()
+        rig.current.inbox([rig.card(id)])
+        let chat = restored.conversation(id)
+        XCTAssertEqual(chat.items.first?.delivery, .unknown)
+        XCTAssertFalse(chat.retry(nonce))
+        XCTAssertTrue(rig.current.sent("outcome").contains { $0.nonces?.contains(nonce) == true })
+        chat.draft = "下一条"
+        XCTAssertTrue(chat.send(.submit))
+        XCTAssertEqual(rig.current.sent("send").map(\.text), ["下一条"])
+        XCTAssertTrue(rig.current.sent("launch").isEmpty)
+    }
+
+    func testDisconnectedLaunchDoesNotBorrowAReplacementKey() throws {
+        for created in [false, true] {
+            for cardFirst in [false, true] {
+                let rig = Rig(), store = try rig.online()
+                _ = store.launch(.codex, like: nil, text: "先看看")
+                let nonce = try XCTUnwrap(rig.current.sent("launch").first?.nonce)
+                let id = "term_started"
+                if created { rig.current.emit(HostMessage(type: "result", id: id, nonce: nonce, status: "pending", created: true)) }
+                rig.current.closed?(nil)
+                rig.current.welcome()
+                var replacement = rig.card(id)
+                replacement.key = "other"
+                if cardFirst { rig.current.inbox([replacement]) }
+                rig.current.emit(HostMessage(type: "result", id: id, nonce: nonce, status: "delivered", code: "not_sent"))
+                if !cardFirst { rig.current.inbox([replacement]) }
+                let chat = store.conversation(id)
+                XCTAssertEqual(chat.draft, "先看看")
+                XCTAssertEqual(chat.draftTarget, .newConversation)
+                XCTAssertFalse(chat.send(.submit))
+                XCTAssertTrue(rig.current.sent("send").isEmpty)
+            }
+        }
+    }
+
+    func testWaitingAndFollowingRowsChangeOnlyWhenTheirStatusChanges() throws {
+        let rig = Rig(), store = try rig.online(), chat = store.conversation(rig.id)
+        rig.current.answerPings()
+        chat.draft = "先看看"
+        chat.send(.submit)
+        let first = try XCTUnwrap(rig.current.sent("send").first)
+        let nonce = try XCTUnwrap(first.nonce)
+        let waiting = HostMessage(type: "result", id: rig.id, nonce: nonce, status: "pending", code: "waiting", message: "正在等输入框就绪")
+        rig.current.emit(waiting)
+        chat.draft = "下一条"
+        chat.send(.submit)
+        XCTAssertEqual(chat.items.map(\.deliveryMessage), ["正在等输入框就绪", "等上一条发出"])
+        let revision = chat.revision
+        rig.current.emit(waiting)
+        rig.current.result(first, "pending")
+        XCTAssertEqual(chat.revision, revision)
+        XCTAssertFalse(chat.withdraw(nonce, toDraft: true))
+        rig.clock.advance(3_000)
+        XCTAssertTrue(rig.current.sent("outcome").contains { $0.nonces == [nonce] })
+        XCTAssertFalse(chat.withdraw(nonce, toDraft: true))
+        XCTAssertEqual(rig.current.sent("send"), [first])
+        rig.current.result(first)
+        XCTAssertEqual(chat.items.map(\.delivery), [.delivered, .sending])
+        XCTAssertNil(chat.items.last?.deliveryMessage)
+        rig.current.emit(waiting)
+        XCTAssertEqual(chat.items.first?.delivery, .delivered)
+        XCTAssertEqual(rig.current.sent("send").map(\.text), ["先看看", "下一条"])
+    }
+
+    func testWaitingSurvivesRestartAndOnlyAsksForTheOutcome() throws {
+        let rig = Rig(), store = try rig.online(), chat = store.conversation(rig.id)
+        chat.draft = "看看"
+        chat.send(.submit)
+        let first = try XCTUnwrap(rig.current.sent("send").first)
+        let nonce = try XCTUnwrap(first.nonce)
+        rig.current.emit(HostMessage(type: "result", nonce: nonce, status: "pending", code: "waiting", message: "正在等输入框就绪"))
+        let restored = rig.make(), open = restored.conversation(rig.id)
+        rig.current.inbox([rig.card()])
+        XCTAssertEqual(open.items.first?.deliveryMessage, "正在等输入框就绪")
+        XCTAssertEqual(rig.current.sent("outcome").first?.nonces, [nonce])
+        rig.current.result(first, "rejected")
+        XCTAssertEqual(open.items.first?.deliveryMessage, "请求已变化")
+        XCTAssertTrue(rig.current.sent("send").isEmpty)
+    }
+
+    func testCardKeepsOnlyKnownFallbackReasons() throws {
+        let words = ["reopen": "这个窗口通过终端收发，重新打开这个对话后会直接连接",
+                     "reconnecting": "正在重新连接，暂时通过终端收发", "terminal": "这个窗口通过终端收发"]
+        for value in ["reopen", "reconnecting", "terminal", "future"] {
+            let raw = #"{"id":"term_a","agent":"codex","title":"A","folder":"b","state":"idle","stateAt":1,"feed":"ready","fallback":"\#(value)"}"#
+            let card = try JSONDecoder().decode(SessionCard.self, from: Data(raw.utf8))
+            XCTAssertEqual(try encodedFields(card)["fallback"] as? String, value == "future" ? nil : value)
+            XCTAssertEqual(card.fallback?.words, words[value])
+            for delivery in [Delivery.unknown, .failed("没有发出去")] {
+                let row = FeedItem(id: "r", kind: .user, delivery: delivery, deliveryMessage: "请核对")
+                let reason = try XCTUnwrap(SendTrouble(row, recovery: .retry, fallback: card.fallback)?.reason)
+                XCTAssertEqual(reason, value == "reopen" ? "请核对。" + (words["reopen"] ?? "") : "请核对")
+            }
+        }
+    }
+}
+
+@MainActor final class DroppedSendTests: XCTestCase {
+    private let reason = "打断时它还在排队，没有被读到"
+
+    private func drop(_ nonce: String, in id: String = "term_a") throws -> HostMessage {
+        try XCTUnwrap(HostMessage.decode(#"{"type":"result","id":"\#(id)","nonce":"\#(nonce)","status":"rejected","code":"dropped","late":true,"message":"\#(reason)"}"#))
+    }
+
+    func testOnlyOneFailureWithoutDisturbingTheNextSend() throws {
+        let rig = Rig(), store = try rig.online(), chat = store.conversation(rig.id)
+        for text in ["第一条", "第二条", "第三条"] {
+            chat.draft = text
+            XCTAssertTrue(chat.send(.submit))
+        }
+        let first = try XCTUnwrap(rig.current.sent("send").first)
+        let nonce = try XCTUnwrap(first.nonce), late = try drop(nonce)
+        rig.current.result(first)
+        let second = try XCTUnwrap(rig.current.sent("send").last)
+        XCTAssertEqual(second.text, "第二条")
+        rig.current.emit(late)
+        XCTAssertEqual(chat.items.map(\.delivery), [.failed(reason), .sending, .queued])
+        XCTAssertEqual(chat.items.map(\.text), ["第一条", "第二条", "第三条"])
+        let trouble = try XCTUnwrap(SendTrouble(try XCTUnwrap(chat.items.first), recovery: chat.recovery(nonce)))
+        XCTAssertEqual(trouble.reason, reason)
+        XCTAssertEqual(trouble.steps, [.again(twice: false), .putBack])
+        XCTAssertEqual(store.stuck[rig.id], Stuck(first: nonce, failed: 1))
+        let saved = rig.disk.saves, revision = chat.revision
+        rig.current.emit(late)
+        XCTAssertEqual(rig.disk.saves, saved)
+        XCTAssertEqual(chat.revision, revision)
+        XCTAssertEqual(rig.current.sent("send"), [first, second])
+        rig.current.result(second)
+        XCTAssertEqual(rig.current.sent("send").map(\.text), ["第一条", "第二条", "第三条"])
+        XCTAssertTrue(chat.retry(nonce))
+        rig.current.emit(late)
+        XCTAssertTrue(store.stuck.isEmpty)
+        XCTAssertEqual(chat.items.map(\.delivery), [.delivered, .sending, .queued])
+        rig.current.result(try XCTUnwrap(rig.current.sent("send").last))
+        XCTAssertEqual(rig.current.sent("send").map(\.text), ["第一条", "第二条", "第三条", "第一条"])
+        XCTAssertNotEqual(rig.current.sent("send").last?.nonce, nonce)
+    }
+
+    func testLateNoticeAfterRelaunchAndAfterReturningToTheEditor() throws {
+        let rig = Rig(), store = try rig.online(), chat = store.conversation(rig.id)
+        chat.draft = "第一条"
+        chat.send(.submit)
+        let sent = try XCTUnwrap(rig.current.sent("send").first)
+        let nonce = try XCTUnwrap(sent.nonce), late = try drop(nonce)
+        rig.current.result(sent)
+        rig.disk.record = try JSONDecoder().decode(PhoneRecord.self, from: JSONEncoder().encode(rig.disk.record))
+        let second = rig.make()
+        rig.current.inbox([rig.card()])
+        rig.current.emit(late)
+        XCTAssertEqual(second.conversation(rig.id).items.first?.delivery, .failed(reason))
+        let third = rig.make(), open = third.conversation(rig.id)
+        rig.current.inbox([rig.card()])
+        XCTAssertEqual(open.items.first?.deliveryCode, "dropped")
+        XCTAssertTrue(open.putBack(nonce))
+        rig.current.emit(late)
+        XCTAssertEqual(open.draft, sent.text)
+        XCTAssertTrue(open.items.isEmpty)
+        XCTAssertTrue(third.stuck.isEmpty)
+        XCTAssertTrue(rig.current.sent("send").isEmpty)
+        XCTAssertTrue(open.send(.submit))
+        XCTAssertNil(open.sendCheck)
+    }
+
+    func testOnlyTheNamedUnrecordedDeliveryCanChange() throws {
+        let rig = Rig(), store = try rig.online(), chat = store.conversation(rig.id)
+        chat.draft = "第一条"
+        chat.send(.submit)
+        let sent = try XCTUnwrap(rig.current.sent("send").first)
+        let nonce = try XCTUnwrap(sent.nonce)
+        rig.current.emit(try drop(nonce))
+        XCTAssertEqual(chat.items.first?.delivery, .sending)
+        rig.current.result(sent)
+        let revision = chat.revision
+        rig.current.emit(try drop("another"))
+        rig.current.emit(try drop(nonce, in: "other"))
+        rig.current.emit(HostMessage(type: "result", id: rig.id, nonce: nonce, status: "rejected", code: "dropped"))
+        var other = try drop(nonce)
+        other.code = "gone"
+        rig.current.emit(other)
+        other.code = "dropped"
+        other.status = "unknown"
+        rig.current.emit(other)
+        XCTAssertEqual(chat.revision, revision)
+        XCTAssertEqual(chat.items.first?.delivery, .delivered)
+        rig.current.emit(try drop(nonce))
+        XCTAssertEqual(chat.items.first?.delivery, .failed(reason))
+    }
+
+    func testTheRecordWinsInEitherOrderWithOrWithoutANonce() throws {
+        for recordedFirst in [false, true] {
+            for exact in [false, true] {
+                let rig = Rig(), store = try rig.online(), chat = store.conversation(rig.id)
+                chat.open()
+                chat.draft = "第一条"
+                chat.send(.submit)
+                let sent = try XCTUnwrap(rig.current.sent("send").first)
+                let nonce = try XCTUnwrap(sent.nonce), late = try drop(nonce)
+                let row = FeedItem(id: "record", kind: .user, at: sent.madeAt, text: sent.text, nonce: exact ? nonce : nil)
+                rig.current.result(sent)
+                if recordedFirst { rig.current.snapshot(rig.id, items: [row]) }
+                rig.current.emit(late)
+                if !recordedFirst {
+                    XCTAssertEqual(chat.items.first?.delivery, .failed(reason))
+                    rig.current.snapshot(rig.id, items: [row])
+                }
+                rig.current.emit(late)
+                XCTAssertEqual(chat.items, [row])
+                XCTAssertTrue(rig.disk.record?.outbox.isEmpty == true)
+                XCTAssertTrue(store.stuck.isEmpty)
+                XCTAssertFalse(chat.retry(nonce))
+                XCTAssertFalse(chat.putBack(nonce))
+                XCTAssertEqual(rig.current.sent("send"), [sent])
+            }
+        }
     }
 }

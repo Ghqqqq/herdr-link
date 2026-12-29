@@ -105,7 +105,10 @@ def codex_viewer(screen):
         return rows[0], footer
 
 
-_DOTS = re.compile(r"[\u2801-\u28ff]")
+# Codex 0.180 bottom_pane/chat_composer/sparkle{,_field}.rs: eight
+# single dots, only while the *empty* placeholder is being rendered.
+_DOTS = re.compile(r"[⠁⠂⠄⠈⠐⠠⡀⢀]")
+_CODEX_GHOST = "Ask Codex to do anything"
 
 
 def _ground(row):
@@ -140,12 +143,7 @@ def unfill(ansi):
     Only the block above the status counts: messages have the same ground.
     For the first ten seconds small dots move over its empty cells."""
     rows = ansi.split("\n")
-    seen = []
-    for i, row in enumerate(rows):
-        ground, text = _ground(row)
-        if ground and _DOTS.search(text):
-            rows[i], text = _DOTS.sub(" ", row), _DOTS.sub(" ", text)
-        seen.append((ground, text))
+    seen = [_ground(row) for row in rows]
     end = len(rows) - 1
     status = 0
     while end >= 0 and seen[end][0] is None:
@@ -154,12 +152,31 @@ def unfill(ansi):
     start = end
     while start > 0 and seen[start-1][0] == seen[end][0]:
         start -= 1
+    if end - start < 2 or not status or not _codex_status([s for _, s in seen[end+1:]], rows[end+1:]):
+        return ansi
+    # No input can occupy either padding row.
+    for i in (start, end):
+        seen[i] = (seen[i][0], _DOTS.sub(" ", seen[i][1]))
+    if _DOTS.search(seen[end-1][1]):
+        # A phone paste next to a local Braille character must never
+        # verify as the phone text alone. Leave the transcript intact.
+        star = end - 1
+        label = _DOTS.sub(" ", seen[star][1]).rstrip()
+        if label in ("› " + _CODEX_GHOST, "» " + _CODEX_GHOST):
+            try:
+                ink = _ink(rows[star])
+            except _Unsafe:
+                return ansi
+            if all(style[0] for style in ink[2:2+len(_CODEX_GHOST)]):
+                rows[star] = _DOTS.sub(" ", rows[star])
+                seen[star] = (seen[star][0], label)
     # Codex may reserve several blank rows on the editor's ground above
     # an image. Keep just its immediate top border. Never skip a message.
     while start + 2 < end and not seen[start][1].strip() and not seen[start+1][1].strip():
         start += 1
-    if (end - start < 2 or not 1 <= status <= 3 or seen[start][1].strip() or seen[end][1].strip()
-            or not seen[start+1][1].startswith(("›", "!")) or len(seen[start][1]) != len(seen[end][1])):
+    if (seen[start][1].strip() or seen[end][1].strip()
+            or not seen[start+1][1].startswith(("›", "»", "!", " voice "))
+            or len(seen[start][1]) != len(seen[end][1])):
         return ansi     # with its dots: the caller gets the screen as it is
     for i in range(start, end + 1):
         if i in (start, end):
@@ -379,6 +396,9 @@ def _require(ok):
 # Only styling and OSC 8 links are expected in an already-rendered frame.
 # Never interpret terminal motion, concealed text, or directional overrides.
 _STYLE = re.compile(r"\x1b\[[0-9:;]*m|\x1b\]8;[^\x1b\x07\n]*(?:\x07|\x1b\\)")
+# Common Herdr paint only. Everything else, including combined attributes
+# and incomplete colour payloads, still goes through the concealment check.
+_PAINT = re.compile(r"\x1b\[(?:[012347]|[34]8;(?:5;\d{1,3}|2;\d{1,3};\d{1,3};\d{1,3}))m")
 # Protocol §2. A path, an assignment or a word inside code is data. Only
 # redact recognizable credential values, and hash the original content.
 _SECRET = re.compile(
@@ -431,17 +451,17 @@ def _lines(screen, *, editor=False, dialog=False):
     _require(0 < len(text) <= 512 * 1024)
     if screen.ansi:
         ansi = screen.ansi.replace("\r\n", "\n")
-        _require(len(ansi) <= 2 * 1024 * 1024 and _STYLE.sub("", ansi) == text)
-        _require(not re.search(r"\x1b\[(?:[01347];)*8(?:;|m)", ansi))
-        # Any other way to hide text. Nobody approves what the terminal hides.
-        _require(ansi_text.plain(ansi) == ansi_text.plain(text))
+        _require(len(ansi) <= 2 * 1024 * 1024)
+        if not editor or _PAINT.sub("", ansi) != text:
+            _require(_STYLE.sub("", ansi) == text)
+            _require(not re.search(r"\x1b\[(?:[01347];)*8(?:;|m)", ansi))
+            _require(ansi_text.plain(ansi) == ansi_text.plain(text))
     # A transcript can contain format characters such as emoji joiners.
     # For dialogs validate these on the consumed fields in _finish instead.
-    if dialog:
+    if dialog or editor:
         _require(not re.search(r"[\x00-\x09\x0b-\x1f\x7f-\x9f\ud800-\udfff]", text))
     else:
-        _require(all(c == "\n" or (editor and c == "\u200d")
-                     or unicodedata.category(c) not in ("Cc", "Cs", "Cf", "Zl", "Zp") for c in text))
+        _require(all(c == "\n" or unicodedata.category(c) not in ("Cc", "Cs", "Cf", "Zl", "Zp") for c in text))
     # Only LF starts a terminal row. A Unicode separator inside a transcript
     # must neither shift the ANSI row indices nor create a dialog boundary.
     lines = [s.rstrip() for s in text.removesuffix("\n").split("\n")]
@@ -2002,7 +2022,7 @@ _AGY_QUESTION = r"Question (\d+/\d+)(?::(?: (.+))?)?"
 _MODEL = (r"(?:(?:Gemini [\w. -]+|Claude (?:Opus|Sonnet) \d+\.\d+) · (?:none|low|medium|high|xhigh|max)"
           r"|Orchestrator(?: \((?:Neon|Carbon)\))?)")
 _AGY_BADGE = r"⚑ [1-9]\d* needs you · alt\+\[ agents"
-_AGY_STATUS = re.compile(r"esc to cancel(?: +(?:(?:auto · )?" + _MODEL +
+_AGY_STATUS = re.compile(r"esc to cancel(?: +(?:(?:(?:auto|accept-edits|plan) · )?" + _MODEL +
                          r"(?: · " + _AGY_BADGE + r")?|" + _AGY_BADGE + r"))?")
 _ARTIFACT_KEYS = (r"keyboard: ↑/↓ navigate y/n approve/reject shift\+a approve all "
                   r"p preview ctrl\+g open in editor esc done")
@@ -3099,6 +3119,9 @@ def claude_incomplete(screen):
 _TRANSCRIPT = re.compile(r"Browsing transcript · ↑↓/jk scroll · ←→/hl prompts · "
                          r"(?:⌃t details · )?(?:↵ rewind · )?esc back(?:  +.*)?", re.I)
 _SETTINGS = re.compile(r"Settings +Status +Config +Usage +Stats")
+# Codex 0.180 resume_picker.rs, picker footer. Even the compact version
+# changes sessions with Return. Esc there can exit or start a new session.
+_SESSION_PICKER = re.compile(r"\benter (?:resume|fork|restore)\b.*\besc (?:new|exit|clear|start new)\b", re.I)
 _METER = re.compile(r"[⠁-⣿✢✳✶✻✽✦✧✷✸✹✺✼✾✿❋◐◓◑◒]|[▀-▟]+|"
                     r"\d{1,2}(?::\d\d){1,2}(?: ?[ap]m)?|\d{1,3}(?:\.\d+)?%", re.I)
 
@@ -3136,6 +3159,7 @@ def page(agent, screen):
     # A neutral-looking but unrecognized "enter select" can be a request.
     # Only a navigation footer proves this is a page without safe buttons.
     return agent == "codex" and (_TRANSCRIPT.fullmatch(rows[-1]) is not None or
+        bool(_SESSION_PICKER.search(" ".join(rows[-3:]))) or
         "tab focus sort/filter" in " ".join(rows[-2:]) or bool(
         re.fullmatch(r"←/→ tabs · (?:.+ · )?esc close", rows[-1])))
 
@@ -3183,6 +3207,9 @@ def navigation(agent, parsed, screen, *, command=False):
     try:
         _require(command or page(agent, screen))
         rows = _lines(screen, dialog=True)
+        if (agent == "codex" and _SESSION_PICKER.search(" ".join(rows[-3:]))
+                and "tab focus sort/filter" not in " ".join(rows[-3:])):
+            return None
         if agent == "claude":
             rows = _claude_layout(screen, rows)
         if command:
@@ -3396,93 +3423,123 @@ _RATING_KEYS = re.compile(r"(?:\[1\]|1[.:)]) +\S+ +(?:\[2\]|2[.:)]) +\S+ +"
                           r"(?:\[3\]|3[.:)]) +\S+ +(?:\[0\]|0[.:)]) +\S+")
 
 
-# A composer is a *complete* pair of horizontal rules around an input row
-# and its continuations, followed only by that CLI's own status. The same
-# chevrons appear inside questions, history, menus and the transcript.
+# A complete field needs one independent sign of the assistant's status.
+# Extra text (including clipped, wrapped, or custom status) isn't a control.
 _MARKER = {"claude": "❯", "codex": "›", "agy": ">"}
-# The status below Claude Code's editor: parts with a dot between them, cut at
-# the end in a narrow terminal. `esc to stop` is not among them. It belongs to
-# a sub-agent that is open, and then the editor writes to that one.
 _CLAUDE_MODE = re.compile(r"(?:⏸ (?:manual|plan) mode|⏵⏵ (?:accept edits|auto mode|bypass permissions|"
-                          r"don['’]t ask)) on(?: \(shift\+tab to cycle\))?")
-_CLAUDE_HINT = r"/[a-z][a-z0-9:_-]* to [A-Za-z]+(?: [A-Za-z]+)*"
-_CLAUDE_PART = re.compile(
-    r"\? for shortcuts|esc to interrupt|paste again to expand|"
-    r"\d+ (?:background )?(?:shell|task|monitor|agent|teammate|workflow)s?|"
-    r"← (?:\d+ agents?|for agents)|↓ to manage|enter to view tasks|ctrl\+t to (?:show|hide) tasks|"
-    r"↑/↓ to select|ctrl\+x ctrl\+k to stop all agents|"
-    r"(?:gh auth login|install gh) for PR status|PR #\d+(?: [\w ✓✔✗●○-]{1,24})?|view artifacts|! for shell mode|" + _CLAUDE_HINT)
-_CLAUDE_PARTS = ("? for shortcuts", "esc to interrupt", "← 0 agents", "↓ to manage", "enter to view tasks",
-                 "← for agents", "0 shells", "0 tasks", "0 background tasks", "0 monitors", "0 agents",
-                 "ctrl+t to show tasks", "ctrl+t to hide tasks", "↑/↓ to select", "ctrl+x ctrl+k to stop all agents",
-                 "(shift+tab to cycle)", "/tasks to see subagents", "gh auth login for PR status",
-                 "install gh for PR status", "PR #0", "view artifacts", "! for shell mode")
-# The page it has published last, by its title. That is free text, and can
-# have dots of its own.
-_CLAUDE_PAGE = re.compile(r"⧉ \S.*")
-# A later Claude Code can add a part that nobody here knows. Beside its own mode
-# it is a remark, unless it names a key or something that a key does.
-_NAMES_KEY = re.compile(r"\bto\b|\b(?:esc|enter|return|tab|space|ctrl|shift|opt(?:ion)?|alt|cmd|press|type|key)\b"
-                        r"|[↑↓←→⏎↵⌘⌥⇧⌃❯›▸>?？:：…\[\]]|^/|^\d+[.)]|^.{0,2}$", re.I)
-_KEY_TO = re.compile(r"\b(?:esc|enter|return|tab|space)\b[^·]*? to\b|\besc\b", re.I)
-_CLAUDE_AWAY = re.compile(r"(?:^| · )(?:enter to view tasks|↑/↓ to select)(?: · |$)")
+                          r"don['’]t ask)) on\b(?: \(shift\+tab to cycle\))?")
+_CLAUDE_ANCHOR = re.compile(
+    r"\? for shortcuts|esc to interrupt|enter to interrupt and send|paste again to expand|"
+    r"\d+ (?:background )?(?:shell|task|monitor|agent|teammate|workflow)s?\b|"
+    r"← (?:\d+ agents?|for agents)|↓ to manage|enter to view tasks|↑/↓ to select|"
+    r"ctrl\+(?:t|x|b)\b|(?:gh auth login|install gh) for PR status|PR #\d+|view artifacts|⧉ |"
+    r"/[\w:-]+ to \w|/(?:goal|rc) (?:active|paused|failed)|account memory: |-- INSERT --|"
+    r"memory paused|MR !\d+|◆ |fast mode\b|Ultracode\b|Standard speed\b")
+_CLAUDE_AWAY = re.compile(r"(?:enter to view tasks|↑/↓ to select)\b", re.I)
 
+# Claude 2.1.354 regions.txt (tasks-subagents, voice, conversation end),
+# CHANGELOG 2.1.210/.319, and the main/agent captures in engine/claude-midturn.
+_CLAUDE_OTHER = re.compile(
+    r"\besc to (?:stop\b|s(?:t(?:o(?:p)?)?)?…)|\besc to ?…|Message @|◯ main\b|"
+    r"\b(?:return to team lead|resume subagent)\b", re.I)
+_CLAUDE_TAKES = re.compile(
+    r"! for shell mode|/ for commands|@ for file paths|Showing detailed transcript|"
+    r"Filter history|Claude ended this conversation|tap to send|voice-warmup|Voice input is paused|"
+    r"^(?:[❯›▸>] |[+◇] \S|main$|(?:[↑↓] )?\d+ more\??$)|[↑↓]…\S|"
+    r"(?:^| · )/[\w:-]+ to (?:delete|.* \d+[.)] )|(?:^| · )\d+ \w+\? …$", re.I)
+_CLAUDE_EDIT_KEYS = re.compile(
+    r"\b(?:enter to interrupt and send|ctrl\+x then enter to queue|enter to view tasks|"
+    r"esc (?:again to clear|to interrupt)|ctrl\+x [yod])\b", re.I)
 
-def _claude_status(row):
-    status = re.sub(" +", " ", row.strip()).removesuffix(" ctrl+y to paste deleted text")
-    status = re.sub(r" ·…?$", "", status)
-    *parts, last = status.split(" · ")
-    if status.endswith("…"):
-        # Cut inside of the last part. It has to be the beginning of one.
-        known = last[:-1].rstrip()
-        mode = _CLAUDE_MODE.match(known) if not parts else None
-        if mode:
-            known = known[mode.end():].strip()
-        known = re.sub(r"\d+", "0", known)
-        # `esc to …` can be the end of a sub-agent's `esc to stop`.
-        unsure = known and "esc to stop".startswith(known)
-        if not unsure and any(s.startswith(known) for s in _CLAUDE_PARTS) or known.startswith("⧉"):
-            last = None
-        elif known.startswith("/") and re.fullmatch(_CLAUDE_HINT, known):
-            last = known
-    parts += [last] if last is not None else []
-    moded = bool(parts and _CLAUDE_MODE.fullmatch(parts[0]))
-    if moded:
-        del parts[0]
-    page = next((i for i, s in enumerate(parts) if _CLAUDE_PAGE.fullmatch(s)), None)
-    if page is not None:
-        end = page
-        while end < len(parts) and not (_CLAUDE_PART.fullmatch(parts[end]) or _HOLDS_INPUT.search(parts[end])
-                                        or _KEY_TO.search(parts[end])):
-            end += 1
-        del parts[page:end]
-    return all(_CLAUDE_PART.fullmatch(s) and not (s.startswith("/") and (
-        _HOLDS_INPUT.search(s) or re.search(r"\besc\b", s, re.I)))
-               or moded and not (_NAMES_KEY.search(s) or _HOLDS_INPUT.search(s)) for s in parts)
+# Antigravity 1.6.5 strings.txt (usage indicators, statusline, swarm tray,
+# second press), and the Keyboard rows in menus/agy and pages/agy.
+_AGY_RULE = re.compile(r"─{2,} .*(?:\bctx\b|\bquota\b|%|\bcredits?\b).*", re.I)
+_AGY_ANCHOR = re.compile(
+    r"\? for shortcuts|Press \S+ to edit queued messages|-- INSERT --|"
+    r"(?:auto|accept-edits|plan|always-proceed|proceed-in-sandbox) · |"
+    r"\b(?:Gemini|Orchestrator|Claude|GPT|Custom model|Statusline|Sandbox Mode|My Space)\b|"
+    r" · (?:none|(?:extra-)?low|medium|high|xhigh|max|extra)\b|"
+    r"⚑ \d+ needs you|(?:\d+ (?:subagents?|tasks?|artifacts?)|AI: \d+|Quota available)|"
+    r"^[╭┌][─━]+[╮┐]$", re.I)
+_AGY_TAKES = re.compile(
+    r"^Keyboard:|Read-only ·|activated bash mode|^Requesting permission for:|"
+    r"↑/?↓ (?:Scroll|Browse|Select)|←/?→ (?:Page|Switch View|Effort)|"
+    r"\b(?:tab Complete|f full diff|edit/expand command|Type to search|Write-in\.\.\.)|"
+    r"^(?:[>▸❯] |Question$|Pending edit$|Command$|Create file$)|Enter a message to send to @", re.I)
+_AGY_EDIT_KEYS = re.compile(r"\besc again (?:within \d+s to stop the active turn|to (?:browse|rewind|search|detach))\b", re.I)
 
+# Codex 0.180 bottom_pane/{footer,status_line,chat_composer/passive_hints}.rs.
+# The native status wraps independently of the queue/interrupt/help row.
+_CODEX_ANCHOR = re.compile(
+    r"\b(?:GPT-|o[134]\b|Luna Reserve\b)| (?:default|low|medium|high|xhigh|ultra) · |"
+    r" for (?:agents|shortcuts)\b| to (?:queue|interrupt)\b|(?:Plan|Default|Shell) mode\b|"
+    r"⚠ *\d+|\b(?:IDE|INSERT)\b|(?:∞ )?(?:Persistent|Sleeping)\b|Pursuing goal|"
+    r"Goal (?:paused|stalled|hit usage limits|unmet|abandoned|achieved)|"
+    r"\d+% context|\d[kmb]? (?:used|window|in|out|credits)\b|again to quit|"
+    r"esc (?:latest|(?:esc|again) to edit previous message)|Main \[default\]| for side|Side starting|\+ react to latest|"
+    # chatwidget/status_surfaces.rs, clipboard.rs, transcript_view/footer.rs, recap/mod.rs
+    r"Context \d+%|(?:profile|provider): |PR #\d+|No changes|\+\d+ -\d+|Daybreak (?:on|off)|raw output|"
+    r"Tasks \d+/\d+|(?:\d+h|Weekly) \d+% left|~\$\d|^\s*(?:\d+\.\d+\.\d+|Standard|Fast|Ultrafast|"
+    r"Read Only|Workspace|Full Access|Custom permissions|Approve for me|Ask for approval|"
+    r"(?:Permissions|Approval mode) unknown)(?: · |$)|"
+    r"Copied (?:selection|\d+ chars?)|Copy failed:|Try pasting\.|Ignored one interrupt|"
+    r"(?:Replay|Watch later) from /usage|New activity|(?:Loading )?Earlier messages|Retry history:", re.I)
+# chat_composer.rs (disabled editors and insert-only completions), textarea.rs,
+# app/side.rs, transcript_view/footer.rs and bottom_pane/actionable_banner.rs.
+_CODEX_TAKES = re.compile(
+    r"Side (?:\d+/\d+\b|from\b)|main needs input|Viewing sub-agent|direct input is disabled|Input disabled|"
+    r"to (?:switch|cycle) · \S+ to (?:close|archive|stop & leave)|(?:^| · )\x60[^\x60]+\x60(?: · |$)|"
+    # multi_agents.rs format_agent_picker_item_name, app/agent_navigation.rs
+    r"\[(?:worker|explorer|awaiter|subagent)\]|(?:^| · |  +)(?:Agent|[\w.-]+ \[(?!default\])[\w.-]+\])(?: · |  +|$)|"
+    r"Browsing(?: transcript)? ·|(?:Find|Search):|waiting for chord|Paste pending|"
+    r"(?:⌃|ctrl\+)[rc] (?:reconnect|quit|exit)\b|"
+    r"↑ previous|↑/?↓ (?:read|browse)|focus sort/filter|enter(?:/tab)? insert|"
+    r"Press a number to choose|esc · close|↑/?↓ select · ←/?→ filter", re.I)
+_CODEX_EDIT_KEYS = re.compile(
+    r"\besc (?:(?:twice )?to interrupt|(?:esc|again) to edit previous message|latest)\b", re.I)
+_CODEX_POPUP = re.compile(
+    r"^(?:enter(?:/tab)? ins(?:ert|e?r?…?$)|↑/?↓ select · ←/?→ (?:filter|filt?…)|Press a number to choose|"
+    r"Type to search mentions|› .+  +\[(?:Skill|Plugin|App)\]|"
+    r"(?:n · new|d · delete).*esc · close|voice [●◌].*?/voice stop)", re.I)
+_CODEX_QUERY = re.compile(r"^(?:\x1b\[0m)?  (?:\x1b\[[0-9;]*m)*\x1b\[(?:[01];)*(?:36|38;5;6)m[?/]")
+# bottom_pane/status_line_style.rs. A native branch, host, thread title
+# or custom model can stand alone. Require the painted two-cell inset.
+_CODEX_NATIVE = re.compile(r"^  (?:\x1b\[0m)?\x1b\[38;2;\d+;\d+;\d+m\S")
+# chatwidget/realtime/recording_controls.rs and bottom_pane/voice_strip.rs:
+# a live conversation on this thread has a strip *inside* the main editor.
+_CODEX_VOICE = re.compile(r" voice(?: [●◌⠁-⣿](?: (?:connecting|listening|speaking|muted|heard))?)?"
+                          r" +(?:(?:\S+ (?:un)?mute) +)?/voice stop")
+_TAKES = {"claude": _CLAUDE_TAKES, "agy": _AGY_TAKES, "codex": _CODEX_TAKES}
+_EDITOR_KEYS = {"claude": _CLAUDE_EDIT_KEYS, "agy": _AGY_EDIT_KEYS, "codex": _CODEX_EDIT_KEYS}
 
-# At most this many rows between the editor and the status: the person's own
-# status line (five) and pinned notices, of Claude Code or of a plugin.
-_CLAUDE_NOTES = 8
-_NOT_A_NOTE = re.compile(r"[❯›▸>◯⏺!/@+]|\d+[.)] |.*(?:\besc\b|Message @|[?？]$)|[─━╌┄┈═-]{6,}", re.I)
+# Common to the captured approvals, pickers and pages. Key bindings can
+# change. An unknown command on a bare key can intercept a paste or Return;
+# a path, a question mark and a modified shortcut cannot establish that.
+_KEY_ACTION = re.compile(
+    r"(?<![\w+⌃⌥⇧])(?:enter|return|esc(?:ape)?|[a-z0-9]) (?:to\b(?! \d)|[→:])|"
+    r"(?:^| · |  +)(?:(?:enter|esc(?:ape)?|[↵⏎])(?:[ /:·]|…)|"
+    r"[a-z0-9](?:[:→] | · |  +)|\[[a-z0-9]\] \w+|[b-hj-z] [a-z]{2,}\b|[a-z]/[a-z] \w+|"
+    r"\d (?:approve|allow|deny|select|dismiss|skip|retry|reject)\b)|↑/?↓ (?:Nav|Navi|Navig|Naviga|Navigat)…|"
+    r"\bpress (?:a (?:number|digit)|(?:enter|return|esc|[a-z0-9])\b)|"
+    r"\b\d+ selected: [a-z]\b|(?:^| · )(?:[yn]|[yn]/[yn])$|"
+    r"(?:^| · |  +)(?:\d+[.)] |\[[ x✔]\]|[›❯▸>] |(?:delete|remove|allow|approve|confirm)\b[^·]*\?)|"
+    r"\b(?:listening|recording|dictating|transcribing)(?:…|\.\.\.)|"
+    r"^(?:\w+ ){0,3}(?:overlay|panel)$", re.I)
+_CUT_KEY = re.compile(r"(?:^| · |  +)(?:enter|return|esc|[a-z0-9])$", re.I)
+_VIM = re.compile(r"(?<!\w)(?:NORMAL|VISUAL|REPLACE|V-LINE)\b|-- (?:N|NO|NOR|NORM|NORMA|V|VI|VIS|VISU|VISUA)…")
 
 
 def _claude_start(rows):
-    """Where the status is. Notes above it are free text: they are passed over
-    only when a certain status follows, and nothing in them takes keys."""
-    for i, row in enumerate(rows[:_CLAUDE_NOTES + 1]):
-        s = re.sub(r" {4,}", "\t", row.strip()).partition("\t")[0]
-        first = re.sub(" +", " ", s).split(" · ")[0]
-        if (_CLAUDE_MODE.match(first) or _CLAUDE_PART.fullmatch(first)) and _claude_status(s):
+    for i, row in enumerate(rows):
+        s = row.strip()
+        if _CLAUDE_MODE.match(s) or _CLAUDE_ANCHOR.match(s):
             return i
-        if not s or _NOT_A_NOTE.match(s) or _HOLDS_INPUT.search(row):
-            break
-    return 0
+    return len(rows)
 
 
 def _claude_status_row(rows, width):
-    """Only the left column identifies the editor. Passive notices can
-    wrap to a row of their own, ending two cells short of the rail."""
+    """Strict backdrop proof for _claude_layout. A passive editor beneath
+    a *dialog* must not give a menu the wrong boundary or controls."""
     status, _, notice = rows[0].strip().partition("    ")
     if len(rows) > 1:
         _require(len(rows) == 2 and not notice and rows[1].startswith("  ")
@@ -3496,46 +3553,86 @@ def _claude_status_row(rows, width):
 
 
 def _claude_main(rows):
-    # A filled main mark followed only by passive agents and counts.
-    first = next((i for i, s in enumerate(rows[1:], 1)
-                  if s.strip().removeprefix("❯ ").strip() == "⏺ main"), None)
-    if first is not None and all(re.match(r"◯ |[↑↓] \d+ more$", s.strip().removeprefix("❯ ").strip())
-                                 for s in rows[first+1:] if s.strip()):
-        return first
+    # Descriptions to the right of passive agent names are transcript
+    # text, even when they describe a shortcut. Never skip a new control.
+    for i, row in enumerate(rows):
+        if row.strip().removeprefix("❯ ").strip() == "⏺ main":
+            return i
+    return None
 
 
-def _claude_footer(rows, width):
-    """The status, and below it the list of agents while some are running."""
-    first = _claude_main(rows)
-    if first is not None:
-        rows = rows[:1] + [s for s in rows[1:first] if s.strip()]
-    _require(_claude_status(_claude_status_row(rows, width)))
+def _claude_roster(rows):
+    main = _claude_main(rows)
+    if main is None:
+        return rows
+    return rows[:main] + [s for s in rows[main+1:] if s.strip() and not re.fullmatch(
+        r"(?:❯ )?◯ (?!main\b).+|[↑↓] \d+ more", s.strip())]
+
+
+def _takes_keys(agent, rows):
+    if agent == "claude":
+        rows = _claude_roster(rows)
+    previous = ""
+    for row in rows:
+        s = row.strip(" │┃║").replace("\u200d", "")
+        if not s:
+            continue
+        if s.lower().startswith("to ") and _CUT_KEY.search(previous):
+            return True
+        previous = s
+        if (_VIM.search(s) or _TAKES[agent].search(s) or _DIALOG_HEAD.match(s) or _SECRET_FIELD.match(s)
+                or _OVERLAY.fullmatch(s) or _RAIL.fullmatch(s) or _RATING_KEYS.fullmatch(s)
+                or (agent == "claude" and (_CLAUDE_OTHER.search(s)
+                    or _CLAUDE_MODE.match(s) and re.search(r" · /[\w:-]+$", s.partition("    ")[0])))):
+            return True
+        if agent == "agy" and s.startswith("esc to cancel "):
+            # Normal streaming hint in the left column with status on the right.
+            s = s[14:].lstrip()
+        if "esc" in s.lower() or "enter" in s.lower() or "ctrl+x" in s.lower():
+            s = _EDITOR_KEYS[agent].sub("", s)
+        if _HOLDS_INPUT.search(s) or _KEY_ACTION.search(s):
+            return True
+        for part in s.split("    "):
+            if re.match(r"(?:trust this\b|(?:log|sign) in\b|payment\b|purchase\b)", part.strip(), re.I):
+                return True
+    return False
+
+
+def _above_editor(agent, prefix):
+    # The survey has digit shortcuts. Codex's recap arrow hint, unlike its
+    # numbered banner, passes typing through. Neither is a transcript search.
+    for row in prefix[-8:]:
+        s = row.strip()
+        if not s.isascii():
+            s = re.sub(r"[\u200b-\u200f\u2028-\u202e\u2060-\u206f\ufeff]", "", s)
+        if agent == "codex":
+            if _CODEX_POPUP.match(s):
+                return True
+        elif (s.startswith(_SURVEY_TITLE[agent]) or _RATING_KEYS.fullmatch(s)
+              or agent == "claude" and s.startswith(("How was Claude's recollection?", "Claude ended this conversation."))):
+            return True
+    return False
 
 
 def away(agent, screen):
     """The keys are in the list below the editor. The first Esc only leaves it."""
     if agent != "claude":
         return False
-    rows = [s.strip() for s in screen.text.splitlines() if s.strip()]
-    ends = [i for i, s in enumerate(rows) if _RULE.fullmatch(s)]
-    below = rows[ends[-1] + 1:] if ends else []
-    return bool(below and _CLAUDE_AWAY.search(below[_claude_start(below)]))
+    rows = screen.text.split("\n")
+    bottom = next((i for i in range(len(rows)-1, -1, -1) if _RULE.fullmatch(rows[i].rstrip())), len(rows))
+    return any(_CLAUDE_AWAY.search(s) for s in _claude_roster(rows[bottom+1:]))
 
 
 def elsewhere(agent, screen):
     """A sub-agent is open: letters go to it, and Esc stops it."""
     if agent != "claude":
         return False
-    rows = [s.strip() for s in screen.text.splitlines()]
+    rows = [s.strip() for s in screen.text.split("\n")]
     ends = [i for i, s in enumerate(rows) if _RULE.fullmatch(s) or _SESSION_RULE.fullmatch(s)]
     if not ends:
         return False
-    below = rows[ends[-1] + 1:]
-    field = rows[ends[-2] + 1:ends[-1]] if len(ends) > 1 else []
-    return (any("esc to stop" in s or re.search(r"\besc to ?(?:s|st|sto|stop)?…", s)
-                for s in below[:_claude_main(below)])
-            or any(s.removeprefix("❯ ").strip() == "◯ main" for s in below)
-            or bool(field and re.match(r"❯\sMessage @", field[0])))
+    return (any(_CLAUDE_OTHER.search(s) for s in _claude_roster(rows[ends[-1]+1:]))
+            or len(ends) > 1 and bool(re.match(r"❯\sMessage @", rows[ends[-2]+1])))
 
 
 def framed(agent, screen):
@@ -3558,7 +3655,8 @@ def framed(agent, screen):
 
 
 _CODEX_STATUS = re.compile(
-    r"(?:← for agents(?: · )?)?(?:\? for shortcuts|esc to interrupt|tab to queue message)?"
+    r"(?:← for agents(?: · )?)?(?:\? for shortcuts|esc (?:twice )?to interrupt|"
+    r"tab to queue(?: message)?(?: · esc (?:twice )?to interrupt)?)?"
     r"(?: *(?:Plan mode|Default mode)(?: \(⇧tab to cycle\))?(?: · )?)?"
     r"(?: *⚠ \d+(?: warnings?)? · f2(?: to view)?)?", re.I)
 _AGY_COMPOSER = re.compile(
@@ -3567,7 +3665,8 @@ _AGY_COMPOSER = re.compile(
     r"|Press up to edit queued messages")
 _PASTE = re.compile(r"\[Pasted text #[1-9]\d*(?: \+(\d+) lines?| (\d+) chars?)?\]")
 _CONTENT = re.compile(r"\[Pasted Content (\d+) chars?\]")
-_AGY_MEDIA = re.compile(r"▸ 📎 ([1-9][0-9]{0,5}) media attached(?: \([^()]+\))? +\(ctrl\+o to expand\)")
+_AGY_MEDIA = re.compile(r"▸ 📎 ([1-9][0-9]{0,5}) media attached(?: \(.+\))? +\(\S+ to expand\)")
+_AGY_EXPANDED = re.compile(r"▾ 📎 ([1-9][0-9]{0,5}) media attached(?: \(.+\))? +\(\S+ to collapse\)")
 _WORK = {
     # Commands that go on behind it are counted at the end, cut where the window ends.
     "codex": re.compile(r"• (?:Working|Thinking) \([\dhms .]+[•·] esc to interrupt\)"
@@ -3665,31 +3764,27 @@ def codex_status_row(row):
     return True
 
 
-def _status(agent, rows, width):
-    # No free-form rows after the status. In particular Codex keeps the
-    # entire ordinary field on screen during reverse search and help.
+def _codex_status(rows, paint):
+    return (any(_CODEX_ANCHOR.search(s) for s in rows) or
+            any(_CODEX_NATIVE.match(s) for s in paint[:4]))
+
+
+def _status(agent, rows, width, paint=()):
+    _require(rows and not _takes_keys(agent, rows))
     if agent == "claude":
-        _require(rows)
-        return _claude_footer(rows, width)
-    _require(1 <= len(rows) <= 3 and all(s.strip() for s in rows))
-    status = [re.sub(" +", " ", s.strip()) for s in rows]
-    if agent == "agy":
-        # The first Esc already closed the list. Another would rewind.
-        if status[0] == "press esc again to rewind":
-            status.pop(0)
-        _require(len(status) == 1 and _AGY_COMPOSER.fullmatch(status[0]))
+        _require(_claude_start(rows) < len(rows))
+        # The acknowledgement is clipped two cells before the edge
+        # (engine/claude-solid mid-set). An overrun signals a mixed frame.
+        _require(not any(s.endswith("…") and s.lstrip().startswith("Set model to ")
+                         and _input_width(s) > width - 2 for s in rows))
+    elif agent == "agy":
+        # The custom statusline can completely replace the built-in one.
+        # Look for its own paint or a model aligned at the right edge.
+        _require(any(_AGY_ANCHOR.search(s.strip()) or s.startswith("    ") and _input_width(s) == width
+                     for s in rows) or any(re.search(r"\x1b\[(?:2|3[0-7]|38;[25];[\d;]+)m\S", s.lstrip())
+                                           for s in paint))
     else:
-        hint = codex_status_row(rows[-1])
-        _require(hint is not None)
-        if hint:
-            status.pop()
-        if status:
-            _require(len(status) <= 2 and re.match(r"(?:GPT-|o[134]\b)", status[0], re.I)
-                     and not _HOLDS_INPUT.search(" ".join(status)))
-            if len(status) == 2:
-                # Second visual row of the model/path/session status.
-                _require(rows[1].startswith("  ") and
-                         _cells(rows[0]) + _cells(status[1].split()[0]) + 4 >= width)
+        _require(_codex_status(rows, paint))
 
 
 def _ink(raw):
@@ -3755,7 +3850,7 @@ def _typed_row(line, raw, agent, *, completing=False):
             break
         end -= 1
     if agent == "codex":
-        return "" if not end and body == "Ask Codex to do anything" and all(s[0] for s in styles) else body
+        return "" if not end and body == _CODEX_GHOST and all(s[0] for s in styles) else body
     if agent == "agy":
         if not end and re.fullmatch(r"(?:Accept-edits mode: file edits auto-approved|"
                                     r"Auto mode: edits & safe commands auto-approved|"
@@ -3849,7 +3944,7 @@ def _completion(agent, field, prefix, footer, width):
                              and not row.lstrip().startswith(("❯", "/", "…")))
         _require(not _dialog_controls(agent, footer))
         return prefix
-    if agent == "agy" and len(footer) > 1:
+    if agent == "agy" and any("tab Complete" in s for s in footer):
         _require(len(footer) >= 4 and not footer[-3]
                  and footer[-2].strip() == "↑/↓ Navigate · enter Select · tab Complete")
         _status(agent, footer[-1:], width)
@@ -3867,12 +3962,6 @@ def _completion(agent, field, prefix, footer, width):
             _require(chosen == [field[1:]])
         return prefix
     _status(agent, footer, width)
-    if (agent == "codex" and prefix and
-            prefix[-1].strip() == "enter/tab insert · esc close · ↑/↓ select · ←/→ filter"):
-        start = _start(prefix, "Mentions$")
-        selected = [s[2:].split("  ", 1)[0] for s in prefix[start:] if s.startswith("› ")]
-        _require(field.startswith("@") and selected == [field[1:]])
-        return prefix[:-1]
     # Allow a gap between the matches and the rule. A changed caret is
     # evidence of a list, never evidence that the intended row is selected.
     end = len(prefix)
@@ -3901,58 +3990,94 @@ def _completion(agent, field, prefix, footer, width):
 
 def _input(agent, screen, *, after_paste=False):
     _require(agent in _MARKER)
-    lines = _lines(screen, editor=True)
-    raw = (screen.ansi or screen.text).splitlines()
+    return _read_input(agent, screen, _lines(screen, editor=True), after_paste)
+
+
+def _read_input(agent, screen, lines, after_paste):
     rules = [i for i, line in enumerate(lines)
-             if _RULE.fullmatch(line) or (agent == "claude" and _SESSION_RULE.fullmatch(line))]
+             if line.startswith("─") and (_RULE.fullmatch(line) or
+                agent == "claude" and _SESSION_RULE.fullmatch(line) or agent == "agy" and _AGY_RULE.fullmatch(line))]
     _require(len(rules) >= 2)
     top, bottom = rules[-2:]
-    width = len(lines[bottom])
-    _require(_RULE.fullmatch(lines[bottom]) and _cells(lines[top]) == width and top+1 < bottom)
+    _require(top+1 < bottom and bottom+1 < len(lines))
+    width = len(lines[bottom]) if _RULE.fullmatch(lines[bottom]) else _input_width(lines[bottom])
+    _require((_RULE.fullmatch(lines[top]) and len(lines[top]) == width or
+              agent == "claude" and _SESSION_RULE.fullmatch(lines[top]) and _input_width(lines[top]) == width)
+             and (agent == "agy" or _RULE.fullmatch(lines[bottom])))
+    # LF alone separates terminal rows. In particular, a format character
+    # or a Unicode line separator in the transcript can't move the cursor.
+    plain = screen.text.replace("\r\n", "\n").split("\n")
+    raw = screen.ansi.replace("\r\n", "\n").split("\n") if screen.ansi else plain
+    _require(all(c == "\u200d" or unicodedata.category(c) not in ("Cc", "Cs", "Cf", "Zl", "Zp")
+                 for c in re.findall(r"[^ -~─]", "".join(plain[top:]))))
     footer = lines[bottom+1:]
+    start = top+1
     if agent == "claude":
         _require(engine.claude_backdrop(lines, screen.ansi) is None)
         # Do not pass a panel touching the unpainted field to
         # _claude_examples, even during a mixed repaint with leftover text.
         _require("\x1b[7m" in raw[top+1] or not engine.claude_panel_above(lines, top))
-        footer = footer[_claude_start(footer):]
-    first = lines[top+1]
+    elif agent == "agy" and not _RULE.fullmatch(lines[bottom]):
+        _require(not _takes_keys(agent, [lines[bottom].strip("─ ")]))
+    elif agent == "codex":
+        _require(not any(_CODEX_QUERY.match(line) for line in raw[bottom+1:]))
+        if _CODEX_VOICE.fullmatch(lines[start]):
+            start += 1
+            if re.fullmatch(r" +mic [▁-█]+ +codex [▁-█]+", lines[start]):
+                start += 1
+            _require(start < bottom and not lines[start])
+            start += 1
+            _require(start < bottom)
+    first = lines[start]
     shell = first.startswith("!")
-    mark = "!" if shell else _MARKER[agent]
+    mark = "!" if shell else "»" if agent == "codex" and first.startswith("»") else _MARKER[agent]
     _require(first == mark or first.startswith(mark + ("\xa0" if agent == "claude" else " ")))
-    _require(all(not s.strip() or s.startswith("  ") for s in lines[top+2:bottom]))
+    _require(all(not s.strip() or s.startswith("  ") for s in lines[start+1:bottom]))
     # The live bottom during scrollback can omit SGR altogether. Without
     # it a visible suggestion and a real draft can be indistinguishable.
     _require(not (agent == "claude" and re.match(r"❯\sMessage @", first)))
-    rows = [_typed_row(line, style, agent, completing=len(footer) > 1 and bottom == top + 2) for line, style in
-            zip(screen.text.splitlines()[top+1:bottom], raw[top+1:bottom])]
-    _require(len(rows) == bottom-top-1)
+    _require(not (agent == "codex" and first[2:].startswith(("Viewing sub-agent", "Input disabled"))))
+    rows = [_typed_row(line, style, agent, completing=len(footer) > 1 and bottom == start + 1) for line, style in
+            zip(plain[start:bottom], raw[start:bottom])]
+    if (agent == "codex" and width-3 == len(rows[0]) and _CODEX_GHOST.startswith(rows[0])
+            and all(s[0] for s in _ink(raw[start])[2:])):
+        rows[0] = ""
     field = "\n".join(rows)
-    _require(footer)
     prefix = _without_news(agent, lines)[:top]
+    _require(not _above_editor(agent, prefix))
     media = 0
     if agent == "agy" and top:
-        # Only the row touching the verified upper rule belongs to this
-        # editor. An older "media attached" in the transcript is irrelevant.
-        note = prefix[-1].strip()
-        if note.startswith(("▸ 📎", "▾ 📎")):
+        # 1.6.5 regions.txt, media tray. Expanded files are between
+        # the count and the rail. Never count an older tray in history.
+        i = top
+        while i and re.fullmatch(r"  \[attachment: .+\]", prefix[i-1]):
+            i -= 1
+        note = prefix[i-1].strip() if i else ""
+        if i < top:
+            count = _AGY_EXPANDED.fullmatch(note)
+            _require(count and int(count[1]) == top-i)
+            media = top-i
+        elif note.startswith(("▸ 📎", "▾ 📎")):
             count = _AGY_MEDIA.fullmatch(note)
             _require(count)
             media = int(count[1])
     # A plain bottom can retain the blank cell under Claude's cursor.
     # _status below still verifies the complete hint or its clipped prefix.
-    status = footer[0].strip().partition("    ")[0]
+    status = " · ".join(s.strip() for s in footer)
+    if agent == "agy" and "⚑" in status and "esc to cancel" in status:
+        # The same line survives a clipped approval without a painted editor.
+        _require(any("\x1b[" in s for s in raw[top+1:bottom+1]))
     hint = agent == "claude" and re.search(r"(?:^| · )/", status)
-    # Without focus the first letter of this hint is dim too.
-    if (agent == "claude" and field == "Press up to edit queued messages"
-            and "esc to interrupt" in status and any(s.strip().startswith("⎿  Queued ·") for s in lines[:top])
-            and all(dim and not inverse for dim, inverse, _ in _ink(raw[top+1])[2:])):
+    # Claude renders an unfocused placeholder entirely faint, without
+    # the inverse first character. A grey colour alone is still a draft.
+    if (agent == "claude" and field and "\x1b[" in raw[start]
+            and all(dim and not inverse for line in raw[start:bottom] for dim, inverse, _ in _ink(line)[2:])):
         rows, field = [""], ""
     if field and not (hint and field == " ") and not any(
             re.search(r"\x1b\[(?:[1-9]|0;)", s) for s in raw[top:bottom+1]):
         # Antigravity's plain live-bottom draft drops the shortcuts hint.
-        model = r"(?:auto · )?" + _MODEL if media else _MODEL
-        _require(agent == "agy" and re.fullmatch(model, footer[0].strip()))
+        _require(agent == "agy" and not any("? for shortcuts" in row for row in footer)
+                 and any(_AGY_ANCHOR.match(s.strip()) for s in footer))
     # An erased command can leave painted blanks on either side of
     # the cursor. Keep every space if there is any actual text.
     if not field.strip():
@@ -3964,20 +4089,20 @@ def _input(agent, screen, *, after_paste=False):
         if agent == "claude":
             _require(len(footer) == 1 and footer[0].strip() == "! for shell mode")
         else:
-            _require(agent == "codex" and re.fullmatch(
-                r"Shell mode(?: · ⚠ \d+ warnings? · f2(?: to view)?)?", footer[-1].strip()))
-            if len(footer) > 1:
-                _status(agent, footer[:-1], width)
+            _require(agent == "codex" and "Shell mode" in status)
+            _status(agent, footer, width)
         rows[0] = "!" + rows[0]
     elif field.startswith(("!", "/", "@")):
         _require(after_paste)
         prefix = _completion(agent, field, prefix, footer, width)
     else:
-        _status(agent, footer, width)
+        _require(agent != "codex" or "Shell mode" not in status)
+        _status(agent, footer, width, raw[bottom+1:])
     if agent == "claude":
         # In the list below the editor the cursor is there instead. The first
         # letter brings it back, and Return is only pressed after a look.
-        aside = not field and _CLAUDE_AWAY.search(re.sub(" +", " ", status))
+        aside = _CLAUDE_AWAY.search(status)
+        _require(not aside or not (field or after_paste))
         # Claude Code paints no cursor at all while its terminal has no focus:
         # another pane is in front, or nobody is at the Mac. If the keys went
         # somewhere else, the look after the paste finds no text and nothing
@@ -3988,21 +4113,20 @@ def _input(agent, screen, *, after_paste=False):
             _require(aside or dark or any("\x1b[7m" in s for s in raw[top+1:bottom]))
         if not field and "\x1b[7m" not in raw[top+1]:
             _require(dark or "? for shortcuts" in status or "esc to interrupt" in status or aside or hint)
-    agy_streaming = agent == "agy" and footer[0].strip().startswith("esc to cancel")
-    if agent == "codex" and screen.codex_side and not field and not first[1:].strip():
-        # /diff can own the keys while the editor remains visible.
-        _require(any("for shortcuts" in row for row in footer) or codex_viewer(screen))
+    agy_streaming = agent == "agy" and any(s.strip().startswith("esc to cancel") for s in footer)
+    if agent == "codex" and screen.codex_side:
+        # A proven viewer is closed and rechecked by screen.leave_viewer.
+        # A hint in the other column never authorizes a post-paste Enter.
+        _require(not after_paste and not field and (codex_viewer(screen) or _folded(lines)))
     # File/command completions can be above the top rule with a normal
     # status below it. Their selection keys have priority over the draft.
     above = [s.strip() for s in prefix[-6:] if s.strip()]
-    if agent == "codex":
-        _require(not any(re.search(r"^enter/tab insert\b|↑/↓ select · ←/→ filter$", s, re.I) for s in above))
     _require(not (re.search(r"\s@\S*$", field) and any(s.startswith("+ ") for s in above)))
     if shell or field.startswith(("!", "/", "@")):
         _require(not _asks_above(agent, lines))
     chip = (agent == "claude" and "paste again to expand" in status
             # Codex uses cyan for both images and folded text.
-            or agent == "codex" and "\x1b[38;5;6m" in raw[top+1] and bool(_CONTENT.search(field))
+            or agent == "codex" and "\x1b[38;5;6m" in raw[start] and bool(_CONTENT.search(field))
             or agent == "agy" and bool(_PASTE.fullmatch(field.lstrip(" ") if agy_streaming else field)))
     return _Input(rows, width - (4 if agent == "claude" else 3), chip, agy_streaming, media)
 
@@ -4184,26 +4308,32 @@ def holds(agent: str, screen: Screen, text: str) -> bool:
     return False
 
 
-def _claude_controls(tail):
-    # Only rows below the editor can be pinned notices. An earlier
-    # example in the transcript or the draft itself can quote a control.
-    for i in range(len(tail)-1, max(0, len(tail)-_CLAUDE_NOTES-3), -1):
-        if _RULE.fullmatch(tail[i]):
-            return any(_HOLDS_INPUT.search(row) for row in tail[i+1:])
-    return False
+def _editor_busy(agent, screen):
+    """Keep the same control veto for an override and an incomplete redraw."""
+    rows = [s.rstrip() for s in screen.text.split("\n")]
+    rules = [i for i, s in enumerate(rows) if s.startswith("─") and (_RULE.fullmatch(s)
+             or agent == "agy" and _AGY_RULE.fullmatch(s) or agent == "claude" and _SESSION_RULE.fullmatch(s))]
+    if len(rules) < 2:
+        return False
+    top, bottom = rules[-2:]
+    if (top+1 >= bottom or bottom+1 >= len(rows) or not rows[top+1].startswith((_MARKER[agent], "»", "!"))
+            or not all(not s or s.startswith("  ") for s in rows[top+2:bottom])):
+        return False
+    return (_takes_keys(agent, rows[bottom+1:]) or _above_editor(agent, rows[:top])
+            or agent == "agy" and _takes_keys(agent, [rows[bottom].strip("─ ")])
+            or agent == "codex" and (rows[top+1][2:].startswith(("Viewing sub-agent", "Input disabled"))
+                                    or any(_CODEX_QUERY.match(s) for s in screen.ansi.split("\n")[bottom+1:])))
 
 
 def safe_to_paste(agent, screen):
     """An explicit override waives only recognition of the editor."""
-    if screen.scrolled or screen.codex_side or elsewhere(agent, screen) or page(agent, screen):
+    if screen.scrolled or screen.codex_side or elsewhere(agent, screen) or looks_open(agent, screen):
         return False
-    if agent == "claude" and engine.claude_backdrop(screen.text.rstrip().splitlines(), screen.ansi) is not None:
-        return False
-    if agent == "codex" and _folded([s.rstrip() for s in screen.text.splitlines()]):
-        return False
+    if agent == "codex":
+        # async_questions can crop away every control. Require the main
+        # editor even for an override, before and after the paste.
+        return draft(agent, screen) is not None
     tail = _input_tail(agent, screen.text)
-    if agent == "claude" and _claude_controls(tail):
-        return False
     for row in tail[-14:]:
         s = re.sub(r"^[›❯>]\s*", "", row)
         if (_TRUST.match(s) or _SECRET_FIELD.match(s) or _DIALOG_HEAD.match(s)
@@ -4230,6 +4360,18 @@ def paste_seen(agent, before, after, text):
     """Require new evidence in the same terminal before an override Enter."""
     if not safe_to_paste(agent, after):
         return False
+    if agent == "codex":
+        if not safe_to_paste(agent, before):
+            return False
+        old = draft(agent, before)
+        if not old:
+            return holds(agent, after, text)
+        if draft(agent, after) == old:
+            return False
+        # As in screen_files.Editor, the separator after an attachment
+        # may first become visible when the next piece arrives.
+        return (joined(agent, after, old, text) or
+                bool(re.search(r'\[Image #[1-9]\d*\]$|"/[^"]+"$', old)) and joined(agent, after, old + " ", text))
     # A completion must still be the exact command. An echo elsewhere
     # on screen must never turn a partial command into a selection.
     if text.startswith(("/", "@", "!")) and re.search(
@@ -4272,15 +4414,11 @@ def clear(agent: str, screen: Screen) -> bool:
         return False
     if (agent == "codex" and _folded(rows)) or _asks_above(agent, rows):
         return False
-    if composer(agent, screen) is not None:
-        # The transcript and the draft can both quote a whole dialog.
-        bottom = next(i for i in range(len(rows)-1, -1, -1) if _RULE.fullmatch(rows[i]))
-        footer = rows[bottom:]
-        if agent == "claude":
-            # _claude_footer already verified the passive agent list.
-            footer = footer[:_claude_main(footer)]
-        return not _dialog_controls(agent, footer)
-    return bool(_WORK[agent].fullmatch(rows[-1].strip())) and not _dialog_controls(agent, rows)
+    try:
+        _read_input(agent, screen, rows, False)
+        return not away(agent, screen)
+    except _Unsafe:
+        return bool(_WORK[agent].fullmatch(rows[-1].strip())) and not _dialog_controls(agent, rows)
 
 
 def _input_tail(agent, text):
@@ -4351,6 +4489,8 @@ def looks_open(agent: str, screen: Screen) -> bool:
                 return False
         except _Unsafe:
             pass
+    if _editor_busy(agent, screen) or away(agent, screen):
+        return True
     tail = _input_tail(agent, screen.text)
     # A failed recognition with the input rails still on screen may be a
     # picker or an editor during repaint. Never fall back to its chevron.
@@ -4369,7 +4509,7 @@ def looks_open(agent: str, screen: Screen) -> bool:
         if i == len(tail) - 1 and _SHORTCUTS.match(s):
             # The composer may have no visible input row during a survey.
             # Preserve explicit cancel controls, including the agents badge.
-            return bool(_HOLDS_INPUT.search(s)) or (agent == "claude" and _claude_controls(tail))
+            return bool(_HOLDS_INPUT.search(s))
         if agent == "agy":
             if s.lower() in _AGY_HEADINGS:
                 return True

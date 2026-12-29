@@ -144,10 +144,11 @@ struct ConversationScreen: View {
     /// Everything that decides about the entries below, and who is meant by them.
     private func state(of chat: Conversation, _ card: SessionCard?) -> [AnyHashable] {
         [chat.hasUser, !memory.focus.isMarked && app.actions.canInterrupt(card, with: chat), canFill(chat, card), app.store.isDemo,
-         card.map(app.actions.canClose), card?.agent, card?.key, card?.stateAt, app.tuning.isOffered(card)]
+         card.map(app.actions.canClose), card?.agent, card?.key, card?.stateAt, card?.fallback, app.tuning.isOffered(card)]
     }
 
     @ViewBuilder private func more(_ chat: Conversation, _ card: SessionCard?) -> some View {
+            if let fallback = card?.fallback { Text(fallback.words).role(.note).foregroundStyle(Tone.dim) }
             Button("跳到我上一句", systemImage: "arrow.up.message") { memory.jump += 1 }
                 .disabled(!chat.hasUser)
             Button("在这里开新任务", systemImage: "square.and.pencil") { startsOn = nil; startsTask = true }

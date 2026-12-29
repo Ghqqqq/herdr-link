@@ -745,8 +745,11 @@ def incomplete_question():
     with fixture() as (phone, server):
         server.change(status="idle", text="cut:long question\n" + "context\n"*6 + "› ")
         start = clock()
-        phone.act("send", "rejected", "unavailable", text="no append")
-        assert 1.95 < clock()-start < 2.5 and not server.effects
+        n = phone.issue("send", text="no append")
+        assert phone.outcome(n, "pending", "waiting")["message"]
+        assert 1.49 < clock()-start < 2 and not server.effects
+        phone.outcome(n, "rejected", "unavailable", timeout=7)
+        assert 7.95 < clock()-start < 8.5 and not server.effects
 
 
 def known_questions():
@@ -772,8 +775,12 @@ def cut_editor():
     editor = capture.split("# text 100\n")[1].split("  enter to submit all")[0]
     editor = editor.replace("  ›", "  extra context\n"*7 + "  ›")
     with fixture(real_worker=True, panes={TID:pane(TID)}, screens={TID:editor}) as (phone, server):
+        start = clock()
         n = phone.issue("send", text="not for this editor")
-        r = phone.get("result", lambda m: m["nonce"] == n)
+        assert phone.outcome(n, "pending", "waiting")["message"]
+        assert 1.49 < clock()-start < 2 and not server.effects
+        r = phone.get("result", lambda m: m["nonce"] == n, timeout=7)
+        assert 7.95 < clock()-start < 8.5
         assert r["status"] == "rejected" and r["code"] in ("prompt_pending", "unavailable") and not server.effects
 
 

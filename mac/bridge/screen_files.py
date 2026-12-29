@@ -84,33 +84,26 @@ class Editor:
         if self.picture:
             self.serial = match[1]
 
-    async def override(self, action, p, pictures):
-        # Apply send2's fresh-screen check to the representation the user
-        # can actually see. A successful picture paste hides its path.
-        action.before_paste, action.message = action.last_view, self.part
-        if self.picture:
-            action.check_editor = self
-            await action.worker.io(action.no_prompt, p)
-            action.message = (f"📎 {self.media} media attached" if self.agent == "agy"
-                              else f"[Image #{self.serial}]")
-        await action.sure_look(p, self.unpadded)
-        if pictures:
-            # Keep the count/chips through the final guard. A new caption
-            # on its own could otherwise cover up a vanished attachment.
-            seen = action.check_editor
-            self(p, action.last_view)
-
-            def check(current, view):
-                seen(current, view)
+    def override(self, action, pictures):
+        # A readable field must match every piece, including the prefix.
+        # Only an unfamiliar text-only editor has the ordinary override.
+        def check(current, view):
+            if pictures or prompts.draft(self.agent, view) is not None:
                 self(current, view)
+                return
+            require(action.override_seen(self.agent, view, self.part, self.unpadded), "unavailable")
+            self.visible = self.prefix + self.part
 
-            action.check_editor = check
+        return check
 
     async def recover(self, action, p):
         # Never erase a changed draft, an unrecognised screen, a pre-existing
         # Mac draft joined to ours, or anything after a possible Return.
         if self.agent == "agy" or not action.text_issued:
             return
+        if (action.last_draft not in (None, self.proven)
+                and not (self.picture and self.joined(action.last_view, self.part))):
+            return  # a later repaint cannot take back evidence of a local edit
 
         def inspect(current, view):
             draft = prompts.draft(self.agent, view)
@@ -209,19 +202,16 @@ async def send(action, p, mark, text):
                 if getattr(action, "pasted_at", None) != previous:
                     editor.expect(part, picture, gap=gap, unpadded=unpadded)
                 raise
-            editor.expect(part, picture, gap=gap, unpadded=unpadded)
-            await asyncio.sleep(.3)
-            if sure:
-                await editor.override(action, p, pictures)
-            else:
-                action.check_editor = editor
+            editor.expect(part, picture, gap=gap, unpadded=None if action.counted else unpadded)
+            action.check_editor = editor.override(action, pictures) if sure else editor
+            await action.paste_look(p)
         if action.data["mode"] == "submit":
             submitting = True
             await action.guarded_write(p, "pane.send_keys", keys=["enter"], mark=mark)
-        elif not sure:
-            await action.worker.io(action.no_prompt, p)
     except Exception as exc:
-        if not join and (not submitting or isinstance(exc, Reject)):
+        partial = isinstance(exc, Reject) and str(exc) in ("bottom", "unavailable")
+        lost = not submitting and not isinstance(exc, Reject)
+        if not join and (partial or lost):
             try:
                 await editor.recover(action, p)
             except Exception:

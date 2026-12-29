@@ -19,12 +19,13 @@ struct FileChoice: Sendable {
     }
 
     enum Problem: Equatable {
-        case line, full, large
+        case line, full, large, unsupported
         var words: String {
             switch self {
             case .line: return "没有传上去"
             case .full: return "没有传上去，Mac 上放不下了"
             case .large: return "太大了，一个文件最多 25 MB"
+            case .unsupported: return "这台 Mac 暂时不能接收文件"
             }
         }
     }
@@ -163,6 +164,10 @@ struct FileChoice: Sendable {
         let wanted = store.filesToBring.filter { problems[$0.id] == nil && pauses[$0.id] == nil }
         for id in runs.keys where !store.isWanted(id) { finish(id) }
         guard store.delivers, !wanted.isEmpty else { return }
+        // Only this connection's welcome can rule out an upload.
+        if !store.isDemo, store.hasWeb != nil, store.hasFiles == false {
+            return fail(wanted.map(\.id), .unsupported)
+        }
         guard store.isDemo || store.webLease != nil else { return store.openWeb() }
         // Three at once: each waits for the Mac three times, and that is slow on a long line.
         for file in wanted where runs[file.id] == nil && runs.count < 3 {
@@ -264,7 +269,7 @@ struct FileChoice: Sendable {
         tries.removeAll()
         pauses.removeAll()
         // The next connection may be a better one.
-        problems = problems.filter { $0.value != .line }
+        problems = problems.filter { $0.value != .line && $0.value != .unsupported }
     }
 
     func again(_ files: [Attachment.ID]) {

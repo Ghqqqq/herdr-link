@@ -45,6 +45,7 @@ class Relay:
         self.ready = set()
         self.foreign = set()
         self.tasks = {}
+        self.again = {}  # path -> its timer and the pause after that one
 
     def emit(self, obj):
         sys.stdout.buffer.write(line(obj))
@@ -54,6 +55,8 @@ class Relay:
         # this peer's route. A new socket gets its own random token.
         writer = None
         route = None
+        loop = asyncio.get_running_loop()
+        since = loop.time()
         try:
             # kqueue can report bind just before the listener calls listen.
             try:
@@ -85,14 +88,23 @@ class Relay:
                     del self.peers[route]
                     self.ready.discard(route)
                     self.emit(dict(type="lost", route=route))
-                    # One new handshake if only this stream broke and the
-                    # listener survived. New listeners are found by kqueue.
-                    asyncio.get_running_loop().call_later(.25, self.retry, path)
             self.tasks.pop(path, None)
+            if path not in self.foreign:
+                # The listener may only have been busy, or this stream broke. No
+                # event tells of that, kqueue finds only new listeners.
+                timer, pause = self.again.get(path, (None, .25))
+                if timer:
+                    timer.cancel()
+                if loop.time() - since > 60:
+                    pause = .25
+                self.again[path] = loop.call_later(pause, self.retry, path), min(pause * 2, 30)
 
     def retry(self, path):
-        if path not in self.tasks and path.is_socket() and not path.is_symlink():
-            self.tasks[path] = asyncio.create_task(self.connect(path))
+        if path.is_socket() and not path.is_symlink():
+            if path not in self.tasks:
+                self.tasks[path] = asyncio.create_task(self.connect(path))
+        else:
+            self.again.pop(path, None)
 
     def scan(self):
         info = self.directory.lstat()

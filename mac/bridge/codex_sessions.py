@@ -11,6 +11,7 @@ import re
 import sqlite3
 import threading
 from time import monotonic
+import unicodedata
 from unicodedata import normalize
 
 
@@ -23,6 +24,31 @@ def caption(title):
     return re.sub(r"^(?:[\u2800-\u28ff] )?(?:\[ [.!] \] Action Required(?: \| |$))?", "", _nfc(title))
 
 
+def _rendered(name):
+    name = _nfc(name)
+    if len(name) <= 24:
+        return name
+    if name.isascii():
+        return name[:21] + "..."
+    # Python 3.14 cannot safely count joined glyphs.
+    if hasattr(unicodedata, "iter_graphemes"):
+        parts = list(unicodedata.iter_graphemes(name))
+        return name[:parts[21].start] + "..." if len(parts) > 24 else name
+
+
+def folder_matches(cwd, folder):
+    if not folder.strip() or folder.endswith("…") or not os.path.isabs(cwd):
+        return False
+    path = Path(os.path.normpath(cwd))
+    if _rendered(path.name) == folder:
+        return True
+    if any(_rendered(p.name) == folder for p in path.parents):
+        from herdr import repository
+        root = repository(path)
+        return bool(root and _rendered(root.name) == folder)
+    return False
+
+
 def _title(p, *, exact=True):
     title = caption(p.get("terminal_title_stripped") or p.get("terminal_title"))
     name, _, folder = title.rpartition(" | ")
@@ -31,7 +57,7 @@ def _title(p, *, exact=True):
     if not exact and ("…" in title or title.endswith("...")):
         return title, ""
     if (name.strip() and folder.strip() and "/" not in folder
-            and "…" not in title and not name.endswith("...") and not folder.endswith("...")):
+            and "…" not in title and not name.endswith("...") and (not folder.endswith("...") or len(folder) >= 24)):
         return name, folder
 
 
@@ -173,8 +199,9 @@ def _lookup(roots, titles, deadline):
                     or not isinstance(sid, str) or not re.fullmatch(r"[a-zA-Z0-9_-]{1,160}", sid)):
                 continue
             cwd = os.path.normpath(cwd)
-            title = name, _nfc(os.path.basename(cwd))
-            if title in titles:
+            for title in titles:
+                if title[0] != name or not folder_matches(cwd, title[1]):
+                    continue
                 if sid in result[title] and result[title][sid] != cwd:
                     raise ValueError()
                 result[title][sid] = cwd
@@ -207,6 +234,8 @@ def _evidence(text, title, choices, roots, deadline, incomplete=False):
         for footer in footers for path in (cwd, display.path(cwd)))}
     if len(paths) == 1:
         return paths.pop()
+    if any(_nfc(os.path.basename(cwd)) != title[1] for cwd in choices.values()):
+        return  # a project label or clipped folder needs an independent path
     # A draft in the last composer is not evidence. A common question in
     # several rollouts must not mask a distinguishing answer, or vice versa.
     messages = {("assistant", s[2:].strip()) for s in rows if s.startswith("• ")}
@@ -425,7 +454,8 @@ def _assign(panes, windows, screen, stores, now):
             w.bound = w.sample = None
         if w.incomplete:
             continue
-        if len(choices) == 1 and demand[next(iter(choices))] == 1:
+        if (len(choices) == 1 and demand[next(iter(choices))] == 1
+                and _nfc(os.path.basename(next(iter(choices.values())))) == w.title[1]):
             proposals[tid] = next(iter(choices))
         elif choices and (sid := w.probe(panes[tid], screen, choices, stores, now) or w.bound):
             proposals[tid] = sid
@@ -438,7 +468,8 @@ def _assign(panes, windows, screen, stores, now):
         if w.bound:
             p["agent_session"] = dict(source="herdr:codex", agent="codex", kind="id", value=w.bound)
             p["project"] = w.choices[w.bound]
-            if w.incomplete or len(eligible[tid]) > 1 or demand[w.bound] > 1:
+            if (w.incomplete or len(eligible[tid]) > 1 or demand[w.bound] > 1
+                    or _nfc(os.path.basename(p["project"])) != w.title[1]):
                 p["codex_choices"] = eligible[tid]
                 p["codex_incomplete"] = w.incomplete
         elif observed := w.title or observed_title(p):

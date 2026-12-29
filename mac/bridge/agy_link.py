@@ -21,7 +21,7 @@ import struct
 import subprocess
 import time
 
-from backend import Option, Provider, Question, Queued, Request, Uncertain
+from backend import Option, Provider, Question, Queued, Request, Uncertain, before_write
 from feed._files import FeedUnavailable
 from feed._proto import Message
 from feed._shared import Display
@@ -192,6 +192,10 @@ async def _body(reader, headers):
 
 
 class _NoStream(Exception):
+    pass
+
+
+class _WaitForSend(Reject):
     pass
 
 
@@ -475,6 +479,13 @@ def _delta(data, field):
     return size, sorted(zip(indices, values))
 
 
+@dataclass
+class _Receipt:
+    offset: int
+    expected: bytes | None  # cleared once the queue matches the text and ordered hashes
+    turn: str | None = None
+
+
 class _Conversation:
     def __init__(self, link, target, server, trajectory):
         self.link, self.target, self.server = link, target, server
@@ -485,6 +496,14 @@ class _Conversation:
         self.turn = None
         self.requests = {}
         self.queued = ()
+        self.dropped = ()
+        # Keep only the queue receipts across a stream reconnect. A new
+        # snapshot has to prove a disappearance again.
+        scope = self.conversation, server, trajectory
+        saved = link._receipts.get(target.terminal_id)
+        self._sent = saved[1] if saved and saved[0] == scope else {}
+        link._receipts[target.terminal_id] = scope, self._sent
+        self._checked = {}
         self.echoes = {}
         self._waiting = {}
         self._pending = {}
@@ -498,6 +517,7 @@ class _Conversation:
         self.born = time.monotonic()
         self._lock = asyncio.Lock()
         self._signal = asyncio.Event()
+        self._observe = None
 
     def _notify(self):
         self._signal.set()
@@ -523,6 +543,10 @@ class _Conversation:
                 # A late frame can still show the question from before its answer.
                 if request and request.id not in self._over:
                     self._waiting[index] = request
+        if self._sent and step["type"] == "CORTEX_STEP_TYPE_USER_INPUT":
+            key = step.get("userInput", {}).get("clientMessageId")
+            self._sent.pop(key, None)
+            self._checked.pop(key, None)
         if step["type"] == "CORTEX_STEP_TYPE_USER_INPUT" and meta.get("source") == _SOURCE:
             user = step["userInput"]
             key = user.get("clientMessageId")
@@ -569,10 +593,84 @@ class _Conversation:
         if turn and status in ("RUNNING", "BUSY"):
             can.add("stop")
         new = (frozenset(can), state, turn, requests, queued, echoes)
-        if (pending != self._pending or
-                new != (self.can, self.state, self.turn, self.requests, self.queued, self.echoes)):
+        changed = (pending != self._pending or
+                   new != (self.can, self.state, self.turn, self.requests, self.queued, self.echoes))
+        if changed:
             self.can, self.state, self.turn, self.requests, self.queued, self.echoes = new
             self.link._attach(self)
+            if self._observe:
+                self._observe()
+        previous = self.dropped
+        if changed and self._sent:
+            self._check_queue(pending)
+        if previous:
+            self.dropped = tuple(n for n in previous if n in self._checked)
+        if changed or previous != self.dropped:
+            self._notify()
+
+    def _ended(self, turn):
+        return self._idle or turn and "stop" in self.can and self.turn != turn
+
+    def _check_queue(self, previous):
+        before = {q.nonce for q, _ in previous.values()}
+        pending = {q.nonce: (q.text, hashes) for q, hashes in self._pending.values()}
+        ticket = object()
+        batch = {}
+        for nonce, receipt in self._sent.items():
+            if nonce in pending:
+                self._checked.pop(nonce, None)
+                if receipt.expected is not None:
+                    if sha256(encode(pending[nonce])).digest() != receipt.expected:
+                        continue
+                    receipt.expected = None
+                    receipt.turn = self.turn
+                elif nonce not in before:
+                    receipt.turn = self.turn
+            elif (receipt.expected is None and "queue" in self.can and None not in pending
+                  and nonce not in self._checked and self._ended(receipt.turn)):
+                self._checked[nonce] = ticket
+                batch[nonce] = receipt.offset
+        if batch:
+            self.link._spawn(self._check_tail(ticket, batch))
+
+    async def _check_tail(self, ticket, batch):
+        # Queue removal can precede the user step. Check once per disappearance,
+        # sharing one suffix read for entries that went away together.
+        def missing(n):
+            return self._checked.get(n) is ticket and self._ended(self._sent[n].turn)
+
+        await asyncio.sleep(.25)
+        try:
+            self._guard()
+            start = min((offset for n, offset in batch.items() if missing(n)), default=None)
+            if start is None:
+                return
+            async with asyncio.timeout(1.5):
+                rows = await self._steps(start)
+                (server, summary), = await self.link._find(self.target)
+            self._guard()
+            _check(server == self.server and summary["trajectoryId"] == self.trajectory
+                   and summary["stepCount"] == start + len(rows) >= max(self._size, *batch.values()))
+            status = _status(summary["status"])
+            _check(self._idle and status == "IDLE" or
+                   "stop" in self.can and status in ("RUNNING", "BUSY")
+                   and summary.get("executionId") in (None, self.turn))
+            _check("queue" in self.can and all(q.nonce for q in self.queued))
+            for step in rows:
+                _check(step["type"].startswith("CORTEX_STEP_TYPE_")
+                       and step["status"].startswith("CORTEX_STEP_STATUS_"))
+                if step["type"] == "CORTEX_STEP_TYPE_USER_INPUT":
+                    nonce = token(step["userInput"]["clientMessageId"])
+                    self._sent.pop(nonce, None)
+                    self._checked.pop(nonce, None)
+        except _ERRORS:
+            return
+        for nonce in batch:
+            if missing(nonce):
+                self._checked[nonce] = True
+        dropped = tuple(n for n in self._sent if self._checked.get(n) is True)[-64:]
+        if self.dropped != dropped:
+            self.dropped = dropped
             self._notify()
 
     def _guard(self):
@@ -611,6 +709,8 @@ class _Conversation:
     async def _steps(self, index):
         result = await _rpc(self.server, "GetCascadeTrajectorySteps",
                             dict(cascadeId=self.conversation, stepOffset=index))
+        _check(result.get("trajectoryId", self.trajectory) == self.trajectory
+               and result.get("cascadeId", self.conversation) == self.conversation)
         steps = result.get("steps", [])
         _check(isinstance(steps, list))
         for n, step in enumerate(steps, index):
@@ -620,7 +720,7 @@ class _Conversation:
                        and info.get("cascadeId") == self.conversation)
         return steps
 
-    async def _write(self, method, data, key, check, confirm):
+    async def _write(self, method, data, key, check, confirm, observe=None, receipt=None):
         issued = False
 
         def reserve():
@@ -628,8 +728,17 @@ class _Conversation:
             self._guard()
             self._shown()
             check()
+            if allowed := before_write.get():
+                allowed()
             self.link._reserve((self.conversation, method, key))
             issued = True
+            self._observe = observe
+            if receipt:
+                self._sent[key] = receipt
+                if len(self._sent) > 1024:
+                    first = next(iter(self._sent))
+                    self._checked.pop(first, None)
+                    del self._sent[first]
 
         try:
             await _rpc(self.server, method, dict(cascadeId=self.conversation, **data), reserve)
@@ -649,6 +758,44 @@ class _Conversation:
             self._guard()
             await self._signal.wait()
 
+    async def _closed(self, waiting, count):
+        # The catalogue can keep counting WAITING after an approval. A missing
+        # step, a different request on that step or an unknown shape still blocks.
+        if not isinstance(waiting, list) or not all(type(i) is int and 0 <= i < count for i in waiting):
+            return False
+        start = min(waiting)
+        try:
+            async with asyncio.timeout(1.5):
+                rows = await self._steps(start)
+            if start + len(rows) < count:
+                return False
+            for i, step in enumerate(rows, start):
+                if step["status"] == _WAIT:
+                    if _request(step, i, self.trajectory, self.target.cwd):
+                        return False
+                elif i in waiting and step["status"] != "CORTEX_STEP_STATUS_DONE":
+                    return False
+        except _ERRORS:
+            return False
+        return True
+
+    async def _send_summary(self, deadline):
+        async with asyncio.timeout_at(deadline):
+            if deadline is not None:
+                if "send" not in self.can:
+                    await self._until(lambda: "send" in self.can or self.state == "needs_you")
+                else:
+                    # A short turn can start and finish between two polls.
+                    await asyncio.sleep(.12)
+            for attempt in range(2):
+                if attempt:
+                    await asyncio.sleep(.12)
+                summary = await self._fresh()
+                waiting = summary.get("waitingSteps")
+                if self.state != "needs_you" and (not waiting or await self._closed(waiting, summary["stepCount"])):
+                    return summary
+            raise Reject("prompt_pending")
+
     async def send(self, text, files, nonce):
         require(isinstance(text, str) and (text or files))
         check_nonce(nonce)
@@ -657,37 +804,110 @@ class _Conversation:
         async with self._lock:
             try:
                 media, hashes = await asyncio.to_thread(_media, files) if files else ([], [])
-                summary = await self._fresh()
-                offset = integer(summary["stepCount"])
             except Reject:
                 raise
             except _ERRORS:
                 raise Reject("unavailable") from None
-            require(not summary.get("waitingSteps"), "prompt_pending")
             data = dict(items=[dict(text=text)] if text else [], clientMessageId=nonce)
             if media:
                 data["media"] = media
-            if _status(summary["status"]) != "IDLE":
-                require("queue" in self.can, "unavailable")
-                data["deliveryStrategy"] = "MESSAGE_DELIVERY_STRATEGY_NEXT_INVOCATION"
+            cleaned = _DISPLAY.clean(text)
+            taken, index = False, None
 
             def check():
                 require(self.state != "needs_you", "prompt_pending")
-                require("send" in self.can, "unavailable")
                 require(nonce not in self.echoes and not any(q.nonce == nonce for q in self.queued), "mismatch")
+                if "send" not in self.can or active and "queue" not in self.can:
+                    raise _WaitForSend("unavailable")
+
+            def observe():
+                # A queue entry can come and go before the RPC returns.
+                nonlocal taken, index
+                if taken:
+                    return
+                if nonce in self.echoes:
+                    i = int(self.echoes[nonce].split(":")[0])
+                    if i >= offset:
+                        index = i
+                        taken = not media
+                if any(q.nonce == nonce and q.text == cleaned and recorded == hashes
+                       for q, recorded in self._pending.values()):
+                    taken = True
+
+            def recorded(step):
+                user = step.get("userInput", {})
+                if (step.get("type") != "CORTEX_STEP_TYPE_USER_INPUT"
+                        or step.get("metadata", {}).get("source") != _SOURCE
+                        or user.get("clientMessageId") != nonce):
+                    return False
+                if not media:
+                    return True
+                values = [m.get("intrinsicMetadata", {}).get("sha256") for m in user.get("media", [])]
+                if len(values) < len(hashes) or not all(values):
+                    return None  # the step arrived before its media
+                return values == hashes
 
             async def confirm():
-                await self._until(lambda: nonce in self.echoes or
-                                  any(q.nonce == nonce and q.text == _DISPLAY.clean(text) and recorded == hashes
-                                      for q, recorded in self._pending.values()))
-                if media and nonce in self.echoes:
-                    index = int(self.echoes[nonce].split(":")[0])
-                    _check(index >= offset)
-                    user = (await self._steps(index))[0]["userInput"]
-                    _check(user.get("clientMessageId") == nonce and
-                           [m["intrinsicMetadata"]["sha256"] for m in user["media"]] == hashes)
+                await self._until(lambda: taken or index is not None)
+                while not taken:
+                    self._guard()
+                    rows = await self._steps(index)
+                    match = recorded(rows[0]) if rows else None
+                    if match is not None:
+                        _check(match)
+                        return
+                    await asyncio.sleep(.12)
 
-            await self._write("SendUserCascadeMessage", data, nonce, check, confirm)
+            async def last_read():
+                # After a lost stream or reply, read only the original server.
+                # _steps checks source IDs when present. Otherwise pin the
+                # conversation to this trajectory through the catalogue.
+                async with asyncio.timeout(1.5):
+                    await asyncio.sleep(.25)
+                    if taken:
+                        return True
+                    for step in await self._steps(offset):
+                        if recorded(step):
+                            if step["metadata"].get("sourceTrajectoryStepInfo"):
+                                return True
+                            result = await _rpc(self.server, "GetAllCascadeTrajectories", {})
+                            return result["trajectorySummaries"][self.conversation]["trajectoryId"] == self.trajectory
+                return False
+
+            deadline = None
+            try:
+                while True:
+                    try:
+                        summary = await self._send_summary(deadline)
+                        offset = integer(summary["stepCount"])
+                        active = _status(summary["status"]) != "IDLE"
+                        check()
+                        if active:
+                            data["deliveryStrategy"] = "MESSAGE_DELIVERY_STRATEGY_NEXT_INVOCATION"
+                        else:
+                            data.pop("deliveryStrategy", None)
+                        receipt = _Receipt(offset, sha256(encode((cleaned, hashes))).digest())
+                        return await self._write("SendUserCascadeMessage", data, nonce, check, confirm, observe, receipt)
+                    except _WaitForSend:
+                        # Only a refusal before reserve can get here. The
+                        # connection has closed, so wait outside the RPC.
+                        if deadline is None:
+                            deadline = asyncio.get_running_loop().time() + 6
+                    except Reject:
+                        raise
+                    except _ERRORS:
+                        raise Reject("unavailable") from None
+            except Uncertain:
+                if self._observe and not taken:
+                    try:
+                        if await last_read():
+                            return
+                    except _ERRORS:
+                        pass
+                if not taken:
+                    raise
+            finally:
+                self._observe = None
 
     async def answer(self, request_id, answers):
         async with self._lock:
@@ -736,20 +956,24 @@ class _Conversation:
             require(turn and turn == self.turn and "stop" in self.can, "not_running")
 
         async with self._lock:
-            check()
             try:
-                summary = await self._fresh()
-                require(_status(summary["status"]) in ("RUNNING", "BUSY"), "not_running")
-                execution = summary.get("executionId")
-                if not execution:
+                for attempt in range(2):
+                    check()
+                    summary = await self._fresh()
+                    require(_status(summary["status"]) in ("RUNNING", "BUSY"), "not_running")
+                    if execution := summary.get("executionId"):
+                        require(execution == turn, "not_running")
+                        break
                     # Include the last step that named an execution, even if
                     # newer steps don't. Recheck the whole tail before cancel.
                     index = self._execution_index
                     rows = await self._steps(index)
-                    require(rows and index + len(rows) == summary["stepCount"], "not_running")
                     execution = next((s["metadata"]["executionId"] for s in reversed(rows)
                                       if s.get("metadata", {}).get("executionId")), None)
-                require(execution == turn, "not_running")
+                    require(execution == turn, "not_running")
+                    if index + len(rows) == summary["stepCount"]:
+                        break
+                    require(not attempt, "not_running")  # one append between the two reads
             except Reject:
                 raise
             except _ERRORS:
@@ -778,6 +1002,7 @@ class AgyLink(Provider):
         self._targets = {}
         self._watchers = {}
         self._issued = {}
+        self._receipts = {}
         self._wake = asyncio.Event()
         self._tasks = set()
 
@@ -825,6 +1050,8 @@ class AgyLink(Provider):
             old._pending.clear()
             old._seen.clear()
             old.queued = ()
+            old.dropped = ()
+            old._checked.clear()
             old.echoes.clear()
             old._signal.set()
         previous = self.unavailable.pop(tid, None)
@@ -887,6 +1114,7 @@ class AgyLink(Provider):
             if not new or any(getattr(old, k) != getattr(new, k) for k in (
                     "pane_id", "session_id", "agent_name", "cwd", "pid", "group", "started_at")):
                 self._pause.pop(tid, None)
+                self._receipts.pop(tid, None)
                 self._lose(tid)
             elif tid in self._watchers:
                 self._watchers[tid][0].target = new
@@ -907,7 +1135,7 @@ class AgyLink(Provider):
                 integer(row["stepCount"])
                 _status(row["status"])
                 summary = {key: row.get(key) for key in ("trajectoryId", "stepCount", "status")}
-                summary["waitingSteps"] = bool(row.get("waitingSteps"))
+                summary["waitingSteps"] = row.get("waitingSteps", [])
                 summary["executionId"] = row.get("executorMetadata", {}).get("executionId")
                 found.append((server, summary))
         return found
@@ -941,15 +1169,23 @@ class AgyLink(Provider):
                         # contradict it are worth a new one. One that moved on
                         # in between is alive, and ahead of this list.
                         backend = current[0]
-                        differs = ((_status(summary["status"]) == "IDLE") != backend._idle
-                                   or summary["waitingSteps"] != (backend.state == "needs_you")
-                                   or summary["stepCount"] != backend._size)
+                        aligned = ((_status(summary["status"]) == "IDLE") == backend._idle
+                                   and summary["stepCount"] == backend._size)
+                        differs = not aligned or bool(summary["waitingSteps"]) != (backend.state == "needs_you")
                         stands = backend._size, backend._idle, backend.state
                         backend.doubt = (0 if not (backend.can and differs) else
                                          backend.doubt + 1 if stands == backend.stands else 1)
                         backend.stands = stands
                         if backend.doubt < 2:
                             continue
+                        if aligned and summary["waitingSteps"]:
+                            # A completed WAITING step alone must not displace a send.
+                            if await backend._closed(summary["waitingSteps"], backend._size):
+                                backend.doubt = 0
+                                continue
+                            if (self._watchers.get(tid) is not current or
+                                    stands != (backend._size, backend._idle, backend.state)):
+                                continue
                     self._lose(tid)
                     backend = _Conversation(self, target, server, trajectory)
                     self._watchers[tid] = backend, self._spawn(self._watch(backend))

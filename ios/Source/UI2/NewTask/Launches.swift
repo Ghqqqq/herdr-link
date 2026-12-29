@@ -5,7 +5,7 @@ import SwiftUI
 /// Mac is kept by `AppStore.launchIssues`, because it must survive a restart.
 @MainActor @Observable final class Launches {
     struct Item: Identifiable, Equatable {
-        let id = UUID()
+        var id = UUID().uuidString
         /// The Mac it was meant for, see `AppStore.pairing`.
         var pairing: UUID
         var kind: AgentKind
@@ -16,6 +16,7 @@ import SwiftUI
         var title: String?
         /// Where it starts, when there are several Macs.
         var mac: String?
+        var checking = false
     }
 
     /// Orders on their way. What went wrong with one is told by the core.
@@ -349,7 +350,15 @@ import SwiftUI
     }
 
     /// Only tasks for Macs that are still there.
-    var running: [Item] { items.filter { item in macs.all.contains { $0.pairing == item.pairing } } }
+    var running: [Item] {
+        let kept = items.filter { item in macs.all.contains { $0.pairing == item.pairing } }
+        return kept + macs.all.flatMap { mac in
+            mac.restoredStarts.sorted { $0.value.madeAt < $1.value.madeAt }.map { nonce, launch in
+                Item(id: nonce, pairing: mac.pairing, kind: launch.kind, like: launch.ref, folder: launch.path ?? "",
+                     text: launch.text ?? "", title: launch.title, mac: macs.several ? macs.title(mac) : nil, checking: true)
+            }
+        }
+    }
 
     func dismiss(_ problem: Problem) { macs.dismissLaunchIssue(problem.id) }
 
@@ -489,8 +498,10 @@ struct LaunchRow: View {
             AnimalView(kind: launch.kind, pose: .a)
             VStack(alignment: .leading, spacing: 1) {
                 Text(launch.title ?? (launch.text.isEmpty ? Words.agent(launch.kind) : RowText.flat(launch.text))).role(.name).foregroundStyle(Tone.ink).lines(1)
-                Text("正在 \(launch.mac ?? "Mac") 上\(launch.title == nil ? "新建" : "打开")").role(.live).foregroundStyle(Tone.dim)
-                Text("\(Words.agent(launch.kind)) 在 \(launch.like == nil && launch.title == nil ? Launches.Folder.home.title : launch.folder)").role(.note).foregroundStyle(Tone.quiet).lines(1)
+                Text(launch.checking ? "正在向 \(launch.mac ?? "Mac") 核对" : "正在 \(launch.mac ?? "Mac") 上\(launch.title == nil ? "新建" : "打开")").role(.live).foregroundStyle(Tone.dim)
+                if !launch.folder.isEmpty {
+                    Text("\(Words.agent(launch.kind)) 在 \(launch.like == nil && launch.title == nil ? Launches.Folder.home.title : launch.folder)").role(.note).foregroundStyle(Tone.quiet).lines(1)
+                }
             }
             Spacer(minLength: 0)
             MarkView(mark: .working).padding(.top, 3)

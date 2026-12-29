@@ -538,9 +538,13 @@ def same_viewport(before, after):
     return viewport(before) == viewport(after)
 
 
+def viewport_rows(p):
+    return min(1000, max(1, (p.get("scroll") or {}).get("viewport_rows") or p["rect"].get("height") or 40))
+
+
 def screen(p, *, bottom=False):
     scroll = p.get("scroll") or {}
-    rows = min(1000, max(1, scroll.get("viewport_rows") or p["rect"].get("height") or 40))
+    rows = viewport_rows(p)
     scrolled = bool(scroll.get("offset_from_bottom"))
     data = read(p, "detection" if bottom and scrolled else "visible", rows)
     if bottom and data.get("truncated") and not scrolled:
@@ -691,7 +695,7 @@ def note_enter(p, key, stamp, *looks):
     # A long message is drawn as a chip and Codex drops a leading space,
     # so every look that this text can have counts.
     sent = dict(key=key, name=p["agent_name"], appearance=stamp[0], unnamed=not p["agent_session"],
-                texts={arbiter.digest(s) for s in looks if s}, until=elapsed() + 2000)
+                texts={arbiter.digest(s) for s in looks if s}, until=elapsed() + 8000)
     _quiet_frame(p["terminal_id"])["sent"] = sent
     return sent
 
@@ -810,7 +814,7 @@ def shell_foreground(info):
     return type(pid) is int and pid > 1 and info.get("foreground_process_group_id") == pid
 
 
-def foreground(p, info=None):
+def foreground(p, info=None, observe=None):
     if info is None:
         info = process(p)
     group = info.get("foreground_process_group_id")
@@ -832,6 +836,8 @@ def foreground(p, info=None):
         for name in names:
             name = Path(name or "").name.lower().removesuffix(".exe")
             if ALIASES.get(name, name) == p["kind"]:
+                if observe:
+                    observe(proc)
                 return group
     raise Reject("changed")
 

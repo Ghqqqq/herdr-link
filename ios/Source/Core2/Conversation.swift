@@ -32,9 +32,14 @@ import Observation
             users = 0
             recordedEnd = 0
             delivered.removeAll(keepingCapacity: true)
+            lazy var firstSend = store?.firstSend(in: id)
             for (index, row) in content.enumerated() {
                 if !row.isLocal { positions[row.id] = index; recordedEnd = index + 1 }
                 if row.kind == .user { users += 1 }
+                if row.delivery == .queued {
+                    let message = row.nonce == firstSend ? nil : "等上一条发出"
+                    if row.deliveryMessage != message { content[index].deliveryMessage = message }
+                }
                 if row.isLocal, row.delivery == .delivered, !row.isCommand { delivered.append(row) }
             }
             settled = nil
@@ -178,6 +183,43 @@ import Observation
         return store?.adoptDraft(in: id) ?? false
     }
 
+    struct SendCheck {
+        enum Action { case message, fill, interrupt, answer }
+        let action: Action
+        let card: SessionCard
+        let text: String
+        let files: Set<String>
+    }
+
+    var sendCheck: SendCheck?
+    @ObservationIgnored private var confirmed: SendCheck.Action?
+
+    func accepts(_ action: SendCheck.Action) -> Bool {
+        guard let store, store.uncertainDraft(in: id) else { return true }
+        if confirmed == action { confirmed = nil; return true }
+        guard let card = store.card(id) else { return false }
+        sendCheck = SendCheck(action: action, card: card, text: draft, files: selection(store))
+        return false
+    }
+
+    private func selection(_ store: AppStore) -> Set<String> {
+        Set(store.files(in: id).map(\.id) + (store.desk.reading[id] ?? []).map(\.id))
+    }
+
+    // Confirmation covers only the tap, and only what was shown.
+    func confirm(_ check: SendCheck, perform: () -> Void) -> Bool {
+        guard let store, let card = store.card(id), card.id == check.card.id, !isComposing, draft == check.text,
+              store.draftTarget(in: id) == .same,
+              store.uncertainDraft(in: id), selection(store) == check.files,
+              card.agent == check.card.agent, card.key == check.card.key, card.prompt == check.card.prompt,
+              check.action != .interrupt || card.stateAt == check.card.stateAt else { return false }
+        confirmed = check.action
+        sendCheck = nil
+        defer { confirmed = nil }
+        perform()
+        return true
+    }
+
     @discardableResult func send(_ mode: SendMode) -> Bool {
         send(mode, afterStop: false) != nil
     }
@@ -190,8 +232,10 @@ import Observation
     private func send(_ mode: SendMode, afterStop: Bool) -> String? {
         guard let store, waiting == nil, !isComposing, store.draftTarget(in: id) == .same else { return nil }
         let files = store.files(in: id), reading = store.desk.reading[id] ?? []
-        guard !draft.isEmpty || !files.isEmpty || !reading.isEmpty else { return nil }
+        guard !draft.isEmpty || !files.isEmpty || !reading.isEmpty,
+              accepts(afterStop ? .interrupt : mode == .fill ? .fill : .message) else { return nil }
         var item = OutgoingItem(id: id, text: draft, mode: mode, madeAt: store.clock.now.linkMilliseconds)
+        if store.uncertainDraft(in: id) { item.duplicateRisk = true }
         if afterStop { item.afterStop = true }
         if reading.isEmpty { enqueue(item, files, store) }
         else { waiting = (item, Set(files.map(\.id) + reading.map(\.id))) }
@@ -213,7 +257,7 @@ import Observation
         let files = store.files(in: id)
         // A failed or cancelled read leaves the words and any other pictures in the editor.
         guard Set(files.map(\.id)) == waiting.selection, draft == waiting.item.text, !isComposing,
-              store.draftTarget(in: id) == .same else { return }
+              store.draftTarget(in: id) == .same, !store.uncertainDraft(in: id) || waiting.item.duplicateRisk == true else { return }
         enqueue(waiting.item, files, store)
     }
 
@@ -257,8 +301,8 @@ import Observation
 
     /// Pass the exact card the user confirmed, so a second replacement cannot
     /// inherit that confirmation.
-    @discardableResult func retarget(_ nonce: String, to card: SessionCard) -> Bool {
-        store?.retry(nonce, in: id, target: card) ?? false
+    @discardableResult func retarget(_ nonce: String, to card: SessionCard, confirmed: Bool = false) -> Bool {
+        store?.retry(nonce, in: id, target: card, confirmed: confirmed) ?? false
     }
 
     @discardableResult func putBack(_ nonce: String) -> Bool {

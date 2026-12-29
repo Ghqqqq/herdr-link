@@ -32,7 +32,7 @@ class Host {
   // are the open ones on the relay, `calls` all the others it still makes.
   constructor(cut = {}) {
     Object.assign(this, {cut, id: 'first', state: {status: 'idle'}, hooks: [], relays: [], packets: [],
-                         submits: [], timers: [], now: 0, calls: 0})
+                         submits: [], timers: [], now: 0, calls: 0, tries: 0})
   }
 
   async start() {
@@ -61,6 +61,7 @@ class Host {
       env: {get: call(name => env[name])},
       session: {id: call(() => this.id), info: call(() => ({state: this.state}))},
       command: {list: call(() => ['model', 'effort'].map(name => ({name, source: 'builtin'})))},
+
       prompt: {submit: call(({text}) => new Promise((ok, no) => this.submits.push({text, ok, no})))},
       clock: {sleep: call(ms => new Promise((ok, no) => {
         this.timers.push({due: this.now + ms, ok})
@@ -68,9 +69,11 @@ class Host {
       }))},
       process: {
         open: call(() => {
+          this.tries++
+          if (this.broken) throw new Error('no such program')
           const token = 'relay ' + (this.relays.length + 1)
           this.relays.push({token, alive: true, reads: [], out: []})
-          return {token}
+          return this.slow ? new Promise(ok => this.timers.push({due: this.now + this.slow, ok: () => ok({token})})) : {token}
         }),
         close: call(({token}) => this.stop(relay(token))),
         send: call(({token, text}) => {
@@ -193,6 +196,17 @@ class Host {
 
   results(id) {
     return this.packets.filter(p => p.type === 'result' && p.id === id).map(p => p.code)
+  }
+
+  // Claude has said that it took nothing, and the keys are still a way
+  untaken(id) {
+    return this.packets.filter(p => p.type === 'result' && p.id === id).map(p => p.untaken === true)
+  }
+
+  // Somebody submits at the terminal, or the bridge does with its keys
+  async typed(kind = 'composer') {
+    await this.fire('prompt.submit', {text: 'typed', origin: {kind}}, async e => ({text: e.text}))
+    await settle()
   }
 
   async phone(type, id, more) {
@@ -529,26 +543,45 @@ const scenarios = {
   },
 
   // The relay
-  async 'a relay that ends by itself is reopened three times at most'() {
+  async 'a relay that ends is opened again for as long as the session lives, ever more slowly'() {
     const h = await session()
-    for (let ends = 1; ends <= 4; ends++) {
+    for (const [ends, pause] of [1, 2, 4, 8, 16, 30, 30, 30].entries()) {
       const asked = await h.dialog('command ' + ends)
       h.exit()
       await settle()
       equal('an open request is let go', asked.verdict, DECLINED)
-      await h.advance(900)
-      equal('after 0.9 s', h.relays.length, ends)
+      await h.advance(pause * 1000 - 100)
+      equal(`${ends}: just before ${pause} s`, h.relays.length, ends + 1)
       await h.advance(200)
-      equal('after 1.1 s', h.relays.length, Math.min(ends + 1, 4))
+      equal(`${ends}: after ${pause} s`, h.relays.length, ends + 2)
       await h.is('idle')
-      if (ends === 4) break
       await h.sync()
       equal('it knows the session', [h.view.session, h.view.cwd, h.view.status], ['first', '/work', 'idle'])
     }
-    await h.advance(60000)
-    equal('relays', h.relays.map(r => r.alive), [false, false, false, false])
-    const asked = await h.dialog('without a relay')
-    equal('nothing is held up any more', asked.verdict, DECLINED)
+    await h.advance(61000) // a healthy minute, and the next end is a first one
+    h.exit()
+    await h.advance(1100)
+    equal('quick again', h.relays.length, 10)
+  },
+  async 'what cannot be opened is tried again, from the first time on'() {
+    const h = new Host()
+    h.broken = true
+    await h.start()
+    equal('the hooks are there all the same', h.hooks.some(x => x.event === 'turn.start'), true)
+    await h.turn('t1')
+    await h.advance(200000)
+    equal('tried', [h.relays.length, h.tries > 6, h.tries < 14], [0, true, true])
+    h.broken = false
+    await h.advance(31000)
+    equal('there', h.relays.map(r => r.alive), [true])
+    await h.sync()
+    equal('and it knows the turn', [h.view.session, h.view.turn], ['first', 't1'])
+    h.exit()
+    h.broken = true
+    await h.advance(100000)
+    h.broken = false
+    await h.advance(31000)
+    equal('there again', h.relays.map(r => r.alive), [false, true])
   },
   async 'no relay is opened after the end of the session'() {
     for (const first of ['relay', 'session']) {
@@ -558,6 +591,108 @@ const scenarios = {
       await h.advance(60000)
       equal('relays', h.relays.map(r => r.alive), [false])
     }
+  },
+  async 'a relay that was still being opened when the conversation changed belongs to the new one'() {
+    const h = await session()
+    h.exit()
+    h.slow = 500 // it is asked for after 1 s and comes half a second later
+    await h.advance(1200)
+    await h.fire('session.end', {reason: 'clear', sessionId: 'first'})
+    h.id = 'second'
+    await h.fire('classic.SessionStart', {source: 'clear', session_id: 'second', cwd: '/other'})
+    await h.advance(5000)
+    equal('one relay is alive', h.relays.filter(r => r.alive).length, 1)
+    await h.sync()
+    equal('its view', [h.view.session, h.view.cwd], ['second', '/other'])
+  },
+  async 'a relay that comes after the end of the session is closed'() {
+    const h = await session()
+    h.exit()
+    h.slow = 500
+    await h.advance(1200)
+    await h.fire('session.end', {reason: 'prompt_input_exit', sessionId: 'first'})
+    await h.advance(60000)
+    equal('none is alive', h.relays.filter(r => r.alive), [])
+  },
+  async '/branch carries on with the new id, however Claude tells of it'() {
+    for (const told of ['load', 'start', 'both']) {
+      const h = await session()
+      await h.turn('t1')
+      h.id = 'second'
+      if (told !== 'start')
+        await h.fire('session.load', {id: 'second'}, async () => ({id: 'second'}))
+      if (told !== 'load')
+        await h.fire('classic.SessionStart', {source: 'fork', session_id: 'second', cwd: '/work'})
+      await h.advance(5000)
+      equal('one new relay', h.relays.map(r => r.alive), [false, true])
+      await h.sync()
+      equal('its view', [h.view.session, h.view.turn], ['second', null])
+      await h.is('idle')
+      await h.send('old', {session: 'first'})
+      await h.send('new')
+      equal('submitted', [h.submits.map(s => s.text), h.results('old')], [['text of new'], ['changed']])
+    }
+    const h = await session()
+    await h.fire('session.load', {}, async () => ({skip: 'no'}))
+    await h.fire('session.load', {messages: []}, async () => ({id: 'first'})) // a rewind
+    equal('the same one goes on', h.relays.map(r => r.alive), [true])
+  },
+
+  // After Esc at the Mac
+  async 'after a stop at the Mac Claude takes nothing from here, until somebody types there'() {
+    const h = await session()
+    equal('at first', h.view.held, false)
+    await h.turn('t1')
+    await h.fire('session.stop', {isTurnRunning: true, source: 'user', via: 'terminal'})
+    await settle()
+    equal('held', h.view.held, true)
+    await h.done('t1', {isAborted: true})
+    await h.is('idle')
+    await h.typed('task-notification')
+    equal('no person did that', h.view.held, true)
+    h.exit()
+    await h.advance(1100)
+    await h.sync()
+    equal('a new relay does not end it', h.view.held, true)
+    await h.typed()
+    equal('typed', h.view.held, false)
+  },
+  async 'what Claude refuses at once can still be typed, and says so'() {
+    for (const running of [false, true]) {
+      const h = await session()
+      if (running) await h.turn('t1')
+      await h.send('1')
+      h.submits[0].ok({drop: 'not now'})
+      await settle()
+      equal('result', [h.results('1'), h.untaken('1')], [['unavailable'], [true]])
+      equal('learnt', [h.view.held, h.view.queued], [true, []])
+      await h.typed()
+      await h.send('2')
+      h.submits[1].ok({drop: 'blocked by a UserPromptSubmit hook'})
+      await settle()
+      equal('a hook of the user', [h.results('2'), h.untaken('2'), h.view.held], [['unavailable'], [false], false])
+    }
+  },
+  async 'a message that is dropped after it was confirmed is named'() {
+    const h = await session()
+    await h.turn('t1')
+    for (const id of ['1', '2']) {
+      await h.send(id)
+      await h.advance(400)
+    }
+    equal('both confirmed', [h.results('1'), h.results('2'), h.view.dropped], [[''], [''], []])
+    h.submits[0].ok({drop: 'its batch ended before its turn'})
+    h.submits[1].ok({text: 'text of 2'})
+    await settle()
+    equal('only the first', [h.view.dropped, h.view.queued, h.view.held], [['nonce-1'], [], false])
+    equal('and no second result', [h.results('1'), h.results('2')], [[''], ['']])
+  },
+  async 'a text that another mod has changed has arrived'() {
+    const h = await session()
+    await h.send('1')
+    h.submits[0].ok({text: 'text of 1, masked'})
+    await settle()
+    equal('result', h.results('1'), [''])
   },
 
   // A background agent

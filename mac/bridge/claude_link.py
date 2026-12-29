@@ -23,6 +23,7 @@ import sys
 from urllib.parse import urlsplit
 
 from backend import Answer, Option, Provider, Question, Queued, Request, Target, Uncertain
+from screen_files import plan
 from wire import MESSAGES, Reject, encode, nonce, require, token, typed
 
 LIMIT = 2 * 1024 * 1024
@@ -30,8 +31,10 @@ FILE_LIMIT = 1024 * 1024
 DIFF_LIMIT = 32 * 1024
 FILE_TOOLS = {"Write", "Edit", "MultiEdit", "NotebookEdit"}
 TIMEOUT = 15
+MISSING = 30
 MOD_NEEDS = (2, 1, 354)
 MOD_FILES = (".claude-plugin/plugin.json", "hooks/hooks.json", "hooks/register.js", "relay.py")
+PICTURE = re.compile(r"\.(?:png|jpe?g|gif|webp)\Z", re.I)  # Claude makes one of a pasted path
 WAITING = {"permission prompt", "input needed", "dialog open", "goal proposal",
            "sandbox request", "worker request"}
 
@@ -389,6 +392,8 @@ class ClaudeBackend:
         self.requests = self.peer.requests
         self.queued = self.peer.queued
         self.echoes = self.peer.echoes
+        self.dropped = self.peer.dropped
+        self.held = view.get("held") is True
         self.state = ("needs_you" if self.requests or self.status == "waiting" else
                       "working" if self.turn or self.status == "busy" else "idle")
         can = set()
@@ -398,9 +403,12 @@ class ClaudeBackend:
         if self.turn:
             can.add("stop")
         if self.state != "needs_you":
-            can.update(("send", "requests"))
-            if view["engine"] and self.state == "idle":
-                can.add("engine")
+            can.add("requests")
+            # After Esc at the Mac Claude takes nothing from a module, until somebody types there.
+            if not self.held:
+                can.update(("send", "files"))
+                if view["engine"] and self.state == "idle":
+                    can.add("engine")
         elif self.requests and all(r.raw["via"] == "hook" for r in self.requests.values()):
             can.update(("requests", "answer"))
         # Only submissions still entering through this mod are known. There
@@ -413,13 +421,26 @@ class ClaudeBackend:
         self.turn = self.waiting_for = None
         self.state = self.status = "idle"
         self.requests = OrderedDict()
-        self.queued = ()
+        self.queued = self.dropped = ()
         self.echoes = {}
+        self.held = False
+
+    def plain(self, text):
+        """Begins like a command of another assistant and is none here, a price for
+        instance. What begins with a slash is typed: Claude Code 2.1.354 takes no
+        path from a plugin, seen with the real one."""
+        return text.lstrip()[:1] == "$"
 
     async def send(self, text, files, nonce):
-        require("send" in self.can, "prompt_pending" if self.attached else "offline")
-        require(not files, "unavailable")
-        await self.peer.call("send", text=typed(text), nonce=nonce)
+        """Reject("terminal"): Claude has none of it, and the terminal can still carry it."""
+        require(self.attached, "offline")
+        require(not self.held and not any(PICTURE.search(path) for path in files), "terminal")
+        require("send" in self.can, "prompt_pending")
+        if text or not files:
+            typed(text)
+        if files:
+            text = "".join(part for part, _ in plan([(path, "") for path in files], text))
+        await self.peer.call("send", text=text, nonce=nonce)
 
     async def answer(self, request_id, answers):
         request = self.requests.get(request_id)
@@ -446,7 +467,9 @@ class _Peer:
         self.view = None
 
     def matches(self, target):
-        return (self.view is not None and self.pane == target.pane_id
+        # A window that moved to another workspace has another pane id. Its process keeps the old one.
+        moved = target.pid and target.group and (target.pid, target.group) == (self.pid, self.group)
+        return (self.view is not None and (self.pane == target.pane_id or moved)
                 and (not target.session_id or self.session == target.session_id)
                 and (not target.pid or not self.pid or target.pid == self.pid)
                 and (not target.group or not self.group or target.group == self.group))
@@ -482,9 +505,10 @@ class _Peer:
             requests[r.id] = r
         queued = tuple(Queued(token(q["id"]), _text(q["text"]), nonce(q["nonce"])) for q in view["queued"])
         echoes = {nonce(n): token(i) for n, i in view["echoes"].items()}
-        require(len(echoes) <= 64)
+        dropped = tuple(nonce(n) for n in view.get("dropped", ()))
+        require(len(echoes) <= 64 and len(dropped) <= 64)
         self.session, self.pane = session, pane
-        self.view, self.requests, self.queued, self.echoes = view, requests, queued, echoes
+        self.view, self.requests, self.queued, self.echoes, self.dropped = view, requests, queued, echoes, dropped
 
     async def call(self, method, **params):
         require(not self.writer.is_closing(), "offline")
@@ -506,12 +530,16 @@ class _Peer:
             self.pending.pop(ident, None)
         if code == "unknown":
             raise Uncertain()
+        if code == "unavailable" and method == "send" and "held" not in self.view:
+            code = "terminal"  # an older module, which says so only when Claude took nothing
         if code:
             raise Reject(code)
 
     def result(self, message):
         code = message["code"]
         require(code in ("", "unknown") or code in MESSAGES)
+        if code and message.get("untaken") is True:
+            code = "terminal"
         future = self.pending.get(token(message["id"]))
         if future is not None and not future.done():
             future.set_result(code)
@@ -629,6 +657,7 @@ class ClaudeLink(Provider):
         self.unavailable: dict[str, str] = {}
         self.targets: dict[str, Target] = {}
         self.peers = set()
+        self.met = set()  # process and pane of every module that has ever come
         self.server = None
         self.tasks = set()
 
@@ -657,14 +686,38 @@ class ClaudeLink(Provider):
         current = {k: t for k, t in targets.items() if t.kind == "claude" and t.terminal_id == k}
         if current == self.targets:
             return
-        self.targets = current
+        old, self.targets = self.targets, current
+        for tid in old.keys() | current.keys():
+            if not self._same(tid, old.get(tid)):
+                self.unavailable.pop(tid, None)
+                if tid in current:
+                    task = asyncio.create_task(self._missing(tid, current[tid]))
+                    self.tasks.add(task)
+                    task.add_done_callback(self.tasks.discard)
         self._match()
+
+    def _same(self, tid, target):
+        now = self.targets.get(tid)
+        return now and target and (now.pid, now.group) == (target.pid, target.group)
+
+    def _came(self, target):
+        return any(pid == target.pid if pid and target.pid else pane == target.pane_id for pid, pane in self.met)
+
+    async def _missing(self, tid, target):
+        """A session that was started without the module never gets it. Opened again it would."""
+        await asyncio.sleep(MISSING)
+        if (self._same(tid, target) and not self._came(target)
+                and not any(str(self.directory / "mod-") in arg for arg in target.argv)
+                and await asyncio.to_thread(switches) and self._same(tid, target) and not self._came(target)):
+            self.unavailable[tid] = "reopen"
+            self.changed(tid)
 
     def _match(self, updated=None):
         for tid in set(self.backends) | set(self.targets):
             old = self.backends.get(tid)
             target = self.targets.get(tid)
             matches = [p for p in self.peers if target and p.matches(target)]
+            missed = target and self._came(target) and self.unavailable.pop(tid, None)
             # A double load, two nested CLIs or an overlapping reload can be
             # ambiguous. Hand back to the screen until there is only one.
             peer = matches[0] if len(matches) == 1 else None
@@ -673,7 +726,7 @@ class ClaudeLink(Provider):
                     continue
                 old.target = target
                 old.refresh()
-            elif old or peer:
+            elif old or peer or missed:
                 if old:
                     self.backends.pop(tid).detach()
                 if peer:
@@ -711,6 +764,7 @@ class ClaudeLink(Provider):
                     if peer.view == message:
                         continue
                     await peer.snapshot(message)
+                    self.met.add((peer.pid, peer.pane))
                     self._match(peer)
                 elif message["type"] == "result" and peer.view:
                     peer.result(message)

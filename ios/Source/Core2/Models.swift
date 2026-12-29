@@ -92,6 +92,18 @@ enum Delivery: Equatable, Codable {
 }
 
 struct SessionCard: Codable, Equatable, Identifiable {
+    enum Fallback: String, Codable {
+        case reopen, reconnecting, terminal
+
+        var words: String {
+            switch self {
+            case .reopen: return "这个窗口通过终端收发，重新打开这个对话后会直接连接"
+            case .reconnecting: return "正在重新连接，暂时通过终端收发"
+            case .terminal: return "这个窗口通过终端收发"
+            }
+        }
+    }
+
     enum State: String, WireValue {
         case needsYou = "needs_you", working, done, idle, stopped, shell
         static let fallback = Self.idle
@@ -132,6 +144,7 @@ struct SessionCard: Codable, Equatable, Identifiable {
     var engine: SessionEngine?
     /// Which Mac it runs on, when there are several. Only for reading, see `Macs.sessions`.
     var mac: String?
+    var fallback: Fallback?
 
     /// What can be chosen from, or a page that can only be closed.
     var list: Prompt? {
@@ -194,6 +207,7 @@ extension SessionCard {
         if agent == .shell { feed = .none }
         else {
             feed = try c.decode(Feed.self, forKey: .feed)
+            fallback = try? c.decode(Fallback.self, forKey: .fallback)
             turn = try? c.decode(Turn.self, forKey: .turn)
             if key != nil, let value = try? c.decode(String.self, forKey: .was), !value.isEmpty, value != key {
                 was = value
@@ -339,11 +353,20 @@ struct Refusal: Codable, Equatable {
     var screen: [String]?
     var draft: String?
     var canClose: Bool?
+    var readOnly: Bool?
+
+    var preview: [String] {
+        guard let screen, screen.contains(where: { line in
+            line.unicodeScalars.contains { !$0.properties.isWhitespace && !$0.properties.isDefaultIgnorableCodePoint && !CharacterSet.controlCharacters.contains($0) }
+        }) else { return [] }
+        return screen
+    }
 
     /// Only what the Mac has named itself.
     func ways(_ code: String?) -> [SendWay] {
+        guard readOnly != true else { return [] }
         switch code {
-        case "unavailable": return screen == nil ? [] : [.sure]
+        case "unavailable": return preview.isEmpty || draft?.isEmpty == false ? [] : [.sure]
         case "prompt_pending": return canClose == true ? [.close] : []
         case "draft": return draft?.isEmpty == false ? [.join, .aside] : []
         default: return []
@@ -437,6 +460,8 @@ struct FeedItem: Codable, Equatable, Identifiable {
     var sentAt: Int64?
     // A recorded Mac row may still have an unconfirmed phone action.
     var recorded = false
+    // The exact record may have left the visible snapshot.
+    var nonceEcho = false
     var isLocal: Bool { delivery != nil && !recorded }
 
     /// A sent command that this row came after.

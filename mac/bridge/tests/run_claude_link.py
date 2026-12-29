@@ -5,6 +5,8 @@ from dataclasses import replace
 import json
 import os
 from pathlib import Path
+import runpy
+import socket
 import stat
 import sys
 import tempfile
@@ -17,6 +19,7 @@ sys.path.insert(0, str(HERE.parent))
 import claude_link
 import herdr
 import prompts
+import screen_files
 from backend import Answer, Queued, Target, Uncertain
 from claude_link import ClaudeLink
 from wire import Reject, encode
@@ -451,7 +454,7 @@ class Link(unittest.IsolatedAsyncioTestCase):
         self.link.update({TID: replace(TARGET, session_id=None)})
         b = self.link.backends[TID]
         self.assertEqual((b.cwd, b.conversation, b.state), ("/example", "conversation", "idle"))
-        self.assertEqual(b.can, {"send", "engine", "requests", "turn"})
+        self.assertEqual(b.can, {"send", "files", "engine", "requests", "turn"})
         self.link.update({TID: TARGET})
         self.changes.clear()
         for status in ["blocked", "working", "idle"]:
@@ -464,6 +467,59 @@ class Link(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(b.can)
         with self.assertRaisesRegex(Reject, "offline"):
             await b.send("test", (), "nonce100")
+
+    async def test_window_moved_to_another_workspace(self):
+        known = replace(TARGET, pid=500, group=501)
+        moved = replace(known, pane_id="w2:p1")
+        self.link.update({TID: known})
+        fake, b = await self.attach(pid=500, group=501)
+        self.link.update({TID: moved})
+        self.assertIs(self.link.backends[TID], b)
+        self.assertEqual(b.target, moved)
+        for other in (replace(moved, pid=502), replace(moved, group=502), replace(moved, pid=None),
+                      replace(moved, group=None), replace(moved, session_id="other")):
+            self.link.update({TID: other})
+            self.assertFalse(self.link.backends, other)
+        self.link.update({TID: known})
+        await fake.close()
+        await until(lambda: not self.link.peers)
+        fake, b = await self.attach(pid=500)  # one that does not say its group
+        self.link.update({TID: moved})
+        self.assertFalse(self.link.backends)
+
+    async def test_window_without_a_module(self):
+        known = replace(TARGET, pid=500, group=500)
+        old = str(self.directory / "mod-0123456789ab")
+        with patch.object(claude_link, "MISSING", .05), patch.object(claude_link, "switches") as switches:
+            for given, target, hint in (
+                    (["--plugin-dir", old], known, {TID: "reopen"}),
+                    ([], known, {}),  # opened again it would have none either
+                    (["--plugin-dir", old], replace(known, argv=("claude", "--plugin-dir", old)), {})):
+                switches.return_value = given
+                link = await self.provider()
+                link.update({TID: target})
+                self.assertEqual(link.unavailable, {})
+                self.changes.clear()
+                await asyncio.sleep(.15)
+                self.assertEqual((link.unavailable, self.changes), (hint, [TID] * len(hint)))
+            link = await self.provider()
+            switches.return_value = ["--plugin-dir", old]
+            link.update({TID: known})
+            fake, b = await self.attach(link=link, pid=500, group=500)
+            await fake.close()
+            await until(lambda: not link.backends)
+            await asyncio.sleep(.15)
+            self.assertEqual(link.unavailable, {})  # one has come, and may come again
+            link.update({TID: replace(known, pid=600, group=600)})
+            await until(lambda: link.unavailable)  # another process in this pane, and none has come from it
+            fake, b = await self.attach(link=link, pid=600, group=600)
+            self.assertEqual(link.unavailable, {})
+            link.update({TID: replace(known, pid=700, group=700)})
+            await until(lambda: link.unavailable)
+            link.update({TID: replace(known, pid=700, group=700, title="Another title")})
+            self.assertEqual(link.unavailable, {TID: "reopen"})
+            link.update({})
+            self.assertEqual(link.unavailable, {})
 
     async def test_server_is_required_even_with_same_session(self):
         other = await self.provider(herdr_socket=self.socket.with_name("second.sock"))
@@ -674,7 +730,7 @@ class Link(unittest.IsolatedAsyncioTestCase):
         cmd = await fake.confirm(b.send("Hello", (), "message1"))
         self.assertEqual((cmd["type"], cmd["text"], cmd["nonce"]), ("send", "Hello", "message1"))
         with self.assertRaises(Reject):
-            await b.send("", ("example",), "message2")
+            await b.send("", ("example.png",), "message2")
         cmd = await fake.confirm(b.set_engine("haiku", "high"))
         self.assertEqual((cmd["type"], cmd["model"], cmd["effort"]), ("engine", "haiku", "high"))
         fake.send(snapshot(status="busy", turn="turn2", echoes={"message1": "row1"},
@@ -692,6 +748,63 @@ class Link(unittest.IsolatedAsyncioTestCase):
         self.assertFalse({"stop", "turn"} & b.can)
         with self.assertRaisesRegex(Reject, "draft"):
             await fake.confirm(b.send("Steer", (), "message4"), "draft")
+
+    async def test_held_after_a_stop_at_the_mac(self):
+        fake, b = await self.attach(held=False, dropped=[])
+        self.assertLessEqual({"send", "engine"}, b.can)
+        fake.send(snapshot(held=True))
+        await until(lambda: b.held)
+        self.assertEqual((b.can, b.state), ({"requests", "turn"}, "idle"))
+        with self.assertRaisesRegex(Reject, "^terminal$"):
+            await b.send("Hello", (), "message1")
+        fake.send(snapshot(held=False))
+        await until(lambda: not b.held)
+        self.assertLessEqual({"send", "engine"}, b.can)
+
+    async def test_refusals_that_the_terminal_can_still_carry(self):
+        # What a module says, whether it is an older one, and what the driver hears.
+        for held, more, code in ((dict(held=False), dict(untaken=True), "terminal"),
+                                 (dict(held=False), {}, "unavailable"),
+                                 ({}, {}, "terminal")):  # an older one says so only when nothing was taken
+            fake, b = await self.attach(**held)
+            task = asyncio.create_task(b.send("Hello", (), "message1"))
+            sent = await fake.command()
+            fake.send(dict(type="result", id=sent["id"], code="unavailable", **more))
+            with self.subTest(code=code), self.assertRaisesRegex(Reject, f"^{code}$"):
+                await task
+            with self.assertRaisesRegex(Reject, "^unavailable$"):
+                await fake.confirm(b.set_engine("haiku", None), "unavailable")
+            self.assertTrue(b.attached)
+            await fake.close()
+            await until(lambda: not b.attached)
+
+    async def test_a_message_dropped_after_all_is_named(self):
+        fake, b = await self.attach(dropped=["message1"], status="busy", turn="turn1")
+        self.assertEqual(b.dropped, ("message1",))
+        fake.send(snapshot())  # of an older module
+        await until(lambda: b.state == "idle")
+        self.assertEqual(b.dropped, ())
+
+    async def test_documents_go_as_the_text_the_terminal_pastes(self):
+        fake, b = await self.attach(held=False)
+        files = "/files/报告 1.pdf", "/files/b.csv"
+        for text, sent in (("Compare", '"/files/报告 1.pdf" "/files/b.csv" Compare'),
+                           ("", '"/files/报告 1.pdf" "/files/b.csv"')):
+            self.assertEqual("".join(part for part, _ in screen_files.plan([(f, "text/csv") for f in files], text)), sent)
+            self.assertEqual((await fake.confirm(b.send(text, files, "message1")))["text"], sent)
+        for name in ("a.png", "a.JPG", "a.jpeg", "a.gif", "a.webp"):  # Claude makes a picture of these
+            with self.assertRaisesRegex(Reject, "^terminal$"):
+                await b.send("See", ("/files/b.csv", "/files/" + name), "message2")
+        with self.assertRaisesRegex(Reject, "^invalid$"):
+            await b.send("", (), "message3")
+        with self.assertRaises(TimeoutError):
+            await asyncio.wait_for(fake.reader.read(1), .04)
+
+    async def test_what_begins_like_a_command_and_is_none(self):
+        fake, b = await self.attach(held=False)
+        for text in ("$20 is too much", "$HOME is wrong", "$", "/Users/me/a.py fails", "/tmp", "/你好", "/a.b c",
+                     "/clear", "/plugin:run now", "/mcp__a__b", "/ x", "/", "!ls"):
+            self.assertEqual(b.plain(text), text.startswith("$"), text)
 
     async def test_one_of_two_queued_messages_enters(self):
         fake, backend = await self.attach(status="busy", turn="turn1")
@@ -830,6 +943,60 @@ class Link(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(proc.returncode, 0)
         self.assertEqual(await proc.stderr.read(), b"")
         await until(lambda: TID not in link.backends)
+
+    @unittest.skipUnless(sys.platform == "darwin", "the relay uses macOS vnode notifications")
+    async def test_actual_relay_asks_again_when_the_first_time_fails(self):
+        # A bridge that is busy, or gone, says nothing. No new file tells of it later.
+        self.link.server.close()
+        times, loop = [], asyncio.get_running_loop()
+
+        async def accept(reader, writer):
+            times.append(loop.time())
+            if len(times) > 3:
+                writer.write(encode(dict(v=2, token="a" * 64, server=os.path.realpath(self.socket))) + b"\n")
+                await reader.readline()
+            writer.close()
+
+        path = self.directory / "0123456789ab.sock"
+        server = await asyncio.start_unix_server(accept, path)
+        proc = await asyncio.create_subprocess_exec(
+            sys.executable, "-IBu", str(MODULE / "relay.py"), str(self.directory),
+            env={"HERDR_SOCKET_PATH": str(self.socket)}, stdin=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
+        try:
+            self.assertEqual(json.loads(await asyncio.wait_for(proc.stdout.readline(), 5))["type"], "sync")
+            pauses = [b - a for a, b in zip(times, times[1:])]
+            self.assertEqual(len(pauses), 3)
+            for pause, least in zip(pauses, (.24, .49, .99)):
+                self.assertGreater(pause, least)
+        finally:
+            server.close()
+            proc.stdin.close()
+            await asyncio.wait_for(proc.wait(), 3)
+            self.assertEqual(await proc.stderr.read(), b"")
+
+    async def test_relay_waits_once_for_each_dead_socket(self):
+        # Every new file in the folder is a reason to look at all of them at once.
+        with patch.dict(os.environ, HERDR_SOCKET_PATH=str(self.socket)):
+            relay = runpy.run_path(str(MODULE / "relay.py"))["Relay"](self.directory)
+        path = self.directory / "0123456789ab.sock"
+        with socket.socket(socket.AF_UNIX) as dead:
+            dead.bind(str(path))
+        loop, timers = asyncio.get_running_loop(), []
+        later = loop.call_later
+
+        def call_later(delay, call, *args):
+            timer = later(delay, call, *args)
+            if call == relay.retry:
+                timers.append((delay, timer))
+            return timer
+
+        with patch.object(loop, "call_later", call_later):
+            for _ in range(9):
+                await relay.connect(path)
+        self.assertEqual([delay for delay, _ in timers], [.25, .5, 1, 2, 4, 8, 16, 30, 30])
+        self.assertEqual([timer.cancelled() for _, timer in timers], [True] * 8 + [False])
+        timers[-1][1].cancel()
 
     @unittest.skipUnless(sys.platform == "darwin", "the relay uses macOS vnode notifications")
     async def test_actual_relay_missing_server_variable(self):

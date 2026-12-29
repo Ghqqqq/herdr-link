@@ -18,6 +18,7 @@ import files
 import herdr
 import prompts
 import run_worker as lab
+from daily_cases import ClockedSend, editor as field
 from wire import Reject, action, now
 
 
@@ -492,6 +493,73 @@ def pastes(server):
     return [params["text"][6:-6] for method, params, _ in server.effects if method == "pane.send_text"]
 
 
+class DelayedPieces(ClockedSend):
+    async def test_codex_folds_only_the_caption(self):
+        self.w.files.claim = lambda keys, nonce: [("/tmp/file.txt", "text/plain")]
+        text = "\n".join("第" + str(i) + "行" for i in range(40))
+        path = '"/tmp/file.txt" '
+        for count in (1000, 1001, 1002):
+            with self.subTest(count=count):
+                self.window()
+                def paint(tid):
+                    if len(self.keys) == 2:
+                        return field("codex", path + f"\x1b[38;5;6m[Pasted Content {count} chars]\x1b[0m")
+                    return field("codex", self.drafts.get(tid, ""))
+                self.paint = paint
+                result = await self.execute(self.op(text, files=[key()]))
+                self.assertEqual(result["status"], "delivered" if count == 1001 else "unknown")
+                self.assertEqual(self.keys, [path, text.ljust(1001)] + ([["enter"]] if count == 1001 else []))
+
+    async def test_dialog_revokes_the_attachment(self):
+        from trust_screens import trust_screen
+        self.w.files.claim = lambda keys, nonce: [("/tmp/file.txt", "text/plain")]
+        def paint(tid):
+            if len(self.reads) == 3:
+                return trust_screen("codex")
+            return field("codex", self.drafts.get(tid, ""))
+        self.paint = paint
+        result = await self.execute(self.op(files=[key()]))
+        self.assertEqual(result["status"], "unknown")
+        self.assertEqual(self.keys, ['"/tmp/file.txt" '])
+
+    async def test_slow_document_and_caption(self):
+        self.w.files.claim = lambda keys, nonce: [("/tmp/file.txt", "text/plain")]
+        for agent in ("claude", "agy", "codex"):
+            for mode in ("fill", "submit"):
+                for sure in (True, False):
+                    with self.subTest(agent=agent, mode=mode, sure=sure):
+                        self.window(agent)
+                        def paint(tid):
+                            if not self.effects:
+                                return field(agent)
+                            draft = self.drafts[tid]
+                            if self.ms - self.effects[-1][0] < 650:
+                                draft = draft.removesuffix(self.keys[-1])
+                            return field(agent, draft)
+                        self.paint = paint
+                        result = await self.execute(self.op("text\\", files=[key()], mode=mode, sure=sure))
+                        self.assertEqual(result["status"], "delivered")
+                        caption = "text\\" if agent == "codex" else "text\\ "
+                        self.assertEqual(self.keys, ['"/tmp/file.txt" ', caption] +
+                                         ([["enter"]] if mode == "submit" else []))
+
+    async def test_no_enter_after_wrong_caption(self):
+        self.w.files.claim = lambda keys, nonce: [("/tmp/file.txt", "text/plain")]
+        for sure in (True, False):
+            with self.subTest(sure=sure):
+                self.window()
+                wrong = []
+                def paint(tid):
+                    if len(self.keys) == 2 and not wrong:
+                        wrong.append(True)
+                        return field("codex", "local words mine")
+                    return field("codex", self.drafts.get(tid, ""))
+                self.paint = paint
+                result = await self.execute(self.op(files=[key()], sure=sure))
+                self.assertEqual(result["status"], "unknown")
+                self.assertEqual(self.keys, ['"/tmp/file.txt" ', "mine"])
+
+
 class Paste(unittest.TestCase):
     def test_codex_path_caption(self):
         with phone("codex") as (c, s):
@@ -578,7 +646,10 @@ class Paste(unittest.TestCase):
                 _, k = upload(c)
                 s.fault = fault
                 n = c.issue("send", text="caption", files=[k])
-                c.outcome(n, "unknown", "changed" if fault == "change" else "unavailable", timeout=5)
+                c.outcome(n, "unknown", "changed" if fault == "change" else "unavailable",
+                          timeout=9 if fault == "drop" else 5)
+                if fault == "drop":
+                    self.assertTrue(7.95 < c.last_time - s.effects[0][2] < 8.5)
                 self.assertEqual(len(pastes(s)), 2 if fault == "replace" else 1)
                 self.assertTrue(all(method == "pane.send_text" for method, _, _ in s.effects))
                 c.act("send", text="", files=[k], status="rejected", code="gone")
@@ -680,7 +751,8 @@ class Paste(unittest.TestCase):
                 _, a = upload(c)
                 s.fault = "partial"
                 n = c.issue("send", text="caption", files=[a])
-                c.outcome(n, "unknown", "unavailable", timeout=5)
+                c.outcome(n, "unknown", "unavailable", timeout=9)
+                self.assertTrue(7.95 < c.last_time - s.effects[0][2] < 8.5)
                 self.assertEqual([params.get("keys") for _, params, _ in s.effects], [None, None, [keypress]])
                 self.assertFalse(s.drafts.get(lab.TID))
 

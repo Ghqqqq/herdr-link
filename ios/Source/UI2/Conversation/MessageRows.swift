@@ -9,7 +9,7 @@ struct UserRow: View {
     let memory: FeedMemory
     @Environment(AppModel.self) private var app
     /// A step that asks once more, because the message may be there already.
-    @State private var asking: SendTrouble.Step?
+    @State private var asking: (step: SendTrouble.Step, card: SessionCard)?
 
     var body: some View {
         let found = FileMarks.split(item.text ?? "")
@@ -52,20 +52,22 @@ struct UserRow: View {
     /// Without the marks of files, which mean nothing in another message.
     private func menu(_ ask: FeedWords.Ask, isSpoken: Bool = false) -> some View {
         let hasFiles = ask.pictures > 0 || item.text?.contains("/link-files/") == true || app.store.of(chat.id).files(of: item, in: chat.id) != nil
-        return MessageMenu(text: hasFiles ? ask.text : item.text ?? "", chat: chat, memory: memory, isOwn: true, hasFiles: hasFiles, isSpoken: isSpoken)
+        let canReuse = !item.recorded && !item.nonceEcho && !item.mayDuplicate
+        return MessageMenu(text: hasFiles ? ask.text : item.text ?? "", chat: canReuse ? chat : nil, memory: memory, isOwn: true, hasFiles: hasFiles, isSpoken: isSpoken)
     }
 
     @ViewBuilder private var status: some View {
         switch item.delivery {
         case .queued:
             let isLoading = app.store.of(chat.id).files(of: item, in: chat.id)?.files.contains { app.store.of(chat.id).desk.progress[$0.id] != nil } == true
-            line(item.afterStop ? "正在打断，停下就发" : app.isOffline ? "等待发送，连上后自动送出" : isLoading ? "正在上传，传完自动送出" : "等待发送") {
+            line(item.deliveryMessage ?? (item.afterStop ? "正在打断，停下就发" : app.isOffline ? "等待发送，连上后自动送出" : isLoading ? "正在上传，传完自动送出" : "等待发送")) {
                 action("撤回", id: "withdraw") { withdraw() }
             }
-        case .sending: line("发送中")
+        case .sending: line(item.deliveryCode == "waiting" ? item.deliveryMessage ?? "发送中" : "发送中")
         case .delivered: if last || !item.isCommand { line("已送达") }
         case .failed, .unknown:
-            if let trouble = SendTrouble(item, recovery: item.nonce.flatMap(chat.recovery)) { problem(trouble) }
+            let card = app.store.card(chat.id)
+            if let trouble = SendTrouble(item, recovery: item.nonce.flatMap(chat.recovery), fallback: card?.fallback) { problem(trouble, card) }
         case nil:
             // The Mac has echoed it. The line stays, so that nothing moves.
             if last, item.nonce != nil { line("已送达") }
@@ -73,35 +75,33 @@ struct UserRow: View {
     }
 
     /// The Mac's own words, and a second question when the message may be there already.
-    @ViewBuilder private func problem(_ trouble: SendTrouble) -> some View {
-        if let step = asking {
-            line("Mac 上可能已经有这一条。还要再发一次吗？", bad: true) {
-                action("不发", id: "retryCancel") { asking = nil }
-                action("再发一次", id: "retryConfirm") { asking = nil; resend(step) }
+    @ViewBuilder private func problem(_ trouble: SendTrouble, _ card: SessionCard?) -> some View {
+        if let asking, trouble.steps.contains(asking.step), card?.agent == asking.card.agent, card?.key == asking.card.key {
+            line(SendTrouble.warning(app.actions.title(asking.card))) {
+                action("不发", id: "retryCancel") { self.asking = nil }
+                action("再发一次", id: "retryConfirm") { self.asking = nil; run(asking.step, asking.card, confirmed: true) }
             }
         } else if !trouble.screen.isEmpty || trouble.draft != nil {
-            RefusalCard(trouble: trouble, code: item.deliveryCode, run: run)
+            RefusalCard(trouble: trouble, code: item.deliveryCode) { run($0, card) }
         } else {
             line(trouble.reason, bad: !trouble.isQuiet) {
-                ForEach(Array(trouble.steps.enumerated()), id: \.offset) { _, step in button(step) }
+                ForEach(Array(trouble.steps.enumerated()), id: \.offset) { _, step in
+                    action(SendTrouble.title(step, code: item.deliveryCode), id: step.id) { run(step, card) }
+                }
             }
         }
     }
 
-    @ViewBuilder private func button(_ step: SendTrouble.Step) -> some View {
-        // Exactly the conversation that is on the screen now.
-        let card = app.store.sessions.first { $0.id == chat.id }
-        action(SendTrouble.title(step, code: item.deliveryCode), id: step.id) { run(step, card) }
-    }
-
-    private func run(_ step: SendTrouble.Step) { run(step, nil) }
-
-    private func run(_ step: SendTrouble.Step, _ card: SessionCard?) {
+    private func run(_ step: SendTrouble.Step, _ card: SessionCard?, confirmed: Bool = false) {
+        if step.isMain && item.mayDuplicate && !confirmed {
+            guard let card else { return stale() }
+            asking = (step, card)
+            return
+        }
         switch step {
-        case .again(let twice): if twice { asking = step } else { resend(step) }
-        case .go: if item.mayDuplicate { asking = step } else { resend(step) }
+        case .again, .go: resend(step)
         case .anyway:
-            guard let nonce = item.nonce, let card, chat.retarget(nonce, to: card) else { return stale() }
+            guard let nonce = item.nonce, let card, chat.retarget(nonce, to: card, confirmed: confirmed) else { return stale() }
             Haptic.send.play()
         case .putBack:
             memory.focus.commit()

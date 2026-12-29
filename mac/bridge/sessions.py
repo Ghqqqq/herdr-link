@@ -24,11 +24,12 @@ import subprocess
 import time
 
 import arbiter
-from backend import ABILITIES, Answer, Backend, Provider, Request, Target, Uncertain
+from backend import ABILITIES, Answer, Backend, Provider, Request, Target, Uncertain, before_write
 import codex_sessions
 import engine
 import herdr
 from screen import ScreenDriver
+import trouble
 from wire import MESSAGES, NONCE, Reject, now, require
 
 
@@ -180,7 +181,7 @@ class Driver:
         if op.kind in ("answer", "stop"):
             return current is SCREEN or self.shows(pane)
         ability = "engine" if op.kind == "engine.set" else "files" if op.data.get("files") else "send"
-        return current is SCREEN or self.shows(pane) and ability in current.can
+        return current is SCREEN or self.shows(pane) and (ability in current.can or self.session.soon(ability))
 
     async def guard(self, op, pane):
         self.check(op, pane)
@@ -210,13 +211,20 @@ class Driver:
         # The provider may have written even though the assistant confirmed
         # a different settlement. Only ordinary refusals release the claim.
         op.issued = True
+
+        def allowed():
+            op.connected()
+            if op.kind == "send":
+                op.check_time()
+
+        token = before_write.set(allowed)
         try:
             await operation
         except Reject as exc:
             if str(exc) == "prompt_changed":
                 raise SettledElsewhere("prompt_changed") from None
             op.issued = False
-            raise Reject(str(exc) if str(exc) in MESSAGES else "unavailable") from None
+            raise Reject(str(exc) if str(exc) in MESSAGES or str(exc) == "terminal" else "unavailable") from None
         except asyncio.CancelledError:
             if asyncio.current_task().cancelling():
                 raise
@@ -225,6 +233,8 @@ class Driver:
             raise
         except Exception:
             raise Uncertain from None
+        finally:
+            before_write.reset(token)
 
     async def send(self, op, pane):
         store = op.worker.files
@@ -363,6 +373,21 @@ class CodexDriver(Driver):
 
 
 class ClaudeDriver(Driver):
+    def certain(self, op, pane):
+        # Refused after Esc at the Mac it goes on by the keys at once.
+        return super().certain(op, pane) or op.kind == "send" and self.backend.held
+
+    async def send(self, op, pane):
+        try:
+            return await super().send(op, pane)
+        except Reject as exc:
+            if str(exc) != "terminal":
+                raise
+        # Claude has said that it took nothing, so the keys cannot send it twice.
+        op.driver, op.text_issued = SCREEN, False
+        op.worker.feeds.retire(op.nonce)
+        await SCREEN.send(op, pane)
+
     @staticmethod
     def record_id(ident):
         # feed.claude may project several blocks from one uuid.
@@ -389,6 +414,10 @@ class Session:
         self.pane = pane
         self.tid = pane["terminal_id"]
         self.unavailable = ""
+        self.backend = None
+        self.had_backend = False
+        self.reported_missing = False
+        self.via_terminal = self.hint = self.hint_timer = None
         self.said = self.followed = None
         self.target = self.marker = None
         self.retry_marker = None
@@ -406,6 +435,7 @@ class Session:
         self.echoes = {}
         self.consumed = {}  # answered here, and when
         self.fenced = False
+        self.dropped = set()  # said to have been thrown away unread
         self.taken = None  # a question another bridge has answered, since when
 
     def matches(self, p):
@@ -425,11 +455,72 @@ class Session:
     def has(self, ability):
         return self.driver is not SCREEN and ability in self.driver.can
 
+    def soon(self, ability):
+        return self.driver is not SCREEN and ability in getattr(self.driver.backend, "soon", ())
+
     def moving(self):
         return self.driver is not SCREEN and getattr(self.driver.backend, "checking", False)
 
     def owns(self):
         return self.has("requests") and not self.unshown
+
+    def direct(self, ability):
+        # During a check the driver waits. Typing could reach another conversation.
+        return (self.has(ability) or self.soon(ability)
+                or ability in ("send", "engine", "stop") and self.moving())
+
+    def note_backend(self, status, waited):
+        rect = self.pane.get("rect") or {}
+        facts = dict(width=rect.get("width"), height=rect.get("height"))
+        code = "reopen" if status == "missing" and self.hint == "reopen" else "unavailable"
+        if isinstance(self.unavailable, str) and self.unavailable.startswith("version "):
+            code = "version"
+            facts["cli"] = self.unavailable[8:]
+        trouble.note("backend", status, code, "bind" if self.target else "prepare",
+                     agent=self.pane["kind"], link="backend", waited=waited, facts=facts)
+
+    def fallback(self):
+        p, inbox, tid = self.pane, self.inbox, self.tid
+        value = delay = None
+        if (not inbox.online or p["kind"] not in PROVIDERS or p.get("launch_pending") or p.get("newborn")
+                or tid in inbox.launches or p.get("agent_status") in ("blocked", "stopped")
+                or inbox.process_cache.get(tid, (0, False))[1] or tid in inbox.dialogs or self.screen_menu()
+                or self.pending or self.locked or self.unshown or self.direct("send")
+                or self.backend and (self.backend.state == "needs_you" or self.backend.requests)):
+            self.via_terminal = None
+        else:
+            stamp = time.monotonic()
+            if self.via_terminal is None:
+                self.via_terminal = stamp
+            delay = self.via_terminal + 10 - stamp
+            if delay <= 0:
+                value = "terminal"
+                if self.backend is None and self.had_backend:
+                    value = "reconnecting"
+                elif (p["kind"] == "claude" and not self.had_backend and self.unavailable == "reopen"
+                      and self.target and self.target.started_at):
+                    delay = self.target.started_at + 30 - time.time()
+                    if delay < 0:
+                        value = "reopen"
+                    else:
+                        delay += .001
+        if delay and delay > 0:
+            if not self.hint_timer and (loop := getattr(inbox.worker, "loop", None)):
+                self.hint_timer = loop.call_later(delay, self.check_hint)
+        elif self.hint_timer:
+            self.hint_timer.cancel()
+            self.hint_timer = None
+        self.hint = value
+        if value and not self.had_backend and not self.reported_missing:
+            self.reported_missing = True
+            self.note_backend("missing", stamp - self.via_terminal)
+        return value
+
+    def check_hint(self):
+        self.hint_timer = None
+        old = self.hint
+        if self.fallback() != old:
+            self.inbox.changed.set()
 
     def reserve(self, op):
         if self.driver is SCREEN:
@@ -443,18 +534,22 @@ class Session:
         if op.kind == "send":
             data = op.data
             if (data.get("mode") == "fill" or data.get("mac") or data.get("close") or data.get("sure")
-                    or data.get("files") and not self.has("files")
-                    or not data.get("files") and op.message.startswith(("/", "!", "$"))):
+                    or data.get("files") and not (self.has("files") or self.soon("files"))
+                    or not data.get("files") and op.message.startswith(("/", "!", "$"))
+                    and not (hasattr(self.driver.backend, "plain") and self.driver.backend.plain(op.message))):
                 return SCREEN  # local editor, command or picker semantics
         if op.kind == "stop":
             op.bound_turn, op.bound_at = op.seen_turn, self.started
-        if op.kind in ("send", "engine.set", "stop") and self.moving():
-            return self.driver  # it waits there, typed it could go into another conversation
-        return self.driver if self.has("engine" if op.kind == "engine.set" else op.kind) else SCREEN
+        ability = "engine" if op.kind == "engine.set" else op.kind
+        return self.driver if self.direct(ability) else SCREEN
 
     def bind(self, backend):
         old = self.driver
         owned = self.owns()
+        if self.backend is not None and backend is None and not self.inbox.worker.stop.is_set():
+            self.note_backend("lost", 0)
+        self.backend = backend
+        self.had_backend |= backend is not None
         if backend is None or not backend.can:
             self.driver = SCREEN
         elif (old is SCREEN or old.backend is not backend or old.conversation != backend.conversation
@@ -468,6 +563,9 @@ class Session:
                 self.conversation = backend.conversation
         self.claim()
         if old is SCREEN and self.driver is SCREEN:
+            previous = self.hint
+            if self.fallback() != previous:
+                self.inbox.changed.set()
             return
         view = None
         asked = self.has("requests") and (bool(backend.requests) or backend.state == "needs_you")
@@ -515,6 +613,12 @@ class Session:
             if self.has("turn") or self.has("stop"):
                 self.inbox.states.pop(self.tid, None)
         self.queued = tuple(backend.queued) if self.has("queue") else ()
+        for nonce in getattr(backend, "dropped", ()):
+            if nonce not in self.dropped:
+                self.dropped.add(nonce)
+                self.inbox.worker.tell_dropped("drop", nonce)
+        if self.target:
+            self.fallback()
         if self.driver is not SCREEN:
             for nonce, ident in backend.echoes.items():
                 if isinstance(nonce, str) and NONCE.fullmatch(nonce) and isinstance(ident, str) and ident:
@@ -605,7 +709,11 @@ class Session:
             self.followed = sid
             self.inbox.resync.set()
 
-    def close(self):
+    def close(self, *, keep_hint=False):
+        if self.hint_timer and not keep_hint:
+            self.hint_timer.cancel()
+            self.hint_timer = None
+        self.backend = None
         self.driver = SCREEN
         self.claim()
         self.follow(None)
@@ -672,6 +780,8 @@ class Session:
                     self.inbox.invalidate(self.tid)
                 return
         SCREEN.observe(self, p, parsed, pending, stamp, view)
+        if self.via_terminal is not None and (pending or parsed):
+            self.fallback()  # a brief question can open and close between cards
 
     async def check(self, p, version):
         if not self.pending:
@@ -716,18 +826,26 @@ def prepare(p):
     value = target(p)
     info = herdr.process(p)
     group = herdr.foreground(p, info)
+    require(p.get("foreground_process_group_id") in (None, group), "changed")
+    matches = []
     for proc in info.get("foreground_processes") or ():
-        argv = tuple(proc.get("argv") or ())
-        name = herdr.ALIASES.get(proc.get("name"), proc.get("name"))
-        if name == p["kind"] or proc.get("pid") == group:
-            started = proc.get("started_at")
-            value = replace(value, pid=proc.get("pid"), argv=argv,
-                            started_at=started if isinstance(started, (float, int)) else None)
-            if name == p["kind"]:
-                break
-    if value.started_at is None:
-        value = replace(value, started_at=process_start(value.pid))
-    return replace(value, group=group), arbiter.open_file(p["terminal_id"], ".bound")
+        # Use the very same foreground test on each member. Only the whole
+        # group above can speak for a resumed conversation.
+        try:
+            herdr.foreground({"kind": p["kind"]}, dict(info, foreground_processes=[proc]))
+        except Reject:
+            continue
+        matches.append(proc)
+    require(len(matches) == 1, "changed")
+    proc, = matches
+    pid, argv = proc.get("pid"), proc.get("argv") or ()
+    require(type(pid) is int and pid > 1 and isinstance(argv, (list, tuple))
+            and all(isinstance(arg, str) for arg in argv), "changed")
+    started = proc.get("started_at")
+    if type(started) not in (int, float) or not 0 < started <= time.time():
+        started = process_start(pid)
+    value = replace(value, pid=pid, group=group, argv=tuple(argv), started_at=started)
+    return value, arbiter.open_file(p["terminal_id"], ".bound")
 
 
 class Sessions:
@@ -737,6 +855,7 @@ class Sessions:
         self.panes = {}
         self.providers: dict[str, Provider] = {}
         self.wake = {kind: asyncio.Event() for kind in PROVIDERS}
+        self.failed = set()
 
     def for_pane(self, p):
         tid = p["terminal_id"]
@@ -764,6 +883,7 @@ class Sessions:
                     replacement = Session(self.inbox, p)
                     replacement.previous = session.previous
                     replacement.conversation = session.conversation
+                    replacement.had_backend = session.had_backend
                     replacement.echoes = session.echoes
                     replacement.consumed = session.consumed
                     self.panes[tid] = replacement
@@ -779,6 +899,8 @@ class Sessions:
                 session.echoes.clear()
             if session.target:
                 session.target = target(p, session.target)
+            elif session.via_terminal is not None:
+                session.fallback()
             kinds.add(p["kind"])
         for kind in kinds & self.wake.keys():
             # status deliberately has compare=False on Target. Forward every
@@ -789,13 +911,14 @@ class Sessions:
 
     def changed(self, kind, tid):
         session = self.panes.get(tid)
-        if not session or session.pane["kind"] != kind or not session.target:
+        if not session or session.pane["kind"] != kind or not session.target or kind in self.failed:
             return
+        session.unavailable = ""
         try:
             provider = self.providers[kind]
             if hasattr(provider, "look"):
                 session.follow(provider.shown.get(tid), provider.look(tid))
-            session.unavailable = provider.unavailable.get(tid, "")
+            session.unavailable = getattr(provider, "unavailable", {}).get(tid, "")
             backend = provider.backends.get(tid)
             if (backend and backend.target == session.target and backend.conversation
                     and session.target.session_id in (None, backend.conversation)
@@ -812,9 +935,12 @@ class Sessions:
         try:
             self.providers[kind].update(targets)
         except Exception:
+            self.failed.add(kind)
             for tid in targets:
+                self.panes[tid].unavailable = ""
                 self.panes[tid].bind(None)
             return
+        self.failed.discard(kind)
         for tid in targets:
             self.changed(kind, tid)
 
@@ -830,9 +956,10 @@ class Sessions:
                 retry = False
                 while True:
                     try:
-                        await asyncio.wait_for(wake.wait(), 2 if retry else None)
+                        await asyncio.wait_for(wake.wait(), 2 if retry or kind in self.failed else None)
                     except TimeoutError:
-                        pass
+                        if kind in self.failed:
+                            self.publish(kind)
                     retry = False
                     wake.clear()
                     for tid, session in list(self.panes.items()):
@@ -846,6 +973,10 @@ class Sessions:
                         if self.panes.get(tid) is not session:
                             marker.close()
                             continue
+                        if session.pane.get("foreground_process_group_id") not in (None, value.group):
+                            marker.close()
+                            retry = True
+                            continue
                         session.target = target(session.pane, value)
                         session.marker = marker
                         self.publish(kind)
@@ -855,8 +986,9 @@ class Sessions:
             self.providers.pop(kind, None)
             for session in self.panes.values():
                 if session.pane["kind"] == kind:
+                    session.unavailable = ""
                     session.bind(None)
-                    session.close()
+                    session.close(keep_hint=not worker.stop.is_set())
 
     async def run(self):
         await asyncio.gather(self.inbox.worker.stop.wait(), *(self.serve(kind) for kind in PROVIDERS))

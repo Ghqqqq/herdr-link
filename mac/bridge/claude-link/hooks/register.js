@@ -3,7 +3,9 @@
 let child, pane, session, directory, cwd, turn = null, engine = false
 let state = {status: 'idle'}
 let line = '', visible
-let connecting = false, ended = false, reopened = 0
+let connecting = false, ended = false, retrying = false, pause = 1000
+// A person has pressed Stop. Until one types there, Claude takes nothing from a mod.
+let held = false
 // What a waiting hook reads for the others is done by listen(). The calls of a
 // hook can end with its dialog.
 const inbox = []
@@ -14,6 +16,8 @@ const routes = new Set()
 const permissions = new Set()
 const questions = new Map()
 const echoes = new Map()
+// Confirmed while it waited in the queue, and then not taken after all.
+const dropped = new Set()
 const sentNonces = new Set()
 
 function write($, packet) {
@@ -33,12 +37,13 @@ function publish($, route) {
     type: 'state', route, pane, session, cwd, turn, engine, ...state,
     requests: visible && !visible.claimed && fits(visible.raw) ? [visible.raw] : [],
     queued: [...waiting.values()].map(({id, text, nonce}) => ({id, text, nonce})),
-    echoes: Object.fromEntries(echoes),
+    echoes: Object.fromEntries(echoes), held, dropped: [...dropped],
   })
 }
 
-function reply($, msg, code = '') {
-  if (routes.has(msg.route)) write($, {type: 'result', route: msg.route, id: msg.id, code})
+// `untaken` promises that Claude has none of it, so that it can still be typed.
+function reply($, msg, code = '', untaken) {
+  if (routes.has(msg.route)) write($, {type: 'result', route: msg.route, id: msg.id, code, untaken})
 }
 
 // The native dialog leaving is a separate event from the hook returning.
@@ -64,6 +69,7 @@ function disconnect($) {
   inbox.length = 0
   turn = null
   echoes.clear()
+  dropped.clear()
   sentNonces.clear()
   if (token) void $.process.close({token}).catch(() => {})
 }
@@ -267,16 +273,31 @@ async function command($, m) {
   confirm($, m, sent)
 }
 
-function confirm($, m, sent, code = '') {
+function confirm($, m, sent, code = '', untaken) {
   if (sent.told) return
   sent.told = true
-  reply($, m, code)
+  reply($, m, code, untaken)
+}
+
+function refused($, m, sent, why) {
+  if (sent.told) {
+    dropped.add(m.nonce)
+    if (dropped.size > 64) dropped.delete(dropped.values().next().value)
+    return
+  }
+  // A hook of the user would stop the keys as well. Anything else is a Stop from
+  // before this module was loaded.
+  const untaken = !/UserPromptSubmit/.test(why)
+  if (untaken) held = true
+  confirm($, m, sent, 'unavailable', untaken)
 }
 
 async function enter($, m, sent) {
   try {
     const result = await $.prompt.submit({text: m.text, asUser: true, wait: false})
-    confirm($, m, sent, result.drop !== undefined ? 'unavailable' : result.text === m.text ? '' : 'unknown')
+    // Another mod can have changed the words. They have arrived all the same.
+    if (result.drop === undefined) confirm($, m, sent)
+    else refused($, m, sent, result.drop)
   } catch { confirm($, m, sent, 'unknown') }
   if (waiting.get(m.nonce) === sent) waiting.delete(m.nonce)
   publish($)
@@ -337,32 +358,57 @@ async function listen($) {
     }
     if (own && child === token) mine = read($, true)
   }
-  // Lost, not closed. The next conversation would start another one.
-  if (child || ended || reopened > 2) return
-  reopened++
-  try {
-    await $.clock.sleep(1000)
-    if (!ended) await connect($, cwd, session)
-  } catch {}
+  if (!connecting) void again($) // lost, not closed
 }
 
-async function connect($, folder, id) {
+// For as long as the session lives. The first pause is short, and is so again
+// after a helper that lived for a minute.
+async function again($) {
+  if (retrying) return
+  retrying = true
+  try {
+    while (!child && !ended) {
+      await $.clock.sleep(pause)
+      pause = Math.min(pause * 2, 30000)
+      if (!ended) await connect($)
+    }
+  } catch {} finally { retrying = false }
+}
+
+async function healthy($, token) {
+  try { await $.clock.sleep(60000) } catch { return }
+  if (child === token) pause = 1000
+}
+
+// Every start and every change of the conversation comes here. What is still
+// being opened for the last one then belongs to this one.
+async function follow($, folder, id) {
+  if (child && id === session) return
+  if (child) disconnect($)
+  session = id
+  cwd = folder
+  ended = false
+  await connect($)
+}
+
+async function connect($) {
   if (child || connecting) return
   connecting = true
-  try { await open($, folder, id) } finally { connecting = false }
+  try { await open($) } catch {} finally { connecting = false }
+  if (!child) void again($)
 }
 
-async function open($, folder, id) {
-  ended = false
-  session = id || await $.session.id()
-  cwd = folder
+async function open($) {
   state = (await $.session.info()).state || {status: 'idle'}
   const commands = (await $.command.list()).filter(x => x.source === 'builtin')
   engine = ['model', 'effort'].every(name => commands.some(c => c.name === name))
   // The helper canonicalizes the socket path before accepting a bridge.
   const server = await $.env.get('HERDR_SOCKET_PATH') || ''
-  child = (await $.process.open({argv: ['/opt/homebrew/bin/python3', '-IBu',
-    $.plugin.root + '/relay.py', directory], env: {HERDR_SOCKET_PATH: server}})).token
+  const {token} = await $.process.open({argv: ['/opt/homebrew/bin/python3', '-IBu',
+    $.plugin.root + '/relay.py', directory], env: {HERDR_SOCKET_PATH: server}})
+  if (ended) return void $.process.close({token}).catch(() => {})
+  child = token
+  void healthy($, token)
   void listen($)
 }
 
@@ -377,7 +423,6 @@ export const register = on => {
       directory = await $.env.get('HERDR_LINK_CLAUDE_DIR') ||
         /^(.*)\/mod-[a-f0-9]{12}$/.exec($.plugin.root)?.[1] ||
         (await $.env.get('HOME')) + '/.config/herdr/claude-link'
-      await connect($, e.cwd)
     } catch { return result }
 
     // No hooks on ordinary tool calls. The helper waits for a bridge, also one
@@ -441,19 +486,38 @@ export const register = on => {
         }
         return kept
       })
+    // Not for $.turn.abort, which is the phone's own stop.
+    on('session.stop', ($, e, next) => {
+      held = true
+      publish($)
+      return next(e)
+    })
+    on('prompt.submit', {origin: {kind: 'composer'}}, ($, e, next) => {
+      if (held) {
+        held = false
+        publish($)
+      }
+      return next(e)
+    })
     on('session.end', ($, e, next) => {
       ended = true
-      reopened = 0
+      pause = 1000
       disconnect($)
       return next(e)
     })
-    // /clear and /resume replace the conversation without a session.start.
-    // End the old connection first. A target with the old id cannot match.
+    // /clear, /resume and /branch replace the conversation without a session.start,
+    // the last one also without a session.end. End the old connection first. A
+    // target with the old id cannot match.
+    on('session.load', async ($, e, next) => {
+      const loaded = await next(e)
+      if (loaded.id) await follow($, cwd, loaded.id)
+      return loaded
+    })
     on('classic.SessionStart', async ($, e, next) => {
-      if (!e.agent_id && !child)
-        await connect($, e.cwd, e.session_id).catch(() => {})
+      if (!e.agent_id) await follow($, e.cwd, e.session_id)
       return next(e)
     })
+    try { await follow($, e.cwd, await $.session.id()) } catch {}
     return result
   })
 }

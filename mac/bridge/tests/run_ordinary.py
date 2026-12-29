@@ -1,16 +1,19 @@
 """Ordinary use and its recipient guards, against the fake Herdr only."""
+import asyncio
 from contextlib import contextmanager
 import json
 from pathlib import Path
 import sys
 import time
 import unittest
+from unittest.mock import patch
 
 HERE = Path(__file__).resolve().parent
 sys.path[:0] = [str(HERE), str(HERE.parent)]
-from daily_cases import ask, captured, editor, open_panel, question, scripted
+from daily_cases import ClockedSend, ask, captured, editor, open_panel, question, scripted
 from run_codex_sessions import rollout, store, window
 from run_worker import NEW, OTHER, TID, eventually, fixture, pane, stamp
+from trust_screens import trust_screen
 
 
 @contextmanager
@@ -84,6 +87,500 @@ def slow_clear(server, agent, delay, *, tid=TID, draft="", draw=editor, strip_es
 
     server.reply = paint
     return submitted
+
+
+class SendTiming(ClockedSend):
+    async def test_backoff_notice_and_expiry(self):
+        self.paint = lambda tid: " "
+        op = self.op()
+        reply = await self.execute(op)
+        self.assertEqual((reply["status"], reply["code"]), ("rejected", "unavailable"))
+        self.assertEqual(self.ms, 8000)
+        self.assertEqual([t for t, _, _ in self.reads], [0, 60, 180, 430, *range(930, 8000, 500)])
+        (at, notice), = self.notices
+        self.assertEqual((at, notice["type"], notice["nonce"], notice["id"], notice["status"], notice["code"]),
+                         (1500, "result", op.nonce, TID, "pending", "waiting"))
+        self.assertRegex(notice["message"], "[等候]")
+        self.assertEqual(self.w.ledger.lookup(op.nonce), reply)
+        self.assertFalse(self.effects)
+        self.window()
+        reply = await self.execute(self.op(madeAt=stamp() - 43_200_001))
+        self.assertEqual(reply["code"], "expired")
+        self.assertFalse(self.effects or self.reads or self.notices)
+        start = self.ms
+        self.paint = lambda tid: " "
+        reply = await self.execute(self.op(madeAt=stamp() - 43_200_000 + 97))
+        self.assertEqual(reply["code"], "expired")
+        self.assertLessEqual(self.ms - start, 98)
+        self.assertFalse(self.effects or self.notices)
+
+    async def test_event_order_and_free_terminal(self):
+        import arbiter
+        first, second = self.op(), self.op("second")
+        self.paint = lambda tid: (" " if tid == TID and self.ms < 1670
+                                  else editor("codex", self.drafts.get(tid, "")))
+        task = asyncio.create_task(self.execute(first))
+        follower = asyncio.create_task(self.execute(second))
+        await asyncio.sleep(1.6)
+        self.assertFalse(self.w.acting)
+        self.assertFalse(any(lock.locked() for lock in self.w.locks.values()))
+        self.assertEqual(self.w.ledger.lookup(first.nonce)["status"], "pending")
+        self.assertEqual((await self.execute(type(first)(self.w, first.data)))["status"], "pending")
+        with arbiter.record(TID, background=True), arbiter.open_file(TID, ".active") as marker:
+            generation = arbiter.generation(marker)
+            self.assertIsNotNone(generation)
+            async with arbiter.hold(self.w, TID, immediate=True, generation=generation):
+                self.assertFalse(self.effects)
+        self.assertEqual((await self.execute(self.op("other", tid="term_other")))["status"], "delivered")
+        await asyncio.sleep(.03)
+        self.w.inbox.check_screens.set()
+        self.assertEqual((await task)["status"], "delivered")
+        self.assertEqual((await follower)["status"], "delivered")
+        self.assertEqual(self.keys, ["other", ["enter"], "mine", ["enter"], "second", ["enter"]])
+        self.assertEqual(self.effects[2][0], 1670)
+        self.assertEqual([m["nonce"] for _, m in self.notices], [first.nonce])
+
+    async def test_late_previous_echo(self):
+        self.assertEqual((await self.execute(self.op()))["status"], "delivered")
+        self.paint = lambda tid: editor("codex", "mine" if self.ms < 4100 else self.drafts[tid])
+        self.assertEqual((await self.execute(self.op("next")))["status"], "delivered")
+        self.assertEqual(self.keys, ["mine", ["enter"], "next", ["enter"]])
+        (_, notice), = self.notices
+        self.assertIn("上一条", notice["message"])
+
+    async def test_transient_contention_notice_resize_and_slow_read(self):
+        import arbiter
+        for cause in ("lock", "busy", "blocked", "notice", "resize", "timeout"):
+            with self.subTest(cause=cause):
+                self.window()
+                start = self.ms
+                def frame(tid):
+                    if self.ms - start < 2100:
+                        if cause == "timeout":
+                            raise TimeoutError()
+                        if cause == "resize":
+                            self.p["rect"] = dict(height=self.ms + 1)
+                        if cause == "notice":
+                            return editor("codex").replace("? for shortcuts", "updating…")
+                    return editor("codex", self.drafts.get(tid, ""))
+                self.paint = frame
+                if cause == "blocked":
+                    self.p["agent_status"] = "blocked"
+                if cause == "busy":
+                    self.p["launch_pending"] = True
+                async with arbiter.hold(self.w, TID):
+                    task = asyncio.create_task(self.execute(self.op()))
+                    if cause == "lock":
+                        await asyncio.sleep(2.1)
+                if cause != "lock":
+                    await asyncio.sleep(2.1)
+                self.assertFalse(self.w.acting or self.effects)
+                self.p.update(agent_status="idle", launch_pending=False)
+                self.w.inbox.resync.set()
+                self.assertEqual((await task)["status"], "delivered")
+                self.assertEqual(self.keys, ["mine", ["enter"]])
+                self.assertEqual(self.effects[0][0] - start, 2100)
+                self.assertEqual([at - start for at, _ in self.notices], [1500])
+
+    async def test_stop_waiting_on_evidence_and_shutdown(self):
+        for reason in ("draft", "question", "group", "session", "agent", "shutdown"):
+            with self.subTest(reason=reason):
+                self.window()
+                start = self.ms
+                self.paint = lambda tid: " "
+                task = asyncio.create_task(self.execute(self.op()))
+                await asyncio.sleep(.1)
+                if reason == "shutdown":
+                    self.w.stop.set()
+                    with self.assertRaises(asyncio.CancelledError):
+                        await task
+                    self.w.stop.clear()
+                else:
+                    if reason == "group":
+                        self.group += 1
+                    if reason == "session":
+                        self.p["agent_session"] = dict(kind="id", value="other")
+                    if reason == "agent":
+                        self.p["agent_name"] = "other"
+                    self.paint = lambda tid: (trust_screen("codex") if reason == "question"
+                                              else editor("codex", "local" if reason == "draft" else ""))
+                    self.w.inbox.resync.set()
+                    reply = await task
+                    expected = dict(draft="draft", question="prompt_pending").get(reason, "changed")
+                    self.assertEqual((reply["status"], reply["code"]), ("rejected", expected))
+                self.assertEqual(self.ms - start, 100)
+                self.assertFalse(self.effects or self.notices)
+
+    async def test_override_never_accepts_local_words(self):
+        for after in ("local mine", "mine edited"):
+            with self.subTest(after=after):
+                self.window("agy")  # Codex needs its main editor even for an override
+                self.paint = lambda tid: editor("agy", after) if self.effects else "unfamiliar\ninput > "
+                reply = await self.execute(self.op(sure=True))
+                self.assertEqual(reply["status"], "unknown")
+                self.assertEqual(self.keys, ["mine"])
+
+    async def test_override_waits_only_for_full_proof(self):
+        for after, status in (("empty", "delivered"), ("weak", "unknown"), ("downgrade", "unknown"),
+                              ("late reply", "unknown")):
+            with self.subTest(after=after):
+                self.window("agy")
+                if after == "late reply":
+                    def late(_):
+                        self.ms += 2000
+                    self.on_key = late
+                def paint(tid):
+                    if not self.effects:
+                        return "unfamiliar\ninput > "
+                    if self.ms - self.effects[0][0] < 460:
+                        if after == "empty":
+                            return editor("agy")
+                        if after == "weak":
+                            return "unfamiliar\ninput > "
+                        if len(self.reads) == 3:
+                            return editor("agy", "mine")
+                    return editor("agy", "mine") if after == "empty" else "unfamiliar\ninput > mine"
+                self.paint = paint
+                self.assertEqual((await self.execute(self.op(sure=True)))["status"], status)
+                self.assertEqual(self.keys, ["mine"] + ([["enter"]] if status == "delivered" else []))
+
+    async def test_a_slow_mac_after_typing_is_no_reason_to_give_up(self):
+        import herdr
+        from wire import Reject
+        for agent in ("codex", "claude", "agy"):
+            for cause in ("slow look", "timeout", "error", "peer"):
+                with self.subTest(agent=agent, cause=cause):
+                    self.window(agent)
+                    def frame(tid):
+                        if self.effects and self.ms - self.effects[0][0] < 4000:
+                            if cause == "slow look":
+                                self.ms += 400
+                            elif cause == "timeout":
+                                raise TimeoutError()
+                            elif cause == "error":
+                                raise herdr.ApiError()
+                            else:
+                                raise Reject("busy")  # the record of another bridge
+                        return editor(agent, self.drafts.get(tid, ""))
+                    self.paint = frame
+                    reply = await self.execute(self.op())
+                    self.assertEqual(reply["status"], "delivered")
+                    self.assertEqual(self.keys, ["mine", ["enter"]])
+                    self.assertGreaterEqual(self.effects[1][0] - self.effects[0][0], 3900)
+
+    async def test_brought_back_from_the_shell(self):
+        import herdr
+        for still in (True, False):
+            with self.subTest(still=still):
+                self.window()
+                self.w.inbox.process_cache[TID] = (1000, (7, 77, "codex"))
+                with patch.object(herdr, "stopped_child", return_value=still) as look:
+                    reply = await self.execute(self.op())
+                look.assert_called_with(7, 77, "codex")
+                self.assertEqual((reply["status"], reply["code"]), ("rejected", "not_running") if still else ("delivered", ""))
+                self.assertEqual(self.keys, [] if still else ["mine", ["enter"]])
+
+    async def test_no_resume_after_restart(self):
+        import os
+        import ledger
+        for after in (False, True):
+            with self.subTest(after=after):
+                self.window()
+                self.paint = lambda tid: editor("codex") if after and not self.effects else " "
+                op = self.op()
+                task = asyncio.create_task(self.execute(op))
+                await asyncio.sleep(2)
+                self.assertEqual(self.w.ledger.lookup(op.nonce)["status"], "pending")
+                self.assertEqual(len(self.notices), int(not after))
+                task.cancel()
+                with self.assertRaises(asyncio.CancelledError):
+                    await task
+                self.w.ledger.close()
+                with patch.dict(os.environ, HERDR_LINK_STATE=str(self.state)):
+                    self.w.ledger = ledger.Ledger()
+                self.addCleanup(self.w.ledger.close)
+                self.paint = lambda tid: editor("codex", self.drafts.get(tid, ""))
+                result = await self.execute(type(op)(self.w, op.data))
+                self.assertEqual(result["status"], "unknown")
+                await asyncio.sleep(8)
+                self.assertEqual(self.keys, ["mine"] if after else [])
+
+    async def test_no_retry_of_issued_writes(self):
+        from wire import Reject
+        for fail in ("mine", ["enter"]):
+            with self.subTest(fail=fail):
+                self.window()
+                def lost(effect):
+                    if effect == fail:
+                        self.on_key = None
+                        raise Reject("bottom")
+                self.on_key = lost
+                result = await self.execute(self.op())
+                self.assertEqual(result["status"], "unknown")
+                self.assertEqual(self.keys, ["mine"] if fail == "mine" else ["mine", ["enter"]])
+
+    async def test_expiry_while_queued(self):
+        self.paint = lambda tid: " "
+        first = asyncio.create_task(self.execute(self.op()))
+        await asyncio.sleep(.01)
+        result = await self.execute(self.op("late", madeAt=stamp() - 43_200_000 + 40))
+        self.assertEqual(result["code"], "expired")
+        self.assertEqual(self.ms, 51)
+        self.assertFalse(self.effects or self.notices)
+        first.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await first
+
+    async def test_process_or_focus_changes_during_paste(self):
+        import herdr
+        for change in ("pid", "started_at", "focused"):
+            with self.subTest(change=change):
+                self.window()
+                self.p["focused"] = True
+                proc = dict(pid=77, started_at=88, name="codex")
+                info = dict(foreground_process_group_id=77, foreground_processes=[proc])
+                def handoff(_):
+                    if change == "focused":
+                        self.p["focused"] = False
+                    else:
+                        proc[change] += 1
+                self.on_key = handoff
+                with patch.object(herdr, "foreground", self.foreground), patch.object(herdr, "process", return_value=info):
+                    reply = await self.execute(self.op())
+                # A look at another pane on the Mac is no edit. The text is compared anyway.
+                same = change == "focused"
+                self.assertEqual(reply["status"], "delivered" if same else "unknown")
+                self.assertEqual(self.keys, ["mine", ["enter"]] if same else ["mine"])
+
+    async def test_sleep_or_expiry_at_last_look(self):
+        for phase in ("before", "after", "age"):
+            with self.subTest(phase=phase):
+                self.window()
+                def paint(tid):
+                    if phase == "before" and len(self.reads) == 1:
+                        return " "
+                    if len(self.reads) == (3 if phase == "before" else 4):
+                        if phase == "age":
+                            self.wall += 43_200_001
+                        else:
+                            self.ms += 8100
+                    return editor("codex", self.drafts.get(tid, ""))
+                self.paint = paint
+                result = await self.execute(self.op())
+                self.assertEqual(result["status"], "rejected" if phase == "before" else "unknown")
+                self.assertEqual(self.keys, [] if phase == "before" else ["mine"])
+
+    async def test_no_second_chance_after_contradiction(self):
+        for agent in ("codex", "claude", "agy"):
+            for change in ("edit", "empty", "dialog", "group", "recipient", "other focus"):
+                if change == "other focus" and agent != "claude":
+                    continue
+                with self.subTest(agent=agent, change=change):
+                    self.window(agent)
+                    reads = []
+                    def paint(tid):
+                        if not self.effects:
+                            return editor(agent)
+                        reads.append(self.ms)
+                        if len(reads) == 2:
+                            if change == "edit":
+                                return editor(agent, "different")
+                            if change == "empty":
+                                return editor(agent)
+                            if change == "dialog":
+                                return trust_screen(agent)
+                            if change == "other focus":
+                                return editor(agent, "mine").replace("? for shortcuts", "enter to view tasks")
+                            if change == "group":
+                                self.group += 1
+                            if change == "recipient":
+                                self.p["agent_session"] = dict(kind="id", value="elsewhere")
+                        return editor(agent, "mine")
+                    self.paint = paint
+                    op = self.op()
+                    reply = await self.execute(op)
+                    self.assertEqual(reply["status"], "unknown")
+                    self.assertEqual(len(reads), 2)
+                    self.assertEqual(await self.execute(type(op)(self.w, op.data)), reply)
+                    self.assertEqual(self.keys, ["mine"])
+
+    async def test_blocked_status_does_not_hide_an_edit(self):
+        for after in (False, True):
+            with self.subTest(after=after):
+                self.window()
+                if after:
+                    self.on_key = lambda _: self.p.update(agent_status="blocked")
+                else:
+                    self.p["agent_status"] = "blocked"
+                def paint(tid):
+                    if self.p["agent_status"] == "blocked":
+                        self.p["agent_status"] = "idle"
+                        return editor("codex", "local")
+                    return editor("codex", self.drafts.get(tid, ""))
+                self.paint = paint
+                result = await self.execute(self.op())
+                self.assertEqual(result["status"], "unknown" if after else "rejected")
+                if not after:
+                    self.assertEqual(result["code"], "prompt_pending")
+                self.assertEqual(len(self.reads), 3 if after else 1)
+                self.assertEqual(self.keys, ["mine"] if after else [])
+
+    async def test_slow_paint_and_unreadable_timeout(self):
+        for agent, text, options in (("codex", "short", {}), ("codex", "multiple\nlines", {}),
+                                      ("agy", "multiple\nlines", {}), ("claude", "/help", {}),
+                                      ("codex", "new", dict(sure=True)),
+                                      ("claude", "new", dict(mac=dict(text="local", do="join")))):
+            with self.subTest(agent=agent, options=options):
+                self.window(agent)
+                before = "local" if "mac" in options else ""
+                self.drafts[TID] = before
+                def paint(tid):
+                    if self.effects:
+                        delay = self.ms - self.effects[0][0]
+                        if delay < 700:
+                            return editor(agent, before)
+                        if delay < 6900:
+                            return " "
+                    return editor(agent, self.drafts[tid])
+                self.paint = paint
+                reply = await self.execute(self.op(text, **options))
+                self.assertEqual(reply["status"], "delivered")
+                self.assertEqual(self.keys, [("\n" if before else "") + text, ["enter"]])
+                self.assertTrue(6900 <= self.effects[-1][0] - self.effects[0][0] < 8000)
+                self.assertFalse(self.notices)
+        self.window()
+        self.paint = lambda tid: editor("codex") if not self.effects else " "
+        reply = await self.execute(self.op())
+        self.assertEqual(reply["status"], "unknown")
+        self.assertEqual(self.ms - self.effects[0][0], 8000)
+        self.assertEqual(self.keys, ["mine"])
+
+    async def test_expiry_before_enter_and_after_aside(self):
+        for aside in (False, True):
+            with self.subTest(aside=aside):
+                self.window()
+                if aside:
+                    self.drafts[TID] = "local"
+                extra = dict(mac=dict(text="local", do="aside")) if aside else {}
+                reply = await self.execute(self.op(madeAt=stamp() - 43_200_000 + 10, **extra))
+                self.assertEqual((reply["status"], reply["code"]), ("unknown", "expired"))
+                self.assertEqual(self.keys, [["ctrl+c"]] if aside else ["mine"])
+
+    async def test_backslash_on_text_join_and_command(self):
+        for agent in ("claude", "agy", "codex"):
+            for message, odd in (("mine\\", True), ("mine\\\\", False), ("mine\\\\\\", True),
+                                 ("/help words\\", True)):
+                for join in (False, True):
+                    with self.subTest(agent=agent, text=message, join=join):
+                        self.window(agent)
+                        suffix = " " if agent != "codex" and odd else ""
+                        self.drafts[TID] = "old" if join else ""
+                        extra = dict(mac=dict(text="old", do="join")) if join else {}
+                        reply = await self.execute(self.op(message, **extra))
+                        self.assertEqual(reply["status"], "delivered")
+                        self.assertEqual(self.keys, [("\n" if join else "") + message + suffix, ["enter"]])
+
+    async def test_backslash_after_maximum_message(self):
+        message = "a" * 16383 + "\\"
+        for agent, chip in (("claude", "[Pasted text #1]"), ("agy", "[Pasted text #1 16385 chars]")):
+            with self.subTest(agent=agent):
+                self.window(agent)
+                def paint(tid):
+                    if not self.effects:
+                        return editor(agent)
+                    return editor(agent, chip).replace("? for shortcuts", "paste again to expand")
+                self.paint = paint
+                reply = await self.execute(self.op(message))
+                self.assertEqual(reply["status"], "delivered")
+                self.assertEqual(self.keys, [message + " ", ["enter"]])
+                self.assertEqual(self.expect.call_args.args[2], message)
+
+    async def test_codex_fold_uses_character_count_and_keeps_feed_text(self):
+        for size in (269, 999, 1000, 1001, 1002):
+            with self.subTest(size=size):
+                self.window()
+                text = ("🍎中\n" * 39).ljust(size, "梨")
+                self.paint = lambda tid: folded("codex", self.drafts[tid]) if self.effects else editor("codex")
+                result = await self.execute(self.op(text))
+                self.assertEqual(result["status"], "delivered")
+                self.assertEqual(self.keys, [text.ljust(1001), ["enter"]])
+                self.assertEqual(self.expect.call_args.args[2], text)
+        self.window()
+        self.paint = lambda tid: folded("codex", "x" * 1002) if self.effects else editor("codex")
+        self.assertEqual((await self.execute(self.op(text[:999])))["status"], "unknown")
+        self.assertEqual(self.keys, [text[:999].ljust(1001)])
+        self.window(rows=50)
+        text = "\n".join(str(i) for i in range(40))
+        self.assertEqual((await self.execute(self.op(text)))["status"], "delivered")
+        self.assertEqual(self.keys, [text, ["enter"]])
+
+    async def test_codex_fold_boundaries_and_join(self):
+        text = "\n".join("梨" for _ in range(25))
+        self.assertEqual((await self.execute(self.op(text)))["status"], "delivered")
+        self.assertEqual(self.keys, [text, ["enter"]])
+        self.window()
+        self.drafts[TID] = "local"
+        def paint(tid):
+            if not self.effects:
+                return editor("codex", "local")
+            return folded("codex", self.keys[0]).replace("› ", "› local")
+        self.paint = paint
+        self.assertEqual((await self.execute(self.op(text, mac=dict(do="join", text="local"))))["status"],
+                         "delivered")
+        self.assertEqual(self.keys, [("\n" + text).ljust(1001), ["enter"]])
+        self.assertEqual(self.expect.call_args.args[2], "local\n" + text)
+        self.window()
+        self.paint = lambda tid: editor("codex", self.drafts.get(tid, "")[-52:])
+        self.assertEqual((await self.execute(self.op(text + "\nlast")))["status"], "unknown")
+        self.assertEqual(self.keys, [(text + "\nlast").ljust(1001)])
+
+    async def test_codex_fold_at_locked_viewport(self):
+        import herdr
+        text = "\n".join(str(i) for i in range(40))
+        self.window(rows=50)
+        resolve = herdr.resolve
+        def resize(tid):
+            if len(self.reads) == 1 and self.locking:
+                self.p["scroll"] = dict(viewport_rows=30)
+            return resolve(tid)
+        self.locking = False
+        def api(method, **params):
+            if method == "pane.send_text":
+                self.locking = True
+            return self.api(method, **params)
+        self.paint = lambda tid: folded("codex", self.drafts[tid]) if self.effects else editor("codex")
+        with patch.object(herdr, "resolve", resize), patch.object(herdr, "api", api):
+            result = await self.execute(self.op(text))
+        self.assertEqual(result["status"], "delivered")
+        self.assertEqual(self.keys, [text.ljust(1001), ["enter"]])
+
+    async def test_codex_join_one_more_row(self):
+        self.window(rows=6)
+        local = "a"
+        self.drafts[TID] = local
+        def paint(tid):
+            if not self.effects:
+                return editor("codex", local)
+            return editor("codex", local + "\x1b[38;5;6m[Pasted Content 1001 chars]\x1b[0m")
+        self.paint = paint
+        result = await self.execute(self.op("next", mac=dict(do="join", text=local)))
+        self.assertEqual(result["status"], "delivered")
+        self.assertEqual(self.keys, ["\nnext".ljust(1001), ["enter"]])
+
+    async def test_forced_fold_needs_the_count(self):
+        text = "\n".join(str(i) for i in range(26))
+        for sure in (False, True):
+            with self.subTest(sure=sure):
+                self.window()
+                self.paint = lambda tid: editor("codex", text if self.effects else "")
+                reply = await self.execute(self.op(text, sure=sure))
+                self.assertEqual(reply["status"], "unknown")
+                self.assertEqual(self.keys, [text.ljust(1001)])
+        self.window()
+        path = "/Users " + "a" * 994
+        self.paint = lambda tid: folded("codex", path) if self.effects else editor("codex")
+        self.assertEqual((await self.execute(self.op(path)))["status"], "unknown")
+        self.assertEqual(self.keys, [" " + path])
 
 
 class CodexPaths(unittest.TestCase):

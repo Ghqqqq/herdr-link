@@ -7,7 +7,7 @@ import sys
 import tempfile
 from types import SimpleNamespace
 import unittest
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import arbiter
@@ -21,6 +21,7 @@ from ledger import Ledger
 from readers import Reader
 import sessions
 from sessions import SCREEN, PROVIDERS, target
+import trouble
 from wire import Reject, action, now
 
 TID = "term_garden"
@@ -130,6 +131,9 @@ class Bridge:
     def send(self, message, **kwargs):
         self.messages.append(message)
 
+    def tell_dropped(self, method, *args):
+        self.lost = [*getattr(self, "lost", ()), getattr(self.ledger, method)(*args)]
+
     async def persist(self, method, *args):
         if method == "complete" and self.at_complete:
             self.at_complete()
@@ -145,9 +149,68 @@ def pane(kind="codex", status="idle", sid="garden"):
                                         agent_session=dict(kind="id", value=sid) if sid else None)]))[TID]
 
 
+class Preparation(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.enterContext(patch.object(arbiter, "directory", return_value=self.root))
+        self.enterContext(patch.dict(os.environ, HERDR_LINK_STATE=str(self.root)))
+        self.shell = dict(pid=17, name="wrapper", argv=["wrapper"], started_at=1)
+        self.child = dict(pid=19, name="node", argv=["/bin/node", "/opt/Claude-Code.EXE"], started_at=2)
+        self.info = dict(foreground_process_group_id=17, shell_pid=12,
+                         foreground_processes=[self.shell, self.child])
+        self.process = self.enterContext(patch.object(herdr, "process", return_value=self.info))
+
+    def test_foreground_child_owns_the_target(self):
+        for agent, proc in (("claude", self.child), ("agy", dict(self.child, argv0="/opt/antigravity-cli")),
+                            ("codex", dict(self.child, argv=["bun", "/opt/codex", "--remote", "unix://"]))):
+            with self.subTest(agent=agent):
+                self.info["foreground_processes"] = [self.shell, proc]
+                value, marker = sessions.prepare(pane(agent))
+                with marker:
+                    self.assertEqual((value.pid, value.group, value.argv, value.started_at),
+                                     (19, 17, tuple(proc["argv"]), 2))
+
+    async def test_ambiguous_process_and_failed_publish_retry_without_a_snapshot(self):
+        ready = asyncio.Event()
+
+        class Flaky(FakeProvider):
+            attempts = 0
+
+            def update(self, targets):
+                if targets:
+                    self.attempts += 1
+                    if self.attempts == 1:
+                        raise OSError()
+                    ready.set()
+                super().update(targets)
+
+        ambiguous = dict(self.info, foreground_processes=[self.child, dict(self.child, pid=20)])
+        self.process.side_effect = [ambiguous, self.info]
+        self.enterContext(patch.dict(sys.modules, {"claude_link": SimpleNamespace(ClaudeLink=Flaky)}))
+        worker = Bridge(self.root / "bridge")
+        self.addCleanup(worker.ledger.close)
+        worker.inbox.apply({TID: pane("claude")}, set())
+        manager = worker.inbox.sessions
+        task = asyncio.create_task(manager.serve("claude"))
+        try:
+            await asyncio.sleep(0)
+            self.assertIsNone(manager.panes[TID].target)
+            async with asyncio.timeout(6):
+                await ready.wait()
+            self.assertEqual(manager.providers["claude"].attempts, 2)
+            self.assertEqual(self.process.call_count, 2)
+            self.assertEqual(manager.panes[TID].driver.target.pid, 19)
+        finally:
+            worker.stop.set()
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+
 class Sessions(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.enterContext(patch.dict(os.environ, HERDR_LINK_STATE=str(self.root)))
+        self.note = self.enterContext(patch.object(trouble, "note"))
         self.enterContext(patch.object(arbiter, "directory", return_value=self.root))
         self.enterContext(patch.object(herdr, "foreground", return_value=17))
         self.enterContext(patch.object(herdr, "process", return_value={
@@ -208,6 +271,63 @@ class Sessions(unittest.IsolatedAsyncioTestCase):
     def cycle(self):
         self.provider.drop()
         self.provider.attach(self.b)
+
+    async def claude(self):
+        self.p = pane("claude")
+        herdr.process.return_value["foreground_processes"][0].update(name="claude", argv=["claude"])
+        w, provider = await self.open("claude", "claude")
+        b = provider.backends[TID]
+        b.held, b.plain = False, lambda text: text[0] == "$" or "/" in text[1:]
+        return w, b
+
+    async def test_what_claude_did_not_take_is_typed_in_the_same_action(self):
+        w, b = await self.claude()
+        b.refusal = Reject("terminal")
+        for extra in ({}, dict(files=["f_" + "0" * 32])):
+            op = self.op("send", w, **extra)
+            seen = []
+
+            async def typed(p):
+                seen.append((op.driver is SCREEN, op.issued, op.text_issued, op.nonce in w.feeds.sent, op.nonce in w.tokens))
+
+            with patch.object(op, "send", AsyncMock(side_effect=typed)):
+                self.assertEqual((await op.execute())["status"], "delivered")
+            self.assertEqual(seen, [(True, False, False, False, False)])
+        # A refusal by the keys is final, and shows what is on the screen.
+        op = self.op("send", w)
+        with patch.object(op, "send", AsyncMock(side_effect=Reject("bottom"))) as keys:
+            self.assertEqual((await op.execute())["status"], "rejected")
+            keys.assert_awaited_once()
+        for refusal, status in ((Reject("unavailable"), "rejected"), (Uncertain(), "unknown")):
+            b.refusal = refusal
+            op = self.op("send", w)
+            with patch.object(op, "send", AsyncMock()) as keys:
+                self.assertEqual((await op.execute())["status"], status)
+                keys.assert_not_awaited()
+
+    async def test_a_stop_at_the_mac_during_a_send_does_not_wait(self):
+        w, b = await self.claude()
+        op = self.op("send", w)
+
+        def stop():
+            b.held, b.can, b.refusal = True, ABILITIES - {"send", "files", "engine"}, Reject("terminal")
+            w.inbox.sessions.providers["claude"].changed(TID)
+
+        w.at_reserve = stop
+        start = asyncio.get_running_loop().time()
+        with patch.object(op, "send", AsyncMock()) as keys:
+            self.assertEqual((await op.execute())["status"], "delivered")
+            keys.assert_awaited_once()
+        self.assertLess(asyncio.get_running_loop().time() - start, 1)
+
+    async def test_a_text_that_only_begins_like_a_command(self):
+        w, b = await self.claude()
+        session = w.inbox.sessions.panes[TID]
+        for text, direct in (("$20 is much", True), ("/garden/plan.txt is wet", True), ("/clear", False), ("!ls", False)):
+            self.assertIs(session.reserve(self.op("send", w, text=text)) is SCREEN, not direct, text)
+        del b.plain
+        self.assertIs(session.reserve(self.op("send", w, text="$20 is much")), SCREEN)
+        self.assertIs(self.s.reserve(self.op("send", text="$skill")), SCREEN)
 
     async def test_status_updates_and_optional_providers(self):
         original = self.s.driver
@@ -277,6 +397,184 @@ class Sessions(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.s.unavailable, "offline")
         self.provider.attach(self.b)
         self.assertEqual(self.s.unavailable, "")
+
+    async def test_failed_snapshot_retries_even_with_a_prepared_target(self):
+        ready = asyncio.Event()
+        update = self.provider.update
+
+        def fail_once(targets):
+            self.provider.update = recovered
+            raise OSError()
+
+        def recovered(targets):
+            update(targets)
+            ready.set()
+
+        self.provider.update = fail_once
+        self.w.inbox.apply({TID: pane(status="working")}, set())
+        self.assertIs(self.s.driver, SCREEN)
+        async with asyncio.timeout(4):
+            await ready.wait()
+        self.assertIsNot(self.s.driver, SCREEN)
+        self.assertEqual(self.provider.updates[-1][TID].agent_status, "working")
+
+    def fallback_clock(self):
+        self.tick = 100
+        self.enterContext(patch.object(sessions, "time", SimpleNamespace(
+            monotonic=lambda: self.tick, time=lambda: self.tick)))
+        self.timer = self.enterContext(patch.object(self.w.loop, "call_later", side_effect=lambda *a: Mock()))
+
+    def fire(self, delay):
+        after, callback, *args = self.timer.call_args.args
+        self.assertAlmostEqual(after, delay, delta=.01)
+        self.tick += after
+        callback(*args)
+
+    async def test_fallback_waits_and_only_changes_wake_the_inbox(self):
+        self.fallback_clock()
+        inbox = self.w.inbox
+        self.provider.drop()
+        inbox.changed.clear()
+        inbox.resync.clear()
+        self.tick += 9
+        self.assertNotIn("fallback", self.card())
+        self.change()
+        self.assertFalse(inbox.changed.is_set())
+        self.tick -= 9
+        self.fire(10)
+        self.assertTrue(inbox.changed.is_set())
+        self.assertEqual(self.card()["fallback"], "reconnecting")
+        inbox.changed.clear()
+        self.change()
+        self.assertFalse(inbox.changed.is_set() or inbox.resync.is_set())
+        self.assertEqual(self.timer.call_count, 1)
+        self.w.conn, self.w.route = 1, {}
+        inbox.publish(force=True, stale=True)
+        self.assertNotIn("fallback", self.w.messages[-1]["sessions"][0])
+        self.provider.attach(self.b)
+        self.assertNotIn("fallback", self.card())
+        self.assertTrue(inbox.changed.is_set())
+        self.api.assert_not_called()
+
+    async def test_backend_trouble_only_on_loss_or_sustained_absence(self):
+        self.fallback_clock()
+        self.provider.drop()
+        self.change()
+        self.fire(10)
+        self.assertEqual(self.note.call_count, 1)
+        self.assertEqual(self.note.call_args.args[:2], ("backend", "lost"))
+        self.assertEqual(self.note.call_args.kwargs["agent"], "codex")
+        inbox = self.w.inbox
+        inbox.apply({TID: pane("agy")}, set())
+        self.card()
+        self.assertEqual(self.note.call_count, 1)
+        self.fire(10)
+        self.card()
+        self.card()
+        self.assertEqual(self.note.call_count, 2)
+        self.assertEqual(self.note.call_args.args[:2], ("backend", "missing"))
+        self.assertEqual(self.note.call_args.kwargs["waited"], 10)
+
+    async def test_fallback_uses_ordinary_send_and_hides_questions(self):
+        self.fallback_clock()
+        self.b.can = frozenset({"turn", "requests"})
+        for attr, value in (("soon", {"send"}), ("checking", True)):
+            setattr(self.b, attr, value)
+            self.change()
+            self.tick += 12
+            self.assertIsNot(self.s.reserve(self.op("send")), SCREEN)
+            self.assertNotIn("fallback", self.card())
+            delattr(self.b, attr)
+        self.change()
+        self.assertIs(self.s.reserve(self.op("send")), SCREEN)
+        self.fire(10)
+        self.assertEqual(self.card()["fallback"], "terminal")
+        self.b.requests = {ASK.id: ASK}
+        self.change()
+        self.assertNotIn("fallback", self.card())
+        self.b.requests.clear()
+        self.change()
+        self.assertNotIn("fallback", self.card())
+        self.fire(10)
+        self.assertEqual(self.card()["fallback"], "terminal")
+        self.provider.drop()
+        self.w.inbox.dialogs.add(TID)
+        self.assertNotIn("fallback", self.card())
+        self.w.inbox.dialogs.clear()
+        self.assertNotIn("fallback", self.card())
+        self.fire(10)
+        self.assertEqual(self.card()["fallback"], "reconnecting")
+        self.w.inbox.live.clear()
+        self.assertNotIn("fallback", self.card())
+
+    async def test_reopen_needs_positive_evidence_and_an_old_enough_process(self):
+        self.fallback_clock()
+        inbox = self.w.inbox
+        provider = FakeProvider(lambda tid: inbox.sessions.changed("claude", tid))
+        inbox.sessions.providers["claude"] = provider
+        inbox.apply({TID: pane("claude")}, set())
+        session = inbox.sessions.panes[TID]
+        session.target = replace(target(session.pane), started_at=95)
+        del provider.unavailable
+        provider.changed(TID)
+        self.assertNotIn("fallback", self.card())
+        self.fire(10)
+        self.assertEqual(self.card()["fallback"], "terminal")
+        provider.unavailable = {TID: "reopen"}
+        inbox.changed.clear()
+        provider.changed(TID)
+        self.assertFalse(inbox.changed.is_set())
+        self.fire(15)
+        self.assertTrue(inbox.changed.is_set())
+        self.assertEqual(self.card()["fallback"], "reopen")
+        inbox.changed.clear()
+        provider.unavailable.clear()
+        provider.changed(TID)
+        self.assertTrue(inbox.changed.is_set())
+        self.assertEqual(self.card()["fallback"], "terminal")
+        provider.attach(FakeBackend(session.target))
+        provider.unavailable[TID] = "reopen"
+        provider.drop()
+        self.fire(10)
+        self.assertEqual(self.card()["fallback"], "reconnecting")
+
+    async def test_fallback_skips_startup_and_cancels_when_replaced(self):
+        self.fallback_clock()
+        inbox = self.w.inbox
+        for p in (dict(pane("agy"), launch_pending=True), pane("agy", status="blocked"),
+                  pane("agy", status="stopped"), pane("shell", sid=None)):
+            inbox.apply({TID: p}, set())
+            self.assertNotIn("fallback", self.card())
+            self.tick += 20
+            self.assertNotIn("fallback", self.card())
+        inbox.apply({TID: pane("agy")}, set())
+        self.assertNotIn("fallback", self.card())
+        timer = inbox.sessions.panes[TID].hint_timer
+        inbox.apply({}, set())
+        timer.cancel.assert_called_once()
+        inbox.changed.clear()
+        self.tick += 12
+        self.assertFalse(inbox.changed.is_set())
+
+    async def test_unavailable_provider_leaves_a_terminal_hint(self):
+        self.fallback_clock()
+        inbox = self.w.inbox
+        inbox.apply({TID: pane("agy")}, set())
+        self.assertNotIn("fallback", self.card())
+        with patch("sessions.importlib.import_module", side_effect=ImportError):
+            await inbox.sessions.serve("agy")
+        self.assertIsNotNone(inbox.sessions.panes[TID].hint_timer)
+        self.fire(10)
+        self.assertEqual(self.card()["fallback"], "terminal")
+
+    async def test_brief_question_interrupts_the_ten_seconds_between_cards(self):
+        self.fallback_clock()
+        self.provider.drop()
+        self.tick += 9
+        self.w.inbox.observe(self.p, None, True, ("question", 1, False))
+        self.w.inbox.observe(self.p, None, False, ("closed", 2, False))
+        self.tick += 2
+        self.assertNotIn("fallback", self.card())
 
     async def test_reservation_and_replay(self):
         for kind in ("send", "files", "answer", "stop", "engine.set"):
@@ -682,6 +980,72 @@ class Sessions(unittest.IsolatedAsyncioTestCase):
                 reply = await asyncio.wait_for(task, 1)
                 self.assertEqual(reply["status"], "rejected" if left else "delivered")
                 self.assertEqual(len(self.b.calls) - calls, not left)
+
+    async def test_an_ability_that_comes_back_by_itself(self):
+        self.b.state, self.b.turn = "working", "run"
+        self.b.can = ABILITIES - {"send", "files"}
+        self.change()
+        self.assertIs(self.s.reserve(self.op("send")), SCREEN)
+        self.b.soon = frozenset({"send", "files"})
+        self.change()
+        for extra in ({}, dict(files=["f_" + "0" * 32])):
+            op = self.op("send", **extra)
+            self.assertIs(self.s.reserve(op), self.s.driver)
+            self.assertEqual((await op.execute())["status"], "delivered")
+        self.assertIs(self.s.reserve(self.op("send", text="/new")), SCREEN)
+
+    async def test_permission_is_asked_once_more_at_the_write(self):
+        from backend import before_write
+        for kind, spoil, code in (("send", None, None),
+                                  ("stop", None, None), ("stop", "gone", "offline"), ("send", "old", "expired")):
+            with self.subTest(kind=kind, spoil=spoil):
+                self.b.calls.clear()
+                self.b.state, self.b.turn = "working", "run"
+                self.change()
+                op, serial = self.op(kind), self.w.serial
+
+                async def late(name, *params):
+                    if spoil == "gone":
+                        self.w.serial += 1
+                    if spoil == "old":
+                        op.data["madeAt"] -= 43_300_000
+                    before_write.get()()
+                    self.b.calls.append((name, *params))
+
+                with patch.object(self.b, "call", late):
+                    reply = await op.execute()
+                self.w.serial = serial
+                self.assertEqual((reply["status"], reply["code"]), ("rejected", code) if code else ("delivered", ""))
+                self.assertEqual(len(self.b.calls), 0 if code else 1)
+        self.assertIsNone(before_write.get())
+
+    async def test_a_queued_message_that_was_thrown_away(self):
+        self.b.state, self.b.turn = "working", "run"
+        self.change()
+        op = self.op("send")
+        self.assertEqual((await op.execute())["status"], "delivered")
+        self.b.dropped = ("of_another_bridge", op.nonce)
+        for _ in range(2):
+            self.change()
+        unknown, late = self.w.lost
+        self.assertIsNone(unknown)
+        self.assertEqual({k: late[k] for k in ("nonce", "id", "status", "code", "late")},
+                         dict(nonce=op.nonce, id=TID, status="rejected", code="dropped", late=True))
+        self.assertIn("没有被读到", late["message"])
+        self.assertEqual(self.w.ledger.lookup(op.nonce), late)
+        self.assertEqual(self.w.ledger.dropped(), [late])  # again for a phone that comes back
+        self.assertIsNone(self.w.ledger.drop(op.nonce))
+
+    async def test_what_did_not_go_through_is_noted(self):
+        import trouble
+        with patch.object(trouble, "note") as note:
+            self.assertEqual((await self.op("send").execute())["status"], "delivered")
+            note.assert_not_called()
+            self.b.refusal = Reject("busy")
+            self.assertEqual((await self.op("send").execute())["status"], "rejected")
+        (args, facts), = [(c.args, c.kwargs) for c in note.call_args_list]
+        self.assertEqual((args, facts["agent"], facts["link"]), (("send", "rejected", "busy", "dispatch"), "codex", "backend"))
+        self.assertNotIn("water", repr((args, facts)))
 
     async def test_stopped_in_the_shell(self):
         self.b.state, self.b.turn = "working", "run"

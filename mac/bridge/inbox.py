@@ -320,7 +320,7 @@ class Inbox(ScreenInbox):
         if self.states.get(tid, (None,))[0] != state:
             self.states[tid] = (state, now())
 
-    def card(self, tid, p):
+    def card(self, tid, p, *, stale=False):
         state = self.state(p)
         session = self.sessions.for_pane(p)
         turn = session.turn(p, state)
@@ -348,6 +348,8 @@ class Inbox(ScreenInbox):
         card["title"] = herdr.display(title)[:96]
         if self.online:
             session.present(card, state)
+            if not stale and (value := session.fallback()):
+                card["fallback"] = value
         return card
 
     def first_inbox(self):
@@ -363,7 +365,7 @@ class Inbox(ScreenInbox):
     def publish(self, force=False, stale=False):
         if self.worker.conn is None or self.first_timer or (not self.online and not stale):
             return
-        sessions = [self.card(tid, p) for tid, p in self.panes.items()]
+        sessions = [self.card(tid, p, stale=stale) for tid, p in self.panes.items()]
         # Confirmation can span several publishes. Coalesce just the
         # answered card behind its result, without delaying observations,
         # invalidation, other sessions or a change of recipient.

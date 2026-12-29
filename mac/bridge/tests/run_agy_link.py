@@ -18,7 +18,7 @@ from unittest.mock import patch
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
 import agy_link as agy
-from backend import Answer, Target, Uncertain
+from backend import Answer, Target, Uncertain, before_write
 from sessions import Session
 from wire import Reject
 
@@ -298,6 +298,40 @@ class Tests(unittest.IsolatedAsyncioTestCase):
         await b.stop("season")
         self.assertEqual(b.state, "idle")
 
+    async def test_stop_when_a_step_arrives_between_reads(self):
+        self.fake.status = RUN
+        b = await self.attach()
+        rpc = self.fake.rpc
+
+        def moving(method, data):
+            result = rpc(method, data)
+            if method == "GetAllCascadeTrajectories" and not self.fake.reads:
+                self.fake.steps.append(TAIL)
+            return result
+
+        with patch.object(self.fake, "rpc", moving):
+            await b.stop(b.turn)
+        self.assertEqual((self.fake.reads, len(self.fake.writes)), (2, 1))
+
+    async def test_stop_rechecks_only_one_length_change_on_the_same_turn(self):
+        self.fake.status = RUN
+        b = await self.attach()
+        rpc = self.fake.rpc
+
+        def moving(method, data):
+            result = rpc(method, data)
+            if method == "GetAllCascadeTrajectories":
+                self.fake.steps.append(step)
+            return result
+
+        with patch.object(self.fake, "rpc", moving):
+            for step, reads in ((TAIL, 2), (dict(START, metadata=dict(META, executionId="summer")), 1)):
+                self.fake.reads = 0
+                with self.assertRaisesRegex(Reject, "not_running"):
+                    await b.stop(b.turn)
+                self.assertEqual(self.fake.reads, reads)
+        self.assertFalse(self.fake.writes)
+
     async def test_choices_and_invalid_answer(self):
         b = await self.attach(ASK)
         rid = next(iter(b.requests))
@@ -393,6 +427,53 @@ class Tests(unittest.IsolatedAsyncioTestCase):
         await until(lambda: not b.requests)
         self.assertIs(self.link.backends.get(T.terminal_id), b)
         self.assertEqual(b.state, "working")
+        self.assertFalse(self.fake.writes)
+
+    async def test_send_after_approval_still_counted_as_waiting(self):
+        completed = dict(request=COMMAND["requestedInteraction"], response=dict(permission={}))
+        b = await self.attach(dict(COMMAND, completedInteractions=[completed]))
+        self.assertEqual(b.state, "working")
+        await b.send("pear", (), "nonce_41")
+        self.assertGreaterEqual(self.fake.reads, 1)
+        self.assertEqual(len(self.fake.writes), 1)
+
+    async def test_waiting_step_catches_up_before_refusal(self):
+        completed = dict(request=COMMAND["requestedInteraction"], response=dict(permission={}))
+        closed = dict(COMMAND, completedInteractions=[completed])
+        b = await self.attach(closed)
+        with patch.object(b, "_steps", side_effect=[[], [closed]]) as steps:
+            await b.send("pear", (), "nonce_54")
+        self.assertEqual((steps.await_count, len(self.fake.writes)), (2, 1))
+
+    async def test_catalogue_check_during_send_after_approval(self):
+        completed = dict(request=COMMAND["requestedInteraction"], response=dict(permission={}))
+        b = await self.attach(dict(COMMAND, completedInteractions=[completed]))
+        self.link._wake.set()
+        await until(lambda: b.doubt == 1)
+        fresh = b._fresh
+
+        async def during_send():
+            summary = await fresh()
+            self.link._wake.set()
+            await until(lambda: not b.can or b.doubt == 0)
+            return summary
+
+        with patch.object(b, "_fresh", during_send):
+            await b.send("pear", (), "nonce_55")
+        self.assertIs(self.link.backends[T.terminal_id], b)
+        self.assertEqual(len(self.fake.writes), 1)
+
+    async def test_all_waiting_steps_must_be_closed(self):
+        completed = dict(request=COMMAND["requestedInteraction"], response=dict(permission={}))
+        closed = dict(COMMAND, completedInteractions=[completed])
+        b = await self.attach(closed)
+        # The catalogue can see another question before the stream does.
+        for other in (ASK, dict(ASK, requestedInteraction=dict(other={})), dict(ASK, completedInteractions=[completed])):
+            self.fake.steps = [START, closed, other]
+            with self.assertRaisesRegex(Reject, "prompt_pending"):
+                await b.send("pear", (), "nonce_42")
+        with patch.object(b, "_steps", return_value=[closed]), self.assertRaisesRegex(Reject, "prompt_pending"):
+            await b.send("pear", (), "nonce_42")
         self.assertFalse(self.fake.writes)
 
     async def test_waiting_step_shapes(self):
@@ -491,11 +572,131 @@ class Tests(unittest.IsolatedAsyncioTestCase):
     async def test_lost_reply_no_retry(self):
         b = await self.attach()
         self.fake.mode = "lost"
-        with self.assertRaises(Uncertain):
-            await b.send("peach", (), "nonce_21")
+        await b.send("peach", (), "nonce_21")
         with self.assertRaises((Reject, Uncertain)):
             await b.send("peach", (), "nonce_21")
         self.assertEqual(len(self.fake.writes), 1)
+
+    async def test_queue_disappears_before_reply(self):
+        self.fake.status, self.fake.mode = RUN, "queue"
+        b = await self.attach()
+        rpc = agy._rpc
+
+        async def reply(server, method, data, before_write=None):
+            result = await rpc(server, method, data, before_write)
+            if method == "SendUserCascadeMessage":
+                await until(lambda: b.queued)
+                self.fake.update(pendingAgentMessagesUpdate={})
+                await until(lambda: not b.queued)
+            return result
+
+        files = (self.upload("fruit.png", b"image"),)
+        with patch.object(agy, "_rpc", reply):
+            await b.send("fruit", files, "nonce_43")
+        self.assertEqual(len(self.fake.writes), 1)
+        self.assertFalse(self.fake.reads)
+
+    async def test_echo_disappears_before_lost_reply(self):
+        b = await self.attach()
+        rpc = agy._rpc
+
+        async def reply(server, method, data, before_write=None):
+            result = await rpc(server, method, data, before_write)
+            if method == "SendUserCascadeMessage":
+                await until(lambda: "nonce_44" in b.echoes)
+                self.fake.steps[-1] = TAIL
+                self.fake.update()
+                await until(lambda: "nonce_44" not in b.echoes)
+                raise ConnectionError()
+            return result
+
+        with patch.object(agy, "_rpc", reply):
+            await b.send("fruit", (), "nonce_44")
+        self.assertEqual(len(self.fake.writes), 1)
+
+    async def test_last_tail_after_confirmation_deadline(self):
+        b = await self.attach()
+        self.fake.mode = "no-confirm"
+
+        async def late(predicate):
+            step = dict(START, userInput=dict(clientMessageId="nonce_45"))
+            asyncio.get_running_loop().call_later(.1, self.fake.steps.extend, [TAIL, step, TAIL])
+            raise TimeoutError()
+
+        with patch.object(b, "_until", late):
+            await b.send("fruit", (), "nonce_45")
+        self.assertEqual((self.fake.reads, len(self.fake.writes)), (1, 1))
+
+    async def test_last_tail_after_detach(self):
+        b = await self.attach()
+        self.fake.mode = "no-confirm"
+
+        async def detach(predicate):
+            self.link.update({})
+            self.fake.steps.append(dict(START, userInput=dict(clientMessageId="nonce_46")))
+            b._guard()
+
+        with patch.object(b, "_until", detach):
+            await b.send("fruit", (), "nonce_46")
+        self.assertEqual((self.fake.reads, len(self.fake.writes)), (1, 1))
+
+    async def test_last_tail_checks_the_trajectory_without_a_stream(self):
+        b = await self.attach()
+        self.fake.mode = "no-confirm"
+        rpc = self.fake.rpc
+
+        def moved(method, data):
+            result = rpc(method, data)
+            if method == "GetCascadeTrajectorySteps":
+                result["trajectoryId"] = "other"
+            return result
+
+        async def late(predicate):
+            self.fake.steps.append(dict(START, userInput=dict(clientMessageId="nonce_52")))
+            raise TimeoutError()
+
+        with patch.object(self.fake, "rpc", moved), patch.object(b, "_until", late), self.assertRaises(Uncertain):
+            await b.send("fruit", (), "nonce_52")
+        self.assertEqual((self.fake.reads, len(self.fake.writes)), (1, 1))
+
+    async def test_last_tail_with_explicit_source_during_catalogue_loss(self):
+        b = await self.attach()
+        self.fake.mode = "no-confirm"
+        info = dict(trajectoryId=TRAJ, cascadeId=T.session_id, stepIndex=1)
+
+        async def lost(predicate):
+            self.link.update({})
+            self.fake.sessions.clear()
+            self.fake.steps.append(dict(START, metadata=dict(META, sourceTrajectoryStepInfo=info),
+                                        userInput=dict(clientMessageId="nonce_53")))
+            raise ConnectionError()
+
+        with patch.object(b, "_until", lost):
+            await b.send("fruit", (), "nonce_53")
+        self.assertEqual((self.fake.reads, len(self.fake.writes)), (1, 1))
+
+    async def test_lost_reply_without_matching_proof_never_retries(self):
+        b = await self.attach()
+        self.fake.mode = "no-confirm"
+        rpc = agy._rpc
+
+        async def lost(server, method, data, before_write=None):
+            result = await rpc(server, method, data, before_write)
+            if method == "SendUserCascadeMessage":
+                self.fake.steps.append(dict(START, metadata=meta, userInput=dict(clientMessageId=data["clientMessageId"])))
+                raise ConnectionError()
+            return result
+
+        info = dict(trajectoryId="other", cascadeId=T.session_id, stepIndex=1)
+        with patch.object(agy, "_rpc", lost):
+            for i, meta in enumerate((dict(META, sourceTrajectoryStepInfo=info), {}, META)):
+                nonce = f"absent_{i}"
+                files = (self.upload("fruit.png", b"image"),) if meta == META else ()
+                with self.assertRaises(Uncertain):
+                    await b.send("fruit", files, nonce)
+                with self.assertRaises(Uncertain):
+                    await b.send("fruit", files, nonce)
+                self.assertEqual((self.fake.reads, len(self.fake.writes)), (i+1, i+1))
 
     async def test_lost_approval_reply(self):
         b = await self.attach(COMMAND)
@@ -511,6 +712,37 @@ class Tests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(Uncertain):
             await b.stop(b.turn)
         self.assertEqual(len(self.fake.writes), 1)
+
+    async def refused_at_write(self, b, operation, code):
+        shown = b._shown
+        looks = 0
+
+        def last_look():
+            nonlocal looks
+            shown()
+            looks += 1
+
+        def guard():
+            if looks == 2:
+                raise Reject(code)
+
+        with before_write.set(guard), patch.object(b, "_shown", last_look), self.assertRaisesRegex(Reject, code):
+            await operation
+        self.assertFalse(self.fake.writes or self.link._issued)
+
+    async def test_stop_offline_at_write(self):
+        self.fake.status = RUN
+        b = await self.attach()
+        await self.refused_at_write(b, b.stop(b.turn), "offline")
+
+    async def test_answer_offline_at_write(self):
+        b = await self.attach(COMMAND)
+        operation = b.answer(next(iter(b.requests)), (Answer("1", ("once",)),))
+        await self.refused_at_write(b, operation, "prompt_changed")
+
+    async def test_send_expired_at_write(self):
+        b = await self.attach()
+        await self.refused_at_write(b, b.send("fruit", (), "nonce_47"), "expired")
 
     async def test_ambiguous_and_mismatched_targets(self):
         self.link.update({T.terminal_id: replace(T, kind="shell")})
@@ -640,6 +872,67 @@ class Tests(unittest.IsolatedAsyncioTestCase):
             await b.send("pear", (), "nonce_36")
         self.assertFalse(self.fake.writes)
 
+    async def test_polling_send_waits_for_idle(self):
+        self.fake.mode, self.fake.status = "poll", RUN
+        b = await self.attach()
+        # A turn can take minutes. New messages go to the terminal meanwhile,
+        # only one that is already here waits for its end.
+        self.assertFalse(getattr(b, "soon", ()))
+        self.assertTrue({"send", "files", "queue"}.isdisjoint(b.can))
+        files = (self.upload("fruit.png", b"image"),)
+        async with asyncio.TaskGroup() as group:
+            send = group.create_task(b.send("pear", files, "nonce_48"))
+            await asyncio.sleep(.1)
+            self.assertFalse(send.done() or self.fake.writes)
+            self.fake.status = IDLE
+            await until(lambda: self.fake.writes)
+            self.assertNotIn("deliveryStrategy", self.fake.writes[0][1])
+            await send
+        self.assertEqual(len(self.fake.writes), 1)
+        self.link.update({})
+
+    async def test_catalogue_turn_ends_before_next_poll(self):
+        self.fake.mode = "poll"
+        b = await self.attach()
+        self.fake.status = RUN
+        rpc = self.fake.rpc
+
+        def ending(method, data):
+            result = rpc(method, data)
+            if method == "GetAllCascadeTrajectories":
+                self.fake.status = IDLE
+            return result
+
+        with patch.object(self.fake, "rpc", ending):
+            await b.send("pear", (), "nonce_49")
+        self.assertEqual(len(self.fake.writes), 1)
+
+    async def test_polling_ability_lost_just_before_write(self):
+        self.fake.mode = "poll"
+        b = await self.attach()
+        rpc = agy._rpc
+        attempts = 0
+
+        def poll(status):
+            b.apply(dict(conversationId=T.session_id, trajectoryId=TRAJ, status=status), False)
+
+        async def race(server, method, data, before_write=None):
+            nonlocal attempts
+            if method == "SendUserCascadeMessage":
+                attempts += 1
+                if attempts == 1:
+                    poll(RUN)
+                    try:
+                        return await rpc(server, method, data, before_write)
+                    finally:
+                        # The wait must be outside the connection that refused.
+                        poll(IDLE)
+            return await rpc(server, method, data, before_write)
+
+        with patch.object(agy, "_rpc", race):
+            await b.send("pear", (), "nonce_50")
+        self.assertEqual((attempts, len(self.fake.writes)), (2, 1))
+
     def upload(self, name, raw):
         day = self.root / "link-files" / "2026-10-01"
         day.parent.mkdir(mode=0o700, exist_ok=True)
@@ -659,6 +952,219 @@ class Tests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(b.queued, (agy.Queued("q1", "fruit", "nonce_37"),))
         self.assertNotIn("nonce_37", b.echoes)
         self.assertEqual(len(self.fake.writes), 1)
+
+    async def queued_send(self, nonce="queue_01"):
+        self.fake.status, self.fake.mode = RUN, "queue"
+        b = await self.attach()
+        await b.send("pear", (), nonce)
+        self.assertEqual(b.queued[0].nonce, nonce)
+        return b
+
+    async def test_dropped_after_mac_stop_then_late_echo(self):
+        b = await self.queued_send()
+        self.fake.steps += [TAIL, TAIL]
+        with patch.object(b, "_steps", wraps=b._steps) as steps:
+            self.fake.update(pendingAgentMessagesUpdate={})
+            await until(lambda: not b.queued)
+            self.assertFalse(b.dropped or self.fake.reads)
+            self.fake.status = IDLE
+            self.fake.update()
+            await until(lambda: b.state == "idle")
+            self.assertFalse(b.dropped)
+            self.changes.clear()
+            await until(lambda: b.dropped)
+            self.assertEqual(b.dropped, ("queue_01",))
+            self.assertIn(T.terminal_id, self.changes)
+            steps.assert_awaited_once_with(1)
+        self.fake.steps.append(dict(START, userInput=dict(clientMessageId="queue_01")))
+        self.fake.update()
+        await until(lambda: "queue_01" in b.echoes)
+        self.assertFalse(b.dropped)
+        self.assertEqual(len(self.fake.writes), 1)
+
+    async def test_dropped_after_phone_stop_and_queue_return(self):
+        b = await self.queued_send()
+        await b.stop(b.turn)
+        self.assertTrue(b.queued)
+        self.assertFalse(b.dropped)
+        self.fake.update(pendingAgentMessagesUpdate={})
+        await until(lambda: b.dropped)
+        self.assertEqual(b.dropped, ("queue_01",))
+        self.fake.queue(self.fake.writes[0][1], [])
+        await until(lambda: b.queued)
+        self.assertFalse(b.dropped)
+        self.assertEqual([method for method, _ in self.fake.writes], ["SendUserCascadeMessage", "CancelCascadeInvocation"])
+
+    async def test_dropped_on_another_execution_without_idle(self):
+        b = await self.queued_send()
+        self.fake.steps.append(dict(TAIL, metadata=dict(executionId="summer")))
+        self.fake.update(pendingAgentMessagesUpdate={})
+        await until(lambda: b.turn == "summer")
+        await until(lambda: b.dropped)
+        self.assertEqual((b.dropped, self.fake.reads), (("queue_01",), 1))
+
+    async def test_execution_changes_before_queue_frame(self):
+        b = await self.queued_send()
+        self.fake.steps.append(dict(TAIL, metadata=dict(executionId="summer")))
+        self.fake.update()
+        await until(lambda: b.turn == "summer")
+        self.assertTrue(b.queued)
+        self.fake.update(pendingAgentMessagesUpdate={})
+        await until(lambda: not b.queued)
+        await until(lambda: b.dropped)
+        self.assertEqual(b.dropped, ("queue_01",))
+
+    async def test_dropped_reproved_on_reconnect(self):
+        b = await self.queued_send()
+        self.fake.status = IDLE
+        self.fake.update(pendingAgentMessagesUpdate={})
+        await until(lambda: b.dropped)
+        self.fake.stream.close()
+        await until(lambda: not b.can)
+        self.assertFalse(b.dropped)
+        await until(lambda: self.link.backends)
+        again = self.link.backends[T.terminal_id]
+        await until(lambda: again.dropped)
+        self.assertEqual((again.dropped, self.fake.reads), (("queue_01",), 2))
+        self.fake.steps.append(dict(START, userInput=dict(clientMessageId="queue_01")))
+        self.fake.stream.close()
+        await until(lambda: not again.can)
+        await until(lambda: self.link.backends)
+        current = self.link.backends[T.terminal_id]
+        self.assertIn("queue_01", current.echoes)
+        self.assertFalse(current.dropped)
+        self.assertEqual(len(self.fake.writes), 1)
+
+    async def test_queue_first_seen_after_a_lost_reply(self):
+        self.fake.status, self.fake.mode = RUN, "no-confirm"
+        b = await self.attach()
+        with patch.object(b, "_until", side_effect=ConnectionError), self.assertRaises(Uncertain):
+            await b.send("pear", (), "queue_01")
+        self.fake.queue(self.fake.writes[0][1], [])
+        await until(lambda: b.queued)
+        self.fake.status = IDLE
+        self.fake.update(pendingAgentMessagesUpdate={})
+        await until(lambda: b.dropped)
+        self.assertEqual(b.dropped, ("queue_01",))
+        self.assertEqual(len(self.fake.writes), 1)
+
+    async def test_mismatched_queue_is_not_a_receipt(self):
+        self.fake.status, self.fake.mode = RUN, "no-confirm"
+        b = await self.attach()
+        with patch.object(b, "_until", side_effect=ConnectionError), self.assertRaises(Uncertain):
+            await b.send("pear", (), "queue_01")
+        self.fake.queue(dict(self.fake.writes[0][1], items=[dict(text="apple")]), [])
+        await until(lambda: b.queued)
+        self.fake.status = IDLE
+        self.fake.update(pendingAgentMessagesUpdate={})
+        await until(lambda: not b.queued)
+        await asyncio.sleep(.5)
+        self.assertFalse(b.dropped)
+        self.assertEqual(self.fake.reads, 1)  # just the lost reply's confirmation
+
+    async def test_no_drop_when_reconnect_cannot_see_queue(self):
+        b = await self.queued_send()
+        self.fake.status, self.fake.mode = IDLE, "poll"
+        self.fake.stream.close()
+        await until(lambda: not b.can)
+        await until(lambda: self.link.backends)
+        current = self.link.backends[T.terminal_id]
+        self.assertNotIn("queue", current.can)
+        await asyncio.sleep(.5)
+        self.assertFalse(current.dropped or self.fake.reads)
+
+    async def test_reconnected_tail_must_cover_each_send(self):
+        b = await self.queued_send()
+        self.fake.steps.append(TAIL)
+        await b.send("pear", (), "queue_02")
+        self.fake.steps = [START]
+        self.fake.status = IDLE
+        self.fake.stream.close()
+        await until(lambda: not b.can)
+        await until(lambda: self.link.backends)
+        current = self.link.backends[T.terminal_id]
+        await asyncio.sleep(.5)
+        self.assertNotIn("queue_02", current.dropped)
+
+    async def test_drop_does_not_follow_a_different_trajectory(self):
+        b = await self.queued_send()
+        self.fake.status = IDLE
+        with patch.object(sys.modules[__name__], "TRAJ", "other"):
+            self.fake.stream.close()
+            await until(lambda: not b.can)
+            await until(lambda: self.link.backends)
+            current = self.link.backends[T.terminal_id]
+            self.assertEqual(current.trajectory, "other")
+            await asyncio.sleep(.5)
+            self.assertFalse(current.dropped or self.fake.reads)
+
+    async def test_no_drop_when_only_tail_has_the_user_step(self):
+        b = await self.queued_send()
+        self.fake.status = IDLE
+        self.fake.update(pendingAgentMessagesUpdate={})
+        self.fake.steps += [TAIL, dict(START, userInput=dict(clientMessageId="queue_01")), TAIL]
+        await until(lambda: self.fake.reads)
+        await asyncio.sleep(.1)
+        self.assertFalse(b.dropped or "queue_01" in b.echoes)
+        self.assertEqual(self.fake.reads, 1)
+
+    async def test_no_drop_for_incomplete_tail_and_no_polling(self):
+        b = await self.queued_send()
+        self.fake.steps.append(TAIL)
+        self.fake.status = IDLE
+        with patch.object(b, "_steps", return_value=[]) as steps:
+            self.fake.update(pendingAgentMessagesUpdate={})
+            await until(lambda: steps.await_count)
+            self.fake.update()
+            self.fake.steps.append(TAIL)
+            self.fake.update()
+            await asyncio.sleep(.5)
+            steps.assert_awaited_once_with(1)
+        self.assertFalse(b.dropped)
+
+    async def test_no_drop_for_foreign_queue_or_during_grace(self):
+        self.fake.status = RUN
+        b = await self.attach()
+        self.fake.queue(dict(clientMessageId="foreign_1", items=[]), [])
+        await until(lambda: b.queued)
+        self.fake.mode = "queue"
+        await b.send("pear", (), "queue_01")
+        self.fake.status = IDLE
+        self.fake.update(pendingAgentMessagesUpdate={})
+        await until(lambda: not b.queued)
+        self.fake.steps.append(dict(START, userInput=dict(clientMessageId="queue_01")))
+        self.fake.update()
+        await until(lambda: "queue_01" in b.echoes)
+        await asyncio.sleep(.5)
+        self.assertFalse(b.dropped or self.fake.reads)
+
+    async def test_queue_returns_during_drop_read(self):
+        b = await self.queued_send()
+        self.fake.status = IDLE
+
+        async def during(index):
+            self.fake.queue(self.fake.writes[0][1], [])
+            await until(lambda: b.queued)
+            return []
+
+        with patch.object(b, "_steps", during):
+            self.fake.update(pendingAgentMessagesUpdate={})
+            await until(lambda: not b.queued)
+            await until(lambda: b.queued)
+            await asyncio.sleep(.1)
+        self.assertFalse(b.dropped)
+
+    async def test_dropped_is_bounded_and_newest_last(self):
+        self.fake.status, self.fake.mode = RUN, "queue"
+        b = await self.attach()
+        nonces = [f"queued_{i:02}" for i in range(66)]
+        for nonce in nonces:
+            await b.send("pear", (), nonce)
+        self.fake.status = IDLE
+        self.fake.update(pendingAgentMessagesUpdate={})
+        await until(lambda: b.dropped)
+        self.assertEqual(b.dropped, tuple(nonces[-64:]))
+        self.assertEqual((self.fake.reads, len(self.fake.writes)), (1, len(nonces)))
 
     async def test_queued_media_needs_matching_hashes(self):
         self.fake.status = RUN
@@ -702,6 +1208,25 @@ class Tests(unittest.IsolatedAsyncioTestCase):
         sent = self.fake.writes[0][1]["media"][0]
         self.assertEqual(base64.b64decode(sent["inlineData"]), b"pear")
         self.assertEqual(sent["mimeType"], "text/plain")
+
+    async def test_empty_first_media_read(self):
+        b = await self.attach()
+        rpc = self.fake.rpc
+
+        def lag(method, data):
+            result = rpc(method, data)
+            if method == "GetCascadeTrajectorySteps" and self.fake.reads == 1:
+                return {}
+            if method == "GetCascadeTrajectorySteps" and self.fake.reads == 2:
+                return dict(steps=[dict(START, userInput=dict(clientMessageId="nonce_51", media=[]))])
+            if method == "GetCascadeTrajectorySteps" and self.fake.reads == 3:
+                return dict(steps=[dict(START, userInput=dict(clientMessageId="nonce_51", media=[{}]))])
+            return result
+
+        files = (self.upload("fruit.png", b"image"),)
+        with patch.object(self.fake, "rpc", lag):
+            await b.send("fruit", files, "nonce_51")
+        self.assertEqual((self.fake.reads, len(self.fake.writes)), (4, 1))
 
     async def test_pending_message_and_partial_updates(self):
         b = await self.attach()

@@ -248,6 +248,8 @@ The bridge talks to an assistant itself wherever it can, and to its screen where
 - A draft in the input field of the Mac does not stop a message through a backend. It stays where it is.
 - `delivered` for a message into a running turn means that the assistant has it in its queue.
 
+After ten continuous seconds in which an ordinary text message would go through the terminal, a session card may carry `fallback`. `reconnecting` means this bridge lost a backend it had for this window. `reopen` means Claude Code has run for over 30 seconds, its version supports the module and no relay has ever appeared for this process. Other terminal routes use `terminal`. The field is absent for shells, starting or stopped windows, stale lists, open questions and messages the backend would take or wait for. It describes the route only and gives no permission to write.
+
 ## 7. Actions and results
 
 ```json
@@ -283,6 +285,18 @@ The phone may resend `send` with the same nonce after a reconnect. It never rese
 **Not final.** An `error` with code `busy` and a nonce is not a result: the phone keeps the entry and sends it again later with the same nonce. A nonce that the ledger knows is always answered from the ledger, before any limit is checked.
 
 **Paste, look, then Enter.** Before the paste the agent's input field must be on the screen and empty; suggestions in grey do not count as text. When the editor still shows exactly what this worker just submitted to the same recipient and foreground process group, the worker waits for it to clear for up to 2 seconds from Enter. Seeing the editor empty once ends that wait, even if the same text is typed again. If the text stays or a different draft is there, the worker returns `rejected`, `draft` without writing anything. An input field that cannot be recognised for 2 seconds: `rejected`, `unavailable`. After the paste the worker reads the screen again and presses Enter only when it is still the same agent, no dialog is open and the field holds this text (or the agent's placeholder for a long paste). For a short, plain message it may press Enter before the usual 300 ms only if two identical views at least 40 ms apart show the exact, complete text in the editor. Other pastes keep the usual wait and a fresh check. Otherwise the result is `unknown` with a message that the text may be in the input field; the next `send` then finds the field not empty and is refused with `draft`, so two texts are never joined.
+
+**Waiting for the editor.** This extension replaces the two 2-second waits above. Before the first key, paste or dispatch, a temporary refusal keeps the same reservation for at most 8 seconds from the first refusal. The worker checks on screen events and after 60, 120, 250 and then 500 ms between checks. It releases the terminal between checks and keeps sends to that window in order. A known question, a local draft, a changed recipient or expiry ends the wait. An exact echo of the previous submission can be recognised for 8 seconds from Enter, until a different or empty field is seen.
+
+After 1.5 seconds of waiting the worker sends one interim result with a short explanation, for example
+
+```json
+← {"type":"result","id":"term_a","nonce":"…","status":"pending","code":"waiting","message":"正在等输入框就绪。"}
+```
+
+The final result follows under the same nonce. After pasting, the worker can spend up to 8 seconds within that action checking an incomplete repaint. Another draft, disappearance of the verified text, a dialog, a list that takes the keys, another process or conversation, or expiry ends verification with `unknown`. A readable editor requires the complete match even with `sure`. A delayed check cannot rely on a cursor change or a partial match. No paste is repeated and no Enter is scheduled after the action or a restart.
+
+For Claude Code and Antigravity the worker appends one space after an odd number of trailing backslashes so Return submits the message. For Codex a multiline paste too tall for the window can be padded to 1,001 characters to obtain a counted fold. Codex trims those spaces on submission. Clipped text alone never proves a match.
 
 **One arbiter for all clients.** The phone and the Mac home run separate workers. Every write to a terminal happens under a lock file shared by all workers of one Herdr, and answered prompts are noted there, so that an answer to a prompt that another client has just handled is `rejected`, `prompt_changed`, even when an identical prompt follows. Screens are read one after the other under this lock. For an answer the last look at the screen, the check of the foreground program, the note and the key press happen under one lock without a pause; when more than 250 ms lie between the look and the key press (measured with a clock that goes on during sleep), nothing is pressed.
 
