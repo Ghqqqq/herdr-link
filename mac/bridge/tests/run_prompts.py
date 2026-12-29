@@ -1704,10 +1704,13 @@ class ComposerTests(unittest.TestCase):
             return composer("claude", Screen(herdr.parser_text(raw), raw, 119, 40, False))
         mode = "⏵⏵ bypass permissions on (shift+tab to cycle)"
         for more in ("", " · gh auth login for PR status · ← 1 agent", " · install gh for PR status", " · PR #123 · ← for agents",
-                     " · view artifacts", " · PR #12 approved", " · gh auth login for PR st…"):
+                     " · view artifacts", " · PR #12 approved", " · gh auth login for PR st…",
+                     " · 1 shell · ⧉ 花园的计划 · ← 1 agent · ↓ to manage", " · ⧉ Garden plan", " · ⧉ 花园…", " · ⧉…",
+                     " · ⧉ Garden · spring · 2027 · ← for agents", " · ⧉ How to enter the garden?"):
             self.assertEqual(editor(mode + more), "", more)
         for more in (" · esc to stop", " · esc to st…", " · enter to return", " · return to team lead", " · tab to amend",
-                     " · enter to confirm", " · something nobody knows"):
+                     " · enter to confirm", " · something nobody knows", " · ⧉ Garden · esc to stop",
+                     " · ⧉ Garden · enter to confirm", " · ⧉ esc to cancel", " · something nobody knows · ⧉ Garden"):
             self.assertIsNone(editor(mode + more), more)
 
     def test_folder_trust(self):

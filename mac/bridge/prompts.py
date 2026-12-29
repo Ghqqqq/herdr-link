@@ -3417,6 +3417,10 @@ _CLAUDE_PARTS = ("? for shortcuts", "esc to interrupt", "← 0 agents", "↓ to 
                  "ctrl+t to show tasks", "ctrl+t to hide tasks", "↑/↓ to select", "ctrl+x ctrl+k to stop all agents",
                  "(shift+tab to cycle)", "/tasks to see subagents", "gh auth login for PR status",
                  "install gh for PR status", "PR #0", "view artifacts", "! for shell mode")
+# The page it has published last, by its title. That is free text, and can
+# have dots of its own.
+_CLAUDE_PAGE = re.compile(r"⧉ \S.*")
+_KEY_TO = re.compile(r"\b(?:esc|enter|return|tab|space)\b[^·]*? to\b|\besc\b", re.I)
 _CLAUDE_AWAY = re.compile(r"(?:^| · )(?:enter to view tasks|↑/↓ to select)(?: · |$)")
 
 
@@ -3433,13 +3437,20 @@ def _claude_status(row):
         known = re.sub(r"\d+", "0", known)
         # `esc to …` can be the end of a sub-agent's `esc to stop`.
         unsure = known and "esc to stop".startswith(known)
-        if not unsure and any(s.startswith(known) for s in _CLAUDE_PARTS):
+        if not unsure and any(s.startswith(known) for s in _CLAUDE_PARTS) or known.startswith("⧉"):
             last = None
         elif known.startswith("/") and re.fullmatch(_CLAUDE_HINT, known):
             last = known
     parts += [last] if last is not None else []
     if parts and _CLAUDE_MODE.fullmatch(parts[0]):
         del parts[0]
+    page = next((i for i, s in enumerate(parts) if _CLAUDE_PAGE.fullmatch(s)), None)
+    if page is not None:
+        end = page
+        while end < len(parts) and not (_CLAUDE_PART.fullmatch(parts[end]) or _HOLDS_INPUT.search(parts[end])
+                                        or _KEY_TO.search(parts[end])):
+            end += 1
+        del parts[page:end]
     return all(_CLAUDE_PART.fullmatch(s) and not (s.startswith("/") and (
         _HOLDS_INPUT.search(s) or re.search(r"\besc\b", s, re.I))) for s in parts)
 
