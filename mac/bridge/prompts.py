@@ -3162,8 +3162,9 @@ def _claude_footer(rows, width):
     first = next((i for i, s in enumerate(rows[1:], 1)
                   if s.strip().removeprefix("❯ ").strip() == "⏺ main"), None)
     if first is not None:
-        # The filled mark says whose conversation the editor belongs to.
-        _require(all(s.strip().removeprefix("❯ ").strip().startswith("◯ ") for s in rows[first+1:] if s.strip()))
+        # The filled mark says whose conversation the editor belongs to. Of more
+        # than five agents the list only counts the rest: `↓ 10 more`.
+        _require(all(re.match(r"◯ |[↑↓] \d+ more$", s.strip().removeprefix("❯ ").strip()) for s in rows[first+1:] if s.strip()))
         rows = rows[:1] + [s for s in rows[1:first] if s.strip()]
     _require(_claude_status(_claude_status_row(rows, width)))
 

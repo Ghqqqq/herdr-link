@@ -1407,6 +1407,9 @@ class ComposerTests(unittest.TestCase):
             (mode + " · ← 1 agent · …",), (mode + " (shift+tab to cy…",), ("⏵⏵ don't ask on · ? for shortcuts",),
             ("⏸ plan mode on · 5 background tasks",), (mode + " · 1 shell          Context left until auto-compact: 8%",),
             (mode + " (shift+tab to cycle) · ← 1 agent · ↓ to manage", *agents),
+            # More agents than the list shows. It was no editor for the phone then, and nothing could be sent.
+            (mode + " · 16 background tasks · esc to interrupt · ← 16 agents · ↓ to manage", *agents, "↓ 10 more"),
+            (mode + " · ← 16 agents · ↓ to manage", agents[0], agents[1], "↑ 2 more", *agents[2:], "↓ 8 more"),
         ]
         for footer in good:
             with self.subTest(footer=footer[0], rows=len(footer)):
@@ -1416,14 +1419,15 @@ class ComposerTests(unittest.TestCase):
                     self.assertTrue(clear("claude", screen))
                     self.assertFalse(looks_open("claude", screen))
                     self.assertFalse(prompts.away("claude", screen))
-        for footer in ((mode + " · 5 background tasks · enter to view tasks", *agents), ("↑/↓ to select", *agents)):
+        for footer in ((mode + " · 5 background tasks · enter to view tasks", *agents), ("↑/↓ to select", *agents), ("↑/↓ to select", *agents, "↓ 10 more")):
             with self.subTest(aside=footer[0]):
                 screen = self.claude(*footer, cursor=False)
                 self.assertEqual(composer("claude", screen), "")
                 self.assertTrue(prompts.away("claude", screen))
         # A sub-agent is open. The editor would write to that one.
         other = ("", "◯ main", "⏺ general-purpose  wait one    4s", "◯ general-purpose  wait two    3s")
-        bad = [(mode + " · ← 1 agent · ↓ to manage", *other), (mode + " (shift+tab to cycle) · esc to stop · ← 1 agent",),
+        bad = [(mode + " · ← 1 agent · ↓ to manage", *other), (mode + " · ← 16 agents · ↓ to manage", *other, "↓ 10 more"),
+               (mode + " · ← 16 agents", *agents, "↓ 10 more?"), (mode + " · ← 16 agents", *agents, "2 more"), (mode + " (shift+tab to cycle) · esc to stop · ← 1 agent",),
                (mode + " · Delete everything?",), (mode + " · esc to cancel",), (mode + " · 2 shells      esc to cancel",),
                (mode + " · 2 sh? …",), ("bypass permissions on",), (mode, "", "main"), (mode, "1. Yes", "2. No"), (mode + " · ← 1 agent · ↑…x",),
                (mode + " (shift+tab to cycle) · esc to …",), (mode + "     esc to stop",)]
