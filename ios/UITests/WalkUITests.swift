@@ -39,9 +39,12 @@ final class WalkUITests: WalkCase {
 
     /// On a phone on its side a button can lie under the bar at the bottom. XCUITest
     /// finds a strip of it to tap, but nobody can see it, so the request is not answered.
+    /// The same goes for a card that ends below the screen, which says so under its buttons.
     private func uncover(_ id: String) {
         func isCovered() -> Bool {
             let bar = item("newTask").frame, button = item(id).frame
+            let hints = app.staticTexts.matching(NSPredicate(format: "label BEGINSWITH '看完才能'")).allElementsBoundByIndex
+            if hints.contains(where: { $0.frame.minY >= button.minY && $0.frame.minY < button.maxY + 80 }) { return true }
             return !item(id).isHittable || button.maxX > bar.minX && button.minX < bar.maxX && button.maxY > bar.minY - 8
         }
         for _ in 0..<6 {
