@@ -1706,12 +1706,16 @@ class ComposerTests(unittest.TestCase):
         for more in ("", " · gh auth login for PR status · ← 1 agent", " · install gh for PR status", " · PR #123 · ← for agents",
                      " · view artifacts", " · PR #12 approved", " · gh auth login for PR st…",
                      " · 1 shell · ⧉ 花园的计划 · ← 1 agent · ↓ to manage", " · ⧉ Garden plan", " · ⧉ 花园…", " · ⧉…",
-                     " · ⧉ Garden · spring · 2027 · ← for agents", " · ⧉ How to enter the garden?"):
+                     " · ⧉ Garden · spring · 2027 · ← for agents", " · ⧉ How to enter the garden?",
+                     # Nobody knows what a later one adds. It names no key, so it is a remark.
+                     " · something nobody knows", " · 1 shell · ☂ 花园 · ← 1 agent", " · something nobody knows · ⧉ Garden"):
             self.assertEqual(editor(mode + more), "", more)
         for more in (" · esc to stop", " · esc to st…", " · enter to return", " · return to team lead", " · tab to amend",
-                     " · enter to confirm", " · something nobody knows", " · ⧉ Garden · esc to stop",
-                     " · ⧉ Garden · enter to confirm", " · ⧉ esc to cancel", " · something nobody knows · ⧉ Garden"):
+                     " · enter to confirm", " · ⧉ Garden · esc to stop", " · ⧉ Garden · enter to confirm", " · ⧉ esc to cancel",
+                     " · x to delete", " · 2 selected: d", " · press y", " · remove?", " · 1. Yes", " · something nobody kno…", " · y"):
             self.assertIsNone(editor(mode + more), more)
+        for alone in ("something nobody knows", "? for shortcuts · something nobody knows"):
+            self.assertIsNone(editor(alone), alone)  # without the mode it can be any page
 
     def test_folder_trust(self):
         app = "/Users/me/work/a-very-long-repository-name-with-even-more-components/app"
@@ -1887,8 +1891,9 @@ class ComposerTests(unittest.TestCase):
             with self.subTest(bad=above[0]):
                 self.assertIsNone(composer("claude", self.claude(*above, mode + " (shift+tab to cycle)")))
         # A note alone is no status.
-        for footer in (("⚠ fugato-live: Codex · 2 running",), ("● Frege · 4m", "something new"), ("⚠ a: b", mode + " · something new")):
+        for footer in (("⚠ fugato-live: Codex · 2 running",), ("● Frege · 4m", "something new"), ("⚠ a: b", "something new · " + mode)):
             self.assertIsNone(composer("claude", self.claude(*footer)))
+        self.assertEqual(composer("claude", self.claude("⚠ a: b", mode + " · something new")), "")
         self.assertTrue(prompts.elsewhere("claude", self.claude("⚠ a: b", mode + " (shift+tab to cycle) · esc to stop")))
         for notice in ("按回车确认", "Press Enter to allow", "Enter to delete", "Enter to confirm"):
             with self.subTest(notice=notice):

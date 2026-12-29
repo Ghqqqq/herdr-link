@@ -3420,6 +3420,10 @@ _CLAUDE_PARTS = ("? for shortcuts", "esc to interrupt", "← 0 agents", "↓ to 
 # The page it has published last, by its title. That is free text, and can
 # have dots of its own.
 _CLAUDE_PAGE = re.compile(r"⧉ \S.*")
+# A later Claude Code can add a part that nobody here knows. Beside its own mode
+# it is a remark, unless it names a key or something that a key does.
+_NAMES_KEY = re.compile(r"\bto\b|\b(?:esc|enter|return|tab|space|ctrl|shift|opt(?:ion)?|alt|cmd|press|type|key)\b"
+                        r"|[↑↓←→⏎↵⌘⌥⇧⌃❯›▸>?？:：…\[\]]|^/|^\d+[.)]|^.{0,2}$", re.I)
 _KEY_TO = re.compile(r"\b(?:esc|enter|return|tab|space)\b[^·]*? to\b|\besc\b", re.I)
 _CLAUDE_AWAY = re.compile(r"(?:^| · )(?:enter to view tasks|↑/↓ to select)(?: · |$)")
 
@@ -3442,7 +3446,8 @@ def _claude_status(row):
         elif known.startswith("/") and re.fullmatch(_CLAUDE_HINT, known):
             last = known
     parts += [last] if last is not None else []
-    if parts and _CLAUDE_MODE.fullmatch(parts[0]):
+    moded = bool(parts and _CLAUDE_MODE.fullmatch(parts[0]))
+    if moded:
         del parts[0]
     page = next((i for i, s in enumerate(parts) if _CLAUDE_PAGE.fullmatch(s)), None)
     if page is not None:
@@ -3452,7 +3457,8 @@ def _claude_status(row):
             end += 1
         del parts[page:end]
     return all(_CLAUDE_PART.fullmatch(s) and not (s.startswith("/") and (
-        _HOLDS_INPUT.search(s) or re.search(r"\besc\b", s, re.I))) for s in parts)
+        _HOLDS_INPUT.search(s) or re.search(r"\besc\b", s, re.I)))
+               or moded and not (_NAMES_KEY.search(s) or _HOLDS_INPUT.search(s)) for s in parts)
 
 
 # At most this many rows between the editor and the status: the person's own
