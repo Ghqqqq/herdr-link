@@ -243,7 +243,8 @@ class Client(Bridge):
         self.inbox.apply({TID: world.window.copy()}, set())
         session = self.session
         if not session.target:
-            session.target = replace(sessions.target(world.window), group=world.group, pid=world.group)
+            session.target = replace(sessions.target(world.window), group=world.group, pid=world.group,
+                                     argv=(world.agent,))
             session.marker = arbiter.open_file(TID, ".bound")
         if not world.online:
             self.provider.drop()

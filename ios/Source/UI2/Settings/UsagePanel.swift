@@ -10,12 +10,15 @@ enum UsageLevel {
     }
 
     /// The lowest value of the accounts in use, once it is getting tight.
-    static func low(_ usage: [Usage]) -> Int? {
-        usage.filter(\.active).flatMap { [$0.week, $0.fiveHour] }.compactMap(percent).filter { Double($0) < tight }.min()
+    static func low(_ usage: [Usage], now: Int64 = Date().linkMilliseconds) -> Int? {
+        usage.filter { $0.active && !$0.stale }.map { $0.current(at: now) }
+            .flatMap { [$0.week, $0.fiveHour] }.compactMap(percent).filter { Double($0) < tight }.min()
     }
 
     /// What the numbers mean for the next task, in one sentence.
-    static func verdict(_ account: Usage) -> String? {
+    static func verdict(_ account: Usage, now: Int64 = Date().linkMilliseconds) -> String? {
+        guard !account.stale else { return nil }
+        let account = account.current(at: now)
         let hours = percent(account.fiveHour), week = percent(account.week)
         guard hours != nil || week != nil else { return nil }
         if week == 0 { return "一周的限额用完了，要等它恢复" }
@@ -137,7 +140,7 @@ private struct MacUsage: View {
             .accessibilityElement(children: .combine)
             if account.fiveHour != nil { UsageBar(label: "5 小时", value: account.fiveHour, back: UsageLevel.back(account.fiveHourAt, left: account.fiveHour)) }
             UsageBar(label: "本周", value: account.week, back: UsageLevel.back(account.weekAt, left: account.week))
-            if account.active, let verdict = UsageLevel.verdict(account) {
+            if mac.hasFreshInbox, account.active, let verdict = UsageLevel.verdict(account) {
                 Text(verdict).role(.live).foregroundStyle(Tone.bad).fixedSize(horizontal: false, vertical: true)
             }
             if account.stale {

@@ -360,14 +360,15 @@ def launch_codex_remote():
                     expected = []
                     cwd = phone.base
                     if resume:
-                        cwd = phone.base / "project"
+                        cwd = phone.base / "project worktree"
                         cwd.mkdir()
+                        (cwd / ".git").write_text("gitdir: ../other")
                         record(phone.base, "codex", cwd, sid=sid)
                         row, = listing(phone, query="project")
                         fields["resume"] = row["ref"]
                         expected += ["resume", sid]
                     if host_mode == "remote":
-                        expected += ["--remote", f"unix://{phone.base}/codex-link/123456abcdef.sock"]
+                        expected += ["--remote", f"unix://{phone.base}/codex-link/123456abcdef.sock", "--cd", str(cwd)]
                     else:
                         expected.append("--no-daemon")
                     if access == "full" and (host_mode == "fallback" or not resume):

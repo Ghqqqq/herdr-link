@@ -338,7 +338,8 @@ import XCTest
 
     /// Ticks that were changed on the phone go out together with the words, in one answer.
     func testWordsTakeTheChangedTicksAlong() async throws {
-        for (agent, toggled, wanted) in [(AgentKind.agy, ["1", "3"], ["3"] as [String]?), (.agy, ["1"], []), (.agy, [], nil), (.claude, ["3"], nil)] {
+        for (agent, toggled, wanted) in [(AgentKind.agy, ["1", "3"], ["3"] as [String]?), (.agy, ["1"], []), (.agy, [], nil),
+                                          (.claude, ["3"], ["1", "3"]), (.claude, ["1"], []), (.claude, [], nil)] {
             let stage = try Stage()
             defer { stage.close() }
             let prompt = ticks("T"), card = stage.card(agent: agent, prompt: prompt)
@@ -524,15 +525,52 @@ import XCTest
         XCTAssertEqual(stage.app.store.draftRequest(in: id), "W")
     }
 
+    func testCanStayWithoutAPlan() async throws {
+        for agent in [AgentKind.claude, .codex] {
+            let stage = try Stage()
+            defer { stage.close() }
+            let plan = Prompt(id: "P", fp: "p", kind: .plan, title: "Implement this plan?",
+                              options: agent == .claude ? [Samples.no] : [Samples.yes, Samples.again, Samples.no],
+                              freeText: false, assurance: .checked)
+            let card = stage.card(agent: agent, prompt: plan)
+            stage.show([card])
+            let opens = try await stage.opens(.inbox)
+            XCTAssertTrue(opens)
+            XCTAssertFalse(stage.app.decisions.answer(plan, on: card, with: .option("1"), at: .inbox))
+            XCTAssertTrue(stage.app.decisions.answer(plan, on: card, with: .option("3"), at: .inbox))
+            try await stage.wait(0.1)
+            XCTAssertEqual(answers(stage).map(\.option), ["3"])
+        }
+    }
+
+    func testCodexSettlementDoesNotNameAWinner() async throws {
+        let stage = try Stage()
+        defer { stage.close() }
+        var prompt = again(Samples.short, "B")
+        prompt.assurance = .bound
+        let card = stage.card(agent: .codex, prompt: prompt)
+        stage.show([card])
+        _ = try await stage.opens(.inbox)
+        XCTAssertTrue(stage.app.decisions.answer(prompt, on: card, with: .option("1"), at: .inbox))
+        try await stage.wait(0.1)
+        stage.channel.result(try XCTUnwrap(answers(stage).first))
+        try await stage.wait(0.1)
+        guard case .delivered(let choice) = stage.app.decisions.phase(card.id) else { return XCTFail() }
+        XCTAssertEqual(choice.delivered, "请求已处理")
+    }
+
     /// Four requests of Codex name a file and nothing else.
     func testAnEditWithoutLinesCanBeAnsweredInTheInbox() async throws {
         let stage = try Stage()
         defer { stage.close() }
         let edit = Prompt(id: "E", fp: "e", kind: .approval, title: "Would you like to make the following edits?", detail: "Sources/App.swift",
                           options: [Samples.yes, Samples.no], freeText: false, assurance: .checked)
-        stage.show([stage.card(agent: .codex, prompt: edit)])
+        let card = stage.card(agent: .codex, prompt: edit)
+        stage.show([card])
         let opens = try await stage.opens(.inbox)
         XCTAssertTrue(opens)
+        XCTAssertFalse(stage.app.decisions.answer(edit, on: card, with: .option("1"), at: .inbox))
+        XCTAssertTrue(stage.app.decisions.answer(edit, on: card, with: .option("3"), at: .inbox))
     }
 
     /// The answer to the first question is lost while the second one is already there.

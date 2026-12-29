@@ -167,6 +167,25 @@ final class TalkUITests: XCTestCase {
         XCTAssertFalse(item("latest").waitForExistence(timeout: 1), "It was left at the newest message")
     }
 
+    func testBackAndReopenShowsWhatWasSaidWhileAway() {
+        host.resumes = true
+        host.add(session, title: "Reading", state: "working", items: long())
+        open(session)
+        see("Answer 30")
+        _ = read("Answer 27")
+        wait("latest")
+        item("back").tap()
+        _ = row(session)
+        host.finish(session, TalkHost.item("result", "assistant", ["text": "The new answer while away"]))
+        row(session, says: "新结果")
+        row(session).tap()
+        let answer = saying("The new answer while away")
+        XCTAssertTrue(eventually(5) { answer.exists && answer.isHittable && !item("latest").exists })
+        host.push(session, [TalkHost.item("next", "assistant", ["text": "Following again"])])
+        let next = saying("Following again")
+        XCTAssertTrue(eventually(5) { next.exists && next.isHittable })
+    }
+
     /// UX01. A page that a link opens lies over the words, and gives them back.
     func testAPageGivesThePlaceBack() {
         var items = long()
@@ -414,6 +433,23 @@ final class TalkUITests: XCTestCase {
         link.coordinate(withNormalizedOffset: CGVector(dx: 0.3, dy: 0.5)).tap()
         wait("pageClose", 8)
         XCTAssertFalse(item("readerText").exists)
+    }
+
+    func testClippedMessagesExplainWhatCanBeCopied() {
+        host.add(session, title: "Words", items: [
+            TalkHost.item("1", "user", ["text": "Question in part", "clipped": true]),
+            TalkHost.item("2", "assistant", ["text": "Answer in part", "clipped": true])
+        ])
+        open(session)
+        let note = "其余内容在 Mac 上"
+        XCTAssertTrue(eventually(4) { app.staticTexts.matching(NSPredicate(format: "label == %@", note)).count == 2 })
+        for text in ["Question in part", "Answer in part"] {
+            saying(text).press(forDuration: 1.1)
+            app.buttons["选择文字"].firstMatch.tapAtRest()
+            XCTAssertEqual(wait("readerText").value as? String, text + "\n\n（" + note + "）")
+            item("panelDone").tapAtRest()
+            XCTAssertTrue(item("readerText").disappears(within: 4))
+        }
     }
 
     func testQuoteAndSelect() {

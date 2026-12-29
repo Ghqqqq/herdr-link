@@ -1,3 +1,4 @@
+import QuickLook
 import SwiftUI
 
 /// The chosen files above the text, in the same glass as the editor. The editor
@@ -9,6 +10,7 @@ struct FileShelf: ViewModifier {
     @Binding var height: CGFloat
     @Environment(AppModel.self) private var app
     @State private var shown: Attachment?
+    @State private var document: URL?
 
     func body(content: Content) -> some View {
         let desk = app.store.of(id).desk, files = app.store.files(in: id), reading = desk.reading[id] ?? []
@@ -32,6 +34,7 @@ struct FileShelf: ViewModifier {
         }
         .motion(.strip, value: files.map(\.id) + reading.map(\.id) + [note ?? "", problem ?? ""])
         .looksAt($shown, of: files)
+        .quickLookPreview($document)
         .onChange(of: note) { if let note { UIAccessibility.post(notification: .announcement, argument: note) } }
     }
 
@@ -42,11 +45,15 @@ struct FileShelf: ViewModifier {
 
     private func tiles(_ files: [Attachment], _ reading: [FileDesk.Waiting]) -> some View {
         // A file keeps its place when it has been read.
-        let places = files.map { ($0.id, Optional($0), $0.isPicture) } + reading.map { ($0.id, nil, $0.isPicture) }
+        let desk = app.store.of(id).desk
+        let places = (files.map { ($0.id, Optional($0), $0.isPicture) } + reading.map { ($0.id, nil, $0.isPicture) })
+            .sorted { desk.position($0.0, in: id) < desk.position($1.0, in: id) }
         return ScrollView(.horizontal) {
             HStack(spacing: 0) {
                 ForEach(Array(places.enumerated()), id: \.element.0) { index, place in
-                    FileTile(file: place.1, isPicture: place.2, place: (index + 1, places.count), look: { shown = $0 }) { app.store.of(id).desk.remove(place.0, from: id) }
+                    FileTile(file: place.1, isPicture: place.2, place: (index + 1, places.count), look: { file in
+                        if file.isPicture { shown = file } else { document = app.store.of(id).place(of: file) }
+                    }) { desk.remove(place.0, from: id) }
                         .transition(.opacity)
                 }
             }
@@ -73,7 +80,7 @@ private struct FileTile: View {
         let desk = app.current.desk, problem = file.flatMap { desk.problems[$0.id] }, part = file.map { desk.progress[$0.id] } ?? 0
         Button {
             guard let file else { return }
-            if problem != nil { desk.again([file.id]) } else if file.isPicture { look(file) }
+            if problem != nil { desk.again([file.id]) } else if file.isPicture || file.isPDF { look(file) }
         } label: {
             Group {
                 if isPicture { SmallPicture(file: file, side: Self.side).frame(width: Self.side, height: Self.side) }
@@ -204,7 +211,7 @@ struct SentShelf: View {
                     }
                 }
             }
-            if !rest.isEmpty { SentNames(names: rest.map(\.name)) }
+            if !rest.isEmpty { SentNames(names: rest.map(\.name), files: rest) }
         }
         .looksAt($shown, of: files)
     }
@@ -228,11 +235,24 @@ struct SentShelf: View {
 /// Files that are no pictures, also those that the phone never had.
 struct SentNames: View {
     let names: [String]
+    var files: [Attachment] = []
+    @Environment(AppModel.self) private var app
+    @State private var document: URL?
+
     var body: some View {
-        ForEach(Array(names.enumerated()), id: \.offset) { _, name in
-            Label(name, systemImage: "doc").role(.note).foregroundStyle(Tone.dim).lineLimit(2).truncationMode(.middle)
+        ForEach(Array(names.enumerated()), id: \.offset) { index, name in
+            let label = Label(name, systemImage: "doc").role(.note).foregroundStyle(Tone.dim).lineLimit(2).truncationMode(.middle)
                 .padding(.horizontal, Space.m).padding(.vertical, 6).background(Tone.raised.opacity(0.6), in: RoundedRectangle.soft(15))
-                .padding(.leading, 48).accessibilityIdentifier("sentFile")
+            if files.indices.contains(index), files[index].isPDF {
+                Button {
+                    let url = app.store.place(of: files[index])
+                    if FileManager.default.fileExists(atPath: url.path) { document = url }
+                    else { app.toaster.show("手机上已没有这个文件，请在 Mac 上打开", in: .session) }
+                } label: { label }
+                .buttonStyle(.fade).accessibilityHint("打开 PDF").accessibilityIdentifier("sentFile")
+            } else { label.accessibilityIdentifier("sentFile") }
         }
+        .padding(.leading, 48)
+        .quickLookPreview($document)
     }
 }

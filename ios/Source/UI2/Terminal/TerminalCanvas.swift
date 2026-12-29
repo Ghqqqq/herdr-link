@@ -375,11 +375,16 @@ import UIKit
     private func setFont(_ size: Int, force: Bool) {
         guard force || size != ink.size else { return }
         let line = contentOffset.y / ink.cell.height
-        ink = TerminalInk(size: size, scale: max(1, traitCollection.displayScale), highContrast: traitCollection.accessibilityContrast == .high)
+        ink = makeInk(size)
         for row in rowViews { row.forget() }
         redraw()
         if isReading { contentOffset.y = min(rest, line * ink.cell.height) }
         if !isPinching { fit() }
+    }
+
+    private func makeInk(_ size: Int) -> TerminalInk {
+        TerminalInk(size: size, scale: max(1, traitCollection.displayScale), highContrast: traitCollection.accessibilityContrast == .high,
+                    width: fitted.width > 1 ? fitted.width : .infinity)
     }
 
     override func layoutSubviews() {
@@ -390,7 +395,9 @@ import UIKit
         guard bounds.width > 1, bounds.height > 1 else { return }
         if bounds.size != fitted {
             let isFirst = fitted == .zero
+            let changedWidth = bounds.width != fitted.width
             fitted = bounds.size
+            if changedWidth, ink.x(24) > fitted.width || ink.pointSize < CGFloat(ink.size) { ink = makeInk(ink.size) }
             stopSliding()
             redraw()
             if isFirst { fit() } else { fitSoon() }
@@ -727,7 +734,7 @@ import UIKit
         guard low < high else { return nil }
         let rows = (low..<high).compactMap(line)
         // A finger is wider than a letter.
-        let found = TerminalLinks.find(in: rows)
+        let found = TerminalLinks.find(in: rows, cols: shown.cols)
         for col in [0, -1, 1, -2, 2] { if let hit = found.first(where: { $0.contains(TerminalPoint(row: point.row - low, col: point.col + col)) }) { return hit.url } }
         return nil
     }
@@ -878,7 +885,7 @@ import UIKit
         let low = max(first, highlight.from.row), high = min(end - 1, highlight.to.row)
         guard low <= high else { return "" }
         let rows = (low...high).map { ($0, line($0) ?? []) }
-        return TerminalSelection.text(rows, highlight)
+        return TerminalSelection.text(rows, highlight, cols: shown.cols)
     }
 
     func copySelection() {

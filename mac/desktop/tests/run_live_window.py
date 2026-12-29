@@ -326,6 +326,35 @@ class Window(unittest.TestCase):
             self.assertFalse(any(p.get("pane_id") == "w:two" for _, p in w.calls))
             self.assertTrue(any(m == "pane.report_metadata" for m, _ in w.calls))
 
+    def test_handoffs_share_one_deadline(self):
+        book = {f"term_{i}": (f"p{i}", "claude", 35, "next") for i in range(15)}
+        panes = [dict(terminal_id=t, pane_id=row[0], agent="claude") for t, row in book.items()]
+
+        def probe(method, pane_id, timeout):
+            time.sleep(.035)
+            return dict(process_info=dict(pane_id=pane_id, foreground_process_group_id=42 if pane_id=="p1" else 35))
+
+        with patch.object(runtime, "api", probe):
+            runtime.verified(dict(panes=panes), book)
+        self.assertEqual([p["pane_id"] for p in panes if p["desk_pending"]], ["p1"])
+        self.assertNotIn("desk_session", panes[1])
+
+    def test_slow_handoffs_rotate_without_late_results(self):
+        book = {f"term_{i}": (f"p{i}", "claude", 35, "next") for i in range(10)}
+        seen = set()
+
+        def stalled(method, pane_id, timeout):
+            seen.add(pane_id)
+            time.sleep(timeout)
+            raise TimeoutError
+
+        with patch.object(runtime, "api", stalled):
+            for _ in range(3):
+                panes = [dict(terminal_id=t, pane_id=row[0], agent="claude") for t, row in book.items()]
+                runtime.verified(dict(panes=panes), book)
+                self.assertTrue(all(p["desk_pending"] for p in panes))
+        self.assertEqual(seen, {row[0] for row in book.values()})
+
     def test_provider_conversation_is_shared_and_fenced_by_the_process(self):
         w = self.world
         owner = w.panes[w.focus]

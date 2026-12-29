@@ -120,21 +120,43 @@ enum FeedWords {
         var deleted = 0
         /// The title is the name of one file.
         var isFile = false
+        var applied = true
+        var status: String?
+        var failed = false
     }
 
     static func change(_ items: [FeedItem]) -> Change {
-        let files = items.flatMap { $0.files ?? [] }
+        // Older records can omit the state. A proposal can already include a complete diff.
+        let applied = items.filter { $0.state == nil || $0.state == .ok }
+        let shown = applied.isEmpty ? items : applied
+        let files = shown.flatMap { $0.files ?? [] }
         let paths = unique(files.map(\.path))
-        var result = Change(title: "", added: files.reduce(0) { $0 + $1.add }, deleted: files.reduce(0) { $0 + $1.del })
+        var result = Change(title: "", applied: !applied.isEmpty)
+        if result.applied {
+            result.added = files.reduce(0) { $0 + $1.add }
+            result.deleted = files.reduce(0) { $0 + $1.del }
+        }
+        if applied.count < items.count {
+            let states: [(FeedItem.State, String)] = [(.cancelled, "已取消"), (.running, "等待结果"), (.failed, "没改成")]
+            result.status = states.compactMap { state, words -> String? in
+                let count = items.filter { $0.state == state }.count
+                guard count > 0 else { return nil }
+                if items.count > 1 { return "\(count) 次" + words }
+                return files.count == 1 && files[0].op == .delete && state != .failed ? "删除" + words : words
+            }.joined(separator: "，")
+            result.failed = items.contains { $0.state == .failed }
+        }
         guard paths.count == 1 else {
-            result.title = paths.isEmpty ? items.first?.label ?? "改了文件" : "改了 \(paths.count) 个文件"
+            if paths.isEmpty { result.title = shown.first?.label ?? (result.applied ? "改了文件" : "文件改动") }
+            else { result.title = (result.applied ? "改了 " : "") + "\(paths.count) 个文件" }
             return result
         }
         let place = PathWords.parts(paths[0])
         result.title = place.name
         result.folder = place.folder
         result.isFile = true
-        if items.count > 1 { result.remark = "\(items.count) 次" }
+        guard result.applied else { return result }
+        if applied.count > 1 { result.remark = "\(applied.count) 次" }
         else {
             switch files[0].op {
             case .create: result.remark = "新文件"
@@ -153,10 +175,17 @@ enum FeedWords {
 
     /// With the folder, because two files can have the same name.
     static func spoken(_ change: Change) -> String {
-        [change.title, change.folder.isEmpty ? nil : "在 \(change.folder)", change.remark, "新增 \(change.added) 行", "删除 \(change.deleted) 行"].compactMap { $0 }.joined(separator: "，")
+        let counts = change.applied ? "新增 \(change.added) 行，删除 \(change.deleted) 行" : nil
+        return [change.title, change.folder.isEmpty ? nil : "在 \(change.folder)", change.remark, counts, change.status].compactMap { $0 }.joined(separator: "，")
     }
 
     // MARK: Messages
+
+    static let remainder = "其余内容在 Mac 上"
+
+    static func copy(_ text: String, clipped: Bool) -> String {
+        clipped ? text + "\n\n（" + remainder + "）" : text
+    }
 
     /// A message that is used again, and what becomes of the first one.
     static func again(hasDraft: Bool, hasFiles: Bool) -> [String] {

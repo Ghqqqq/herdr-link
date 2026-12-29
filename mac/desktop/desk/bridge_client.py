@@ -301,6 +301,11 @@ class BridgeClient:
                     enqueue("feed.close", id=self._watch)
                 self._reset(wanted)
             self._flush_commands(conn, output)
+            # select uses elapsed time, while a sleep or a wall-clock jump
+            # can expire tickets and the heartbeat without a socket wake.
+            delay = min(.3, (25 if pinged else 10) - _age(last))
+            if self._retry_at and self._recover:
+                delay = min(delay, .5 - _age(self._retry_at))
             # Commands behind a blocked control line expire independently.
             # Only the head can have a partially written prefix.
             for row in list(output)[1:]:
@@ -309,6 +314,10 @@ class BridgeClient:
                     output.remove(row)
                     entry[0]._unsent()
                     self._notify()
+                elif entry:
+                    delay = min(delay, 15 - _age(entry[1]))
+            if output and output[0][2]:
+                delay = min(delay, 15 - _age(output[0][2][1]))
             for key, (ticket, start, draft) in list(self._pending.items()):
                 if start and _age(start) >= 15:
                     ticket._unknown()
@@ -317,7 +326,9 @@ class BridgeClient:
                     else:
                         del self._pending[key]
                     self._notify()
-            ready, writable, _ = select.select([self._io, proc.stdout], [proc.stdin] if output else [], [], .1)
+                elif start:
+                    delay = min(delay, 15 - _age(start))
+            ready, writable, _ = select.select([self._io, proc.stdout], [proc.stdin] if output else [], [], max(0, delay))
             if self._io in ready and not self._io.recv(65536):
                 break
             if _age(last) >= 25:

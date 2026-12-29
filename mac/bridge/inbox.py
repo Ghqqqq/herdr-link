@@ -6,6 +6,7 @@ import secrets
 import threading
 import time
 
+import arbiter
 import codex_sessions
 import herdr
 import engine
@@ -69,12 +70,16 @@ class Inbox(ScreenInbox):
         self.folded = {}
         self.versions = {}
         self.states = {}
+        self.cards = {}
         self.last = None
         self.sent = 0
         self.rev = 0
         self.live = asyncio.Event()
         self.changed = asyncio.Event()
         self.resync = asyncio.Event()
+        self.pull = self.pulled = None
+        self.pull_timer = None
+        self.next_pull = 0
         self.check_screens = asyncio.Event()
         self.due = {}
         self.unread = {}
@@ -82,6 +87,7 @@ class Inbox(ScreenInbox):
         self.connected = asyncio.Event()
         self.restart = asyncio.Event()
         self.scanning = asyncio.Event()
+        self.maintenance = asyncio.Event()
         self.account_refresh = asyncio.Event()
         self.usage_schedule = usage_live.Schedule()
         self.usage_jobs = {}
@@ -96,6 +102,7 @@ class Inbox(ScreenInbox):
         return self.live.is_set()
 
     def invalidate(self, tid, *, keep_dialog=False):
+        self.cards.pop(tid, None)
         self.folded.pop(tid, None)
         self.appearances.pop(tid, None)
         self.parsed.pop(tid, None)
@@ -128,6 +135,9 @@ class Inbox(ScreenInbox):
 
     def pause_screens(self):
         self.live.clear()
+        self.scanning.set()
+        self.check_screens.set()
+        self.cards.clear()
         self.folded.clear()
         self.due.clear()
         if self.first_timer:
@@ -143,6 +153,10 @@ class Inbox(ScreenInbox):
         self.stale_timer = self.worker.loop.call_later(1, self.stale)
 
     def disconnect(self):
+        self.pull = self.pulled = None
+        if self.pull_timer:
+            self.pull_timer.cancel()
+            self.pull_timer = None
         if self.stale_timer:
             self.stale_timer.cancel()
             self.stale_timer = None
@@ -250,9 +264,10 @@ class Inbox(ScreenInbox):
     def observe(self, p, parsed, pending, stamp, view=None):
         self.sessions.for_pane(p).observe(p, parsed, pending, stamp, view)
 
-    def engine_evidence(self, p):
+    def engine_evidence(self, p, card=None):
         tid = p["terminal_id"]
-        card = self.worker.feeds.summary(p) if self.worker else {}
+        if card is None:
+            card = self.worker.feeds.summary(p) if self.worker else {}
         recorded, source = card.get("engine"), card.get("_engine_source")
         seen, baseline, held = self.footers.get(tid, ({}, None, None))
         if held is not None:
@@ -299,9 +314,9 @@ class Inbox(ScreenInbox):
             self.footers[tid] = value, recorded, held
             self.changed.set()
 
-    def engine(self, p):
+    def engine(self, p, summary=None):
         tid = p["terminal_id"]
-        seen, recorded, _ = self.engine_evidence(p)
+        seen, recorded, _ = self.engine_evidence(p, summary)
         # An overlay can temporarily hide the footer. A later record
         # supersedes that observation, even without a new visible footer.
         current = recorded or {}
@@ -317,26 +332,45 @@ class Inbox(ScreenInbox):
         return self.sessions.for_pane(p).state(p)
 
     def track(self, tid, state):
-        if self.states.get(tid, (None,))[0] != state:
-            self.states[tid] = (state, now())
+        old = self.states.get(tid)
+        if state != "needs_you":
+            if not old or old[0] != state:
+                self.states[tid] = (state, now(), None)
+            return
+        session = self.sessions.panes.get(tid)
+        view = session and session.view
+        # A new fingerprint can just mean a checkbox or selection moved.
+        question = (view.identity, len(view.answers)) if view else self.appearances.get(tid, (None,))[0]
+        at = view.request.at if view and not view.answers else None
+        if not old or old[0] != state or question and old[2] != question:
+            began = old[1] if old and old[0] == state and not old[2] else now()
+            if type(at) in (float, int) and 0 < at < 4102444800:
+                began = min(began, int(at*1000))
+            self.states[tid] = (state, began, question)
 
     def card(self, tid, p, *, stale=False):
-        state = self.state(p)
         session = self.sessions.for_pane(p)
+        state = session.state(p)
         turn = session.turn(p, state)
         counts = self.worker.crews.counts(p)
         running = activity(counts) if counts and state in ("idle", "done") else None
-        if running:
-            state = "working"
-        self.track(tid, state)
+        shown = "working" if running else state
+        self.track(tid, shown)
+        summary = self.worker.feeds.summary(p)
+        title = p["user_title"] or summary.get("title") or AGENTS[p["kind"]]
+        if not session.labels or session.labels[:2] != (p["project"], title):
+            session.labels = p["project"], title, dict(herdr.project_labels(p), title=herdr.display(title)[:96])
+            if session.labels[2]["path"].startswith("…"):
+                session.labels[2]["folderKey"] = arbiter.digest(p["project"])
         card = dict(id=tid, agent=p["kind"], key=p.get("provisional") or herdr.recipient(p),
-                    **herdr.project_labels(p),
-                    state=state, stateAt=self.states[tid][1], feed="none")
-        card.update(self.worker.feeds.summary(p))
+                    state=shown, stateAt=self.states[tid][1], feed="none")
+        card.update(summary)
+        card.update(session.labels[2])
         card.pop("_engine_source", None)
         if p["kind"] != "shell":
             card["turn"] = turn
-            if value := self.engine(p):
+            session.result(card, p, state)
+            if value := self.engine(p, summary):
                 card["engine"] = value
             if p.get("previous_key") and tid not in self.launches:
                 card["was"] = p["previous_key"]
@@ -344,10 +378,8 @@ class Inbox(ScreenInbox):
             card["crew"] = counts
         if running:
             card["activity"] = running
-        title = p["user_title"] or card.get("title") or AGENTS[p["kind"]]
-        card["title"] = herdr.display(title)[:96]
         if self.online:
-            session.present(card, state)
+            session.present(card, shown)
             if not stale and (value := session.fallback()):
                 card["fallback"] = value
         return card
@@ -362,10 +394,31 @@ class Inbox(ScreenInbox):
         else:
             self.changed.set()  # a short outage may have changed nothing
 
+    def published_card(self, tid, p, stale):
+        if stale or not self.online or tid in self.worker.engines.waiting:
+            self.cards.pop(tid, None)
+            return self.card(tid, p, stale=stale)
+        # The feed, workers and questions publish replacements independently
+        # of snapshots. Recheck the time-dependent state and hint even when
+        # the pane is quiet. Never cache the hold applied during an answer.
+        session = self.sessions.for_pane(p)
+        state = session.state(p)
+        inputs = (session, session.driver, state, session.turn(p, state), session.fallback(), p.get("previous_key"),
+                  session.pending, session.view and session.view.prompt, session.finished, session.before, session.running,
+                  self.prompts.get(tid), self.previews.get(tid), tid in self.menus,
+                  self.pages.get(tid), tid in self.launches, self.footers.get(tid),
+                  self.worker.feeds.summary(p), self.worker.crews.counts(p))
+        old = self.cards.get(tid)
+        if old and old[0] == inputs and old[1] == self.states.get(tid):
+            return old[2]
+        card = self.card(tid, p)
+        self.cards[tid] = inputs, self.states.get(tid), card
+        return card
+
     def publish(self, force=False, stale=False):
         if self.worker.conn is None or self.first_timer or (not self.online and not stale):
             return
-        sessions = [self.card(tid, p, stale=stale) for tid, p in self.panes.items()]
+        sessions = [self.published_card(tid, p, stale) for tid, p in self.panes.items()]
         # Confirmation can span several publishes. Coalesce just the
         # answered card behind its result, without delaying observations,
         # invalidation, other sessions or a change of recipient.
@@ -379,15 +432,28 @@ class Inbox(ScreenInbox):
                     old = held.get(card["id"])
                     if old and old["key"] == card["key"] and old["agent"] == card["agent"]:
                         sessions[i] = old
-        obj = dict(type="inbox", sessions=sessions, usage=self.usage, **self.worker.route)
+        rows = usage.current(self.usage, now()) if self.usage else self.usage
+        obj = dict(type="inbox", sessions=sessions, usage=rows, **self.worker.route)
         if stale:
             obj["stale"] = True
-        if obj != self.last:
-            self.last = obj
-            self.rev += 1
-        elif not force:
+        reply = None if stale else self.pulled
+        if obj == self.last and not force and not reply:
             return
-        self.worker.send(dict(obj, rev=self.rev))
+        rev = self.rev + (obj != self.last)
+        message = dict(obj, rev=rev)
+        if reply:
+            message["nonce"] = reply
+        if self.worker.send(message) is False:
+            # Never truncate a complete view. A stale one preserves the phone's cached cards.
+            obj = dict(type="inbox", sessions=[], usage=[], stale=True, **self.worker.route)
+            if obj == self.last and not force:
+                return
+            rev = self.rev + (obj != self.last)
+            if self.worker.send(dict(obj, rev=rev)) is False:
+                return
+        elif reply:
+            self.pulled = None
+        self.last, self.rev = obj, rev
         self.sent = time.monotonic()
 
     async def publisher(self):
@@ -428,6 +494,10 @@ class Inbox(ScreenInbox):
                 completed = ((new["completion_seq"] is not None and new["completion_seq"] != old["completion_seq"])
                              or (new["agent_status"] == "done" and old["agent_status"] != "done")
                              or (new["agent_status"] == "idle" and old["agent_status"] == "working"))
+                if started or completed and old["agent_status"] in ("done", "idle"):
+                    session = self.sessions.panes.get(tid)
+                    if session and not session.has("turn"):
+                        session.new_turn()
                 if completed and self.worker.phone:
                     self.usage_schedule.ended(new["kind"], time.monotonic())
                 if started and (completed or old["agent_status"] in ("idle", "done")) and tid in self.footers:
@@ -452,6 +522,9 @@ class Inbox(ScreenInbox):
                     new["finished_at"] = time.monotonic()
             if not new or herdr.identity(old) != herdr.identity(new) or not same_occupant(old, new):
                 self.invalidate(tid)
+                self.turned.discard(tid)
+                if old["kind"] != "shell":
+                    herdr.forget_frame(tid)
                 self.footers.pop(tid, None)
                 self.old_notices.pop(tid, None)
                 self.states.pop(tid, None)
@@ -459,6 +532,10 @@ class Inbox(ScreenInbox):
             if not new or binding(old) != binding(new):
                 self.process_cache.pop(tid, None)
             if not new or new["kind"] == "shell":
+                if reader := self.worker.feeds.cache.pop(tid, None):
+                    reader.run(reader.close)
+                if not new:
+                    self.worker.feeds.versions.pop(tid, None)
                 with self.binding_lock:
                     self.resolved.pop(tid, None)
             if not new:
@@ -521,9 +598,17 @@ class Inbox(ScreenInbox):
                 self.request_screen(tid)
         changed = fresh or panes != self.panes
         if changed:
+            dirty = {tid for tid, p in panes.items() if fresh or self.panes.get(tid) != p}
+            for tid in dirty:
+                self.cards.pop(tid, None)
+            if fresh or panes.keys() != self.panes.keys():
+                self.maintenance.set()
+            if self.panes.keys() != panes.keys() or any(
+                    tid not in self.panes or binding(self.panes[tid]) != binding(panes[tid]) for tid in dirty):
+                self.scanning.set()
             self.worker.engines.wake(self.panes, panes)
             self.panes = panes
-            self.sessions.update(panes)
+            self.sessions.update(panes, dirty)
         for session in self.sessions.panes.values():
             session.elsewhere()
         self.live.set()
@@ -550,6 +635,18 @@ class Inbox(ScreenInbox):
         self.worker.feeds.refresh.set()
         self.worker.crews.refresh.set()
 
+    def codex_refresh(self, tids):
+        self.resync.set()
+        feeds = self.worker.feeds
+        for tid in tids:
+            if session := self.sessions.panes.get(tid):
+                session.codex_look_until = time.monotonic() + .5
+            if reader := feeds.cache.get(tid):
+                reader.due = 0
+                feeds.background_wake.set()
+            if feeds.active and feeds.active["id"] == tid:
+                feeds.refresh.set()
+
     async def events(self, stream, hints):
         # This task drains the subscription even during a slow snapshot.
         # resync is a single waiting bit, never a queue of snapshot jobs.
@@ -567,6 +664,12 @@ class Inbox(ScreenInbox):
             self.resync.set()
 
     async def watch(self):
+        def received(panes, hints, pull):
+            self.apply(panes, hints)
+            if pull and pull == self.pull:
+                self.pull, self.pulled = None, pull
+                self.changed.set()
+
         delay = .1
         ids = set()
         pending = None
@@ -584,7 +687,7 @@ class Inbox(ScreenInbox):
                 # filters are installed. Reconcile without making the client
                 # wait through a second potentially slow snapshot.
                 if pending and pending[0] == serial == self.worker.serial:
-                    self.apply(*pending[1:])
+                    received(*pending[1:])
                     delay = .1
                 pending = None
                 while self.worker.serial == serial:
@@ -593,15 +696,23 @@ class Inbox(ScreenInbox):
                     hints.clear()
                     # A slow first reply can still recover a stale inbox.
                     # The shorter timeout for action checks is independent.
+                    # A pull that arrives during this read needs the next one.
+                    pull = self.pull
+                    if pull:
+                        # A normal event can get here before the one-second pull timer.
+                        if self.pull_timer:
+                            self.pull_timer.cancel()
+                            self.pull_timer = None
+                        self.next_pull = self.worker.loop.time() + 1
                     panes = await self.worker.io(herdr.snapshot, timeout=5, previous=self.panes)
                     if reader.done() or self.worker.serial != serial:
                         break
                     new_ids = {p["pane_id"] for p in panes.values()}
                     if ids != new_ids:
                         ids = new_ids
-                        pending = serial, panes, current
+                        pending = serial, panes, current, pull
                         break
-                    self.apply(panes, current)
+                    received(panes, current, pull)
                     delay = .1
                     try:
                         # A daemon-side /resume or rename need not change
@@ -666,7 +777,10 @@ class Inbox(ScreenInbox):
                     running.add(tid)
                     self.due[tid] = now + .85
                     tasks.create_task(read(tid, p, self.versions[tid]))
-                next_read = min((t for tid, t in self.due.items() if tid not in running), default=now + .85)
+                next_read = min((t for tid, t in self.due.items() if tid not in running), default=None)
+                if next_read is None:
+                    await self.check_screens.wait()
+                    continue
                 try:
                     await asyncio.wait_for(self.check_screens.wait(), max(.001, next_read - now))
                 except TimeoutError:
@@ -675,6 +789,7 @@ class Inbox(ScreenInbox):
     async def scan(self, p):
         tid = p["terminal_id"]
         serial = self.worker.serial
+        session = self.sessions.panes.get(tid)
 
         def inspect():
             if self.online and self.worker.serial == serial:
@@ -685,7 +800,8 @@ class Inbox(ScreenInbox):
         except Exception:
             stopped = False
         current = self.panes.get(tid)
-        if self.online and self.worker.serial == serial and current and binding(current) == binding(p):
+        if (self.online and self.worker.serial == serial and current and binding(current) == binding(p)
+                and self.sessions.panes.get(tid) is session):
             self.process_cache[tid] = (time.monotonic(), stopped)
             self.changed.set()
 
@@ -696,8 +812,13 @@ class Inbox(ScreenInbox):
                 scans = [self.scan(p) for tid, p in self.panes.items() if p["kind"] != "shell"
                          and time.monotonic() - self.process_cache.get(tid, (-10,))[0] >= 5]
                 await asyncio.gather(*scans)
+            next_scan = min((self.process_cache.get(tid, (-10,))[0] + 5
+                             for tid, p in self.panes.items() if self.online and p["kind"] != "shell"), default=None)
+            if next_scan is None:
+                await self.scanning.wait()
+                continue
             try:
-                await asyncio.wait_for(self.scanning.wait(), .3)
+                await asyncio.wait_for(self.scanning.wait(), max(.001, next_scan - time.monotonic()))
             except TimeoutError:
                 pass
 
@@ -740,7 +861,7 @@ class Inbox(ScreenInbox):
                 await self.usage_rows()
         except TimeoutError:
             pass
-        result = dict(type="usage", nonce=key, usage=self.usage)
+        result = dict(type="usage", nonce=key, usage=usage.current(self.usage, now()))
         if not any(job.done() and not job.cancelled() and not job.exception() and job.result() for job in jobs):
             result["code"] = "failed"
         return result

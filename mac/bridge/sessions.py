@@ -18,6 +18,7 @@ import asyncio
 from dataclasses import replace
 import fcntl
 import importlib
+import json
 import os
 import secrets
 import subprocess
@@ -28,6 +29,7 @@ from backend import ABILITIES, Answer, Backend, Provider, Request, Target, Uncer
 import codex_sessions
 import engine
 import herdr
+import prompts
 from screen import ScreenDriver
 import trouble
 from wire import MESSAGES, NONCE, Reject, now, require
@@ -47,6 +49,10 @@ class QuestionView:
         self.conversation = conversation
         self.answers = ()
         self.checked = set()
+        codex = request.id.startswith("cx_") and isinstance(request.raw, dict)
+        self.asynchronous = codex and request.raw.get("item", {}).get("delivery") == "async"
+        self.user_input = codex and "questions" in request.raw
+        self.form = codex and request.kind == "choice" and request.raw.get("mode") == "form"
         require(request.id and request.kind in ("choice", "approval", "plan"))
         require(request.questions and (request.kind == "choice" or len(request.questions) == 1))
         require(len({q.id for q in request.questions}) == len(request.questions))
@@ -69,6 +75,9 @@ class QuestionView:
         facts = [(q.id, q.title, q.detail, q.header, q.note, q.warning, q.diff, q.multi, q.free_text,
                   [(o.id, o.label, o.hint, o.role) for o in q.options]) for q in request.questions]
         self.identity = arbiter.digest((conversation, request.turn, request.id))
+        if self.asynchronous:
+            # Resolving a sibling elsewhere cannot lift the write fence for this one.
+            self.identity = arbiter.digest((conversation, request.turn, request.questions[0].id))
         self.base = arbiter.digest((self.identity, request.kind, request.cwd, request.subagent, facts))
         self.render()
 
@@ -99,6 +108,9 @@ class QuestionView:
             # never becomes an additional option in the backend answer.
             options.append(dict(id="continue", label="Submit", role="neutral"))
         title, detail = self.words(q)
+        if self.asynchronous:
+            options.append(dict(id="skip", label="跳过", role="reject"))
+            require(len(options) <= 40)
         prompt = dict(kind=req.kind, title=herdr.display(title), options=options,
                       freeText=q.free_text, assurance="bound", id=secrets.token_urlsafe(16),
                       fp=arbiter.digest((self.base, index, sorted(self.checked))))
@@ -108,24 +120,36 @@ class QuestionView:
             prompt["optional"] = True
         if detail:
             prompt["detail"] = herdr.display(detail)
-        if q.note or q.header:
-            prompt["note"] = herdr.display(q.note or q.header)
+        note = q.note or q.header
+        if req.subagent:
+            note = ("来自 " + req.subagent + "\n" + note).rstrip()
+            require(len(note.encode()) <= 1024)
+        if note:
+            prompt["note"] = herdr.display(note)
         if q.warning:
             prompt["warning"] = herdr.display(q.warning)
         if q.diff:
             prompt["diff"] = herdr.display(q.diff)
-        if len(req.questions) > 1:
-            prompt["step"] = f"{index + 1}/{len(req.questions)}"
+        total = len(req.questions)
+        if self.asynchronous:
+            # The item keeps its original order as answered questions disappear.
+            index, total = json.loads(q.id)[2], len(req.raw["item"]["questions"])
+        if total > 1:
+            prompt["step"] = f"{index + 1}/{total}"
         self.prompt, self.ids = prompt, ids
 
     def accept(self, data):
         q = self.request.questions[len(self.answers)]
         text = data.get("text", "")
-        require(not text or q.free_text)
-        if data.get("option") == "continue" and self.checked:
+        require(not text or self.prompt["freeText"] and (not self.user_input or text.strip()))
+        key = data.get("option")
+        if key is not None:
+            require(any(o["id"] == key for o in self.prompt["options"]))
+        if self.asynchronous and key == "skip":
+            return (Answer(q.id, ("skip",)),)
+        if key == "continue" and self.checked:
             keys = sorted(self.checked)
         elif "option" in data:
-            key = data["option"]
             require(key in self.ids)
             if q.multi:
                 # A step-by-step client toggles one checkbox. Only an explicit
@@ -140,7 +164,8 @@ class QuestionView:
             require(all(key in self.ids for key in keys))
         answer = Answer(q.id, tuple(self.ids[k] for k in keys), text)
         answers = (*self.answers, answer)
-        if len(answers) == len(self.request.questions):
+        if (self.asynchronous or len(answers) == len(self.request.questions)
+                or self.form and answer.options in (("cancel",), ("decline",))):
             return answers
         self.answers = answers
         self.checked.clear()
@@ -216,6 +241,12 @@ class Driver:
             op.connected()
             if op.kind == "send":
                 op.check_time()
+            if self.target.kind == "codex":
+                # This runs after the last await, just before writer.write.
+                current = self.session.driver
+                require(current is not SCREEN and current.life is self.life, "changed")
+                require(self.shows(self.session.pane) and getattr(self.backend, "focus_valid", True),
+                        "terminal" if op.kind == "send" else "changed")
 
         token = before_write.set(allowed)
         try:
@@ -366,6 +397,17 @@ class CodexDriver(Driver):
         return (codex_sessions.caption(title) == codex_sessions.caption(getattr(backend, "title", backend.target.title))
                 and not getattr(backend, "checking", False))
 
+    async def send(self, op, pane):
+        try:
+            return await super().send(op, pane)
+        except Reject as exc:
+            if str(exc) != "terminal":
+                raise
+        # Only the pre-write focus check returns this refusal.
+        op.driver, op.text_issued = SCREEN, False
+        op.worker.feeds.retire(op.nonce)
+        await SCREEN.send(op, pane)
+
     @staticmethod
     def record_id(ident):
         # feed._timeline prefixes the item with the turn or rollout id.
@@ -424,7 +466,11 @@ class Session:
         self.driver = SCREEN
         self.view = self.previous = None
         self.drafts = {}  # request id -> its view, with the steps already answered
+        self.proposal = None
         self.ended = None
+        self.finished = self.last_record = self.before = None
+        self.end_source = self.end = None
+        self.labels = None
         self.conversation = None
         self.pending = False  # a question that is this session's to show
         self.locked = False   # and nothing else goes in before it
@@ -534,6 +580,7 @@ class Session:
         if op.kind == "send":
             data = op.data
             if (data.get("mode") == "fill" or data.get("mac") or data.get("close") or data.get("sure")
+                    or self.pane["kind"] == "codex" and not self.driver.target.argv
                     or data.get("files") and not (self.has("files") or self.soon("files"))
                     or not data.get("files") and op.message.startswith(("/", "!", "$"))
                     and not (hasattr(self.driver.backend, "plain") and self.driver.backend.plain(op.message))):
@@ -546,6 +593,9 @@ class Session:
     def bind(self, backend):
         old = self.driver
         owned = self.owns()
+        if (backend is None and old is not SCREEN and old.conversation == self.conversation
+                and getattr(old.backend, "finished", None)):
+            self.finished = old.backend.finished
         if self.backend is not None and backend is None and not self.inbox.worker.stop.is_set():
             self.note_backend("lost", 0)
         self.backend = backend
@@ -560,8 +610,16 @@ class Session:
             if self.conversation != backend.conversation:
                 self.previous = None
                 self.echoes.clear()
+                self.finished = None
                 self.conversation = backend.conversation
         self.claim()
+        proposal = self.plan()
+        if proposal != self.proposal or proposal and old is not self.driver and (
+                old is SCREEN or old.backend is not backend):
+            self.proposal = proposal
+            # The same three rows can appear again for completely different work.
+            self.inbox.invalidate(self.tid)
+            self.inbox.request_screen(self.tid)
         if old is SCREEN and self.driver is SCREEN:
             previous = self.hint
             if self.fallback() != previous:
@@ -573,17 +631,26 @@ class Session:
             # What holds up the assistant comes before what doesn't.
             rows = sorted((r for key, r in backend.requests.items() if key == r.id), key=lambda r: r.optional)
             self.locked = not rows or not rows[0].optional
-            try:
-                # One that holds up the work can come between two steps of another.
-                self.drafts = {r.id: self.drafts[r.id] for r in rows if r.id in self.drafts}
-                view = self.drafts.get(rows[0].id) or self.previous
-                if not view or view.conversation != backend.conversation or view.request != rows[0]:
-                    view = QuestionView(backend.conversation, rows[0])
-                    if view.identity not in self.consumed and arbiter.claimed(self.tid, view.identity):
-                        self.settled(view)
-                self.drafts[rows[0].id] = view
-            except Exception:
-                view = None
+            if getattr(backend, "terminal_request", False):
+                self.locked = bool(rows and not rows[0].optional) or not getattr(backend, "terminal_optional", False)
+            # A request that only the terminal can handle must not hide a neighbour.
+            self.drafts = {r.id: self.drafts[r.id] for r in rows if r.id in self.drafts}
+            for row in rows:
+                # A visible blocker that must use the screen still comes before a follow-up.
+                if row.optional != rows[0].optional:
+                    break
+                try:
+                    view = self.drafts.get(row.id) or self.previous
+                    if not view or view.conversation != backend.conversation or view.request != row:
+                        view = QuestionView(backend.conversation, row)
+                        if view.identity not in self.consumed and arbiter.claimed(self.tid, view.identity):
+                            self.settled(view)
+                    self.drafts[row.id] = view
+                    break
+                except Exception:
+                    view = None
+                    if not isinstance(self.driver, CodexDriver):
+                        break
         else:
             # Codex announces a question before it says which one. Nothing is
             # typed into what is about to open there.
@@ -608,10 +675,14 @@ class Session:
         self.waiting(pending and self.locked)
         active = backend.turn if self.has("turn") or self.has("stop") else None
         if active != self.running:
+            if active:
+                self.new_turn()
             self.ended = time.monotonic() if self.running and not active else None
             self.running, self.started = active, now()
             if self.has("turn") or self.has("stop"):
                 self.inbox.states.pop(self.tid, None)
+        if self.has("turn") and not active and getattr(backend, "finished", None):
+            self.finished = backend.finished
         self.queued = tuple(backend.queued) if self.has("queue") else ()
         for nonce in getattr(backend, "dropped", ()):
             if nonce not in self.dropped:
@@ -682,18 +753,26 @@ class Session:
         elif time.monotonic() - self.taken[1] > 3:
             self.settled(view)
 
-    def claim(self):
+    def claim(self, *, ending=False):
         """Which conversation a Codex window shows is for its server to say."""
         if self.pane["kind"] != "codex":
             return
         backend = None if self.driver is SCREEN else self.driver.backend
         title = backend and getattr(backend, "title", backend.target.title)
-        said = backend and (backend.conversation, title)
+        said = backend and (backend.conversation, codex_sessions.caption(title))
+        if self.target and not backend and not ending:
+            provider = self.inbox.sessions.providers.get("codex")
+            shown = getattr(provider, "displays", {}).get(self.tid)
+            if shown and shown[0] == self.target:
+                said = shown[1], codex_sessions.caption(self.target.title)
+        self.followed = said[0] if said and not backend else None
         if said != self.said:
             self.said = said
             if backend:
                 codex_sessions.claim(self.tid, backend.target.group, backend.conversation,
                                      getattr(backend, "cwd", None), title)
+            elif said:
+                codex_sessions.claim(self.tid, self.target.group, self.followed, self.target.cwd, self.target.title)
             else:
                 codex_sessions.release(self.tid)
             self.inbox.resync.set()
@@ -715,7 +794,7 @@ class Session:
             self.hint_timer = None
         self.backend = None
         self.driver = SCREEN
-        self.claim()
+        self.claim(ending=True)
         self.follow(None)
         self.pending = self.locked = self.unshown = False
         self.waiting(False)
@@ -745,6 +824,49 @@ class Session:
             return "working" if self.running or self.driver.backend.state == "working" else "idle"
         return SCREEN.turn(self, p, state)
 
+    def new_turn(self):
+        if self.last_record:
+            self.before = self.last_record
+        self.last_record = self.finished = None
+
+    def result(self, card, p, state):
+        turn, last, kind, idle = card.pop("_record", (None, None, None, False))
+        record = (turn, last) if last else None
+        done = state in ("idle", "done") and card["turn"] == "idle"
+        ident, outcome = self.finished or (None, None)
+        # Provider and Herdr events can both beat the transcript append.
+        current = self.running or ident
+        old = record and record == self.before or turn and current and turn != current
+        if old:
+            card.pop("preview", None)
+            card.pop("outcome", None)
+        if not done:
+            card.pop("outcome", None)
+            card.pop("background", None)
+            return
+        # Conversely the next record can arrive before the screen changes.
+        # Keep the first result we matched to this completion as the cutoff.
+        seq = p.get("completion_seq")
+        if not old and kind in ("assistant", "notice") and (not self.last_record or seq is None):
+            self.last_record = record
+        if outcome:
+            if outcome != "failed" or not card.get("outcome"):
+                card["outcome"] = outcome
+            if not turn:
+                card.pop("preview", None)
+        elif outcome == "":
+            card.pop("outcome", None)
+        if seq is None and p["agent_status"] not in ("idle", "done"):
+            return  # Herdr counts it in a moment. One end must not have two names.
+        receipt = ident or ((turn or last) if idle and not old and kind in ("assistant", "notice", "complete") else None)
+        if seq is not None or receipt:
+            key = herdr.recipient(p) if p.get("provisional") else card["key"]
+            source = key, seq, receipt if seq is None else None
+            if self.end_source != source:
+                self.end_source = source
+                self.end = arbiter.digest(source)[:24]
+            card["end"] = self.end
+
     def echo(self, ident):
         if self.echoes:
             adapter = PROVIDERS[self.pane["kind"]][2]
@@ -756,7 +878,7 @@ class Session:
     def present(self, card, state):
         if self.view:
             card["prompt"] = self.view.prompt
-        elif not self.pending:
+        elif not self.pending and not getattr(self.backend, "terminal_request", False):
             SCREEN.present(self, card, state)
         if "prompt" in card:
             card["prompt"] = herdr.reveal(card["prompt"])
@@ -771,7 +893,19 @@ class Session:
         lately = max(self.consumed.values(), default=0)
         return self.driver.backend.state == "idle" and time.monotonic() - lately > 5
 
+    def plan(self):
+        if (isinstance(self.driver, CodexDriver) and self.driver.shows(self.pane)
+                and self.driver.conversation == self.backend.conversation
+                and target(self.pane).session_id in (None, self.driver.conversation)):
+            return getattr(self.backend, "proposal", None)
+
     def observe(self, p, parsed, pending, stamp, view):
+        if getattr(self.backend, "terminal_request", False) and not self.pending:
+            parsed, pending = None, True
+        if getattr(parsed, "plan_choices", None) and isinstance(self.driver, CodexDriver):
+            proposal = self.plan() if self.driver.shows(p) else None
+            backend = self.backend
+            parsed = prompts.codex_plan(parsed, proposal, lambda: self.backend is backend and self.plan() == proposal)
         if self.owns():
             if self.pending:
                 return
@@ -804,9 +938,15 @@ def target(p, previous=None):
     guess = p.get("codex_watch") or p["kind"] == "codex" and p.get("argv_session")
     sid = ref["value"] if ref and ref["kind"] == "id" and not guess else None
     status = p.get("agent_status")
+    cwd = p.get("project", "")
+    title = p.get("terminal_title_stripped") or p.get("terminal_title")
+    if p["kind"] == "codex":
+        # A title lookup may have replaced project with its own guess.
+        cwd = p.get("foreground_cwd") or p.get("cwd") or ""
+    else:
+        title = title or p.get("user_title")
     return replace(previous or Target(p["terminal_id"], p["pane_id"], p["kind"]),
-                   agent_name=p.get("agent_name"), cwd=p.get("project", ""),
-                   title=p.get("terminal_title_stripped") or p.get("terminal_title") or p.get("user_title") or "",
+                   agent_name=p.get("agent_name"), cwd=cwd, title=title or "",
                    session_id=sid, agent_status=status if status in ("working", "blocked", "done", "idle") else "")
 
 
@@ -868,13 +1008,23 @@ class Sessions:
         session = self.panes.get(op.tid)
         return session.reserve(op) if session else SCREEN
 
-    def update(self, panes):
+    def update(self, panes, dirty=None):
         kinds = set()
         for tid, session in list(self.panes.items()):
             p = panes.get(tid)
             if not p or not session.matches(p) or (
                     session.target and p.get("foreground_process_group_id") not in (None, session.target.group)):
                 kinds.add(session.pane["kind"])
+                # /new replaces the record, not the client. Keep the prepared
+                # process across the screen-only interval, never its driver.
+                carry = (p and session.target and p["kind"] == "codex" and session.target.group
+                         and p.get("argv_group") == session.target.group
+                         and p.get("foreground_process_group_id", session.target.group) == session.target.group
+                         and all(p.get(k) == session.pane.get(k) for k in
+                                 ("pane_id", "kind", "agent_name", "unsupported")))
+                if carry:
+                    session.waiting(False)
+                    marker, session.marker = session.marker, None
                 session.close()
                 # Only Herdr's verified first binding can carry a question
                 # or exact echo over to a newly reported conversation id.
@@ -889,9 +1039,17 @@ class Sessions:
                     self.panes[tid] = replacement
                 else:
                     del self.panes[tid]
+                if carry:
+                    replacement = self.for_pane(p)
+                    replacement.target, replacement.marker = target(p, session.target), marker
         for p in panes.values():
             session = self.for_pane(p)
+            if session.pane.get("agent_session") and session.pane["agent_session"] != p.get("agent_session"):
+                session.finished = session.last_record = session.before = None
             session.pane = p
+            kinds.add(p["kind"])
+            if dirty is not None and session.tid not in dirty and session.target:
+                continue
             if session.conversation and target(p).session_id not in (None, session.conversation):
                 # The same process goes on with another conversation. Row ids of
                 # Antigravity are mere numbers and would match the old messages.
@@ -901,18 +1059,19 @@ class Sessions:
                 session.target = target(p, session.target)
             elif session.via_terminal is not None:
                 session.fallback()
-            kinds.add(p["kind"])
         for kind in kinds & self.wake.keys():
             # status deliberately has compare=False on Target. Forward every
             # applied snapshot, even if all the targets still compare equal.
             if kind in self.providers:
-                self.publish(kind)
+                self.publish(kind, dirty)
             self.wake[kind].set()
 
-    def changed(self, kind, tid):
+    def changed(self, kind, tid, *, quiet=False):
         session = self.panes.get(tid)
         if not session or session.pane["kind"] != kind or not session.target or kind in self.failed:
             return
+        if not quiet:
+            self.inbox.cards.pop(tid, None)
         session.unavailable = ""
         try:
             provider = self.providers[kind]
@@ -924,13 +1083,28 @@ class Sessions:
                     and session.target.session_id in (None, backend.conversation)
                     and backend.state in ("working", "idle", "needs_you")
                     and backend.can <= ABILITIES):
+                # A full provider update can revoke a quiet window. Skip
+                # rebinding only after rechecking its live permissions and
+                # all the work bind() could have picked up in the meantime.
+                driver = session.driver
+                if (quiet and driver is not SCREEN and backend is driver.backend
+                        and backend.can == driver.can and backend.conversation == driver.conversation
+                        and backend.state != "needs_you" and backend.turn == session.running
+                        and not backend.requests and not session.pending and not session.unshown
+                        and not session.locked and not session.view and not getattr(backend, "checking", False)
+                        and not session.unavailable and tid not in self.inbox.worker.engines.waiting
+                        and backend.queued == session.queued and not getattr(backend, "dropped", ())
+                        and all(session.echoes.get(ident) == nonce for nonce, ident in backend.echoes.items())
+                        and (not session.said or session.said == (
+                            backend.conversation, getattr(backend, "title", backend.target.title)))):
+                    return
                 session.bind(backend)
                 return
         except Exception:
             pass
         session.bind(None)
 
-    def publish(self, kind):
+    def publish(self, kind, dirty=None):
         targets = {tid: s.target for tid, s in self.panes.items() if s.pane["kind"] == kind and s.target}
         try:
             self.providers[kind].update(targets)
@@ -942,7 +1116,7 @@ class Sessions:
             return
         self.failed.discard(kind)
         for tid in targets:
-            self.changed(kind, tid)
+            self.changed(kind, tid, quiet=dirty is not None and tid not in dirty)
 
     async def serve(self, kind):
         wake = self.wake[kind]
@@ -952,6 +1126,8 @@ class Sessions:
         try:
             factory = getattr(await worker.slow(importlib.import_module, module), name)
             async with factory(lambda tid: self.changed(kind, tid)) as provider:
+                if kind == "codex" and hasattr(provider, "refresh"):
+                    provider.refresh = self.inbox.codex_refresh
                 self.providers[kind] = provider
                 retry = False
                 while True:

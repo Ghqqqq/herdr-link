@@ -393,6 +393,21 @@ def launch_pending():
     assert ticket.state == "rejected" and "输入框" in ticket.message
 
 
+def quiet_wait():
+    waits = []
+    with fixture() as (client, server, home):
+        def observe(read, write, error, timeout):
+            if not write:
+                waits.append(timeout)
+            return select.select(read, write, error, timeout)
+
+        with patch.object(bridge_client, "select", SimpleNamespace(select=observe)):
+            client.watch(OTHER)
+            eventually(lambda: bool(waits))
+            assert max(waits) > .1, waits
+            done(client, client.rename(OTHER, "Awake"))
+
+
 def heartbeat():
     wall = clock_with_sleep()
     times = []
@@ -449,7 +464,7 @@ def unsent():
 
 
 def main():
-    cases = [slow, launch_pending, replacement, heartbeat, unsent, recover_launch, restart, news, dialog, changed_write_in, two_workers, late_ref,
+    cases = [slow, quiet_wait, launch_pending, replacement, heartbeat, unsent, recover_launch, restart, news, dialog, changed_write_in, two_workers, late_ref,
              stale, stale_stop]
     if len(sys.argv) == 2:
         case = next(c for c in cases if c.__name__ == sys.argv[1])

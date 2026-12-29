@@ -130,8 +130,11 @@ class Ask:
         for o in p["options"]:
             if spelled(p, o):
                 out["label", o["id"]] = o["label"]
-            if hint_of(p, o):
-                out["hint", o["id"]] = hint_of(p, o)
+            hint = hint_of(p, o)
+            if hint:
+                for i, line in enumerate(hint.split("\n")):
+                    if line:
+                        out["hint", o["id"], i] = line
         return out
 
     @cached_property

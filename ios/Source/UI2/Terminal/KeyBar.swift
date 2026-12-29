@@ -8,6 +8,7 @@ struct KeyBar: View {
     let keyboard: TerminalKeyboard
     let agent: AgentKind
     let ready: Bool
+    let canEdit: () -> Bool
     let press: (ControlKey) -> Void
     let type: (String) -> Void
     /// The text, and what was in the terminal when paste was tapped.
@@ -40,9 +41,9 @@ struct KeyBar: View {
             KeyRow {
                 TerminalKey(label: "Esc", id: "key-esc") { press(.esc) }
                 TerminalKey(label: "Tab", id: "key-tab") { press(.tab) }
-                TerminalKey(label: "Ctrl", id: "key-ctrl", lit: keyboard.holdsControl) { Motion.strip.run { keyboard.holdsControl.toggle() } }
+                TerminalKey(label: "Ctrl", id: "key-ctrl", lit: keyboard.holdsControl) { if canEdit() { Motion.strip.run { keyboard.holdsControl.toggle() } } }
                     .accessibilityHint("然后选一个字母")
-                Joystick(expanded: extra == .arrows && showsArrows == true, step: { if ready { press($0) } }) {
+                Joystick(expanded: extra == .arrows && showsArrows == true, step: { if ready { press(keyboard.holdsControl ? ControlKey(rawValue: "ctrl-\($0.rawValue)") : $0) } }) {
                     Motion.strip.run { showsArrows = extra != .arrows; keyboard.holdsControl = false }
                 }
                 TerminalKey(label: "回车", symbol: "return", id: "key-enter") { press(.enter) }
@@ -62,7 +63,11 @@ struct KeyBar: View {
             TerminalKey(label: key.label, symbol: "arrow.\(key.rawValue)", id: "key-\(key.rawValue)", repeats: true) { press(key) }.frame(width: 54)
         }
         TerminalKey(label: "Shift+Tab", text: "⇧Tab", id: "key-shift-tab") { press(.backtab) }.frame(width: 66)
-        PasteKey(paste: paste, target: target).frame(width: 54, height: Self.key)
+        PasteKey(paste: paste, target: { canEdit() ? target() : nil }).frame(width: 54, height: Self.key)
+        if agent == .codex {
+            TerminalKey(label: ControlKey.shiftLeft.label, text: "⇧←", id: "key-shift-left") { press(.shiftLeft) }.frame(width: 60)
+            TerminalKey(label: ControlKey.shiftRight.label, text: "⇧→", id: "key-shift-right") { press(.shiftRight) }.frame(width: 60)
+        }
         ForEach([(ControlKey.pageup, "上翻"), (.pagedown, "下翻"), (.home, "行首"), (.end, "行尾")], id: \.0) { key, text in
             TerminalKey(label: key.label, text: text, id: "key-\(key.rawValue)", repeats: key == .pageup || key == .pagedown) { press(key) }.frame(width: 60)
         }
@@ -91,11 +96,11 @@ struct KeyBar: View {
 /// The paste button of the system. With any other one iOS asks for permission every time.
 private struct PasteKey: UIViewRepresentable {
     let paste: (String, PasteTarget) -> Void
-    let target: () -> PasteTarget
+    let target: () -> PasteTarget?
 
     final class Target: UIView {
         var paste: ((String, PasteTarget) -> Void)?
-        var target: (() -> PasteTarget)?
+        var target: (() -> PasteTarget?)?
         override func paste(itemProviders: [NSItemProvider]) {
             guard let provider = itemProviders.first(where: { $0.canLoadObject(ofClass: String.self) }), let target = target?() else { return }
             // Loading takes a moment. The terminal or its program may be another one by then.
@@ -135,10 +140,10 @@ struct ControlHint: Equatable {
 
     static func hints(for agent: AgentKind) -> [ControlHint] {
         switch agent {
-        case .claude: return [.init("c", "中断"), .init("o", "详情"), .init("r", "搜历史"), .init("b", "放后台"), .init("t", "任务"), .init("u", "清除"), .init("d", "退出")]
-        case .codex: return [.init("c", "中断"), .init("t", "全部记录"), .init("r"), .init("u", "清除"), .init("d", "退出")]
+        case .claude: return [.init("c", "中断"), .init("j", "换行"), .init("o", "详情"), .init("r", "搜历史"), .init("b", "放后台"), .init("t", "任务"), .init("u", "清除"), .init("d", "退出")]
+        case .codex: return [.init("c", "中断"), .init("j", "换行"), .init("t", "全部记录"), .init("r"), .init("u", "清除"), .init("d", "退出")]
         case .shell: return [.init("c", "中断"), .init("d", "结束"), .init("z", "暂停"), .init("r", "搜历史"), .init("l", "清屏"), .init("u", "清除"), .init("w", "删一词"), .init("a", "行首"), .init("e", "行尾")]
-        default: return [.init("c", "中断"), .init("o"), .init("r"), .init("u", "清除"), .init("d", "退出")]
+        default: return [.init("c", "中断"), .init("j", "换行"), .init("o"), .init("r"), .init("u", "清除"), .init("d", "退出")]
         }
     }
 }

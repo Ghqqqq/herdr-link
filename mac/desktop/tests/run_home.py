@@ -243,6 +243,85 @@ class LiveUsage(Case):
 
 
 class Layout(Case):
+    def test_finished_crew_keeps_the_controls_clear(self):
+        for w, h in ((60, 20), (80, 24), (160, 44)):
+            rows = [session(str(i), "codex", f"任务 {i}", "fruit", "done", i) for i in range(40)]
+            rows[-1].update(crew=dict(done=9))
+            world = self.world(rows, w, h)
+            world.client.crews[rows[-1]["id"]] = dict(workers=[dict(one, state="done") for one in fakes.workers()])
+            world.key("up").settle()
+            self.assertIn("任务 39", world.text())
+            self.assertIn("还有", world.text())
+            self.assertIn("按 ↵", world.text())
+            bottom = {20: 17, 24: 19, 44: 41}[h]
+            for _, y, _, height, action in world.desk.page.hits:
+                if action.startswith(("go:", "pickrow:")):
+                    self.assertLessEqual(y+height, bottom, (w, action))
+            self.whole(world)
+
+    def test_one_crew_row_includes_overflow(self):
+        self.assertEqual(layout.crew_rows([1, 2, 3], 1), ([], 3))
+
+    def test_board_marks_failed_and_stopped_workers(self):
+        world = self.world([session("fruit", "agy", "收获", "test", "done", crew=dict(failed=1))])
+        world.client.crews["term_fruit"] = dict(workers=[dict(one, state=state) for one, state in
+                                                        zip(fakes.workers(), ("failed", "stopped"))])
+        world.key("v").news().settle()
+        for name, mark in zip((w["name"] for w in fakes.workers()), ("✗", "■")):
+            self.assertIn(mark, next(line for line in world.text().splitlines() if name in line))
+
+    def test_turn_outcomes_and_background_in_both_views(self):
+        for outcome, word in (("failed", "没做完"), ("stopped", "已停止"), ("limit", "额度")):
+            row = session("fruit", "codex", "收获", "test", "done", outcome=outcome,
+                          turn="idle", fresh=True, background=2)
+            world = self.world([row])
+            for view in (0, 1):
+                if view:
+                    world.key("v")
+                self.assertIn(word, world.text())
+                self.assertIn("后台", world.text())
+                self.assertNotIn("新结果", world.text())
+
+    def test_short_outcome_in_small_terminal(self):
+        world = self.world([session("fruit", "claude", "收获", "test", "idle", outcome="failed")], 48, 18)
+        self.assertIn("✗ 没做完", world.text())
+
+    def test_new_prompt_rejoins_the_end_of_the_queue(self):
+        rows = busy()[:2]
+        world = self.world(rows)
+        first, second = world.desk.groups()[0]
+        t = fakes.now()+12000
+        index = next(i for i, r in enumerate(rows) if r["id"] == first["terminal_id"])
+        rows[index].update(stateAt=t, prompt=approve("ls", tag="next"))
+        world.news()
+        self.assertEqual(world.desk.row(first["pane_id"])["since"], t)
+        self.assertEqual(world.desk.groups()[0][0]["pane_id"], second["pane_id"])
+
+    def test_an_identical_second_question_has_its_own_time(self):
+        rows = busy()[:2]
+        world = self.world(rows)
+        old = rows[0]
+        began = fakes.now()+12000
+        old.update(stateAt=began, prompt=dict(old["prompt"], id="again"))
+        world.news()
+        row = next(p for p in world.desk.rows if p["terminal_id"] == old["id"])
+        self.assertEqual(row["since"], began)
+
+    def test_tail_activity_does_not_move_a_waiting_question(self):
+        rows = busy()[:2]
+        for row in rows:
+            row["stateAt"] = fakes.now()+1000
+        world = self.world(rows)
+        world.desk.joined = fakes.now()
+        world.desk.states.clear()
+        world.desk.queue.clear()
+        world.news()
+        first, second = world.desk.groups()[0]
+        next(row for row in rows if row["id"] == first["terminal_id"])["lastAt"] = fakes.now()
+        world.news()
+        self.assertEqual(world.desk.groups()[0][0]["pane_id"], first["pane_id"])
+        self.assertEqual(world.desk.groups()[0][0]["since"], first["since"])
+
     def test_review_compact_connection_warning(self):
         for w, h in ((55, 23), (40, 16), (80, 15)):
             with self.subTest(size=(w, h)):
@@ -711,6 +790,31 @@ class Reach(Case):
 
 
 class Answers(Case):
+    def test_keep_the_answer_until_it_is_accepted(self):
+        for result in ("rejected", "unknown", "done"):
+            prompt = choose("补充说明？", [], "write")
+            world = self.one(80, 24, prompt=prompt).key("e", "答", "enter")
+            self.assertEqual(world.desk.write_draft, "答")
+            world.finish(result)
+            self.assertEqual(world.desk.write_draft, "" if result == "done" else "答")
+            if result == "rejected":
+                world.settle(2)
+                if not world.desk.writing:
+                    world.key("e")
+                self.assertIn("答", world.text())
+            self.assertEqual(len(world.answers()), 1)
+
+    def test_hint_and_preview_are_measured_separately(self):
+        prompt = choose("选择检查项", [("甲", "说明\n\n预览第一行\n第二行"), ("乙", "其他")])
+        world = self.one(120, 36, prompt=prompt)
+        self.assertFalse(asks.Ask(prompt).unclear)
+        lines = world.text().splitlines()
+        self.assertLess(next(i for i, row in enumerate(lines) if "预览第一行" in row),
+                        next(i for i, row in enumerate(lines) if "第二行" in row))
+        self.assertTrue(world.key("y").answers())
+        prompt = choose("选择检查项", [("甲", "说明\n" + "一行\n" * 80), ("乙", "其他")])
+        self.assertFalse(self.one(120, 36, prompt=prompt).key("y").answers())
+
     def test_write_in_is_bound_to_the_visible_question(self):
         prompt = choose("补充说明？", [], "write")
         world = self.one(80, 24, prompt=prompt)

@@ -837,6 +837,8 @@ import SwiftUI
         third.lastItem = "k1"
         rig.current.inbox([news, other, third])
         app.show("term_b")
+        // The Mac has to answer before another conversation can be asked for.
+        answer(rig.current)
         app.sceneChanged(.active)
         XCTAssertEqual(app.router.route.session, "term_b")
         rig.current.snapshot("term_b", items: [FeedItem(id: "j1", kind: .assistant)])

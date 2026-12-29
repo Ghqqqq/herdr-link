@@ -46,6 +46,7 @@ import SwiftUI
     @ObservationIgnored var unsent: PasteDraft?
     /// Steps of a paste that are still to go, while one is running.
     private(set) var pasteLeft: Int?
+    @ObservationIgnored private(set) var pasteLinesLeft = 0
 
     @ObservationIgnored let predicts: Bool
     @ObservationIgnored private var size: Viewport?
@@ -197,6 +198,7 @@ import SwiftUI
         forgetTyping()
         if ready {
             isLost = false
+            if link.unconfirmed { hasLostKeys = true }
             // Behind the same prompt there may be another machine by now.
             isTrusted = false
             canvas.requestHistory(historyLimit)
@@ -231,10 +233,25 @@ import SwiftUI
     /// True only when the text is really on its way. `view` is the number of the
     /// opening that the text was meant for.
     @discardableResult
-    func type(_ text: String, view: Int? = nil) -> Bool { stopPaste(); return enter(text, view: view) }
+    func type(_ text: String, view: Int? = nil) -> Bool {
+        guard !isComposing else { return false }
+        stopPaste()
+        return enter(text, view: view)
+    }
 
     @discardableResult
-    func press(_ key: ControlKey, view: Int? = nil) -> Bool { stopPaste(); return enter(key, view: view) }
+    func press(_ key: ControlKey, view: Int? = nil) -> Bool {
+        guard !isComposing else { return false }
+        stopPaste()
+        if key == .newline {
+            guard let recipient = target.recipient, recipient.agent != .shell else { return false }
+            if recipient.agent == .codex { return enter(key, view: view, for: recipient) }
+            guard link.extendedKeys else { return false }
+            return enter(ControlKey(rawValue: "newline"), view: view, for: recipient)
+        }
+        if key.isModifiedArrow, key != .shiftLeft, key != .shiftRight, !link.extendedKeys { return false }
+        return enter(key, view: view)
+    }
 
     /// Return for a line that was looked at. Trust comes with the answer of the Mac.
     func runFirst(earnsTrust: Bool, view: Int) -> Bool {
@@ -262,7 +279,7 @@ import SwiftUI
     /// Only what was written counts, so that the numbers stay those of the link.
     private func count(_ change: (inout TerminalEcho) -> Void) {
         canvas.toEnd(animated: false)
-        if hasLostKeys { hasLostKeys = false }
+        if hasLostKeys { forgetLostKeys() }
         change(&echo)
         isSettled = false
         settling?.cancel()
@@ -281,8 +298,11 @@ import SwiftUI
         showEcho()
     }
 
+    var isComposing: Bool { !marked.isEmpty || canvas.catcher.markedTextRange != nil }
+
     func compose(_ text: String) {
         guard text != marked else { return }
+        if !text.isEmpty { stopPaste() }
         marked = text
         glance()
         showEcho()
@@ -394,6 +414,8 @@ import SwiftUI
     /// here when paste was tapped. Returns what has to be looked at, nil when all
     /// of it is on its way.
     func paste(_ paste: TerminalPaste, for target: PasteTarget) -> PasteDraft? {
+        guard !paste.text.isEmpty else { return PasteDraft(text: "", target: target, problem: paste.problem) }
+        guard !isComposing else { return PasteDraft(text: paste.text, target: target, note: "请先选好正在输入的字") }
         guard target == self.target else { return PasteDraft(text: paste.text, target: target, note: PasteResult(reason: .moved).note) }
         guard let recipient = target.recipient else { return PasteDraft(text: paste.text, target: target, note: "还不知道这里运行的是什么，没有发出去。") }
         if target.isShell, let problem = paste.problem { return PasteDraft(text: paste.text, target: target, problem: problem) }
@@ -401,8 +423,9 @@ import SwiftUI
             stopPaste()
             if enter(paste.text, view: nil, for: recipient) { return nil }
         }
-        guard target.isShell else { return PasteDraft(text: paste.text, target: target) }
-        return PasteDraft(text: paste.text, steps: paste.steps, target: target, note: paste.needsReview ? nil : "没有发出去，先留在这里。")
+        let tabs = paste.convertedTabs ? "每个制表符已换成 4 个空格。" : nil
+        guard target.isShell else { return PasteDraft(text: paste.text, target: target, conversion: tabs) }
+        return PasteDraft(text: paste.text, steps: paste.steps, target: target, note: paste.needsReview ? tabs : "没有发出去，先留在这里。")
     }
 
     /// Sends step by step and waits for the Mac each time. The first step that is
@@ -412,7 +435,7 @@ import SwiftUI
     func paste(_ steps: [PasteStep], after line: CommandLine?, for target: PasteTarget) async -> PasteResult {
         // All of it is looked at before the first key.
         guard target.isShell, target == self.target, let recipient = target.recipient else { return PasteResult(reason: .moved, rest: steps) }
-        guard PasteStep.problem(steps) == nil, wanted, isLive, link.ready, accepts(), pasteLeft == nil else { return PasteResult(reason: .refused, rest: steps) }
+        guard PasteStep.problem(steps) == nil, wanted, isLive, link.ready, accepts(), !isComposing, pasteLeft == nil else { return PasteResult(reason: .refused, rest: steps) }
         if steps.contains(.enter) {
             guard let line, line.isKnown, line == commandLine else { return PasteResult(reason: .unclear, rest: steps) }
         }
@@ -424,6 +447,7 @@ import SwiftUI
             let rest = Array(steps[index...])
             guard target == self.target else { return PasteResult(reason: .moved, rest: rest) }
             guard turn == pasteTurn else { return PasteResult(reason: .stopped, rest: rest) }
+            pasteLinesLeft = rest.lineCount
             pasteLeft = steps.count - index
             let isWritten = switch step {
             case .text(let line): enter(line, view: view, for: recipient)
@@ -450,7 +474,7 @@ import SwiftUI
         showEcho()
     }
 
-    func forgetLostKeys() { hasLostKeys = false }
+    func forgetLostKeys() { hasLostKeys = false; link.unconfirmed = false }
 
     func stopPaste() { if pasteLeft != nil { pasteTurn += 1 } }
 

@@ -367,10 +367,11 @@ class Log:
         return floor
 
     def advance(self, size):
-        # Look at the newest bytes first. A long unfinished line may also
-        # have been rewritten, so walk the rest a block at a time.
+        # Check all newly written bytes now, even if a large unfinished
+        # record follows an answer. Sweep older, possibly rewritten bytes
+        # one block at a time.
         if size > self.stat.st_size:
-            floor = max(self.end, size - BLOCK)
+            floor = max(self.end, self.stat.st_size)
             end = self.committed(size, floor)
             if end > floor or floor == self.end:
                 self.partial = self._again = 0
@@ -406,8 +407,14 @@ class Log:
             for i in range(start, count):
                 self._seal(blocks, i - start + 1, self._checksum(i * BLOCK, (i+1) * BLOCK))
             prefix = sha256(blocks).digest()
-        tail = self._checksum(count * BLOCK, end)
-        return digest(self.read(0, min(end, 512)) + self.read(max(0, end - 4096), end) + prefix + tail)
+        # The last 4 KiB and the unsealed block overlap on most appends.
+        start = max(0, min(count * BLOCK, end - 4096))
+        data = self.read(start, end)
+        if len(data) != end - start:
+            raise FeedUnavailable("no_record")
+        header = self.read(0, 512) if start else data[:512]
+        tail = crc32(memoryview(data)[count * BLOCK - start:]).to_bytes(4)
+        return digest(header + data[-4096:] + prefix + tail)
 
     @staticmethod
     def _seal(blocks, n, checksum):
@@ -431,14 +438,23 @@ class Log:
                 self._blocks.extend(blocks)
                 self._sealed = count
                 return
+        # Read adjacent blocks together on cold opens, retaining exactly
+        # the same per-block proofs as a sequence of small appends.
         for i in range(self._sealed, count):
+            if (i - self._sealed) % 16 == 0:
+                first = i
+                end = min(count, first + 16)
+                group = memoryview(self.read(first * BLOCK, end * BLOCK))
+                if len(group) != (end - first) * BLOCK:
+                    raise FeedUnavailable("no_record")
             if i == 4096 * self._width:
                 # Coalesce old proofs in memory, only on committed growth.
                 old = self._blocks
                 self._blocks = bytearray().join(crc32(old[j:j+8]).to_bytes(4)
                                                 for j in range(0, len(old), 8))
                 self._width *= 2
-            self._seal(self._blocks, i % self._width + 1, self._checksum(i * BLOCK, (i+1) * BLOCK))
+            start = (i - first) * BLOCK
+            self._seal(self._blocks, i % self._width + 1, crc32(group[start:start + BLOCK]).to_bytes(4))
         self._sealed = count
         if key:
             s = os.fstat(self.file.fileno())

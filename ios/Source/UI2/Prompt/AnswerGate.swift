@@ -35,6 +35,7 @@ struct AnswerGate {
         var place: CGRect
         /// See `SessionCard.takesEveryTick`.
         var takesEveryTick = false
+        var takesTicksWithWords = false
 
         fileprivate func stands(with other: Self, within drift: CGFloat = AnswerGate.drift) -> Bool {
             prompt == other.prompt && asking == other.asking && isNear(other.place, drift)
@@ -120,6 +121,11 @@ struct AnswerGate {
     /// can only be given while exactly this option is asking.
     static func fits(_ answer: Answer, _ picture: Picture) -> Bool {
         let prompt = picture.prompt
+        if Ask(prompt).isIncomplete {
+            guard prompt.kind == .plan || prompt.kind == .approval,
+                  case .option(let id) = answer, picture.asking == nil,
+                  PromptChoices(prompt).reject?.id == id else { return false }
+        }
         func ticks(_ ids: [String]) -> Bool {
             prompt.multi == true && picture.asking == nil && Set(ids).count == ids.count
                 && ids.allSatisfy { id in prompt.options.contains { $0.id == id && $0.checked != nil } }
@@ -127,7 +133,7 @@ struct AnswerGate {
         switch answer {
         case .text(let text): return prompt.freeText && picture.asking == nil && !text.isEmpty
         case .options(let ids): return ticks(ids) && (!ids.isEmpty || picture.takesEveryTick)
-        case .both(let ids, let text): return ticks(ids) && (prompt.assurance == .bound || picture.takesEveryTick) && prompt.freeText && !text.isEmpty
+        case .both(let ids, let text): return ticks(ids) && (prompt.assurance == .bound || picture.takesEveryTick || picture.takesTicksWithWords) && prompt.freeText && !text.isEmpty
         case .option(let id):
             guard let option = prompt.options.first(where: { $0.id == id }) else { return false }
             let again = PromptChoices(prompt).wider.contains(option)

@@ -180,6 +180,66 @@ class Listing(unittest.IsolatedAsyncioTestCase):
         rows = (await self.page())["items"]
         self.assertEqual([row["agent"] for row in rows], ["claude"])
 
+    async def test_torn_picture_and_result(self):
+        from base64 import b64encode
+        from run_pictures import png
+        data = b64encode(png() + bytes(300000)).decode()
+        image = dict(type="image", source=dict(type="base64", data=data))
+        for sid, first in [("pear", [image, dict(type="text", text="Pear")]), ("lake", [image])]:
+            path = self.claude(sid, user(sid, self.cwd, first))
+            with path.open("r+b") as out:
+                out.seek(100 * 1024 * 1024)
+                out.write(b"\n" + line(dict(type="assistant", sessionId=sid, message=dict(content="Ripe"))))
+                out.write(line(user(sid, self.cwd, [dict(type="tool_result", content="hidden" * 70000)])))
+                out.write(line(dict(type="progress", sessionId=sid)))
+        self.claude("hook", user("hook", self.cwd, [image], isMeta=True))
+        self.claude("tool", user("tool", self.cwd, [image, dict(type="tool_result", content="hidden")]))
+        rows = (await self.page(query="ripe"))["items"]
+        self.assertEqual(sorted(r["title"] for r in rows), ["Pear", "图片"])
+        self.assertTrue(all("turns" not in r for r in rows))
+        self.assertEqual(len((await self.page(query="pear ripe"))["items"]), 1)
+        self.assertEqual((await self.page(query="hidden"))["items"], [])
+
+    async def test_large_result_after_reply(self):
+        path = self.claude("tree", user("tree", self.cwd, "Tree"))
+        with path.open("r+b") as out:
+            out.seek(100 * 1024 * 1024)
+            out.write(b"\n" + line(dict(type="assistant", sessionId="tree", message=dict(content="Leaf"))))
+            out.write(line(user("tree", self.cwd, [dict(type="tool_result", content="hidden" * 70000)])))
+        self.assertEqual([r["last"] for r in (await self.page(query="tree leaf"))["items"]], ["Leaf"])
+
+    async def test_codex_picture_and_turn_formats(self):
+        codex(self.dirs, "picture", self.cwd, item("UserMessage", "p", content=[dict(type="local_image", path="private")]))
+        codex(self.dirs, "mixed", self.cwd, response("user", "First"), response("assistant", "One"),
+              response("user", "Second"), item("UserMessage", "u", content="Second"),
+              dict(type="event_msg", payload=dict(type="user_message", message="Second")),
+              item("AgentMessage", "a", content="Last"))
+        rows = (await self.page())["items"]
+        self.assertEqual(sorted((r["title"], r["turns"]) for r in rows), [("First", 2), ("图片", 1)])
+        self.assertEqual(len((await self.page(query="first last"))["items"]), 1)
+        self.assertNotIn("private", json.dumps(rows))
+
+    async def test_codex_adjacent_turns(self):
+        legacy = dict(type="event_msg", payload=dict(type="user_message", turn_id="old", message="First"))
+        codex(self.dirs, "adjacent", self.cwd, legacy, item("UserMessage", "u", content="Second"),
+              dict(type="event_msg", payload=dict(type="user_message", turn_id="spring", message="Second")))
+        row, = (await self.page(query="first second"))["items"]
+        self.assertEqual(row["turns"], 2)
+
+    async def test_codex_inline_image(self):
+        picture = dict(type="image", url="data:image/png;base64,AA==")
+        codex(self.dirs, "human", self.cwd, item("UserMessage", "p", content=[picture]))
+        codex(self.dirs, "system", self.cwd, item("UserMessage", "p", content=[picture], origin=dict(kind="system")))
+        row, = (await self.page())["items"]
+        self.assertEqual((row["title"], row["last"], row["turns"]), ("图片", "图片", 1))
+
+    async def test_first_turn_after_large_preamble(self):
+        path = self.claude("pear", dict(type="progress", data="x" * 300000), user("pear", self.cwd, "Pear"))
+        with path.open("r+b") as out:
+            out.seek(100 * 1024 * 1024)
+            out.write(b"\n" + line(dict(type="assistant", sessionId="pear", message=dict(content="Ripe"))))
+        self.assertEqual(len((await self.page(query="pear ripe"))["items"]), 1)
+
     async def test_bounded_tail_and_cache(self):
         path = self.claude("forest", user("forest", self.cwd, "Trees"))
         with path.open("r+b") as out:
@@ -530,6 +590,7 @@ class Launch(unittest.TestCase):
             record(phone.base, "codex", missing, sid=TID)
             row, = listing(phone)
             self.assertEqual(row["open"], TID)
+            self.assertEqual(row["openKey"], phone.cards[TID]["key"])
             self.assertIs(row["gone"], True)
             request = dict(kind="codex", resume=row["ref"], text="do not paste")
             self.assertEqual(phone.act("launch", code="open", **request)["id"], TID)

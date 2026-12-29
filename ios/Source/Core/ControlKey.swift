@@ -11,14 +11,20 @@ struct ControlKey: RawRepresentable, Hashable {
     static let home = ControlKey(rawValue: "home"), end = ControlKey(rawValue: "end")
     static let pageup = ControlKey(rawValue: "pageup"), pagedown = ControlKey(rawValue: "pagedown")
     static let backtab = ControlKey(rawValue: "shift-tab")
+    static let newline = ControlKey(rawValue: "ctrl-j")
+    static let shiftLeft = ControlKey(rawValue: "shift-left"), shiftRight = ControlKey(rawValue: "shift-right")
     static let interrupt = ControlKey(rawValue: "ctrl-c"), clear = ControlKey(rawValue: "ctrl-u")
+
+    var isModifiedArrow: Bool {
+        rawValue.hasSuffix("-left") || rawValue.hasSuffix("-right") || rawValue.hasSuffix("-up") || rawValue.hasSuffix("-down")
+    }
 
     /// Ctrl with a letter, or nil when there is no such key.
     init?(control letter: Character) {
         guard let value = letter.lowercased().unicodeScalars.first, letter.isASCII, ("a"..."z").contains(value) else { return nil }
         switch value {
         // The same byte as these keys, which have their own meaning in the app.
-        case "m", "j": self = .enter
+        case "m": self = .enter
         case "i": self = .tab
         case "h": self = .backspace
         default: rawValue = "ctrl-\(value)"
@@ -31,6 +37,8 @@ struct ControlKey: RawRepresentable, Hashable {
         case .esc: return "Esc"
         case .tab: return "Tab"
         case .backtab: return "Shift+Tab"
+        case .shiftLeft: return "Shift+左"
+        case .shiftRight: return "Shift+右"
         case .up: return "上"
         case .down: return "下"
         case .left: return "左"

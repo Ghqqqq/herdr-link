@@ -22,11 +22,18 @@ extension Pending {
     private(set) var names: [SessionID: String] = [:]
     /// On their way out. They stay in the list until the Mac has taken them away.
     private(set) var closing: Set<SessionID> = []
+    private var unclear: (SessionID, DraftRecipient)?
+
+    func needsCloseWarning(_ card: SessionCard) -> Bool {
+        guard let (id, owner) = unclear else { return false }
+        return card.id == id && card.agent == owner.agent && card.key == owner.key
+    }
     /// Closed on this phone, also when nobody knows whether it worked. When such a
     /// session disappears, that is no news.
     @ObservationIgnored private var ended: Set<SessionID> = []
     @ObservationIgnored private let store: Macs
     @ObservationIgnored private let toaster: Toaster
+    @ObservationIgnored weak var herald: Herald?
 
     convenience init(store: AppStore, toaster: Toaster) { self.init(store: Macs(store), toaster: toaster) }
     init(store: Macs, toaster: Toaster) {
@@ -39,6 +46,7 @@ extension Pending {
         stopping = []
         names = [:]
         closing = []
+        unclear = nil
         ended = []
     }
 
@@ -61,13 +69,14 @@ extension Pending {
         stopping.insert(id)
         let mac = store.of(id), pairing = mac.pairing
         let pending = mac.stop(seen)
+        herald?.stopping(seen, request: pending)
         Task {
             let result = await pending.outcome()
             // The end of a pairing settles everything, but nobody asks any more.
             guard pairing == mac.pairing else { return }
             stopping.remove(id)
             switch result {
-            case .done, .sending: Haptic.success.play()
+            case .done, .sending: break
             case .rejected(let reason): toaster.show(reason, symbol: "exclamationmark.triangle", in: column)
             case .unknown: toaster.show("不确定有没有停下，请在终端里看一眼", symbol: "exclamationmark.triangle", in: column)
             }
@@ -90,6 +99,7 @@ extension Pending {
         stopping.insert(id)
         let mac = store.of(id), pairing = mac.pairing
         let pending = mac.stop(seen)
+        herald?.stopping(seen, request: pending)
         Task {
             let result = await pending.outcome()
             guard pairing == mac.pairing else { return }
@@ -114,6 +124,7 @@ extension Pending {
     func close(_ seen: SessionCard, stopsWork: Bool, from column: Column) {
         let id = seen.id
         guard !closing.contains(id) else { return }
+        if unclear?.0 == id { unclear = nil }
         Haptic.stop.play()
         closing.insert(id)
         ended.insert(id)
@@ -135,6 +146,9 @@ extension Pending {
                 // Somebody else was faster. That is what the user wanted.
                 guard isListed else { break }
                 ended.remove(id)
+                if !stopsWork, pending.code == "unavailable" || pending.code == "busy" {
+                    unclear = (id, DraftRecipient(seen))
+                }
                 toaster.show(reason, symbol: "exclamationmark.triangle", in: column)
             case .unknown:
                 guard isListed else { break }
@@ -146,6 +160,7 @@ extension Pending {
 
     /// The inbox no longer has them.
     func follow(_ sessions: [SessionCard]) {
+        if unclear != nil, !sessions.contains(where: needsCloseWarning) { unclear = nil }
         guard !closing.isEmpty else { return }
         let left = closing.intersection(sessions.map(\.id))
         if left != closing { closing = left }

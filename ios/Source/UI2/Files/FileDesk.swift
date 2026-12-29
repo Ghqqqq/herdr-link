@@ -38,6 +38,8 @@ struct FileChoice: Sendable {
     private(set) var problems: [Attachment.ID: Problem] = [:]
 
     @ObservationIgnored private unowned let store: AppStore
+    @ObservationIgnored private var reads: [String: Task<Void, Never>] = [:]
+    @ObservationIgnored private var order: [SessionID: [String]] = [:]
     @ObservationIgnored private var runs: [Attachment.ID: Run] = [:]
     @ObservationIgnored private var tries: [Attachment.ID: Int] = [:]
     @ObservationIgnored private var pauses: [Attachment.ID: LinkTimer] = [:]
@@ -58,29 +60,44 @@ struct FileChoice: Sendable {
 
     // MARK: Choosing
 
+    func position(_ file: String, in id: SessionID) -> Int {
+        order[id]?.firstIndex(of: file) ?? Int.max
+    }
+
+    func ordered(_ files: [Attachment], in id: SessionID) -> [Attachment] {
+        files.sorted { position($0.id, in: id) < position($1.id, in: id) }
+    }
+
     func take(_ choices: [FileChoice], for id: SessionID) {
         let room = FileRules.most - store.files(in: id).count - (reading[id]?.count ?? 0)
         notes[id] = choices.count > room ? "一条消息最多带 \(FileRules.most) 个文件" : nil
         let recipient = DraftRecipient(store.sessions.first { $0.id == id })
         let new = choices.prefix(max(0, room)).map { (Waiting(id: UUID().uuidString, isPicture: $0.isPicture, recipient: recipient), $0) }
         guard !new.isEmpty else { return }
+        store.conversation(id).cancelPreparation("文件有改动，已取消发送")
+        let before = store.files(in: id).map(\.id) + (reading[id] ?? []).map(\.id)
+        order[id] = before.sorted { position($0, in: id) < position($1, in: id) } + new.map(\.0.id)
         reading[id, default: []] += new.map(\.0)
-        // Held until all of them are read, also when its Mac is forgotten meanwhile.
-        let store = store, pairing = store.pairing, now = store.clock.now.linkMilliseconds
-        Task {
-            for (place, choice) in new {
-                let result = await Task.detached(priority: .userInitiated) { () -> Result<(Attachment, URL), Error> in
-                    do { return .success(try await Self.prepare(choice, id: place.id, at: now)) } catch { return .failure(error) }
-                }.value
-                // Another Mac by now, or taken away while it was read.
-                guard pairing == store.pairing, let owner = reading[id]?.first(where: { $0.id == place.id })?.recipient else { continue }
-                switch result {
-                case .success((let file, let url)):
-                    if let reason = FileRules.refusal(file.name, file.size, beside: store.files(in: id)) { notes[id] = reason }
-                    else if !store.attach(file, from: url, to: id, for: owner) { notes[id] = "手机上没有地方了，没有加上" }
-                case .failure(let error): notes[id] = (error as? TooLarge)?.words ?? "这个文件读不出来，没有加上"
+        let pairing = store.pairing, now = store.clock.now.linkMilliseconds
+        // One iCloud transfer can wait indefinitely. The others keep their places.
+        for (place, choice) in new {
+            reads[place.id] = Task(priority: .userInitiated) { [weak self, weak store] in
+                var issue: String?
+                do {
+                    let (file, url) = try await Self.prepare(choice, id: place.id, at: now)
+                    defer { Self.discardCopy(url) }
+                    guard let self, let store, !Task.isCancelled, pairing == store.pairing,
+                          let owner = self.reading[id]?.first(where: { $0.id == place.id })?.recipient else { return }
+                    issue = FileRules.refusal(file.name, file.size, beside: store.files(in: id))
+                    if issue == nil, !store.attach(file, from: url, to: id, for: owner) { issue = "手机上没有地方了，没有加上" }
+                } catch { issue = (error as? TooLarge)?.words ?? "这个文件读不出来，没有加上" }
+                guard let self, let store, !Task.isCancelled, pairing == store.pairing else { return }
+                if let issue {
+                    let chat = store.conversation(id)
+                    self.notes[id] = chat.isPreparing ? issue + "，已取消发送" : issue
+                    chat.cancelPreparation()
                 }
-                finished(place.id, in: id)
+                self.finished(place.id, in: id)
             }
         }
     }
@@ -95,6 +112,7 @@ struct FileChoice: Sendable {
     }
 
     private func finished(_ file: String, in id: SessionID) {
+        reads[file] = nil
         reading[id]?.removeAll { $0.id == file }
         if reading[id]?.isEmpty == true {
             reading[id] = nil
@@ -104,6 +122,8 @@ struct FileChoice: Sendable {
 
     func remove(_ file: String, from id: SessionID) {
         notes[id] = nil
+        store.conversation(id).cancelPreparation("文件已移除，已取消发送")
+        reads[file]?.cancel()
         finished(file, in: id)
         store.detach(file, from: id)
     }
@@ -123,6 +143,13 @@ struct FileChoice: Sendable {
         return folder.appending(path: FileRules.name(name))
     }
 
+    nonisolated private static func discardCopy(_ url: URL) {
+        let folder = url.deletingLastPathComponent()
+        guard folder.deletingLastPathComponent().standardizedFileURL == URL.temporaryDirectory.appending(path: "chosen", directoryHint: .isDirectory).standardizedFileURL,
+              UUID(uuidString: folder.lastPathComponent) != nil else { return }
+        try? FileManager.default.removeItem(at: folder)
+    }
+
     /// Of a file that belongs to somebody else. iCloud may have to bring it first.
     nonisolated static func copy(_ source: URL) throws -> URL {
         let isOpen = source.startAccessingSecurityScopedResource()
@@ -139,21 +166,34 @@ struct FileChoice: Sendable {
         return goal
     }
 
+    // Download in parallel, but never decode ten full-size photos at once.
+    private actor Decoder {
+        func ready(_ url: URL) throws -> PictureRules.Ready? {
+            try Task.checkCancellation()
+            return PictureRules.ready(try Data(contentsOf: url, options: .mappedIfSafe))
+        }
+    }
+    private static let decoder = Decoder()
+
     nonisolated static func prepare(_ choice: FileChoice, id: String, at now: Int64) async throws -> (Attachment, URL) {
+        try Task.checkCancellation()
         var url = try await choice.load(), shape: Double?
+        var done = false
+        defer { if !done { discardCopy(url) } }
+        try Task.checkCancellation()
         var type = UTType(filenameExtension: url.pathExtension)
         if choice.isPicture || type?.conforms(to: .image) == true {
-            let old = try Data(contentsOf: url, options: .mappedIfSafe)
-            if let ready = PictureRules.ready(old) {
+            if let ready = try await decoder.ready(url) {
                 (type, shape) = (ready.type, ready.shape)
                 // A new place, because the old bytes may still be read from the old one.
                 let goal = try draft(FileRules.name(url.lastPathComponent, ext: ready.type == .jpeg ? "jpg" : ready.type.preferredFilenameExtension))
                 try ready.data.write(to: goal)
-                try? FileManager.default.removeItem(at: url.deletingLastPathComponent())
+                discardCopy(url)
                 url = goal
             }
         }
         let size = try FileManager.default.attributesOfItem(atPath: url.path)[.size] as? Int ?? 0
+        done = true
         return (Attachment(id: id, name: url.lastPathComponent, kind: type?.preferredMIMEType ?? "application/octet-stream", size: size, shape: shape, at: now), url)
     }
 
@@ -279,6 +319,9 @@ struct FileChoice: Sendable {
 
     func reset() {
         cut()
+        for read in reads.values { read.cancel() }
+        reads = [:]
+        order = [:]
         (reading, notes, problems) = ([:], [:], [:])
     }
 }

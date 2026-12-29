@@ -201,6 +201,33 @@ class CrewTests(unittest.TestCase):
             self.entry("dead", pid=13, expiresAt=3500)
             self.assertEqual(worker(self.poll_at(reader, 2000), "job-dead")["state"], "running")
 
+    def test_unleased_index_follows_only_matching_finished_round(self):
+        self.manifest()
+        for backend in ("codex", "antigravity"):
+            self.entry(backend, backend=backend, startedAt=1100)
+            self.job(backend, backend=backend, startedAt=1100)
+        self.entry("previous", startedAt=1800, round=2)
+        self.job("previous", status="failed", startedAt=1000, completedAt=1750)
+        self.entry("oldround", round=3)
+        self.job("oldround", round=2, status="failed", completedAt=1100)
+        self.entry("leased", startedAt=1100, expiresAt=9000)
+        self.job("leased", status="failed", startedAt=1100, completedAt=1900)
+        self.entry("other", backend="antigravity")
+        self.job("other", backend="codex", status="completed", completedAt=1200)
+        self.entry("paused")
+        self.job("paused", status="needs_input", completedAt=1250, result=dict(question="Which?"))
+        reader = self.reader()
+        self.poll_at(reader, 1900)
+        self.job("codex", status="completed", startedAt=1100, completedAt=2000)
+        self.job("antigravity", backend="antigravity", status="cancelled", startedAt=1300, endedAt=1900)
+        message = self.poll_at(reader, 3000) or reader._last
+        self.assertEqual({w["id"]: (w["state"], w.get("endedAt")) for w in message["workers"]},
+                         {"job-codex": ("done", 2000), "job-antigravity": ("stopped", 1900),
+                          "job-previous": ("running", None), "job-leased": ("running", None),
+                          "job-oldround": ("running", None),
+                          "job-paused": ("waiting", 1250),
+                          "job-other": ("running", None)})
+
     def test_index_clock_and_wake_grace(self):
         self.manifest()
         self.entry("near", expiresAt=5000)
@@ -593,6 +620,31 @@ class CrewTests(unittest.TestCase):
         parent.refresh(self.main)
         self.assertEqual(dict(parent.notices), {"other": [(1200, "done")]})
 
+    def test_queued_notifications_finish_agents_and_allow_resume(self):
+        agents = dict(leaf="failed", twig="cancelled", root="completed")
+        row = dict(type="assistant", timestamp=1100, message=dict(content="started"))
+        for agent in agents:
+            write(self.sub / f"agent-{agent}.meta.json", dict(agentType="Explore", name=agent, toolUseId=agent+"-call"))
+            append(self.sub / f"agent-{agent}.jsonl", row)
+        reader = self.reader()
+        self.assertEqual(len(reader.poll()["workers"]), 3)
+        def notice(key, status):
+            return f"<task-notification><tool-use-id>{key}-call</tool-use-id><status>{status}</status></task-notification>"
+        queued = dict(type="queued_command", commandMode="task-notification", prompt=notice("leaf", "completed"))
+        for altered in (dict(isMeta=True), dict(origin=dict(kind="human")), dict(commandMode="prompt")):
+            append(self.main, dict(type="attachment", timestamp=1150, attachment=queued | altered))
+        self.assertIsNone(reader.poll())
+        for agent, status in agents.items():
+            text = notice(agent, status)
+            append(self.main, dict(type="attachment", timestamp=1200, attachment=dict(
+                queued, prompt=text if agent == "leaf" else [dict(type="text", text=text)])))
+        message = reader.poll() or reader._last
+        self.assertEqual({w["id"]: w["state"] for w in message["workers"]},
+                         dict(leaf="failed", twig="stopped", root="done"))
+        for agent in agents:
+            append(self.sub / f"agent-{agent}.jsonl", dict(row, timestamp=1300))
+        self.assertEqual([(w["state"], w["round"]) for w in reader.poll()["workers"]], [("running", 2)]*3)
+
     def test_parent_notifications_and_appends(self):
         self.populate()
         reader = self.reader()
@@ -815,6 +867,36 @@ class CrewTests(unittest.TestCase):
         self.job("west", "west", status="completed", sessionId="cherry")
         self.assertEqual(worker(cherry.poll(), "job-west")["state"], "done")
         self.assertIsNone(orchard.poll())
+
+    def test_shared_round_still_sees_in_place_adoption(self):
+        paths = [self.job(str(i), status="completed") for i in range(100)]
+        readers = [self.reader(x) for x in ("orchard", "another", "cedar", "oak")]
+
+        def poll():
+            inventory = Crew.Inventory({"orchard", "another", "cedar", "oak"})
+            for reader in readers:
+                reader.poll(inventory)
+            return [r.counts()["done"] for r in readers]
+
+        self.assertEqual(poll(), [100, 0, 0, 0])
+        with patch("crew._stamp", wraps=crew._stamp) as stamp:
+            self.assertEqual(poll(), [100, 0, 0, 0])
+            self.assertEqual(sum(c.args[0] in paths for c in stamp.call_args_list), 100)
+        self.job("88", status="completed", sessionId="another")
+        self.assertEqual(poll(), [99, 1, 0, 0])
+        self.job("88", status="completed", sessionId="orchard")
+        self.assertEqual(poll(), [100, 0, 0, 0])
+
+    def test_foreign_history_over_4096(self):
+        for i in range(4200):
+            self.job(str(i), sessionId="another", status="completed")
+        reader = self.reader()
+        self.assertFalse(reader.poll()["workers"])
+        with patch("crew._json", wraps=crew._json) as reads:
+            self.assertIsNone(reader.poll())
+            self.assertEqual(reads.call_count, 0)
+        self.job("7", status="completed")
+        self.assertEqual(reader.poll()["workers"][0]["id"], "job-7")
 
     def test_unindexed_ownership_before_decode(self):
         foreign = set()

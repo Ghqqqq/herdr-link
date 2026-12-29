@@ -106,6 +106,22 @@ def groups(values):
             yield "Claude 和 GPT", group
 
 
+def current(rows, now):
+    """A cached inbox can outlive either reset while the accounts are being read."""
+    fresh = rows
+    for i, row in enumerate(rows):
+        for field in ("week", "fiveHour"):
+            at = field+"At"
+            if row.get(at) and row[at] <= now:
+                if fresh is rows:
+                    fresh = rows.copy()
+                if fresh[i] is row:
+                    fresh[i] = row.copy()
+                fresh[i].pop(field, None)
+                del fresh[i][at]
+    return fresh
+
+
 def rows():
     result = []
     now = time.time()

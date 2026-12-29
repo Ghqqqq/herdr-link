@@ -36,6 +36,10 @@ import Observation
     @ObservationIgnored private weak var store: AppStore?
     @ObservationIgnored private var viewport = Viewport(cols: 48, rows: 30)
     @ObservationIgnored private var requestedSize: Viewport?
+    @ObservationIgnored private var sizeCheck: LinkTimer?
+    @ObservationIgnored private(set) var extendedKeys = false
+    /// Only the uncertainty survives leaving the view, never the keys.
+    var unconfirmed = false
     @ObservationIgnored private var attached = false
     @ObservationIgnored private var tagged = false
     private var awaitingEcho = Set<Int>()
@@ -84,6 +88,17 @@ import Observation
     private func syncSize() {
         guard ready, requestedSize != viewport, let store, store.isOnline else { return }
         requestedSize = viewport
+        requestSize(store, retries: 2)
+    }
+
+    private func requestSize(_ store: AppStore, retries: Int) {
+        // An older bridge may time out on the lock without naming this view.
+        sizeCheck = store.clock.after(3.25) { [weak self, view, viewport] in
+            guard let self, self.view == view, self.ready, self.viewport == viewport, let store = self.store else { return }
+            if !store.isOnline { self.requestedSize = nil; return }
+            guard retries > 0 else { self.detach(release: true); return }
+            self.requestSize(store, retries: retries - 1)
+        }
         store.write(PhoneMessage(type: "term.size", id: id, cols: viewport.cols, rows: viewport.rows, view: view))
     }
 
@@ -137,6 +152,9 @@ import Observation
 
     func detach(release: Bool) {
         let sendClose = release && attached
+        sizeCheck = nil
+        extendedKeys = false
+        if !awaitingEcho.isEmpty { unconfirmed = true }
         attached = false
         ready = false
         lastSequence = 0
@@ -171,6 +189,7 @@ import Observation
         }
         switch event.type {
         case "term.ready":
+            extendedKeys = event.features?.contains("term.keys") == true
             ready = true
             syncSize()
         case "term.closed": detach(release: false)
@@ -193,6 +212,10 @@ import Observation
         case "term.frame":
             guard ready, let cols = event.cols, let rows = event.rows, let full = event.full,
                   (24...200).contains(cols), (6...90).contains(rows), let bytes = event.bytes else { return }
+            if sizeCheck != nil {
+                guard full, cols == viewport.cols, rows == viewport.rows else { return }
+                sizeCheck = nil
+            }
             onFrame?(Frame(bytes: bytes, cols: cols, rows: rows, full: full))
         case "term.history":
             guard let lines = event.lines, let more = event.hasMore else { return }

@@ -165,6 +165,7 @@ type webFile struct {
 	root        *os.File
 	token, page string
 	only        bool
+	plain       bool
 	openAt      webOpener
 }
 
@@ -227,6 +228,10 @@ func (f *webFile) open(name string, relative bool) (*os.File, string) {
 		file.Close()
 		return nil, "kind"
 	}
+	if webHTML(name) && info.Size() == 0 {
+		file.Close()
+		return nil, "failed"
+	}
 	// Some volumes defer access until the first read. Check it before
 	// sending the token or committing HTTP headers, preserving the offset.
 	var first [1]byte
@@ -274,6 +279,7 @@ func resolveWebFile(session, path string, answered bool, open webOpener) (*webFi
 		path = filepath.Join(home, path[2:])
 	}
 	relative := !filepath.IsAbs(path)
+	explicit := !relative || strings.HasPrefix(path, "./")
 	if relative {
 		if !filepath.IsLocal(path) {
 			return nil, "outside"
@@ -287,8 +293,15 @@ func resolveWebFile(session, path string, answered bool, open webOpener) (*webFi
 		path = filepath.Join(session, path)
 	}
 	path = filepath.Clean(path)
+	plain := false
 	switch strings.ToLower(filepath.Ext(path)) {
-	case ".html", ".htm", ".xhtml", ".svg", ".pdf", ".png", ".jpg", ".jpeg", ".gif", ".webp", ".avif":
+	case ".html", ".htm", ".xhtml", ".svg", ".pdf", ".png", ".jpg", ".jpeg", ".gif", ".webp", ".avif", ".heic":
+	case ".txt", ".log", ".md", ".csv", ".json", ".jsonl", ".yaml", ".yml", ".toml", ".xml", ".css", ".js", ".jsx", ".ts", ".tsx", ".py",
+		".swift", ".m", ".mm", ".c", ".h", ".cc", ".cpp", ".hpp", ".go", ".rs", ".rb", ".java", ".kt", ".sh", ".bash", ".zsh", ".sql":
+		if !explicit {
+			return nil, "kind"
+		}
+		plain = true
 	default:
 		return nil, "kind"
 	}
@@ -337,7 +350,7 @@ func resolveWebFile(session, path string, answered bool, open webOpener) (*webFi
 		root, name = sub, filepath.Base(name)
 		only = os.SameFile(info, homeInfo) || os.SameFile(info, fsInfo)
 	}
-	f := &webFile{root: root, page: name, only: only, token: webKey(16), openAt: open}
+	f := &webFile{root: root, page: name, only: only || plain, plain: plain, token: webKey(16), openAt: open}
 	file, reason := f.open(name, relative)
 	if file == nil {
 		root.Close()
@@ -345,6 +358,29 @@ func resolveWebFile(session, path string, answered bool, open webOpener) (*webFi
 	}
 	file.Close()
 	return f, ""
+}
+
+func webHTML(name string) bool {
+	switch strings.ToLower(filepath.Ext(name)) {
+	case ".html", ".htm", ".xhtml":
+		return true
+	}
+	return false
+}
+
+// A writer can truncate and refill a page after the headers have gone.
+// Leave the response short so WebKit knows it has to offer another try.
+type webPageReader struct {
+	file *os.File
+	info fs.FileInfo
+}
+
+func (p webPageReader) ReadAt(b []byte, off int64) (int, error) {
+	n, err := p.file.ReadAt(b, off)
+	if info, e := p.file.Stat(); e != nil || p.info.Size() != info.Size() || !p.info.ModTime().Equal(info.ModTime()) {
+		return 0, io.ErrUnexpectedEOF
+	}
+	return n, err
 }
 
 func (f *webFile) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -365,7 +401,11 @@ func (f *webFile) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	file, reason := waitWebOpen(ctx, func() (*os.File, string) {
 		return f.open(name, false)
 	}, func(file *os.File) { file.Close() })
-	if reason == "access" || reason == "failed" {
+	if reason == "failed" {
+		http.Error(w, "文件暂时读不出来，请再试一次。", http.StatusServiceUnavailable)
+		return
+	}
+	if reason == "access" {
 		http.Error(w, "无法读取文件，请在 Mac 上检查访问权限。", http.StatusForbidden)
 		return
 	}
@@ -374,13 +414,32 @@ func (f *webFile) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer file.Close()
+	var content io.ReadSeeker = file
+	if f.plain || webHTML(name) {
+		info, err := file.Stat()
+		if err != nil || !f.plain && info.Size() == 0 {
+			http.Error(w, "文件暂时读不出来，请再试一次。", http.StatusServiceUnavailable)
+			return
+		}
+		if f.plain {
+			w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+			if info.Size() > 1<<20 {
+				w.Header().Set("X-Herdr-Truncated", "1")
+			}
+			content = io.NewSectionReader(file, 0, min(info.Size(), 1<<20))
+		} else {
+			content = io.NewSectionReader(webPageReader{file, info}, 0, info.Size())
+		}
+	}
 	// ServeContent knows the page and script types. Web fonts aren't in
 	// Go's built-in MIME table and macOS may have no system mime.types.
 	switch ext := strings.ToLower(filepath.Ext(name)); ext {
+	case ".heic":
+		w.Header().Set("Content-Type", "image/heic")
 	case ".woff", ".woff2", ".otf", ".ttf":
 		w.Header().Set("Content-Type", "font/"+ext[1:])
 	}
-	http.ServeContent(webContentWriter{w}, r, name, time.Time{}, file)
+	http.ServeContent(webContentWriter{w}, r, name, time.Time{}, content)
 }
 
 // ServeContent removes Cache-Control from errors such as a bad range.

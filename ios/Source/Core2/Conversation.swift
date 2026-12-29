@@ -37,7 +37,7 @@ import Observation
                 if !row.isLocal { positions[row.id] = index; recordedEnd = index + 1 }
                 if row.kind == .user { users += 1 }
                 if row.delivery == .queued {
-                    let message = row.nonce == firstSend ? nil : "等上一条发出"
+                    let message = row.nonce != nil && row.nonce == waiting?.item.nonce ? "正在读取照片…" : row.nonce == firstSend ? nil : "等上一条发出"
                     if row.deliveryMessage != message { content[index].deliveryMessage = message }
                 }
                 if row.isLocal, row.delivery == .delivered, !row.isCommand { delivered.append(row) }
@@ -63,16 +63,22 @@ import Observation
     var isComposing = false {
         didSet {
             guard isComposing != oldValue else { return }
+            if isComposing { cancelPreparation("内容有改动，已取消发送") }
             if isComposing { store?.beginComposition(in: id) }
             else { store?.finishComposition(in: id) }
         }
     }
     var draft: String {
-        didSet { if !clearingDraft && draft != oldValue { store?.saveDraft(draft, for: id) } }
+        didSet {
+            guard draft != oldValue else { return }
+            cancelPreparation("内容有改动，已取消发送")
+            if !clearingDraft { store?.saveDraft(draft, for: id) }
+        }
     }
 
     @ObservationIgnored private var clearingDraft = false
-    @ObservationIgnored private var waiting: (item: OutgoingItem, selection: Set<String>)?
+    private var waiting: (item: OutgoingItem, selection: Set<String>)?
+    var isPreparing: Bool { waiting != nil }
     @ObservationIgnored private weak var store: AppStore?
     private var gen: String?
     @ObservationIgnored private var needsPictures = false
@@ -86,6 +92,8 @@ import Observation
     @ObservationIgnored private var receivedCrew = false
     @ObservationIgnored private var retired = false
     @ObservationIgnored private var trimmed = false
+    @ObservationIgnored private var checkingReturn = false
+    @ObservationIgnored private(set) var newsOnReturn: Int?
 
     init(id: SessionID, store: AppStore, draft: String, feed: SavedFeed?, locals: [OutgoingItem]) {
         self.id = id
@@ -107,7 +115,7 @@ import Observation
         isStale = true
         if let feed {
             gen = feed.gen
-            cursor = feed.cursor
+            cursor = feed.hasMore && feed.checkedCursor != true ? nil : feed.cursor
             rows = feed.items
             moreAvailable = feed.hasMore
             turn = feed.turn
@@ -122,16 +130,17 @@ import Observation
         settle()
     }
 
-    var request: FeedRequest { needsPictures ? FeedRequest(id: id) : FeedRequest(id: id, gen: gen, cursor: cursor) }
+    var request: FeedRequest { needsPictures || cursor == nil ? FeedRequest(id: id) : FeedRequest(id: id, gen: gen, cursor: cursor) }
     var canAskPictures: Bool { store?.abilities.contains("feed.picture") == true || store?.isDemo == true }
     var loading: Bool { isStale || page != nil || !details.isEmpty || !workerDetails.isEmpty }
     var expectsLargeReply: Bool { loading || !pictures.isEmpty }
 
     var saved: SavedFeed? {
-        guard let gen, let cursor else { return nil }
+        guard let gen else { return nil }
         let recent = items.lazy.filter { !$0.isLocal }.suffix(InboxCache.maxItems + 1)
-        return SavedFeed(gen: gen, cursor: cursor, items: recent.suffix(InboxCache.maxItems).map(\.withoutOutcome),
-                         hasMore: moreAvailable || recent.count > InboxCache.maxItems, turn: turn, crew: crew, recipient: recipient,
+        let shortened = recent.count > InboxCache.maxItems
+        return SavedFeed(gen: gen, cursor: shortened ? nil : cursor, items: recent.suffix(InboxCache.maxItems).map(\.withoutOutcome),
+                         hasMore: moreAvailable || shortened, turn: turn, crew: crew, recipient: recipient,
                          hasPictureData: needsPictures ? nil : true)
     }
 
@@ -150,6 +159,7 @@ import Observation
             return false
         }
         guard !card.owns(recipient) else { return false }
+        cancelPreparation("会话变了，已取消发送")
         finishRequests(.outdated)
         crew = nil
         receivedCrew = false
@@ -237,8 +247,13 @@ import Observation
         var item = OutgoingItem(id: id, text: draft, mode: mode, madeAt: store.clock.now.linkMilliseconds)
         if store.uncertainDraft(in: id) { item.duplicateRisk = true }
         if afterStop { item.afterStop = true }
+        store.desk.clearNote(id)
         if reading.isEmpty { enqueue(item, files, store) }
-        else { waiting = (item, Set(files.map(\.id) + reading.map(\.id))) }
+        else {
+            // The draft still owns the files. Only the row is waiting, never the outbox.
+            waiting = (item, selection(store))
+            update(item)
+        }
         return item.nonce
     }
 
@@ -251,13 +266,22 @@ import Observation
         store.enqueue(item)
     }
 
+    func cancelPreparation(_ note: String? = nil) {
+        guard let waiting else { return }
+        self.waiting = nil
+        removeLocal(waiting.item.nonce)
+        if let note { store?.desk.say(note, in: id) }
+    }
+
     func finishedReading() {
         guard let waiting, let store else { return }
-        self.waiting = nil
         let files = store.files(in: id)
         // A failed or cancelled read leaves the words and any other pictures in the editor.
         guard Set(files.map(\.id)) == waiting.selection, draft == waiting.item.text, !isComposing,
-              store.draftTarget(in: id) == .same, !store.uncertainDraft(in: id) || waiting.item.duplicateRisk == true else { return }
+              store.draftTarget(in: id) == .same, !store.uncertainDraft(in: id) || waiting.item.duplicateRisk == true else {
+            return cancelPreparation("内容或会话变了，已取消发送")
+        }
+        self.waiting = nil
         enqueue(waiting.item, files, store)
     }
 
@@ -278,7 +302,8 @@ import Observation
     func clearDraft() { setStoredDraft("") }
 
     @discardableResult func withdraw(_ nonce: String, toDraft: Bool) -> Bool {
-        store?.cancel(nonce, in: id, toDraft: toDraft) ?? false
+        if waiting?.item.nonce == nonce { cancelPreparation(); return true }
+        return store?.cancel(nonce, in: id, toDraft: toDraft) ?? false
     }
 
     func cancelQueued(_ nonce: String) -> Bool { withdraw(nonce, toDraft: false) }
@@ -408,7 +433,7 @@ import Observation
 
     /// False: the Mac has more, and it did not come.
     @discardableResult func loadOlder() async -> Bool {
-        guard let store, let gen, hasMore, page == nil, let first = items.first(where: { !$0.isLocal }) else { return true }
+        guard let store, let gen, cursor != nil, hasMore, page == nil, let first = items.first(where: { !$0.isLocal }) else { return true }
         guard store.canRequest(id) else { return false }
         let nonce = UUID().uuidString
         return await withCheckedContinuation { resume in
@@ -505,6 +530,8 @@ import Observation
     func retire() {
         suspend()
         retired = true
+        checkingReturn = true
+        newsOnReturn = nil
         trimHistory()
     }
 
@@ -515,7 +542,11 @@ import Observation
         if tail.allSatisfy(\.isLocal), let anchor = items.last(where: { !$0.isLocal }) {
             tail[0] = anchor
         }
-        if items.lazy.filter({ !$0.isLocal }).count > tail.lazy.filter({ !$0.isLocal }).count { moreAvailable = true }
+        if positions.count > tail.lazy.filter({ !$0.isLocal }).count {
+            // A completion for a discarded tool would look like a new item.
+            moreAvailable = true
+            cursor = nil
+        }
         positions.removeAll()
         stamps.removeAll()
         items = tail
@@ -551,7 +582,7 @@ import Observation
         unavailable = nil
     }
 
-    func receive(_ event: HostMessage) {
+    func receive(_ event: HostMessage, awaitingReplay: Bool = false) {
         guard event.id == id else { return }
         switch event.type {
         case "feed.snapshot", "feed.delta", "feed.peek":
@@ -565,7 +596,18 @@ import Observation
                 finishRequests(.outdated)
                 moreAvailable = more
                 live = []
-            } else if needsPictures || nextGen != gen { return }
+            } else if needsPictures || cursor == nil || nextGen != gen { return }
+            // A peek can bring the news before the next opening. Extra history
+            // above a known row and updates to tools leave the reader in place.
+            if checkingReturn {
+                let first = snapshot ? (batch.lastIndex { positions[$0.id] != nil } ?? -1) + 1 : 0
+                if batch[first...].contains(where: {
+                    ($0.kind == .assistant || $0.kind == .question || $0.kind == .user) && positions[$0.id] == nil
+                }) {
+                    newsOnReturn = revision + 1
+                }
+                checkingReturn = (retired || awaitingReplay) && newsOnReturn == nil
+            }
             // Crew may precede the first snapshot. A peek cannot confirm
             // cached workers, and a live response from an older Mac must
             // not make last connection's crew look current.
@@ -574,17 +616,17 @@ import Observation
                 crew = nil
                 receivedCrew = false
             }
+            cursor = nextCursor
             merge(batch, snapshot: snapshot, sameGeneration: nextGen == gen)
             gen = nextGen
-            cursor = nextCursor
             self.turn = turn
             settle()
             if turn == .idle { live = [] }
             unavailable = nil
-            isStale = event.type == "feed.peek"
+            isStale = awaitingReplay || event.type == "feed.peek"
             store?.cache(self)
         case "feed.page":
-            guard let page, event.nonce == page.nonce, event.gen == gen, store?.canRequest(id) == true,
+            guard let page, event.nonce == page.nonce, event.gen == gen, store?.subscribed(self) == true,
                   let batch = event.items, let more = event.hasMore else { return }
             var seen: Set<String> = []
             let older = batch.filter { seen.insert($0.id).inserted }
@@ -623,6 +665,7 @@ import Observation
             }
         case "feed.none":
             guard let reason = event.reason else { return }
+            checkingReturn = false
             newGeneration = false
             finishRequests(.unavailable)
             unavailable = reason

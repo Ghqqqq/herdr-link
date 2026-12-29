@@ -44,21 +44,28 @@ struct Notice: Equatable, Identifiable {
     struct Mark: Equatable {
         var isEnd: Bool
         var at: Int64
-        var prompt: String?
+        var prompt: Prompt?
+        var end: String?
 
         init?(_ card: SessionCard) {
+            guard card.menu != true else { return nil }
             switch card.state {
-            case .needsYou: (isEnd, prompt) = (false, card.prompt?.fp)
+            case .needsYou: (isEnd, prompt) = (false, card.prompt)
             case .done: isEnd = true
-            case .working, .idle, .stopped, .shell: return nil
+            case .idle:
+                guard card.end != nil || card.outcome != nil else { return nil }
+                isEnd = true
+            case .working, .stopped, .shell: return nil
             }
+            if isEnd { end = card.end }
             at = card.stateAt
         }
 
         /// The Mac reads a question from the screen, and for a moment it can be without its words.
         func isSame(as other: Mark) -> Bool {
             guard isEnd == other.isEnd else { return false }
-            if let prompt, let known = other.prompt { return prompt == known }
+            if let end, let known = other.end { return end == known }
+            if let prompt, let known = other.prompt { return prompt.sameWait(as: known) }
             return at == other.at
         }
     }
@@ -70,6 +77,9 @@ struct Notice: Equatable, Identifiable {
     private var cards: [SessionID: SessionCard] = [:]
     /// What the user has seen, or was told.
     private var told: [SessionID: Mark] = [:]
+    /// A restart can show an idle window before the Mac has read its last end again.
+    private var ends: [SessionID: (owner: DraftRecipient, end: String)] = [:]
+    private var stops: [SessionID: (card: SessionCard, request: Pending)] = [:]
     private var pending: [SessionID: LinkTimer] = [:]
     private var isAway = false
 
@@ -82,39 +92,82 @@ struct Notice: Equatable, Identifiable {
     func ask() async { if choice() != .none { await board.ask() } }
     func isDenied() async -> Bool { choice() != .none ? await board.isDenied() : false }
 
+    func stopping(_ card: SessionCard, request: Pending) {
+        stops[card.id] = (card, request)
+    }
+
     /// Whatever stands there now was in sight.
     func leave(_ sessions: [SessionCard]) {
         guard !isAway else { return }
         isAway = true
         cards = Dictionary(sessions.map { ($0.id, $0) }) { first, _ in first }
         told = cards.compactMapValues(Mark.init)
+        for card in sessions { remember(card) }
     }
 
     func comeBack() {
         isAway = false
         pending = [:]
         told = [:]
+        ends = [:]
         board.clear()
+    }
+
+    private func remember(_ card: SessionCard) {
+        if let end = card.end { ends[card.id] = (DraftRecipient(card), end) }
     }
 
     /// `isSure`: its Mac sees it now. What a Mac only remembers is no news.
     func follow(_ sessions: [SessionCard], isSure: (SessionID) -> Bool = { _ in true }) {
         let before = cards
         cards = Dictionary(sessions.compactMap { card in (isSure(card.id) ? card : before[card.id]).map { (card.id, $0) } }) { first, _ in first }
+        var stoppedHere = Set<SessionID>()
+        for (id, stop) in stops where cards[id] == nil || isSure(id) {
+            guard let card = cards[id], card.owns(DraftRecipient(stop.card)) else { stops[id] = nil; continue }
+            if Actions.isSameTurn(stop.card, card) { continue }
+            stops[id] = nil
+            if case .rejected = stop.request.state { continue }
+            if card.outcome == .stopped { stoppedHere.insert(id) }
+        }
         guard isAway else { return }
         for id in before.keys where cards[id] == nil { drop(id) }
         for (id, card) in cards {
-            guard let mark = Mark(card) else { drop(id); continue }
-            if let old = told[id], mark.isSame(as: old) {
-                told[id]?.at = mark.at
-                if let prompt = mark.prompt { told[id]?.prompt = prompt }
+            guard isSure(id) else {
+                // Start the grace period again only if the next confirmed list still says so.
+                if pending[id] != nil { drop(id) }
                 continue
             }
-            // What was said before is no longer true.
-            drop(id)
+            guard let mark = Mark(card) else { drop(id); continue }
+            let same = before[id].map { card.owns(DraftRecipient($0)) } == true
+            let previous = ends[id].flatMap { card.owns($0.owner) ? $0.end : nil }
+            // The screen can be back before the record that identifies its end.
+            if mark.isEnd, previous != nil, mark.end == nil, before[id]?.state != .working {
+                drop(id)
+                continue
+            }
+            if same, let old = told[id], mark.isSame(as: old) {
+                told[id]?.at = mark.at
+                if let prompt = mark.prompt { told[id]?.prompt = prompt }
+                if mark.end != nil {
+                    told[id]?.end = mark.end
+                    if pending[id] == nil { remember(card) }
+                }
+                continue
+            }
+            // Two short turns can both finish during the grace period.
+            if same, pending[id] != nil, let last = told[id]?.end, let next = mark.end,
+               last != next, let prior = before[id] {
+                pending[id] = nil
+                post(prior)
+            } else { drop(id) }
             told[id] = mark
-            // Nobody has seen it work, so nobody waits for its end.
-            guard !mark.isEnd || before[id] != nil else { continue }
+            if mark.isEnd {
+                // A newly discovered conversation can have been finished for days.
+                guard same, !stoppedHere.contains(id), previous == nil || previous != mark.end else {
+                    remember(card)
+                    continue
+                }
+            }
             pending[id] = clock.after(Self.patience) { [weak self] in self?.say(id) }
         }
     }
@@ -127,17 +180,25 @@ struct Notice: Equatable, Identifiable {
     private func say(_ id: SessionID) {
         pending[id] = nil
         // `told` has followed every change of the same question. Another one would have dropped this.
-        guard isAway, told[id] != nil, let card = cards[id], let notice = Self.notice(card, choice()) else { return }
-        board.post(notice)
+        guard isAway, told[id] != nil, let card = cards[id] else { return }
+        post(card)
+    }
+
+    private func post(_ card: SessionCard) {
+        remember(card)
+        if let notice = Self.notice(card, choice()) { board.post(notice) }
     }
 
     nonisolated static func notice(_ card: SessionCard, _ choice: Choice) -> Notice? {
+        guard card.menu != true else { return nil }
         let title = RowText.saysNothing(card.title, card.agent) ? Words.agent(card.agent) : card.title
         switch (card.state, choice) {
         case (.needsYou, .waiting), (.needsYou, .all):
             let words = card.prompt.map { Ask($0, agent: card.agent).summary } ?? ""
             return Notice(id: card.id, title: title, place: card.mac, text: words.isEmpty ? "在等你" : "等你：" + String(words.prefix(160)))
-        case (.done, .all):
+        case (.done, .all), (.idle, .all):
+            guard card.state == .done || card.end != nil || card.outcome != nil else { return nil }
+            if card.outcome != nil { return Notice(id: card.id, title: title, place: card.mac, text: Words.state(card), isEnd: true) }
             return Notice(id: card.id, title: title, place: card.mac, text: card.preview.map { "做完了：" + String(RowText.flat($0).prefix(160)) } ?? "做完了", isEnd: true)
         default: return nil
         }
@@ -153,7 +214,7 @@ struct Notice: Equatable, Identifiable {
         // In unit tests there is no app that could be notified.
         guard NSClassFromString("XCTestCase") == nil else { return }
         center.delegate = self
-        center.setNotificationCategories([Self.kind(false, "有会话在等你"), Self.kind(true, "有会话做完了")])
+        center.setNotificationCategories([Self.kind(false, "有会话在等你"), Self.kind(true, "有会话结束了")])
     }
 
     /// The words for a phone that hides what notices contain. The name of a session is hidden as well.

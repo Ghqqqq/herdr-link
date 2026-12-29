@@ -69,7 +69,11 @@ enum PageAddress: Hashable, Sendable {
 /// or as code. The Mac finds it: absolute, from the home folder, or from the
 /// folder of the session.
 struct MacFile: Hashable, Sendable {
-    static let kinds: Set<String> = ["html", "htm", "xhtml", "svg", "pdf", "png", "jpg", "jpeg", "gif", "webp", "avif"]
+    static let kinds: Set<String> = ["html", "htm", "xhtml", "svg", "pdf", "png", "jpg", "jpeg", "gif", "webp", "avif", "heic"]
+    private static let text: Set<String> = [
+        "txt", "log", "md", "csv", "json", "jsonl", "yaml", "yml", "toml", "xml", "css", "js", "jsx", "ts", "tsx", "py",
+        "swift", "m", "mm", "c", "h", "cc", "cpp", "hpp", "go", "rs", "rb", "java", "kt", "sh", "bash", "zsh", "sql"
+    ]
     private static let scheme = "macfile"
 
     /// What the Mac is asked for.
@@ -119,7 +123,10 @@ struct MacFile: Hashable, Sendable {
         guard !path.isEmpty, path.utf8.count <= 2048, !path.unicodeScalars.contains(where: { $0.properties.generalCategory == .control }), !path.contains("\\") else { return nil }
         guard !path.hasPrefix("//"), tail.wholeMatch(of: #/#L\d+.*/#) == nil else { return nil }
         guard let name = path.split(separator: "/", omittingEmptySubsequences: false).last, let dot = name.lastIndex(of: "."),
-              dot > name.startIndex, name.first != ".", Self.kinds.contains(name[name.index(after: dot)...].lowercased()) else { return nil }
+              dot > name.startIndex, name.first != "." else { return nil }
+        let ext = name[name.index(after: dot)...].lowercased()
+        // An unqualified name in source code need not be a file.
+        guard Self.kinds.contains(ext) || Self.text.contains(ext) && ["/", "~/", "./", "file:"].contains(where: path.lowercased().hasPrefix) else { return nil }
         self.path = path
         self.tail = tail
     }

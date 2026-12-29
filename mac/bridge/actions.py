@@ -50,6 +50,8 @@ class Action(ScreenAction):
                     if "resume" in self.data and not self.issued:
                         return await self.finish("delivered", "open")
                     await self.start_agent()
+                    if "resume" in self.data:
+                        self.worker.spawn(self.serial, self.wait_for_binding(self.resuming.pop_all()))
                     if self.first:
                         return await self.first_message()
                     if self.scope:

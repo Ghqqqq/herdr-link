@@ -101,12 +101,14 @@ struct Shot: Identifiable, Equatable, Sendable {
             guard epoch == Purge.epoch, key == self.key(shot, chat) else { throw LinkIssue.outdated }
             if let known = small[key] { return known }
             let data: Data
-            if let saved = originals[key] { data = saved.0 }
+            // A path can name new bytes without a change to the conversation.
+            if shot.path == nil, let saved = originals[key] { data = saved.0 }
             else { data = try await fetch(shot, chat, .small) }
             try Task.checkCancellation()
             guard let image = await Task.detached(priority: .userInitiated, operation: { PictureRules.small(data, side: side) }).value else { throw LinkIssue.unavailable }
             guard epoch == Purge.epoch, key == self.key(shot, chat) else { throw LinkIssue.outdated }
-            originals.keep((data, Shot.named(image)), for: key, bytes: data.count, since: epoch)
+            let saved = shot.path == nil ? data : Data()
+            originals.keep((saved, Shot.named(image)), for: key, bytes: saved.count, since: epoch)
             try Task.checkCancellation()
             small.keep(image, for: key, bytes: image.bytesPerRow * image.height, since: epoch)
             return image
@@ -115,13 +117,13 @@ struct Shot: Identifiable, Equatable, Sendable {
 
     static func bytes(_ shot: Shot, in chat: Conversation) async throws -> Data {
         let key = key(shot, chat), epoch = Purge.epoch
-        if let known = full[key] { return known }
+        if shot.path == nil, let known = full[key] { return known }
         let data = try await turn {
             guard key == self.key(shot, chat) else { throw LinkIssue.outdated }
             return try await fetch(shot, chat, .full)
         }
         guard key == self.key(shot, chat) else { throw LinkIssue.outdated }
-        full.keep(data, for: key, since: epoch)
+        if shot.path == nil { full.keep(data, for: key, since: epoch) }
         return data
     }
 
@@ -156,7 +158,7 @@ struct PictureStrip: View {
         .frame(maxWidth: .infinity, alignment: side == .leading ? .leading : .trailing)
         .fullScreenCover(item: $shown) { first in
             PictureViewer(pages: shots.map { shot in
-                PictureViewer.Page(id: shot.id, first: { ShotLine.known(shot, in: chat) }, data: { try await ShotLine.bytes(shot, in: chat) })
+                PictureViewer.Page(id: shot.id, first: { shot.path == nil ? ShotLine.known(shot, in: chat) : nil }, data: { try await ShotLine.bytes(shot, in: chat) })
             }, first: first.id)
         }
     }
@@ -175,7 +177,7 @@ struct PictureStrip: View {
     }
 
     private func tile(_ shot: Shot, _ number: Int, _ size: CGSize?) -> some View {
-        PictureTile(shot: shot, chat: chat, fixed: size) { shown = shot }
+        PictureTile(shot: shot, chat: chat, fixed: size, viewing: shot.path != nil && shown != nil) { shown = shot }
             .accessibilityLabel(shots.count == 1 ? "图片" : "第 \(number) 张图片，共 \(shots.count) 张").accessibilityHint("放大")
             .accessibilityIdentifier("picture-\(shot.id)")
     }
@@ -186,6 +188,7 @@ private struct PictureTile: View {
     let chat: Conversation
     /// Nil for one that is named: its own shape decides.
     let fixed: CGSize?
+    let viewing: Bool
     let open: () -> Void
     @Environment(AppModel.self) private var app
     @Environment(\.displayScale) private var scale
@@ -214,7 +217,7 @@ private struct PictureTile: View {
     private struct Wish: Equatable { var key: String; var near: Bool; var canAsk: Bool; var tries: Int }
 
     var body: some View {
-        let key = ShotLine.key(shot, chat), visible = near && pane.isShown && !isCovered && !app.isBehind
+        let key = ShotLine.key(shot, chat), visible = near && pane.isShown && !isCovered && !app.isBehind && !viewing
         let current = key == pictureKey
         let image = visible && current ? image : nil
         let knownSize = fixed == nil ? (current ? measured : nil) ?? ShotLine.size(shot, in: chat) : nil
@@ -258,7 +261,7 @@ private struct PictureTile: View {
             if !current { release(); pictureKey = key; measured = nil; problem = nil }
             guard self.image == nil else { return }
             if let known = ShotLine.known(shot, in: chat) { self.image = known; return }
-            guard canAsk || ShotLine.size(shot, in: chat) != nil else { return }
+            guard canAsk || shot.path == nil && ShotLine.size(shot, in: chat) != nil else { return }
             do {
                 // Long enough that the shorter side fills the place.
                 let size = fixed ?? CGSize(width: 300, height: 188)

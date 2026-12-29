@@ -19,6 +19,7 @@ import UIKit
     }
 
     let size: Int
+    let pointSize: CGFloat
     let scale: CGFloat
     let cell: CGSize
     private let baseline: CGFloat
@@ -42,11 +43,17 @@ import UIKit
         var isIcon: Bool
     }
 
-    init(size: Int, scale: CGFloat, highContrast: Bool = false) {
+    init(size: Int, scale: CGFloat, highContrast: Bool = false, width: CGFloat = .infinity) {
         self.size = min(Self.sizes.upperBound, max(Self.sizes.lowerBound, size))
         self.scale = max(1, scale)
         self.highContrast = highContrast
-        let points = CGFloat(self.size)
+        // The Mac needs at least 24 columns. Keep the choice for when the
+        // column opens out again, but fit the whole font while it is narrow.
+        let room = (width * self.scale).rounded(.down) / self.scale / 24
+        let chosen = CGFloat(self.size)
+        let advanceAtSize = ("M" as NSString).size(withAttributes: [.font: UIFont.monospacedSystemFont(ofSize: chosen, weight: .regular)]).width
+        let points = chosen * min(1, room / advanceAtSize)
+        pointSize = points
         let plain = UIFont.monospacedSystemFont(ofSize: points, weight: .regular)
         let bold = UIFont.monospacedSystemFont(ofSize: points, weight: .semibold)
         func slanted(_ font: UIFont) -> UIFont { font.fontDescriptor.withSymbolicTraits(font.fontDescriptor.symbolicTraits.union(.traitItalic)).map { UIFont(descriptor: $0, size: points) } ?? font }
@@ -63,7 +70,7 @@ import UIKit
         CTFontGetAdvancesForGlyphs(fonts[0], .horizontal, &letter, &advance, 1)
         let ascent = CTFontGetAscent(fonts[0]), descent = CTFontGetDescent(fonts[0])
         let height = (max(ascent + descent, points * 1.3) * self.scale).rounded(.up) / self.scale
-        cell = CGSize(width: advance.width, height: height)
+        cell = CGSize(width: min(room, advance.width), height: height)
         baseline = (((height - ascent - descent) / 2 + ascent) * self.scale).rounded() / self.scale
     }
 
@@ -209,7 +216,7 @@ import UIKit
             }
             if face != variant {
                 context.setFont(faces[variant])
-                context.setFontSize(CGFloat(size))
+                context.setFontSize(pointSize)
                 context.textMatrix = upright
                 face = variant
             }
@@ -232,7 +239,7 @@ import UIKit
             let first = col, ink = shown(line[col]).ink
             while col < end, line[col].flags == flags, line[col].ink == line[first].ink, line[col].back == line[first].back { col += 1 }
             if !flags.isDisjoint(with: [.underline, .guess, .marked]) { rule(first, col, baseline + 2, ink) }
-            if flags.contains(.strike) { rule(first, col, baseline - CGFloat(size) * 0.27, ink) }
+            if flags.contains(.strike) { rule(first, col, baseline - pointSize * 0.27, ink) }
         }
         for link in links where link.lowerBound < end { rule(link.lowerBound, min(end, link.upperBound), baseline + 2, Self.linkLine) }
     }
@@ -241,7 +248,7 @@ import UIKit
     private func character(_ cell: TerminalCell, at col: Int, in line: TerminalRow, ink: CGColor, _ context: CGContext) {
         let left = x(col), right = x(col + max(1, Int(cell.width)))
         let box = CGRect(x: left, y: 0, width: right - left, height: self.cell.height)
-        if TerminalFrames.draw(cell.code, in: box, scale: scale, size: CGFloat(size), context, ink) { return }
+        if TerminalFrames.draw(cell.code, in: box, scale: scale, size: pointSize, context, ink) { return }
         let variant = (cell.flags.contains(.bold) ? 1 : 0) + (cell.flags.contains(.italic) ? 2 : 0)
         let drawn = self.drawn(cell.code, variant)
         var room = box.width
@@ -268,10 +275,10 @@ import UIKit
         if special.count > 6000 { special.removeAll() }
         let isPrivate = (0xE000...0xF8FF).contains(code) || (0xF0000...0x10FFFF).contains(code) && code < Graphemes.first
         var font = fonts[variant]
-        if isPrivate, let icons = Self.icons { font = CTFontCreateCopyWithAttributes(icons, CGFloat(size) * 1.05, nil, nil) }
+        if isPrivate, let icons = Self.icons { font = CTFontCreateCopyWithAttributes(icons, pointSize * 1.05, nil, nil) }
         // Chinese at the size of the letters looks small and lonely in its two cells.
         else if code < Graphemes.first, let scalar = Unicode.Scalar(code), CellWidth.of(scalar) == 2, !scalar.properties.isEmojiPresentation {
-            font = CTFontCreateCopyWithAttributes(font, CGFloat(size) * 1.1, nil, nil)
+            font = CTFontCreateCopyWithAttributes(font, pointSize * 1.1, nil, nil)
         }
         // ⏺ or ✳ are signs here, as on the Mac, and only pictures when somebody asks for them.
         var characters = Graphemes.text(code)
@@ -288,7 +295,7 @@ import UIKit
             let bounds = CTLineGetBoundsWithOptions(line, .useGlyphPathBounds)
             if !bounds.isNull, bounds.width > 0 { ascent = bounds.maxY; descent = -bounds.minY }
         }
-        var font1: CGFont?, glyph = CGGlyph(), points = CGFloat(size)
+        var font1: CGFont?, glyph = CGGlyph(), points = pointSize
         if let runs = CTLineGetGlyphRuns(line) as? [CTRun], runs.count == 1, CTRunGetGlyphCount(runs[0]) == 1,
            let used = (CTRunGetAttributes(runs[0]) as NSDictionary)[kCTFontAttributeName as String] {
             let used = used as! CTFont

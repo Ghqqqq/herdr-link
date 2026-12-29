@@ -2,6 +2,7 @@
 import asyncio
 from contextlib import ExitStack, nullcontext
 from functools import lru_cache
+from hashlib import sha256
 import json
 import os
 from pathlib import Path
@@ -11,6 +12,7 @@ import stat
 import subprocess
 import termios
 import time
+from weakref import WeakValueDictionary
 
 import ansi_text
 import arbiter
@@ -542,7 +544,7 @@ def viewport_rows(p):
     return min(1000, max(1, (p.get("scroll") or {}).get("viewport_rows") or p["rect"].get("height") or 40))
 
 
-def screen(p, *, bottom=False):
+def screen(p, *, bottom=False, sample=None):
     scroll = p.get("scroll") or {}
     rows = viewport_rows(p)
     scrolled = bool(scroll.get("offset_from_bottom"))
@@ -550,6 +552,13 @@ def screen(p, *, bottom=False):
     if bottom and data.get("truncated") and not scrolled:
         data = read(p, "detection", rows)
     ansi, width, codex_side = data["text"], None, False
+    if sample is not None and not data.get("truncated"):
+        raw = (rows, scroll.get("viewport_rows", rows), p["rect"].get("height"),
+               p["rect"].get("width"), p.get("focused"), scrolled,
+               sha256(ansi.encode("utf-8", "surrogatepass")).digest())
+        sample["raw"] = raw
+        if sample.get("previous") == raw and sample.get("view") is not None:
+            return sample["view"]
     panel = []
     if "✕" in ansi and (p.get("kind") in ("claude", "codex", "agy") or
                         "Folder access" in ansi or "Accessing workspace:" in ansi):
@@ -683,10 +692,25 @@ def _read_plan(path, cache, appearance, refresh, *, elided=False):
         return None
 
 
+class _Observation(dict):
+    pass
+
+
+_observations = WeakValueDictionary()
+
+
 @lru_cache(maxsize=64)
 def _quiet_frame(tid):
     # Bounded observations per terminal, never the draft itself.
-    return {}
+    value = _observations[tid] = _Observation()
+    return value
+
+
+def forget_frame(tid):
+    # Looking up a retired id in the LRU could evict a live submission.
+    if (quiet := _observations.get(tid)) is not None:
+        quiet.pop("last", None)
+        quiet["retired"] = True
 
 
 def note_enter(p, key, stamp, *looks):
@@ -721,16 +745,23 @@ def _inspect_dialog(p, record, refresh, command, passive=False):
     key = recipient(p)
     cache = None
     quiet = _quiet_frame(p["terminal_id"])
+    quiet.pop("retired", None)
     previous = quiet.pop("last", None)
     frame = None
     try:
-        view = screen(p, bottom=True)
-        require(not view.scrolled, "bottom")
+        sample = frame_key = None
         if (passive and not command and p.get("agent_status") in ("idle", "done")
                 and not p.get("launch_pending") and not record.data.get("base")
                 and not record.data.keys() & {"startup", "consumed", "legacy", "damaged", "held", "opened"}):
-            frame = arbiter.digest((key, p["agent_status"], vars(view)))
-        unchanged = frame and previous == (frame, record.data.get("appearance"))
+            frame_key = key, p["agent_status"], record.data.get("appearance")
+            sample = {}
+            if previous and previous[0] == frame_key:
+                sample.update(previous=previous[1], view=previous[2])
+        view = screen(p, bottom=True, sample=sample) if sample is not None else screen(p, bottom=True)
+        require(not view.scrolled, "bottom")
+        if sample is not None:
+            frame = sample.get("raw") or arbiter.digest(vars(view))
+        unchanged = frame and sample.get("previous") == frame
         # A screen-only parser implements parse(). The extended recognizer
         # can also return a plan awaiting evidence from its named file.
         if unchanged:
@@ -749,10 +780,14 @@ def _inspect_dialog(p, record, refresh, command, passive=False):
         else:
             parsed = prompts.parse(p["kind"], view)
         if not unchanged:
-            pending = parsed is not None or (prompts.looks_open(p["kind"], view) and
-                                             (p.get("agent_status") == "blocked" or not prompts.framed(p["kind"], view)))
-            clear = (not pending and bool(view.text.strip()) and prompts.clear(p["kind"], view)
-                     and not startup_splash(p, view))
+            pending = parsed is not None
+            clear = False
+            if not pending:
+                clear = bool(view.text.strip()) and prompts.clear(p["kind"], view)
+                options = dict(cleared=clear) if hasattr(prompts, "recognize") else {}
+                pending = prompts.looks_open(p["kind"], view, **options) and (
+                    p.get("agent_status") == "blocked" or not prompts.framed(p["kind"], view))
+                clear = clear and not pending and not startup_splash(p, view)
         if "startup" in record.data and not _still_starting(record, p, parsed, pending, clear, view):
             record.data.pop("startup")
     except Exception:
@@ -799,7 +834,14 @@ def _inspect_dialog(p, record, refresh, command, passive=False):
     if cache is not None:
         cache["appearance"] = stamp[0]
     elif frame and clear and not page:
-        quiet["last"] = frame, stamp[0]
+        # Only keep a small converted view with a proven empty editor.
+        # A draft gets just the digest, as before.
+        reuse = sample.get("view") if unchanged else None
+        if not unchanged and len(view.ansi) + len(view.panel) <= 65536 and prompts.draft(p["kind"], view) == "":
+            reuse = view
+        quiet["last"] = (key, p["agent_status"], stamp[0]), frame, reuse
+        if quiet.get("retired"):
+            quiet.pop("last", None)
     return parsed, pending or (stamp[2] and p["kind"] != "shell"), stamp, view
 
 

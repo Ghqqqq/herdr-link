@@ -16,6 +16,7 @@ struct NewTaskPanel: View {
     @State private var lost: String?
     /// Why the Mac did not take the task at once. The text is still here then.
     @State private var refusal: String?
+    @State private var asking: Launches.FirstCommand?
     @State private var isFinding = false
     /// The panel for model and effort lies over this one.
     @State private var isTuning = false
@@ -43,6 +44,19 @@ struct NewTaskPanel: View {
             if keepsStart { startLine.accessibilityHidden(isFinding || isTuning).padding(.horizontal, Margin.text).padding(.bottom, Space.l) }
         }
         .overlay { if keepsStart { pageAbove.padding(.horizontal, Margin.text).padding(.bottom, Space.l).background(isFinding || isTuning ? Tone.surface : .clear) } }
+        .accessibilityHidden(asking != nil)
+        .overlay {
+            if let asking {
+                ZStack {
+                    Tone.surface
+                    CommandPanel(items: [], asking: asking.command, room: pane.size.height, choose: { _ in }) { yes in
+                        self.asking = nil
+                        if yes, asking == app.launches.question(app.launches.agent, on: mac) { start(asking) }
+                    }
+                    .accessibilityAction(.escape) { self.asking = nil }
+                }
+            }
+        }
         .motion(.strip, value: isFinding)
         .motion(.strip, value: isTuning)
         // So that the list is there before anybody asks for it.
@@ -57,7 +71,7 @@ struct NewTaskPanel: View {
         }
         // Opened before the Mac has said what there is.
         .onChange(of: mac.sessions.isEmpty) { fix() }
-        .onChange(of: app.launches.draft) { refusal = nil }
+        .onChange(of: app.launches.draft) { refusal = nil; asking = nil }
         .onChange(of: folder) { refusal = nil }
         // Nothing may be typed into a field that cannot be seen.
         .onChange(of: app.launches.agent) { _, agent in if agent == .shell { focus.dismiss() } else { focus.focus() } }
@@ -166,12 +180,10 @@ struct NewTaskPanel: View {
                     .accessibilityLabel(spoken(place, isThere)).accessibilityIdentifier("folder")
             }
             Button {
-                if let reason = launches.start(agent, in: place, from: pane.column, app: app) {
-                    refusal = reason
-                } else {
+                if let question = launches.question(agent, on: mac) {
                     focus.dismiss()
-                    done()
-                }
+                    asking = question
+                } else { start(nil) }
             } label: { Text(startLabel(agent, isBlank: isBlank)).lineLimit(1).minimumScaleFactor(0.5) }
             .buttonStyle(.pill(.ink))
             .disabled(!mac.accepts || !isThere || focus.isMarked || issue != nil)
@@ -179,6 +191,15 @@ struct NewTaskPanel: View {
         }
         // Two keys side by side: with larger text neither could be read to its end.
         .dynamicTypeSize(...DynamicTypeSize.accessibility2)
+    }
+
+    private func start(_ confirmed: Launches.FirstCommand?) {
+        if let reason = app.launches.start(app.launches.agent, in: place, from: pane.column, confirmed: confirmed, app: app) {
+            refusal = reason
+        } else {
+            focus.dismiss()
+            done()
+        }
     }
 
     /// Folders, or model and effort: they lie over the panel, which keeps its size.

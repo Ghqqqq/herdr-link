@@ -72,8 +72,9 @@ struct PromptCard: View {
         let measure = measure(prompt)
         let fold = measure.fold(isWhole: isWhole, of: prompt)
         let plan = prompt.kind == .plan ? writtenPlan ?? ask.source : nil
-        let isKnown = prompt.kind == .plan ? plan != nil : !(prompt.kind == .approval && ask.isIncomplete)
-        let mark = CardWatch.Mark(prompt: prompt, asking: asking, isCut: fold != .whole || !isKnown, spot: spot, plan: plan, isCovered: isCovered, takesEveryTick: card.takesEveryTick)
+        let isKnown = !ask.isIncomplete
+        let canRefuse = (prompt.kind == .approval || prompt.kind == .plan) && PromptChoices(prompt).reject != nil
+        let mark = CardWatch.Mark(prompt: prompt, asking: asking, isCut: fold != .whole || !(isKnown || canRefuse), spot: spot, plan: plan, isCovered: isCovered, takesEveryTick: card.takesEveryTick)
         PromptBody(prompt: prompt, ask: ask, before: app.decisions.answersBefore(prompt, in: card.id), isWhole: isWhole,
                    measure: Binding { self.measure(prompt) } set: { measured = $0 })
             .background { CardProbe(watch: watch, part: .text, mark: mark, decisions: app.decisions) }
@@ -117,7 +118,7 @@ struct PromptCard: View {
                     Text(place == .session ? Words.state(shown) : app.actions.title(card)).role(.name).foregroundStyle(Tone.ink)
                         .lineLimit(place == .session ? nil : 2)
                     Spacer(minLength: 0)
-                    ElapsedText(start: card.stateAt, frozen: app.frozenAt(card.id), prefix: "等了 ").role(.note).monospacedDigit().foregroundStyle(Tone.dim)
+                    ElapsedText(start: shown.began, frozen: app.frozenAt(card.id), prefix: "等了 ").role(.note).monospacedDigit().foregroundStyle(Tone.dim)
                         .layoutPriority(1)
                 }
                 HStack(alignment: .firstTextBaseline, spacing: Space.s) {
@@ -178,7 +179,7 @@ private struct UnreadableRequest: View {
         }
         .padding(.top, Space.m)
         .task {
-            let age = Double(Date().linkMilliseconds - card.stateAt) / 1000
+            let age = Double(Date().linkMilliseconds - card.began) / 1000
             if age < 1.5 { try? await Task.sleep(for: .seconds(1.5 - max(0, age))) }
             isNew = false
         }

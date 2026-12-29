@@ -157,6 +157,9 @@ import SwiftUI
             let enough = list.chats.count + Self.page
             repeat {
                 guard !Task.isCancelled else { return }
+                // Older bridges send only the terminal. Never give an old
+                // reply the key of a card that arrived while we waited.
+                let before = store.sessions
                 let answer = await store.history(query, agent, after: list.after)
                 guard !Task.isCancelled else { return }
                 guard let chats = answer?.chats else {
@@ -166,8 +169,12 @@ import SwiftUI
                 }
                 for chat in chats where !list.chats.contains(where: { $0.ref == chat.ref }) {
                     list.chats.append(chat)
-                    if let id = chat.open, let card = store.sessions.first(where: { $0.id == id && $0.agent == chat.agent }) {
-                        list.open[chat.ref] = DraftRecipient(card)
+                    if let id = chat.open {
+                        if let key = chat.openKey {
+                            list.open[chat.ref] = DraftRecipient(agent: chat.agent, key: key)
+                        } else if let card = before.first(where: { $0.id == id && $0.agent == chat.agent }) {
+                            list.open[chat.ref] = DraftRecipient(card)
+                        }
                     }
                 }
                 list.after = answer?.after
@@ -229,7 +236,7 @@ import SwiftUI
         opening = chat.ref
         let mine = UUID()
         attempt = mine
-        let access = app.launches.access(for: agent ?? .claude, on: store), store = store
+        let access = app.launches.access(for: chat.agent, on: store), store = store
         Task {
             var chat = chat
             var pending = await app.launches.resume(chat, on: store, access: access, app: app)

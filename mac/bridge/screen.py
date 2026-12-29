@@ -1,6 +1,6 @@
 """ScreenDriver input. Each ScreenAction keeps one set of guards through confirmation."""
 import asyncio
-from contextlib import contextmanager, nullcontext
+from contextlib import AsyncExitStack, contextmanager, nullcontext
 from dataclasses import dataclass, replace
 import os
 import re
@@ -13,6 +13,7 @@ import builtin_commands
 import claude_link
 import codex_host
 import codex_server
+from crews import activity
 import engine
 import screen_files as files
 import herdr
@@ -290,6 +291,8 @@ class ScreenAction:
                 p, self.previous = herdr.launch_location(None if self.tid == FOCUSED else self.tid,
                                                          desktop="cwd" in params)
                 if p:
+                    if "folderKey" in self.data:
+                        require(arbiter.digest(p["project"]) == self.data["folderKey"], "folder_gone")
                     if self.tid != FOCUSED and "path" in self.data:
                         require(herdr.project_labels(p)["path"] == self.data["path"], "changed")
                     params.update(workspace_id=p["workspace_id"], cwd=p["project"])
@@ -1369,6 +1372,8 @@ class ScreenAction:
             require(current["pane_id"] == p["pane_id"], "changed")
             self.check_recipient(current)
             state = herdr.state(current)
+            if inspect and (counts := self.worker.crews.counts(current)):
+                require(not activity(counts), "at_work")
             session = self.inbox.sessions.panes.get(self.tid)
             if session and session.has("turn"):
                 require(self.data["working"] or session.state(current) not in ("working", "needs_you"), "at_work")
@@ -1383,10 +1388,10 @@ class ScreenAction:
                 view = None
                 child = self.inbox.process_cache.get(self.tid, (0, None))[1]
                 if inspect:
-                    started = elapsed()
                     try:
                         read = self.inbox.inspect_command if owned(current) else herdr.inspect_dialog
                         parsed, pending, stamp, view = read(current, record=record)
+                        received = elapsed()
                     except Reject as exc:
                         if str(exc) == "bottom":
                             raise Redraw("at_work")
@@ -1410,11 +1415,11 @@ class ScreenAction:
                     require(not menu or owned(latest), "at_work")
                     require(menu or herdr.state(latest) != "needs_you", "at_work")
                     require(not stopped or herdr.state(latest) == "stopped", "at_work")
-                    if not herdr.same_viewport(current, latest):
+                    if not herdr.same_viewport(current, latest) or current.get("sequence") != latest.get("sequence"):
                         raise Redraw("at_work")
                     current = latest
                 herdr.confirm_recipient(current, view)
-                if inspect and (elapsed() - started > 250 or elapsed() >= deadline):
+                if inspect and (elapsed() - received > 250 or elapsed() >= deadline):
                     raise Redraw("at_work")
                 yield
 
@@ -1424,9 +1429,9 @@ class ScreenAction:
                     await self.write("pane.close", pane_id=p["pane_id"], guard=guard)
                     break
                 except (Redraw, herdr.ViewportChanged):
-                    require(not self.issued and elapsed() < deadline, "at_work")
+                    require(not self.issued and elapsed() < deadline, "close_unclear")
                     await asyncio.sleep(.06)
-                    require(elapsed() < deadline, "at_work")
+                    require(elapsed() < deadline, "close_unclear")
         except herdr.ApiError:
             self.issued = False
         except Exception:
@@ -1473,6 +1478,15 @@ class ScreenAction:
             if "resume" in self.data:
                 require(self.worker.history, "gone")
                 self.resume = self.worker.history.lookup(self.data["resume"], kind)
+                # Same crash-released claim as a stop, scoped to a conversation
+                # across workers. A busy claim can still be open by now.
+                self.resuming = await activity.enter_async_context(AsyncExitStack())
+                claimed = True
+                try:
+                    await self.resuming.enter_async_context(
+                        arbiter.stop_claim(self.worker, ("resume", kind), self.resume.sid))
+                except Reject:
+                    claimed = False
                 # The list may be minutes old. Check all workspaces under
                 # the creation gate, even when the old directory is gone.
                 panes = await self.worker.io(herdr.snapshot)
@@ -1480,6 +1494,7 @@ class ScreenAction:
                 self.target = self.resume.opened(panes)
                 if self.target:
                     return
+                require(claimed, "busy")
             obj = await self.write(method, **params)
             root = obj["root_pane"]
             tid = terminal_id(root["terminal_id"])
@@ -1510,8 +1525,10 @@ class ScreenAction:
             args = await self.worker.io(herdr.codex_switches)
             address = args and await codex_host.start(self.cwd, self.pid, herdr.SOCKET, full_access)
             old = full_access and "resume" in self.data
-            if address and (not old or await codex_server.grant(address, self.resume.sid)):
-                args = ["--remote", address]
+            # A private Unix socket is remote to Codex. The terminal must
+            # name the same folder as the server, including on resume.
+            if address and (not old or await codex_server.grant(address, self.resume.sid, self.cwd)):
+                args = ["--remote", address, "--cd", self.cwd]
                 # Codex refuses to be told so again for an old conversation.
                 full_access = full_access and not old
         if full_access:
@@ -1562,6 +1579,16 @@ class ScreenAction:
         if self.inbox is not None:
             self.inbox.resync.set()
 
+    async def wait_for_binding(self, claim):
+        # A successful agent.start can still look like a shell to the next
+        # client. Keep only the conversation claim, never the input lock.
+        async with claim:
+            while elapsed() < self.until and not self.worker.stop.is_set():
+                p = self.inbox.panes.get(self.target)
+                if p and (p["pane_id"] != self.pid or herdr.session_ref(p)):
+                    return
+                await asyncio.sleep(.2)
+
     def ready_agent(self):
         p = herdr.resolve(self.target)
         require(p["pane_id"] == self.pid and not p["unsupported"], "gone")
@@ -1608,8 +1635,13 @@ class ScreenAction:
             # Unidentified frames neither end startup nor prove an answer
             # took effect. Wait for evidence within the original 20 seconds.
             return StartupFrame()
-        if (p["launch_pending"] and not self.answered) or not view.text.strip() or herdr.startup_splash(p, view):
+        if not view.text.strip() or herdr.startup_splash(p, view):
             return StartupFrame()
+        # A login or update can own input for as long as launch_pending
+        # remains set. Keep ignoring the startup shortcut footer.
+        if p["launch_pending"] and not self.answered:
+            if not (pending or p["agent_status"] == "blocked") or view.text.rstrip().endswith("← for agents"):
+                return StartupFrame()
         if pending or (p["agent_status"] == "blocked" and not self.editor_status(p)):
             return StartupFrame(dialog=view.text)
         if self.editor_status(p) and prompts.composer(p["kind"], view) == "":

@@ -27,7 +27,7 @@ struct RootView: View {
             }
         }
         .motion(.panel, value: app.isFirstContact)
-        .onAppear { PrivacyCover.shared.watch() }
+        .onAppear { PrivacyCover.shared.watch(); app.actions.herald = app.herald }
         .environment(app)
         .tint(Tone.tint)
         // The status bar stands on the terminal then, which is always dark, or on a web page.
@@ -117,9 +117,17 @@ struct RootView: View {
         let open = app.router.route.session
         if app.router.leaveIfGone(since: old) { app.toaster.show(app.actions.wasClosedHere(open) ? "已关闭" : "这个会话已经在 Mac 上关闭", in: .inbox) }
         if phase == .active { app.router.markVisible() }
-        let working = Set(old.filter { $0.state == .working }.map(\.id))
-        if phase == .active, new.contains(where: { $0.state == .done && working.contains($0.id) }) { Haptic.success.play() }
+        if phase == .active, Self.finished(old, new.filter { app.store.of($0.id).hasFreshInbox }) { Haptic.success.play() }
         if !new.isEmpty, app.router.route.session == nil { app.router.adapt(to: app.pane(.inbox).mode) }
+    }
+
+    nonisolated static func finished(_ old: [SessionCard], _ new: [SessionCard]) -> Bool {
+        let working = Dictionary(old.filter { $0.state == .working }.map { ($0.id, $0) }) { first, _ in first }
+        return new.contains { card in
+            guard card.state == .done, card.outcome == nil, let before = working[card.id],
+                  card.owns(DraftRecipient(before)) else { return false }
+            return card.end == nil || card.end != before.end
+        }
     }
 }
 

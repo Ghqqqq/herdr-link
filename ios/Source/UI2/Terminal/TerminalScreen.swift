@@ -67,7 +67,10 @@ private struct TerminalBody: View {
         .onChange(of: session.dropped) { warnDropped() }
         .onChange(of: isReady) { _, ready in
             guard ready else { if !session.isRenewing { endCheck() }; return }
-            Task { try? await Task.sleep(for: .seconds(3)); session.forgetLostKeys() }
+            Task { [view = session.link.view] in
+                try? await Task.sleep(for: .seconds(3))
+                if isReady, session.link.view == view { session.forgetLostKeys() }
+            }
         }
         // A key that is held down must not go on behind something else.
         .onChange(of: isBelowPage || pasting != nil || closes) { _, covered in if covered { session.canvas.catcher.release(); session.keyboard.dismiss() } }
@@ -86,6 +89,7 @@ private struct TerminalBody: View {
         keyboard.view = catcher
         catcher.keyboard = keyboard
         catcher.typed = { text in
+            guard canEdit() else { return }
             endCheck()
             if !session.type(text) { Haptic.failure.play() }
         }
@@ -249,16 +253,16 @@ private struct TerminalBody: View {
     private var keys: some View {
         VStack(spacing: 0) {
             if let check { FirstRunStrip(check: check, isFirst: !session.isTrusted, cancel: { endCheck() }, run: { run() }).transition(.opacity) }
-            else if session.hasLostKeys { notice("正在重新连接，刚才的按键没有发出", id: "lostKeys") }
-            else if let left = session.pasteLeft {
+            else if session.hasLostKeys { notice(session.link.unconfirmed ? "上次的按键可能已送到，请先看终端" : "正在重新连接，刚才的按键没有发出", id: "lostKeys") }
+            else if session.pasteLeft != nil {
                 HStack(spacing: Space.s) {
-                    Text("正在一行一行执行，还剩 \((left + 1) / 2) 行").role(.note).foregroundStyle(Tone.screenInk).monospacedDigit().frame(maxWidth: .infinity, alignment: .leading)
+                    Text("正在一行一行执行，还剩 \(session.pasteLinesLeft) 行").role(.note).foregroundStyle(Tone.screenInk).monospacedDigit().frame(maxWidth: .infinity, alignment: .leading)
                     Button("停下") { session.stopPaste() }.buttonStyle(.pill(.raised)).fixedSize().accessibilityIdentifier("stopPaste")
                 }
                 .padding(.horizontal, Space.m).padding(.top, Space.m).transition(.opacity)
             }
             else if showsDropped { notice("Mac 正忙着送出你的消息，刚才的按键没有送到", id: "droppedKeys") }
-            KeyBar(keyboard: session.keyboard, agent: card?.agent ?? .shell, ready: isReady || session.isRenewing, press: press, type: { session.canvas.catcher.typed?($0) }, paste: { paste($0, for: $1) }, target: { session.target })
+            KeyBar(keyboard: session.keyboard, agent: card?.agent ?? .shell, ready: isReady || session.isRenewing, canEdit: canEdit, press: press, type: { session.canvas.catcher.typed?($0) }, paste: { paste($0, for: $1) }, target: { session.target })
         }
         .background { Color(uiColor: Self.deck).ignoresSafeArea() }
         .motion(.strip, value: check != nil)
@@ -273,7 +277,15 @@ private struct TerminalBody: View {
             .accessibilityIdentifier(id).transition(.opacity)
     }
 
-    private func press(_ key: ControlKey) {
+    private func canEdit() -> Bool {
+        guard session.isComposing else { return true }
+        app.toaster.show("请先选好正在输入的字", in: .terminal)
+        return false
+    }
+
+    private func press(_ pressed: ControlKey) {
+        guard canEdit() else { return }
+        let key = isShell && pressed == .newline ? ControlKey.enter : pressed
         // Also later a line that nobody can have seen yet is shown first.
         if key == .enter, isShell, check != nil || !session.isTrusted || !session.isFamiliar {
             if check != nil { run(); return }
@@ -283,7 +295,10 @@ private struct TerminalBody: View {
         }
         // Whatever else is pressed can change the line. It has to be looked at again.
         endCheck()
-        if !session.press(key) { Haptic.failure.play() }
+        if !session.press(key) {
+            Haptic.failure.play()
+            if key == .newline || key.isModifiedArrow { app.toaster.show("这个按键没有发出，请检查 Mac 上的版本", in: .terminal) }
+        }
     }
 
     private func beginCheck() {
@@ -325,14 +340,15 @@ private struct TerminalBody: View {
     // MARK: Paste, links, quotes
 
     private func paste(_ text: String, for target: PasteTarget) {
-        guard isOpen else { return }
+        guard isOpen, canEdit() else { return }
         endCheck()
         guard let paste = TerminalPaste(text) else { app.toaster.show("剪贴板里没有文字", in: .terminal); return }
+        if paste.text.isEmpty, let problem = paste.problem { app.toaster.show(problem, in: .terminal); return }
         if let draft = session.paste(paste, for: target) { pasting = draft }
     }
 
     private func insert() {
-        guard let draft = pasting else { return }
+        guard let draft = pasting, draft.problem == nil, canEdit() else { return }
         // Looked at for this program in this opening, and for nothing else.
         guard draft.target == session.target else {
             pasting = PasteDraft(text: draft.text, target: draft.target, note: PasteResult(reason: .moved).note)
@@ -397,6 +413,7 @@ struct PasteDraft {
     var note: String?
     /// Why nothing of it can be sent.
     var problem: String?
+    var conversion: String?
     /// Something of it is executed, and the first line together with what stands
     /// at the cursor.
     var runs: Bool { steps.contains(.enter) }
@@ -413,11 +430,11 @@ private struct PasteReview: View {
     let run: () -> Void
 
     /// Nothing to send, only something to keep.
-    private var isOver: Bool { paste.steps.isEmpty && (paste.target.isShell || paste.note != nil) }
+    private var isOver: Bool { paste.steps.isEmpty && (paste.target.isShell || paste.note != nil || paste.problem != nil) }
 
     var body: some View {
         VStack(alignment: .leading, spacing: Space.l) {
-            if let note = paste.note { Text(note).role(.live).foregroundStyle(Tone.ink).accessibilityIdentifier("pasteNote") }
+            if let note = paste.note ?? paste.conversion { Text(note).role(.live).foregroundStyle(Tone.ink).accessibilityIdentifier("pasteNote") }
             if let problem = paste.problem { Text(problem).role(.live).foregroundStyle(Tone.bad) }
             ScrollView {
                 Text(paste.text.prefix(TerminalPaste.mostShown)).role(.code).foregroundStyle(Tone.ink).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading).padding(Space.m)

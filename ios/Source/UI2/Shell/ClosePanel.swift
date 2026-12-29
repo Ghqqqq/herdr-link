@@ -9,7 +9,7 @@ struct CloseNote: Equatable {
 
     var text: String { sentences.joined(separator: "") }
 
-    init(_ card: SessionCard) {
+    init(_ card: SessionCard, unclear: Bool = false) {
         if card.agent == .shell {
             sentences = ["这个终端里还在运行的东西会一起停下。"]
             stopsWork = true
@@ -24,6 +24,7 @@ struct CloseNote: Equatable {
         case .done, .idle, .stopped, .shell: break
         }
         if workers > 0 { words.append(words.isEmpty ? "后台还有 \(workers) 个 worker 在跑，关闭后会一起停下。" : "后台的 \(workers) 个 worker 也会停下。") }
+        if unclear, words.isEmpty { words.append("不确定它是否还在工作。继续关闭，没做完的工作也会停下。") }
         stopsWork = !words.isEmpty
         sentences = words + ["对话记录会留在 Mac 上，以后在“接着以前的”里就能找到。"]
     }
@@ -45,7 +46,8 @@ struct ClosePanel: View {
     var body: some View {
         VStack(alignment: .leading, spacing: Space.l) {
             if let card {
-                let note = CloseNote(card)
+                let unclear = app.actions.needsCloseWarning(card)
+                let note = CloseNote(card, unclear: unclear)
                 VStack(alignment: .leading, spacing: Space.s) {
                     Text(app.actions.title(card)).role(.name).foregroundStyle(Tone.ink).lines(2).accessibilityAddTraits(.isHeader)
                     Text(note.text).role(.said).foregroundStyle(Tone.dim).fixedSize(horizontal: false, vertical: true)
@@ -59,7 +61,7 @@ struct ClosePanel: View {
                 let row = type.isAccessibilitySize ? AnyLayout(VStackLayout(spacing: Space.s)) : AnyLayout(HStackLayout(spacing: Space.s))
                 row {
                     Button("取消", action: done).buttonStyle(.pill(.raised)).accessibilityIdentifier("closeCancel")
-                    Button(app.canAct(id) ? "关闭" : "连上后才能关闭") {
+                    Button(app.canAct(id) ? (unclear ? "仍要关闭" : "关闭") : "连上后才能关闭") {
                         app.actions.close(card, stopsWork: note.stopsWork, from: column)
                         done()
                     }

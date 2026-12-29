@@ -434,7 +434,9 @@ extension Array where Element == TerminalCell {
     }
 
     /// True when a long line runs on in the next row. Frames do not say so.
-    func runsInto(_ next: TerminalRow) -> Bool {
+    func runsInto(_ next: TerminalRow, cols: Int? = nil) -> Bool {
+        // Unlike live rows, history is not padded to the right edge.
+        if let cols, count != cols { return false }
         guard let last = last, let first = next.first else { return false }
         return !last.isBlank && !last.isFrame && !first.isBlank && !first.isFrame || last.width == 0 && !first.isBlank && !first.isFrame
     }

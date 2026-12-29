@@ -158,7 +158,7 @@ def duo(c,d,cut):
     for i,p in enumerate(items[d.first:d.first+cap],d.first):
         py=y+(i-d.first)*rh;pid=p["pane_id"]
         sel=idx==i;bg=SEL if sel else BG
-        color=TONES.get(p["kind"],BLUE);st=p["state"]
+        color=TONES.get(p["kind"],BLUE);st=p.get("outcome") or p["state"]
         c.bar(left,py,lw,rh,bg,"pickrow:"+pid if not sel else "go:"+pid)
         c.put(left+1,py,c.number(pid),color,bg,True)
         c.put(left+4,py,fit(p["desk_title"],lw-8,True),INK,bg,sel)
@@ -168,7 +168,7 @@ def duo(c,d,cut):
     if block:
         r=paint_question(c,block,rx,y,items[idx])+1
     elif n:
-        item=items[idx];pid=item["pane_id"];st=item["state"]
+        item=items[idx];pid=item["pane_id"];st=item.get("outcome") or item["state"]
         accent=TONES.get(item['kind'],BLUE)
         c.put(rx,y,fit(NAMES.get(item["kind"],"终端"),rw-10),accent,bold=True)
         state=word(item)
@@ -268,7 +268,7 @@ def home(c,d):
         count-=len(block.rows)
     d.first=max(0,min(idx,len(items)-count,max(d.first,idx-count+1)))
     for i,p in enumerate(items[d.first:d.first+count],d.first):
-        sy=y+i-d.first;pid=p["pane_id"];st=p["state"];tone=HUES[st]
+        sy=y+i-d.first;pid=p["pane_id"];st=p.get("outcome") or p["state"];tone=HUES[st]
         bg=SEL if idx==i else BG
         c.bar(1,sy,w-2,1,bg,"go:"+pid)
         c.put(2,sy,c.number(pid),TONES.get(p["kind"],BLUE),bg,True)

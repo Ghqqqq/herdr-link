@@ -254,10 +254,7 @@ struct EditRow: View {
     @ViewBuilder private var line: some View {
         ToolIcon(tool: .edit)
         ChangeLine(change: FeedWords.change(items))
-        if items.contains(where: { $0.state == .failed }) { failed }
     }
-
-    private var failed: some View { Text("没改成").role(.live).foregroundStyle(Tone.bad).layoutPriority(3) }
 
     @ViewBuilder private func detail(_ item: FeedItem) -> some View {
         if item.more == true { DetailView(item: item, chat: chat, memory: memory).padding(.top, Space.xs) }
@@ -272,7 +269,6 @@ struct EditRow: View {
             } label: {
                 HStack(spacing: Space.s) {
                     ChangeLine(change: FeedWords.change([item]))
-                    if item.state == .failed { failed }
                     Spacer(minLength: Space.s)
                     if item.more == true { Chevron(open: memory.isOpen(key)) }
                 }
@@ -284,9 +280,9 @@ struct EditRow: View {
     }
 
     private func file(_ file: FeedItem.File) -> some View {
-        let place = PathWords.parts(file.path)
-        return ChangeLine(change: .init(title: place.name, folder: place.folder, added: file.add, deleted: file.del, isFile: true))
-            .frame(minHeight: 30)
+        var part = items[0]
+        part.files = [file]
+        return ChangeLine(change: FeedWords.change([part])).frame(minHeight: 30)
     }
 }
 
@@ -296,11 +292,15 @@ private struct ChangeLine: View {
 
     var body: some View {
         Group {
-            if type.isAccessibilitySize {
+            if type.isAccessibilitySize || change.status != nil {
                 VStack(alignment: .leading, spacing: 2) {
                     title
                     if !change.folder.isEmpty { FolderText(folder: change.folder) }
-                    counts
+                    if change.applied { counts }
+                    if let status = change.status {
+                        Text(status).role(.live).foregroundStyle(change.failed ? Tone.bad : Tone.dim)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
                 }.frame(maxWidth: .infinity, alignment: .leading)
             } else {
                 HStack(alignment: .firstTextBaseline, spacing: 0) {

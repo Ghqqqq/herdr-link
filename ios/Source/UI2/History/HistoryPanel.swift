@@ -22,12 +22,14 @@ private struct HistoryPanel: View {
 
     var body: some View {
         let history = app.history, chats = history.chats
+        let separate = history.agent == nil && app.launches.commonAccess(on: history.store) == nil
         ScrollViewReader { scroll in
             ScrollView {
                 LazyVStack(spacing: 0) {
                     HistoryStart().id("top")
                     ForEach(chats) { chat in
-                        HistoryRow(chat: chat, isOpening: history.opening == chat.ref, isWaiting: history.opening != nil) {
+                        HistoryRow(chat: chat, access: separate ? app.launches.access(for: chat.agent, on: history.store) : nil,
+                                   isOpening: history.opening == chat.ref, isWaiting: history.opening != nil) {
                             // What comes of it needs the room of the keyboard.
                             UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
                             history.open(chat, app: app)
@@ -62,8 +64,6 @@ private struct HistoryStart: View {
     @Environment(AppModel.self) private var app
 
     var body: some View {
-        let kind = app.history.agent ?? .claude
-        let row = AccessRow(access: Binding { app.launches.access(for: kind, on: app.history.store) } set: { app.launches.choose($0, for: kind, on: app.history.store) }, agent: kind)
         VStack(alignment: .leading, spacing: 0) {
             if app.store.several {
                 MacPills(chosen: app.history.store, isLocked: app.history.opening != nil) { app.history.look(at: $0) }.padding(.horizontal, Space.xs).padding(.bottom, Space.xs)
@@ -92,17 +92,35 @@ private struct HistoryStart: View {
         .padding(.horizontal, Space.m).padding(.bottom, Space.xs)
         .hairline()
     }
+
+    @ViewBuilder private var row: some View {
+        let mac = app.history.store
+        if let kind = app.history.agent {
+            AccessRow(access: Binding { app.launches.access(for: kind, on: mac) } set: { app.launches.choose($0, for: kind, on: mac) }, agent: kind)
+        } else {
+            let access = app.launches.commonAccess(on: mac)
+            let name = access.map(Launches.name) ?? "跟随 Mac"
+            let note = access == .full ? "不再询问权限，信任文件夹，Codex 不用沙盒" :
+                access == .ask ? Launches.meaning(.ask, for: .claude) : "每个助手的启动方式写在对话旁"
+            StartRow(symbol: access == .full ? "lock.open" : "lock", name: name, note: note, sign: "arrow.left.arrow.right") {
+                app.launches.changeCommonAccess(on: mac)
+                Haptic.tick.play()
+            }
+            .accessibilityLabel("启动方式，\(name)").accessibilityIdentifier("access")
+        }
+    }
 }
 
 private struct HistoryRow: View, Equatable {
     let chat: PastChat
+    let access: LaunchAccess?
     let isOpening: Bool
     /// Another one is on its way.
     let isWaiting: Bool
     let open: () -> Void
     @Environment(\.dynamicTypeSize) private var type
 
-    nonisolated static func == (a: Self, b: Self) -> Bool { a.chat == b.chat && a.isOpening == b.isOpening && a.isWaiting == b.isWaiting }
+    nonisolated static func == (a: Self, b: Self) -> Bool { a.chat == b.chat && a.access == b.access && a.isOpening == b.isOpening && a.isWaiting == b.isWaiting }
 
     var body: some View {
         // One that is open in a session can be reached without its folder.
@@ -138,8 +156,9 @@ private struct HistoryRow: View, Equatable {
     }
 
     private func footer(_ gone: Bool) -> Text {
-        let place = "\(Words.agent(chat.agent)) 在 \(chat.folder == "~" ? "主目录" : chat.folder)"
+        var place = "\(Words.agent(chat.agent)) 在 \(chat.folder == "~" ? "主目录" : chat.folder)"
         if gone { return Text("目录已经不在了，\(place)") }
+        if let access { place = "\(Launches.name(access))，\(place)" }
         guard chat.open != nil else { return Text(place) }
         return Text("\(Text("开着").fontWeight(.semibold).foregroundStyle(Tone.ink))，\(place)")
     }

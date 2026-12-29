@@ -68,8 +68,15 @@ struct PageLink: Hashable {
     @ObservationIgnored private var watches: [NSKeyValueObservation] = []
     @ObservationIgnored private var work: Task<Void, Never>?
     @ObservationIgnored private var noteEnd: Task<Void, Never>?
+    @ObservationIgnored private var sockets = 0
+    @ObservationIgnored private var lostSockets = false
+    @ObservationIgnored private var missingPort: UInt16?
+    @ObservationIgnored private var extraPort: UInt16?
+    @ObservationIgnored private var clippedText = false
     /// Where the page is going, or was going when something went wrong.
     private var goal: URL?
+    /// There is no URL yet while the Mac is looking for this file.
+    private var requestedFile: MacFile?
     /// What the last load went over.
     @ObservationIgnored private var usedLease: WebLease?
     @ObservationIgnored private var files: [UInt16: Mount] = [:]
@@ -104,6 +111,8 @@ struct PageLink: Hashable {
         web.scrollView.panGestureRecognizer.addTarget(self, action: #selector(pulled))
         web.configuration.userContentController.removeAllScriptMessageHandlers()
         web.configuration.userContentController.add(Ear(self), contentWorld: Self.world, name: "painted")
+        web.configuration.userContentController.add(Ear(self), contentWorld: .page, name: "localSocket")
+        web.configuration.userContentController.addUserScript(Self.socketScript)
         watches = [
             web.observe(\.estimatedProgress) { [weak self] web, _ in MainActor.assumeIsolated { self?.progress = web.estimatedProgress } },
             web.observe(\.title) { [weak self] web, _ in MainActor.assumeIsolated { self?.title = String((web.title ?? "").prefix(200)) } },
@@ -134,14 +143,15 @@ struct PageLink: Hashable {
 
     /// The first line, or nil when the page has no title of its own. The title of
     /// the page before does not belong to the address of the next.
-    var name: String? { title.isEmpty || title == place || goal != nil && goal != url ? nil : title }
+    var name: String? { requestedFile != nil || title.isEmpty || title == place || goal != nil && goal != url ? nil : title }
 
     /// After a link that led nowhere the page with that link is still there.
-    private var isBelowProblem: Bool { problem != nil && hasPainted && goal != nil && goal != url }
+    private var isBelowProblem: Bool { problem != nil && hasPainted && (requestedFile != nil || goal != nil && goal != url) }
     var canGoBack: Bool { hasBefore || isBelowProblem }
 
     /// The second line: a file has its name, everything else its address.
     var place: String {
+        if let requestedFile { return requestedFile.name }
         guard let url = goal ?? url else { return Self.label(link.address) }
         guard let mount = mount(url) else { return PageAddress.label(url) }
         return url.path(percentEncoded: true) == mount.start ? mount.name : url.lastPathComponent
@@ -156,6 +166,7 @@ struct PageLink: Hashable {
 
     /// What can be edited and copied: the address, or the path on the Mac.
     var address: String {
+        if let requestedFile { return requestedFile.path }
         guard let url = goal ?? url else {
             switch link.address {
             case .local(let url), .web(let url): return url.absoluteString
@@ -172,6 +183,7 @@ struct PageLink: Hashable {
     }
 
     var isFile: Bool {
+        if requestedFile != nil { return true }
         if let url = goal ?? url { return mount(url) != nil }
         if case .file = link.address { return true }
         return false
@@ -179,7 +191,7 @@ struct PageLink: Hashable {
 
     /// Safari can open it as well.
     var outside: URL? {
-        guard let url = goal ?? url, case .web? = PageAddress(url, hosts: pages.store.webHosts) else { return nil }
+        guard requestedFile == nil, let url = goal ?? url, case .web? = PageAddress(url, hosts: pages.store.webHosts) else { return nil }
         return url
     }
 
@@ -193,6 +205,9 @@ struct PageLink: Hashable {
     /// Goes there in this page. Everything that has to wait does so in `work`.
     func open(_ address: PageAddress) {
         work?.cancel()
+        requestedFile = nil
+        missingPort = nil
+        extraPort = nil
         problem = nil
         isLoading = true
         progress = 0
@@ -208,6 +223,8 @@ struct PageLink: Hashable {
                 self.load(url)
             }
         case .file(let file):
+            if web.isLoading { web.stopLoading() }
+            requestedFile = file
             goal = nil
             guard let session = link.session ?? origin else { return fail(.file(.outside, name: file.name)) }
             work = Task { [weak self] in await self?.open(file, session) }
@@ -228,6 +245,7 @@ struct PageLink: Hashable {
             }
             files[port] = Mount(file: file, session: session, start: page.path, name: page.name.isEmpty ? file.name : page.name,
                                 token: page.token, lease: pages.store.webLease)
+            requestedFile = nil
             goal = url
             load(url)
         }
@@ -253,14 +271,28 @@ struct PageLink: Hashable {
 
     /// The same place again, from the network.
     func reload() {
-        guard problem == nil, !isCrashed, let url = web.url, url.scheme != "about" else { return again() }
+        guard requestedFile == nil, problem == nil, !isCrashed, let url = web.url, url.scheme != "about" else { return again() }
         isLoading = true
+        // The watch names at most 64 ports. On an explicit refresh also try
+        // the missing one, through the same checks as a typed localhost URL.
+        if let port = missingPort, extraPort == nil, pages.store.webPorts.count == 64,
+           !pages.store.webPorts.contains(Int(LocalTunnel.remote(port))), PageAddress.isLoopback(url.host ?? "") {
+            missingPort = nil
+            extraPort = port
+            work?.cancel()
+            work = Task { [weak self] in
+                guard let self, await self.pages.reach(port, for: self), !Task.isCancelled, self.web.url == url else { return }
+                self.web.reloadFromOrigin()
+            }
+            return
+        }
         // Styles and scripts of the Mac as well, see `load`.
         if PageAddress.isLoopback(url.host ?? "") { web.reloadFromOrigin() } else { web.reload() }
     }
 
     private func again() {
         isCrashed = false
+        if let requestedFile { return open(.file(requestedFile)) }
         guard let url = goal ?? url else { return open(link.address) }
         guard let mount = mount(url) else { return open(PageAddress(url, hosts: pages.store.webHosts) ?? link.address) }
         // The file may be a new one with the same name, so the Mac looks again.
@@ -270,6 +302,7 @@ struct PageLink: Hashable {
 
     func stop() {
         work?.cancel()
+        requestedFile = nil
         web.stopLoading()
         isLoading = false
         // What is on the screen is still the page before.
@@ -278,17 +311,20 @@ struct PageLink: Hashable {
 
     func goBack() {
         let staysHere = isBelowProblem
+        work?.cancel()
+        requestedFile = nil
         goal = nil
         problem = nil
         if !staysHere { web.goBack() }
     }
-    func goForward() { goal = nil; problem = nil; web.goForward() }
+    func goForward() { work?.cancel(); requestedFile = nil; goal = nil; problem = nil; web.goForward() }
 
     func setWide(_ value: Bool) {
         isWide = value
         let scripts = web.configuration.userContentController
         scripts.removeAllUserScripts()
         scripts.addUserScript(Self.paintScript)
+        scripts.addUserScript(Self.socketScript)
         if value { scripts.addUserScript(Self.wideScript) }
         reload()
     }
@@ -340,15 +376,36 @@ struct PageLink: Hashable {
         if case .silent(let port)? = problem?.kind, ports.contains(port) { again() }
     }
 
+    func connectionsEnded() {
+        if sockets > 0 { lostSockets = true }
+    }
+
+    private func socket(_ event: String) {
+        switch event {
+        case "open": sockets += 1
+        case "close": sockets = max(0, sockets - 1)
+        default:
+            guard let port = UInt16(event), port >= 1024, files[port] == nil, pages.shows(self),
+                  missingPort != port, !pages.store.webPorts.contains(Int(LocalTunnel.remote(port))) else { return }
+            missingPort = port
+            say("没连上 Mac 的 \(port) 端口，刷新再试。")
+        }
+    }
+
     /// The page comes back to the screen.
     func returned() {
-        if isCrashed { again() } else if problem != nil { again() }
+        if isCrashed || problem != nil { again() }
+        else if lostSockets {
+            lostSockets = false
+            say("网页的连接已断开，刷新可重新连接。")
+        }
     }
 
     /// Ports that this page needs, also after it was away.
     var doors: [(UInt16, LocalTunnel.Goal)] {
         let lease = pages.store.webLease
         var result = files.map { ($0.key, LocalTunnel.Goal.file($0.value.lease == lease ? $0.value.token : nil)) }
+        if let extraPort { result.append((extraPort, .port(LocalTunnel.remote(extraPort)))) }
         for url in [url, goal].compactMap({ $0 }) {
             if let port = PageAddress(url).flatMap(\.port), files[port] == nil { result.append((port, .port(LocalTunnel.remote(port)))) }
         }
@@ -358,6 +415,29 @@ struct PageLink: Hashable {
     // MARK: Paint
 
     static let world = WKContentWorld.world(name: "herdr")
+
+    /// WebKit does not tell the navigation delegate about a failed WebSocket.
+    /// Watch only local pages and report only the port, never the URL or data.
+    private static let socketScript = WKUserScript(source: """
+    (() => {
+      const local = host => ['localhost', '127.0.0.1', '[::1]'].includes(host) || host.endsWith('.localhost');
+      if (!local(location.hostname)) return;
+      const tell = event => { try { webkit.messageHandlers.localSocket.postMessage(event) } catch (_) {} };
+      window.WebSocket = new Proxy(WebSocket, {
+        construct(target, args, type) {
+          const socket = Reflect.construct(target, args, type), url = new URL(socket.url);
+          if (local(url.hostname)) {
+            socket.addEventListener('open', () => {
+              tell('open');
+              socket.addEventListener('close', () => tell('close'), {once: true});
+            }, {once: true});
+            socket.addEventListener('error', () => tell(url.port), {once: true});
+          }
+          return socket;
+        }
+      });
+    })();
+    """, injectionTime: .atDocumentStart, forMainFrameOnly: true, in: .page)
 
     /// Tells when the first words or pictures of a page are on the screen.
     static let paintScript = WKUserScript(source: """
@@ -389,7 +469,11 @@ struct PageLink: Hashable {
     private final class Ear: NSObject, WKScriptMessageHandler {
         weak var page: WebPage?
         init(_ page: WebPage) { self.page = page }
-        func userContentController(_ controller: WKUserContentController, didReceive message: WKScriptMessage) { page?.painted() }
+        func userContentController(_ controller: WKUserContentController, didReceive message: WKScriptMessage) {
+            if message.name == "painted" { page?.painted() }
+            else if message.frameInfo.isMainFrame, PageAddress.isLoopback(message.frameInfo.securityOrigin.host),
+                    let event = message.body as? String { page?.socket(event) }
+        }
     }
 
     fileprivate func painted() {
@@ -476,6 +560,17 @@ extension WebPage: WKNavigationDelegate {
     private static func isOfTheMac(_ action: WKNavigationAction) -> Bool { PageAddress.isLoopback(action.sourceFrame.securityOrigin.host) }
 
     func webView(_ webView: WKWebView, decidePolicyFor response: WKNavigationResponse, decisionHandler: @escaping @MainActor (WKNavigationResponsePolicy) -> Void) {
+        if response.isForMainFrame {
+            clippedText = response.response.url.flatMap(mount) != nil &&
+                (response.response as? HTTPURLResponse)?.value(forHTTPHeaderField: "X-Herdr-Truncated") == "1"
+        }
+        if response.isForMainFrame, let http = response.response as? HTTPURLResponse,
+           let url = http.url, mount(url) != nil, http.statusCode >= 400 {
+            decisionHandler(.cancel)
+            goal = url
+            fail(.file(http.statusCode == 404 ? .missing : http.statusCode == 403 ? .access : .failed, name: url.lastPathComponent))
+            return
+        }
         let disposition = (response.response as? HTTPURLResponse)?.value(forHTTPHeaderField: "Content-Disposition")?.lowercased() ?? ""
         guard response.canShowMIMEType, !(response.isForMainFrame && disposition.hasPrefix("attachment")) else {
             decisionHandler(.cancel)
@@ -513,7 +608,7 @@ extension WebPage: WKNavigationDelegate {
     private func isEmpty(_ webView: WKWebView) -> Bool { webView.url.map { $0.scheme == "about" } ?? true }
 
     func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
-        guard !isEmpty(webView) else { return }
+        guard requestedFile == nil, !isEmpty(webView) else { return }
         news = pages.news(of: self)
         isLoading = true
         problem = nil
@@ -521,8 +616,12 @@ extension WebPage: WKNavigationDelegate {
 
     func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
         guard !isEmpty(webView) else { return }
+        sockets = 0
+        lostSockets = false
+        missingPort = nil
         goal = nil
         note = nil
+        if clippedText { say("只显示前 1 MB，完整内容请在 Mac 上查看。") }
         mix()
         guard !hasPainted else { return }
         // Documents without scripts never tell when they are painted.
@@ -533,7 +632,7 @@ extension WebPage: WKNavigationDelegate {
     }
 
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
-        guard !isEmpty(webView) else { return }
+        guard requestedFile == nil, !isEmpty(webView) else { return }
         isLoading = false
         painted()
     }
@@ -541,16 +640,15 @@ extension WebPage: WKNavigationDelegate {
     func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) { failed(error as NSError) }
 
     func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
-        // Something is on the screen already, and it stays.
-        isLoading = false
+        failed(error as NSError)
     }
 
     private func failed(_ error: NSError) {
         // Cancelled by the next page, or by a decision above that has its own words.
-        guard error.code != NSURLErrorCancelled, !(error.domain == "WebKitErrorDomain" && [102, 204].contains(error.code)) else {
+        guard requestedFile == nil, error.code != NSURLErrorCancelled, !(error.domain == "WebKitErrorDomain" && [102, 204].contains(error.code)) else {
             return
         }
-        let url = error.userInfo[NSURLErrorFailingURLErrorKey] as? URL ?? goal
+        let url = error.userInfo[NSURLErrorFailingURLErrorKey] as? URL ?? goal ?? self.url
         goal = url
         guard let url, PageAddress.isLoopback(url.host ?? ""), let port = url.port.flatMap(UInt16.init(exactly:)) else { return fail(.failure(error, at: url)) }
         if pages.store.webLease == nil { return fail(.offline) }

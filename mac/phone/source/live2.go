@@ -60,7 +60,8 @@ type bridgeWorker struct {
 	pendingRoute                 *bridgeInput
 	statusUnknown, lookupUnknown bool
 	current                      *live2Conn
-	heard                        time.Time // the last line it wrote
+	heard                        time.Time // last reply for the current socket
+	silent                       time.Duration
 	remote                       string
 	peer                         string
 	route                        string
@@ -83,6 +84,8 @@ type live2Conn struct {
 	peer, remote string
 	nodes        nodeAPI
 	nodeNonces   map[string]bool
+	hostsReady   chan struct{}
+	hostNames    []string
 	ctx          context.Context
 	cancel       context.CancelFunc
 	out          live2Queue
@@ -419,11 +422,16 @@ func (w *bridgeWorker) detachLocked(c *live2Conn) {
 	if w.ctx.Err() != nil {
 		return
 	}
-	// A phone that waited this long and heard nothing met a process that hangs.
-	// The next socket would only wait again, so it gets a new one.
-	if w.heard.Before(c.opened) && time.Since(c.opened) >= v2Silence {
-		w.stopLocked()
-		return
+	// A built-in dial can have less than eight seconds left when it gets here.
+	// Count only time attached, never the gaps between visits.
+	if w.heard.Before(c.opened) {
+		w.silent += time.Since(c.opened)
+		if w.silent >= v2Silence {
+			w.stopLocked()
+			return
+		}
+	} else {
+		w.silent = 0
 	}
 	w.eventLocked("conn.close", c.id)
 	// A stopped timer may already be waiting for the hub lock.
@@ -631,6 +639,9 @@ func (m live2Message) encode() []byte {
 
 func (c *live2Conn) readPhone(g *browserGateway, ws *websocket.Conn) {
 	defer c.cancel()
+	if g.openPreview != nil {
+		c.startWebHosts(g.previewHost)
+	}
 	var web *webLease
 	defer func() { web.close() }()
 	var lease *previewLease
@@ -731,9 +742,6 @@ func (w *bridgeWorker) readOutput(out io.Reader) {
 	scanner := bufio.NewScanner(out)
 	scanner.Buffer(make([]byte, 64<<10), v2MacLimit+1)
 	for scanner.Scan() && w.ctx.Err() == nil {
-		w.h.Lock()
-		w.heard = time.Now()
-		w.h.Unlock()
 		m, kind := decodeLive2(scanner.Bytes())
 		var id uint64
 		if kind == "" || strings.HasPrefix(kind, "conn.") || strings.HasPrefix(kind, "preview.") || strings.HasPrefix(kind, "web.") || strings.HasPrefix(kind, "node.") ||
@@ -743,6 +751,9 @@ func (w *bridgeWorker) readOutput(out io.Reader) {
 		w.h.Lock()
 		c := w.current
 		ok := c != nil && c.id == id && c.currentLocked()
+		if ok {
+			w.heard = time.Now()
+		}
 		primary := ok && c.nodes != nil && c.peer == w.h.Device
 		w.h.Unlock()
 		if !ok {

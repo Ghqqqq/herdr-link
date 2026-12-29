@@ -695,6 +695,23 @@ const scenarios = {
     equal('result', h.results('1'), [''])
   },
 
+  async 'a refusal is told in the words of Claude itself'() {
+    const no = /^The user doesn't want to proceed with this tool use\./
+    for (const [answer, agent, stops, ends] of [
+      [{options: ['no']}, undefined, true, /wait for the user to tell you how to proceed\.$/],
+      [{options: ['no']}, 'helper', undefined, /wait for the user to tell you how to proceed\.$/],
+      [{text: 'use a copy'}, undefined, undefined, /To tell you how to proceed, the user said:\nuse a copy$/],
+      [{options: ['no'], text: 'use a copy'}, undefined, undefined, /the user said:\nuse a copy$/]]) {
+      const h = await session()
+      await h.turn('t1')
+      const asked = await h.dialog('one', {agent})
+      await h.answer('r1', h.card, answer)
+      await h.is('busy')
+      const {behavior, message, interrupt} = asked.verdict.decision
+      equal('refused', [behavior, interrupt, no.test(message), ends.test(message)], ['deny', stops, true, true])
+    }
+  },
+
   // A background agent
   async 'a dialog of a background agent outlives the main turn'() {
     for (const mode of ['default', 'auto']) { // bound to its hook, and for the keys

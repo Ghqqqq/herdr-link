@@ -120,7 +120,7 @@ import SwiftUI
     private func watch() {
         withObservationTracking {
             let sessions = store.sessions
-            let sure = sessions.filter { !store.of($0.id).isUnsure }, known = Set(sure.map(\.id))
+            let sure = sessions.filter { store.of($0.id).hasFreshInbox && !store.of($0.id).isUnsure }, known = Set(sure.map(\.id))
             herald.follow(sessions) { known.contains($0) }
             // A Mac that comes and goes tells the same again. That is no news.
             store.awake?.change(isWanted: store.isBusy, hasNews: sure.contains { heard[$0.id] != $0 })

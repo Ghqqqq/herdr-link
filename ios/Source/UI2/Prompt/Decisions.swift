@@ -21,7 +21,7 @@ extension AppStore {
 /// Nothing is queued, nothing is sent twice, and nothing passes without the gate.
 @MainActor @Observable final class Decisions {
     enum Choice: Equatable {
-        case approve, reject, option(String), options([String]), text
+        case approve, reject, option(String), options([String]), text, settled
 
         /// The part that names what was chosen: “已批准”, “已选「JSON」”.
         var said: String {
@@ -33,6 +33,7 @@ extension AppStore {
                 if labels.isEmpty { return "一项都没选" }
                 return labels.count == 1 ? "已选「\(Self.short(labels[0]))」" : "已选 \(labels.count) 项：" + Self.short(labels.joined(separator: "、"), 60)
             case .text: return "已回答"
+            case .settled: return "请求已处理"
             }
         }
 
@@ -43,6 +44,7 @@ extension AppStore {
             case .approve: return "批准已送达"
             case .reject: return "拒绝已送达"
             case .option, .options, .text: return "回答已送达"
+            case .settled: return said
             }
         }
 
@@ -54,6 +56,7 @@ extension AppStore {
             case .option(let label): return "选上「\(Self.short(label))」"
             case .options: return "提交"
             case .text: return "送到你的回答"
+            case .settled: return "处理请求"
             }
         }
 
@@ -260,7 +263,9 @@ extension AppStore {
                 return false
             }
         }
-        guard let picture = watch.now(), picture.prompt == prompt, picture.asking == asking,
+        var picture = watch.now()
+        picture?.takesTicksWithWords = card.agent == .claude
+        guard let picture, picture.prompt == prompt, picture.asking == asking,
               store.sessions.first(where: { $0.id == card.id })?.prompt == prompt,
               let pass = gate.pass(answer, picture, at: spot, touch: touch, now: CACurrentMediaTime()) else {
             // The next tap finds it open, once it has stood still.
@@ -276,7 +281,7 @@ extension AppStore {
         guard case .text(let text) = answer, prompt.multi == true else { return answer }
         let ticks = ticked(prompt, in: card.id)
         if prompt.assurance == .bound { return ticks.chosen.isEmpty ? answer : .both(ticks.ids(prompt), text) }
-        return card.takesEveryTick && ticks != Ticks(prompt) ? .both(ticks.ids(prompt), text) : answer
+        return (card.takesEveryTick || card.agent == .claude) && ticks != Ticks(prompt) ? .both(ticks.ids(prompt), text) : answer
     }
 
     /// Why the tap did not count, for the key that took it.
@@ -400,7 +405,9 @@ extension AppStore {
         guard entries[id]?.token == entry.token else { return }
         switch result {
         case .done, .sending:
-            entries[id]?.phase = .delivered(choice)
+            // Codex announces resolution to every client without naming the winner.
+            let settled = entry.card.agent == .codex && prompt.assurance == .bound
+            entries[id]?.phase = .delivered(settled ? .settled : choice)
             trails[id, default: Trail()].answered(prompt, with: Self.words(choice, answer))
             answering[id] = nil
             Haptic.success.play()

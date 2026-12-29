@@ -20,6 +20,9 @@ KEYS = {
 }
 KEYS.update((key.replace("-", "+"), KEYS[key]) for key in ("shift-left", "shift-right", "ctrl-]"))
 KEYS.update(("ctrl-" + c, bytes([ord(c) & 31])) for c in "abcdefghijklmnopqrstuvwxyz")
+for number, modifier in enumerate(("shift", "alt", "shift-alt", "ctrl", "shift-ctrl", "alt-ctrl", "shift-alt-ctrl"), 2):
+    for arrow, suffix in zip(("up", "down", "right", "left"), "ABCD"):
+        KEYS[f"{modifier}-{arrow}"] = f"\x1b[1;{number}{suffix}".encode()
 LINK = re.compile(r"""(?<![\w./@-])(?:https?://)?(?:localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1\]):"""
                   r"""([0-9]{2,5})(?![0-9a-zA-Z_@])(?:[/?#][^\s<>"'，。！？、；（）【】《》]{0,1500})?""", re.I)
 
@@ -94,7 +97,9 @@ class Terminal:
         self.worker = worker
         self.tid = tid
         self.dims = dims
+        self.wanted = dims
         self.view = view
+        self.draining = None
         self.ready = False
         self.watchdog = None
         self.manual = asyncio.Lock()
@@ -107,11 +112,12 @@ class Terminal:
         self.pane = None
 
     def active(self):
-        return self.worker.term is self
+        return self.worker.term is self or self.draining == self.worker.serial
 
     def send(self, kind, **fields):
         if self.active():
-            self.worker.send(dict(type="term." + kind, id=self.tid, view=self.view, **fields), owner=self)
+            self.worker.send(dict(type="term." + kind, id=self.tid, view=self.view, **fields),
+                             owner=None if kind == "echo" else self)
 
     def command(self, op, **fields):
         stream = self.proc.stdin
@@ -123,13 +129,36 @@ class Terminal:
             self.watchdog.cancel()
         self.watchdog = self.worker.loop.call_later(5, self.close, True, "busy")
 
+    def retire(self):
+        if not self.unwritten:
+            return self.close()
+        # Stop accepting keys now. The replacement waits on worker.control
+        # while previously accepted keys pass the same guards as usual.
+        self.worker.term = None
+        self.draining = self.worker.serial
+        self.worker.spawn(self.draining, self.finish())
+
+    async def finish(self):
+        try:
+            # Scheduled after the input tasks, behind them in the FIFO lock.
+            async with asyncio.timeout(.75):
+                async with self.manual:
+                    pass
+        except TimeoutError:
+            pass
+        finally:
+            if self.draining is not None:
+                self.close(code="input_failed" if self.unwritten else "closed")
+
     def close(self, inform=True, code="closed"):
         if self.watchdog:
             self.watchdog.cancel()
         if self.active():
-            self.worker.term = None
+            if self.worker.term is self:
+                self.worker.term = None
             if inform:
                 self.worker.send(dict(type="term.closed", id=self.tid, view=self.view, code=code))
+        self.draining = None
         if self.proc and self.task is not asyncio.current_task():
             self.task.cancel()
 
@@ -224,7 +253,7 @@ class Terminal:
         base64.b64decode(content, validate=True)
         if not self.ready:
             self.ready = True
-            self.send("ready")
+            self.send("ready", features=["term.keys"])
         if self.watchdog:
             self.watchdog.cancel()
             self.watchdog = None
@@ -238,8 +267,15 @@ class Terminal:
             require(n > self.n)
             if kind == "term.key":
                 key = message.get("key")
-                require(isinstance(key, str) and key in KEYS)
-                raw = KEYS[key]
+                if key == "newline":
+                    # Backslash + Return could submit after an odd number of
+                    # backslashes. Paste without a Return. Antigravity eats one LF.
+                    from screen import paste
+                    require(message.get("agent") in ("claude", "agy"))
+                    raw = paste("\n\n" if message["agent"] == "agy" else "\n").encode()
+                else:
+                    require(isinstance(key, str) and key in KEYS)
+                    raw = KEYS[key]
             else:
                 raw = typed(message.get("text"), newline=False).encode()
             to = None
@@ -258,13 +294,26 @@ class Terminal:
             self.unwritten.add(n)
             return self.input("input", n=n, generation=generation, raw=raw, to=to)
         if kind == "term.size":
-            cols, rows = size(message)
-            return self.input("resize", cols=cols, rows=rows)
+            self.wanted = size(message)
+            return self.resize(self.wanted)
         if kind == "term.scroll":
             require(message.get("direction") in ("up", "down"))
             return self.input("scroll", direction=message["direction"],
                               lines=integer(message.get("lines"), 1, 60))
         return self.worker.produce(self.history, integer(message.get("lines"), 1, 2400))
+
+    async def resize(self, dims):
+        for attempt in range(2):
+            if not self.active() or self.wanted != dims:
+                return
+            try:
+                return await self.input("resize", cols=dims[0], rows=dims[1])
+            except Exception as exc:
+                # A busy lock can expire before the frame watchdog even starts.
+                if attempt or self.watchdog or not isinstance(exc, Reject) or str(exc) != "busy":
+                    if self.active() and self.wanted == dims:
+                        self.close(code="busy")
+                    return
 
     async def input(self, op, n=None, generation=None, raw=None, to=None, **params):
         batch = None
@@ -299,7 +348,9 @@ class Terminal:
                     else:
                         if op == "resize":
                             dims = params["cols"], params["rows"]
-                            if self.dims == dims:
+                            # A fold back to the current size needs a full
+                            # repaint too, unless one is already on the way.
+                            if self.wanted != dims or self.dims == dims and self.watchdog:
                                 return
                             self.dims = dims
                             self.expect_frame()
@@ -336,11 +387,16 @@ class Terminal:
                 for _ in range(4):
                     current = herdr.resolve(self.tid)
                     require(current["pane_id"] == self.pane["pane_id"], "gone")
-                    if not batch.to:
+                    if not batch.to and self.draining is None:
                         break
-                    agent, key = batch.to
-                    require(agent == current["kind"], "changed")
-                    self.worker.inbox.check_recipient(current, key)
+                    if batch.to:
+                        agent, key = batch.to
+                        require(agent == current["kind"], "changed")
+                        self.worker.inbox.check_recipient(current, key)
+                    else:
+                        # No longer visible: never finish typing into a
+                        # replacement conversation in the same pane.
+                        require(herdr.identity(current) == herdr.identity(self.pane), "changed")
                     if "argv_session" in current or "binding_group" in current:
                         herdr.foreground(current)
                     try:

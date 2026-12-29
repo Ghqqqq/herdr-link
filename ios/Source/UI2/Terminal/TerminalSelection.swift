@@ -37,14 +37,14 @@ struct TerminalSelection: Equatable {
     }
 
     /// Lines that only wrapped at the edge become one line again.
-    static func text(_ rows: [(Int, TerminalRow)], _ selection: TerminalSelection) -> String {
+    static func text(_ rows: [(Int, TerminalRow)], _ selection: TerminalSelection, cols: Int? = nil) -> String {
         var result = ""
         for (index, item) in rows.enumerated() {
             let (row, line) = item
             var low = row == selection.from.row ? min(line.count, selection.from.col) : 0
             if low > 0, low < line.count, line[low].width == 0 { low -= 1 }
             let high = row == selection.to.row ? min(line.count, selection.to.col) : line.count
-            let wraps = index + 1 < rows.count && line.runsInto(rows[index + 1].1)
+            let wraps = index + 1 < rows.count && line.runsInto(rows[index + 1].1, cols: cols)
             result += line.string(in: low..<max(low, high), trimmed: !wraps && high == line.count)
             if index + 1 < rows.count, !wraps { result += "\n" }
         }

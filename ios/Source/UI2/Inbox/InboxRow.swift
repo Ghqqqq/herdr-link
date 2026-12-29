@@ -82,12 +82,18 @@ struct InboxRow: View, Equatable {
 
     private func time(_ stamp: String?) -> some View {
         HStack(alignment: .firstTextBaseline, spacing: 5) {
-            MarkView(mark: stuck != nil && !isLive ? .failed : Mark(card, unread: unread), frozen: frozen != nil).alignmentGuide(.firstTextBaseline) { $0[VerticalAlignment.center] + rise }
+            MarkView(mark: mark, frozen: frozen != nil).alignmentGuide(.firstTextBaseline) { $0[VerticalAlignment.center] + rise }
             Group {
-                if let stamp { Text(stamp) } else { ElapsedText(start: card.stateAt, frozen: frozen) }
+                if let stamp { Text(stamp) } else { ElapsedText(start: card.began, frozen: frozen) }
             }.role(.live).monospacedDigit().foregroundStyle(Tone.quiet)
         }
         .layoutPriority(1)
+    }
+
+    private var mark: Mark {
+        if stuck != nil && !isLive { return .failed }
+        if let outcome = card.outcome { return outcome == .stopped ? .stopped : .failed }
+        return Mark(card, unread: unread)
     }
 
     private var beat: Int {

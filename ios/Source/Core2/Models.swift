@@ -109,6 +109,8 @@ struct SessionCard: Codable, Equatable, Identifiable {
         static let fallback = Self.idle
     }
 
+    enum Outcome: String, Codable { case failed, limit, stopped }
+
     enum Feed: String, WireValue {
         case ready, none
         static let fallback = Self.none
@@ -119,6 +121,7 @@ struct SessionCard: Codable, Equatable, Identifiable {
     var title: String
     var folder: String
     var path: String?
+    var folderKey: String?
     var state: State
     var stateAt: Int64
     var activity: String?
@@ -145,6 +148,16 @@ struct SessionCard: Codable, Equatable, Identifiable {
     /// Which Mac it runs on, when there are several. Only for reading, see `Macs.sessions`.
     var mac: String?
     var fallback: Fallback?
+    var outcome: Outcome?
+    var end: String?
+    var background: Int?
+    /// For elapsed time and ordering only. Stop always names the Mac's original stateAt.
+    var localStart: Int64?
+    var began: Int64 { localStart ?? stateAt }
+
+    func readKey(_ key: String?) -> String {
+        key.map { "conversation \(agent.rawValue) \($0)" } ?? id
+    }
 
     /// What can be chosen from, or a page that can only be closed.
     var list: Prompt? {
@@ -197,8 +210,13 @@ extension SessionCard {
         if let value = try? c.decode(String.self, forKey: .path), !value.isEmpty {
             path = String(value.prefix(200))
         }
+        folderKey = try? c.decode(String.self, forKey: .folderKey)
         state = try c.decode(State.self, forKey: .state)
         stateAt = try c.timestamp(.stateAt)
+        localStart = try? c.timestamp(.localStart)
+        if state == .done || state == .idle { outcome = try? c.decode(Outcome.self, forKey: .outcome) }
+        if let value = try? c.decode(String.self, forKey: .end), (1...256).contains(value.utf8.count) { end = value }
+        if let count = try? c.decode(Int.self, forKey: .background), (1...1_000_000).contains(count) { background = count }
         activity = try? c.decode(String.self, forKey: .activity)
         preview = try? c.decode(String.self, forKey: .preview)
         lastItem = try? c.decode(String.self, forKey: .lastItem)
@@ -244,6 +262,13 @@ struct Usage: Codable, Equatable {
 }
 
 extension Usage {
+    func current(at now: Int64) -> Usage {
+        var row = self
+        if let weekAt, weekAt <= now { row.week = nil }
+        if let fiveHourAt, fiveHourAt <= now { row.fiveHour = nil }
+        return row
+    }
+
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         label = try c.decode(String.self, forKey: .label)
@@ -253,8 +278,8 @@ extension Usage {
         if let value = try? c.decode(Double.self, forKey: .fiveHour), (0...100).contains(value) { fiveHour = value }
         kind = try? c.decode(String.self, forKey: .kind)
         at = try? c.decode(Int64.self, forKey: .at)
-        weekAt = try? c.decode(Int64.self, forKey: .weekAt)
-        fiveHourAt = try? c.decode(Int64.self, forKey: .fiveHourAt)
+        weekAt = try? c.timestamp(.weekAt)
+        fiveHourAt = try? c.timestamp(.fiveHourAt)
     }
 }
 
@@ -306,6 +331,15 @@ struct Prompt: Codable, Equatable, Identifiable {
     /// stands, “11-20 / 1658”. Each way is an answer like a row.
     var flip: [String]?
     var range: String?
+
+    /// A new connection can replace the id, and a tick changes the fingerprint.
+    func sameWait(as previous: Prompt) -> Bool {
+        if fp == previous.fp { return true }
+        guard multi == true, previous.multi == true, kind == previous.kind, step == previous.step,
+              title == previous.title, detail == previous.detail else { return false }
+        let boxes = options.filter { $0.checked != nil }, old = previous.options.filter { $0.checked != nil }
+        return boxes.map(\.checked) != old.map(\.checked) && boxes.map(\.text) == old.map(\.text)
+    }
 }
 
 /// Something the assistant does when its name is sent, such as “/compact”.
@@ -436,6 +470,7 @@ struct FeedItem: Codable, Equatable, Identifiable {
     var turn: String?
     var state: State?
     var text: String?
+    var clipped: Bool?
     var label: String?
     var sub: String?
     var tool: Tool?
@@ -481,7 +516,7 @@ struct FeedItem: Codable, Equatable, Identifiable {
 
     // Delivery is exclusively managed by the phone, never decoded from the Mac.
     enum CodingKeys: String, CodingKey {
-        case id, kind, at, turn, state, text, label, sub, tool, files, questions, notice, more, nonce, worker, pictures
+        case id, kind, at, turn, state, text, clipped, label, sub, tool, files, questions, notice, more, nonce, worker, pictures
     }
 }
 
@@ -504,6 +539,7 @@ extension FeedItem {
         turn = try? c.decode(String.self, forKey: .turn)
         state = try? c.decode(State.self, forKey: .state)
         text = try? c.decode(String.self, forKey: .text)
+        clipped = try? c.decode(Bool.self, forKey: .clipped)
         label = try? c.decode(String.self, forKey: .label)
         sub = try? c.decode(String.self, forKey: .sub)
         tool = try? c.decode(Tool.self, forKey: .tool)

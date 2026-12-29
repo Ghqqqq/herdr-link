@@ -306,11 +306,17 @@ import WebKit
 
     private func endMac() {
         guard usesMac else { return }
+        connectionsEnded()
         usesMac = false
         store.watchWeb(false)
         tunnel.close()
         lease = nil
         getReady()
+    }
+
+    private func connectionsEnded() {
+        current?.connectionsEnded()
+        for page in kept { page.connectionsEnded() }
     }
 
     // MARK: Ready before the tap
@@ -375,6 +381,7 @@ import WebKit
         guard isOpen else { return }
         portList += 1
         if lease != store.webLease {
+            if lease != nil { connectionsEnded() }
             lease = store.webLease
             tunnel.use(lease.map(Self.tunnelLease))
             if lease != nil {
@@ -399,6 +406,7 @@ import WebKit
         case .background:
             guard !isAway else { return }
             isAway = true
+            connectionsEnded()
             tunnel.pause()
             if usesMac { store.watchWeb(false) }
             getReady()

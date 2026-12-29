@@ -50,13 +50,13 @@ struct Ask: Equatable {
             lead = "计划写好了，照着做吗？"
             body = Self.plans.contains(title) ? "" : title
             plan = Self.unbroken(detail)
-            source = detail.isEmpty ? nil : detail
-            isIncomplete = detail.isEmpty
+            isIncomplete = detail.allSatisfy(\.isWhitespace)
+            source = isIncomplete ? nil : detail
         } else if Self.commands.contains(title) {
             lead = "想运行"
             shape = .command
             body = detail
-            isIncomplete = body.isEmpty
+            isIncomplete = body.allSatisfy(\.isWhitespace)
         } else if isEdit {
             lead = Self.edits[title] ?? Self.made(title)?.0 ?? ""
             shape = .file
@@ -64,7 +64,9 @@ struct Ask: Equatable {
             var lines = Self.lines(detail)
             body = Self.made(title)?.1 ?? (lines.isEmpty ? "" : lines.removeFirst())
             code = lines.filter { $0 != body }
-            lacksChanges = (prompt.diff ?? "").isEmpty && code.isEmpty
+            let preview = title == "Would you like to make the following edits?" ? code.contains { $0.wholeMatch(of: #/ +\d+ [+-].*/#) != nil } : !code.isEmpty
+            lacksChanges = (prompt.diff ?? "").allSatisfy(\.isWhitespace) && !preview
+            isIncomplete = lacksChanges || body.isEmpty || body == "unavailable"
         } else if let known = Self.others[title] {
             lead = known
             body = Self.unwrapped(detail)
@@ -84,6 +86,7 @@ struct Ask: Equatable {
             body = detail
             shape = .command
         }
+        if prompt.kind != .menu, prompt.more == true { isIncomplete = true }
         if let name = Self.file(of: prompt.diff), !title.contains(name), !detail.contains(name) { file = name }
     }
 

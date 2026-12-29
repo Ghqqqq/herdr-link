@@ -366,6 +366,12 @@ class Previews(unittest.TestCase):
         with self.assertRaises(Reject):
             QuestionView("s", Request("r", "approval", (q,)))
 
+    def test_no_consent_for_an_empty_command_or_unseen_edit(self):
+        for q in (self.preview("Bash", command=" "), self.preview("Write", file_path="x", content="x" * 40000),
+                  self.preview("WebFetch", url=" ", prompt="Title?"), self.preview("Read", file_path=" ")):
+            self.assertEqual([o.role for o in q.options], ["reject"])
+        self.assertEqual(self.preview("Write", file_path="x", content="x\n" * 20000).options[0].role, "accept")
+
     def test_diff_stops_at_complete_utf8_line(self):
         line = "桃" * 41
         q = self.preview("Write", file_path="new.txt", content=(line + "\n") * 400)

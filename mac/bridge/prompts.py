@@ -227,6 +227,8 @@ class Parsed:
     queue_frame: str = ""  # Only for an unobstructed folded queue with an empty editor.
     menu_action: str = ""  # What Return does after an arrow, including its scope.
     window: tuple = ()  # First row, last row and total, when the list says.
+    plan_choices: tuple = ()  # Only the verified Codex implementation popup.
+    plan_current: object = None
 
 
 def _same_action(first, now):
@@ -301,7 +303,7 @@ def flipped(first, now, direction):
 
 def ready(first: Parsed, now: Parsed | None, step: Step, text: str | None) -> bool:
     """Only for subsequent steps. The first step requires a full fp match."""
-    if now is None or first.base != now.base:
+    if now is None or first.base != now.base or first.plan_current and not first.plan_current():
         return False
     expected = step.before
     if expected is None:
@@ -331,7 +333,7 @@ def ready(first: Parsed, now: Parsed | None, step: Step, text: str | None) -> bo
 def selections(agent: str, parsed: Parsed, options: list[str], *, write_in=False) -> list[Step] | None:
     """One checked key at a time. Only the final Enter submits/advances."""
     state = parsed.state
-    if (agent not in ("claude", "agy") or state.mode != "multi" or state.draft
+    if (agent not in ("claude", "agy") or state.mode != "multi" or state.draft or parsed.preview
             or not parsed.prompt.get("multi")):
         return None
     # Antigravity accepts an empty selection. Claude shows "Not answered"
@@ -907,6 +909,9 @@ def _finish(agent, kind, title, *, detail="", note="", warning="", diff="", step
     if partial:
         prompt["more"] = True
     _require(actions or state.draft)
+    if partial and question:
+        prompt.update(options=[], freeText=False, warning="窗口里只显示了部分问题，请到终端里回答")
+        actions.clear()
     # Losing colour can move entire words from a label to its hint. That
     # is the same request. Keep exact unredacted content in the action fp.
     facts = (agent, kind, title, detail, note, warning, diff, step, options, context, advance)
@@ -1045,15 +1050,42 @@ def _codex_plan(lines, start, width):
     plan = ""
     for i in range(start - 1, -1, -1):
         if lines[i].strip() in ("Proposed Plan", "• Proposed Plan", "Proposed Plan:"):
-            plan = _prose(lines[i + 1:start], width - 2, padding=2)
+            end = start
+            while end > i + 1 and (not lines[end-1].strip() or re.fullmatch(r"(?:▸ )?Worked for .+", lines[end-1].strip())):
+                end -= 1  # Codex says there how long the turn took
+            plan = _prose(lines[i + 1:end], width - 2, padding=2)
             break
     keys = [_move(menu.state(), n, "enter") for n in range(1, 4)]
     # An unfamiliar heading cannot supply the card's plan. Still bind
     # the adjacent passage so a different proposal cannot inherit its keys.
     before = _trim(lines[:start])
     context = "" if plan or len(before) < 2 else "\n".join(before)
-    return _approval("codex", _PLAN, menu, plan, ["accept", "accept", "reject"], keys,
-                     kind="plan", context=context)
+    result = _approval("codex", _PLAN, menu, plan, ["accept", "accept", "reject"], keys,
+                       kind="plan", context=context)
+    result.plan_choices = result.prompt["options"], result.actions
+    return result if plan else _decline(result)
+
+
+def _decline(parsed):
+    options = [o for o in parsed.prompt["options"] if o["role"] == "reject"]
+    return replace(parsed, prompt=dict(parsed.prompt, options=options),
+                   actions={o["id"]: parsed.actions[o["id"]] for o in options})
+
+
+def codex_plan(parsed, proposal, current):
+    """Keep the checked popup's screen fingerprint for the final key guard."""
+    def letters(text):
+        return "".join(c for c in text if c.isalnum())  # the terminal wraps it and draws the Markdown
+    visible = parsed.prompt.get("detail")
+    text = proposal and proposal[1]
+    known = text and len(text.encode()) <= PLAN_LIMIT and _public(text) == text
+    if visible and not (known and letters(visible) == letters(text)):
+        return parsed  # what stands above the keys is what they answer
+    if not known:
+        return _decline(parsed)
+    options, actions = parsed.plan_choices
+    return replace(parsed, prompt=dict(parsed.prompt, options=options, detail=text),
+                   actions=actions, plan_current=current)
 
 
 def _codex_approval(lines, preview, width):
@@ -1128,13 +1160,26 @@ def _codex_approval(lines, preview, width):
         else:
             _require(i < cancel and row.hint in ("a", "p"))
             roles[i] = "accept_more"
-    return _approval("codex", title, menu, detail, roles, keys, note=note, warning=warning,
-                     diff=diff, context=preview, detail_label=detail_label)
+    if title == _EDITS:
+        path = detail.removeprefix(detail_label).strip()
+        if not diff and preview:
+            # Only an adjacent, named preview of this destination can supply the lines.
+            names = re.findall(r"(?m)^• (?:Edited|Added|Deleted) (.+) \(\+\d+ -\d+\)$", preview)
+            if (len(names) == 1 and (path == names[0] or path.endswith("/" + names[0]))
+                    and re.search(r"(?m)^ +\d+ [+-]", preview)
+                    and len((detail + "\n" + preview).encode()) <= 4096):
+                detail += "\n" + preview
+        shown = path and path != "unavailable" and (diff or detail.endswith("\n" + preview) and preview)
+    result = _approval("codex", title, menu, detail, roles, keys, note=note, warning=warning,
+                       diff=diff, context=preview, detail_label=detail_label)
+    return _decline(result) if title == _EDITS and not shown else result
 
 
 def _codex_question(lines, width):
-    m = re.fullmatch(r"Question (\d+/\d+)(?: \(([1-9]\d?) unanswered\))?", lines[0].strip())
+    m = re.fullmatch(r"Question (\d+/\d+)(?: \(([1-9]\d?) unanswered\))?"
+                     r"(?: · auto-resolves in (?:1m 00|[1-5]?\d)s)?", lines[0].strip())
     _require(m)
+    _require(not lines[0].endswith(" in 0s"))
     step = m[1]
     current, total = _step(step)
     _require(int(m[2] or 0) <= total)
@@ -2077,8 +2122,9 @@ def _agy_panel(lines, heading):
 def _agy_preview(body, create, *, numbered):
     _require(len(body) >= 2)
     shortcut = body[-1].strip() == "shift+tab to auto-approve file edits"
-    if numbered:
-        _require(shortcut == (not create))
+    # In accept-edits mode the hint is not there, although a path outside of the
+    # workspace still asks.
+    _require(not (numbered and shortcut and create))
     if shortcut:
         body = _trim(body[:-1])
     note = ""
@@ -2298,7 +2344,8 @@ def _agy(lines, ansi, width):
     detail, diff = (_body(body), "") if command else _patch(body)
     if create and not diff:
         detail, diff = _agy_additions(detail, match[1])
-    return _approval("agy", title, menu, detail, roles, diff=diff, detail_label=match[1])
+    result = _approval("agy", title, menu, detail, roles, diff=diff, detail_label=match[1])
+    return result if command or diff else _decline(result)
 
 
 # Unlike a tool approval, these are entire startup screens. A transcript,
@@ -3663,6 +3710,8 @@ _AGY_COMPOSER = re.compile(
     r"(?:(?:\? for shortcuts|esc to cancel|Press up to edit queued messages) +)?"
     r"(?:(?:auto|accept-edits|plan) · )?" + _MODEL +
     r"|Press up to edit queued messages")
+# What goes on behind the conversation stands between the editor and the status.
+_AGY_TASK = re.compile(r"  [^\w\s] (?:\[\d\d:\d\d:\d\d\] |Agent\()\S.*|  [↑↓…] \d+ more")
 _PASTE = re.compile(r"\[Pasted text #[1-9]\d*(?: \+(\d+) lines?| (\d+) chars?)?\]")
 _CONTENT = re.compile(r"\[Pasted Content (\d+) chars?\]")
 _AGY_MEDIA = re.compile(r"▸ 📎 ([1-9][0-9]{0,5}) media attached(?: \(.+\))? +\(\S+ to expand\)")
@@ -3988,6 +4037,17 @@ def _completion(agent, field, prefix, footer, width):
     return prefix
 
 
+def _rails(agent, rows, rules):
+    """The rules above and below the editor, and where its status begins."""
+    top, bottom, foot = *rules[-2:], rules[-1] + 1
+    if agent == "agy" and len(rules) > 2:
+        tasks = rows[top+1:bottom]
+        if (tasks and all(_AGY_TASK.fullmatch(s) and not _HOLDS_INPUT.search(s) for s in tasks)
+                and _RULE.fullmatch(rows[bottom]) and rules[-3] + 1 < top):
+            top, bottom = rules[-3:-1]
+    return top, bottom, foot
+
+
 def _input(agent, screen, *, after_paste=False):
     _require(agent in _MARKER)
     return _read_input(agent, screen, _lines(screen, editor=True), after_paste)
@@ -3998,8 +4058,10 @@ def _read_input(agent, screen, lines, after_paste):
              if line.startswith("─") and (_RULE.fullmatch(line) or
                 agent == "claude" and _SESSION_RULE.fullmatch(line) or agent == "agy" and _AGY_RULE.fullmatch(line))]
     _require(len(rules) >= 2)
-    top, bottom = rules[-2:]
-    _require(top+1 < bottom and bottom+1 < len(lines))
+    top, bottom, foot = _rails(agent, lines, rules)
+    _require(top+1 < bottom and foot < len(lines))
+    # With the arrow in that list the letters go there.
+    _require(agent != "agy" or not _AGY_TASK.fullmatch("  " + lines[top+1][2:]))
     width = len(lines[bottom]) if _RULE.fullmatch(lines[bottom]) else _input_width(lines[bottom])
     _require((_RULE.fullmatch(lines[top]) and len(lines[top]) == width or
               agent == "claude" and _SESSION_RULE.fullmatch(lines[top]) and _input_width(lines[top]) == width)
@@ -4010,7 +4072,7 @@ def _read_input(agent, screen, lines, after_paste):
     raw = screen.ansi.replace("\r\n", "\n").split("\n") if screen.ansi else plain
     _require(all(c == "\u200d" or unicodedata.category(c) not in ("Cc", "Cs", "Cf", "Zl", "Zp")
                  for c in re.findall(r"[^ -~─]", "".join(plain[top:]))))
-    footer = lines[bottom+1:]
+    footer = lines[foot:]
     start = top+1
     if agent == "claude":
         _require(engine.claude_backdrop(lines, screen.ansi) is None)
@@ -4097,7 +4159,7 @@ def _read_input(agent, screen, lines, after_paste):
         prefix = _completion(agent, field, prefix, footer, width)
     else:
         _require(agent != "codex" or "Shell mode" not in status)
-        _status(agent, footer, width, raw[bottom+1:])
+        _status(agent, footer, width, raw[foot:])
     if agent == "claude":
         # In the list below the editor the cursor is there instead. The first
         # letter brings it back, and Return is only pressed after a look.
@@ -4315,11 +4377,11 @@ def _editor_busy(agent, screen):
              or agent == "agy" and _AGY_RULE.fullmatch(s) or agent == "claude" and _SESSION_RULE.fullmatch(s))]
     if len(rules) < 2:
         return False
-    top, bottom = rules[-2:]
-    if (top+1 >= bottom or bottom+1 >= len(rows) or not rows[top+1].startswith((_MARKER[agent], "»", "!"))
+    top, bottom, foot = _rails(agent, rows, rules)
+    if (top+1 >= bottom or foot >= len(rows) or not rows[top+1].startswith((_MARKER[agent], "»", "!"))
             or not all(not s or s.startswith("  ") for s in rows[top+2:bottom])):
         return False
-    return (_takes_keys(agent, rows[bottom+1:]) or _above_editor(agent, rows[:top])
+    return (_takes_keys(agent, rows[foot:]) or _above_editor(agent, rows[:top])
             or agent == "agy" and _takes_keys(agent, [rows[bottom].strip("─ ")])
             or agent == "codex" and (rows[top+1][2:].startswith(("Viewing sub-agent", "Input disabled"))
                                     or any(_CODEX_QUERY.match(s) for s in screen.ansi.split("\n")[bottom+1:])))
@@ -4462,7 +4524,7 @@ def _asks_above(agent, rows):
         _RULE.fullmatch(rows[end+1].strip()) and re.match(r">(?:\s|$)", rows[end+2]))
 
 
-def looks_open(agent: str, screen: Screen) -> bool:
+def looks_open(agent: str, screen: Screen, *, cleared=None) -> bool:
     """Detect who owns input independently of parseability and Herdr status.
 
     A later ordinary composer supersedes transcript examples. A Codex tip
@@ -4477,7 +4539,9 @@ def looks_open(agent: str, screen: Screen) -> bool:
         return True
     if agent == "codex" and _folded([s.rstrip() for s in screen.text.splitlines()]):
         return True
-    if clear(agent, screen):
+    if cleared is None:
+        cleared = clear(agent, screen)
+    if cleared:
         return False
     if _asks_above(agent, screen.text.splitlines()):
         return True

@@ -8,10 +8,12 @@ struct TerminalPaste: Equatable {
 
     let text: String
     let lineCount: Int
+    private(set) var convertedTabs = false
 
     init?(_ raw: String) {
         // Far beyond what anybody would paste into a terminal. Not worth the work.
-        guard raw.utf8.count <= Self.mostBytes else { text = String(raw.prefix(2000)); lineCount = .max; return }
+        guard raw.utf8.count <= Self.mostBytes else { text = ""; lineCount = .max; return }
+        convertedTabs = raw.utf8.contains(9)
         let plain = raw.replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\r", with: "\n").replacingOccurrences(of: "\t", with: "    ")
         let clean = String(String.UnicodeScalarView(plain.unicodeScalars.filter { $0.value == 10 || $0.properties.generalCategory != .control }))
         let trimmed = clean.trimmingCharacters(in: .newlines)
@@ -21,18 +23,21 @@ struct TerminalPaste: Equatable {
     }
 
     /// Several lines act at once. A very long one cannot be checked at the cursor.
-    var needsReview: Bool { lineCount > 1 || text.count > 400 }
+    var needsReview: Bool { convertedTabs || lineCount > 1 || text.count > 400 }
 
     /// What the whole of it does in a shell, or nothing when a part could not be
     /// sent. A part of a paste is never sent instead.
     var steps: [PasteStep] {
         guard problem == nil else { return [] }
         guard lineCount > 1 else { return [.text(text)] }
-        return text.split(separator: "\n").flatMap { [.text(String($0)), .enter] }
+        return text.split(separator: "\n", omittingEmptySubsequences: false).flatMap { line -> [PasteStep] in
+            line.isEmpty ? [.enter] : [.text(String(line)), .enter]
+        }
     }
 
     /// Why nothing of it can be sent to a shell.
     var problem: String? {
+        if text.isEmpty { return "这段超过了 1 MB，没有发出去。请分几次粘贴。" }
         if lineCount > Self.mostLines { return "一次最多 \(Self.mostLines) 行。请分几次粘贴，或在 Mac 上放进文件里执行。" }
         if text.count > Self.mostShown { return PasteStep.tooLong }
         return PasteStep.problem(text.components(separatedBy: "\n").filter { !$0.isEmpty }.map { .text($0) })
@@ -91,7 +96,7 @@ struct PasteResult: Equatable {
     var note: String? {
         switch reason {
         case .done: return nil
-        case .refused, .stopped: return canGoOn ? "停下了。下面这些还没有发出去。" : "停下了。最后一行已经填入，还没有执行。下面是没发出去的，需要的话可以拷贝。"
+        case .refused, .stopped: return canGoOn ? "停下了。下面这些还没有发出去。" : "停下了。还有回车没有送到。下面是剩下的内容，需要的话可以拷贝。"
         case .uncertain: return "停下了。最后一行可能已经送到，请先看终端。下面是剩下的，需要的话可以拷贝。"
         case .unclear: return "没有发出去。光标前面的内容刚刚变过，或者还看不清。请再看一次。"
         case .moved: return "停下了，终端已经不是刚才那个。下面是没发出去的，需要的话可以拷贝。"
@@ -100,6 +105,15 @@ struct PasteResult: Equatable {
 }
 
 extension Array where Element == PasteStep {
-    var text: String { compactMap { if case .text(let line) = $0 { return line } else { return nil } }.joined(separator: "\n") }
-    var lineCount: Int { reduce(0) { if case .text = $1 { return $0 + 1 } else { return $0 } } }
+    var text: String {
+        var value = ""
+        for step in dropLast(last == .enter ? 1 : 0) {
+            switch step {
+            case .text(let line): value += line
+            case .enter: value += "\n"
+            }
+        }
+        return value
+    }
+    var lineCount: Int { reduce(last == nil || last == .enter ? 0 : 1) { $0 + ($1 == .enter ? 1 : 0) } }
 }

@@ -35,7 +35,7 @@ from paint import ESC, width
 from phone_page import PhonePage
 from remote import Remote, link_status, run_link
 from runtime import (
-    BASE, KEYS, LABELS, NAMES, PANE, SAID, STATES, DeskError, Publisher, Watch, api, clean, collect, compact, current,
+    BASE, KEYS, LABELS, NAMES, OUTCOMES, PANE, SAID, STATES, DeskError, Publisher, Watch, api, clean, collect, compact, current,
     focus, home, launch, list_folder, look, named, open_home, project, quick_state, report, same_folder, snapshot, task_state,
     tell_apart,
     usual_folders,
@@ -162,7 +162,7 @@ class Desk:
         self.told = False       # the start is over and the missing bridge was mentioned
         self.joined = 0         # wall clock of the last connection
         self.current_at = 0     # wall clock of the last current data
-        self.states = {}        # terminal id -> (conversation, state, began, known)
+        self.states = {}        # terminal id -> (conversation, state, began, known, question)
         self.queue = {}         # pane id -> (state, order of arrival)
         self.arrivals = 0
         self.crews = {}         # terminal id -> (conversation, when, workers)
@@ -198,6 +198,7 @@ class Desk:
         self.rename_for = None
         self.writing = self.write_for = None
         self.write_draft = ""
+        self.write_drafts = {}
         self.folder = BASE
         self.dirs = []
         self.loading = False
@@ -504,9 +505,10 @@ class Desk:
             p["spot"] = "标签 "+p["tab_label"] if tabs.count(p["tab_label"]) == 1 and p["tab_label"] else "窗格 "+p["pane_id"]
         for p in sorted(rows, key=lambda p: p["since"] or 0):
             old = self.queue.get(p["pane_id"])
-            if not old or old[0] != p["state"]:
+            key = (p["state"], p["key"], p["since"]) if p["state"] == "needs_you" else p["state"]
+            if not old or old[0] != key:
                 self.arrivals += 1
-                self.queue[p["pane_id"]] = (p["state"], self.arrivals)
+                self.queue[p["pane_id"]] = (key, self.arrivals)
         for r in rows:
             if r["who"] in working and r["card"].get("turn", r["state"]) in ("idle", "done"):
                 self.usage_schedule.ended(r["kind"], time.monotonic())
@@ -711,6 +713,8 @@ class Desk:
         if not any(c.isalnum() for c in preview):
             preview = ""
         busy = p["crew"] and p["crew"].get("running", 0)+p["crew"].get("waiting", 0)
+        result = card.get("outcome")
+        p["outcome"] = result if result in OUTCOMES and p["state"] in ("idle", "done") else None
         if p["state"] == "working":
             line = activity or ("正在启动" if p["raw"] == "booting" else "")
             if busy and "worker" not in line:
@@ -722,6 +726,13 @@ class Desk:
             line = "输入 fg 回到前台"
         else:
             line = preview or activity
+        if p["state"] in ("done", "idle") or p["state"] == "working" and card.get("turn") == "idle":
+            background = card.get("background")
+            if type(background) is int and background > 0:
+                line = f"后台 {background} 个"+("，"+line if line else "")
+            if result in OUTCOMES:
+                p["unread"] = False
+                line = OUTCOMES[result]+("，"+line if line else "")
         p["line"] = line
         p["asks"] = " ".join(read(seal(p["prompt"])).summary.split()) if p["prompt"] else ""
 
@@ -746,11 +757,17 @@ class Desk:
         if began is None:
             return last, last
         old = self.states.get(tid)
-        if old and old[:2] == (card.get("key"), card["state"]):
+        question = (p.get("prompt") or {}).get("fp"), began, self.joined
+        same = old and old[:2] == (card.get("key"), card["state"])
+        if same and (card["state"] != "needs_you" or began == old[4][1]
+                     or self.joined != old[4][2] and question[0] == old[4][0]):
             began, known = min(began, old[2]), old[3] or began > self.joined+4000
         else:
-            known = began > self.joined+4000
-        self.states[tid] = (card.get("key"), card["state"], began, known)
+            known = bool(same) or began > self.joined+4000 or card["state"] == "needs_you" and began < self.joined
+        if card["state"] == "needs_you" and not known and last:
+            # A later tool result doesn't move an already waiting question.
+            began, known = min(began, last), True
+        self.states[tid] = (card.get("key"), card["state"], began, known, question)
         if card["state"] == "needs_you":
             return (began if known else last), last
         return (began if known else None), last or (began if known else None)
@@ -1039,7 +1056,11 @@ class Desk:
             return False
         self.shut()
         if self.write_for != bound:
-            self.write_draft = ""
+            if self.write_for and self.write_draft:
+                self.write_drafts[self.write_for] = self.write_draft
+                if len(self.write_drafts) > 64:
+                    self.write_drafts.pop(next(iter(self.write_drafts)))
+            self.write_draft = self.write_drafts.pop(bound, "")
         self.writing = self.write_for = bound
         self.steered = True
 
@@ -1055,8 +1076,7 @@ class Desk:
                 self.notify("请先填写回答")
             elif self.decide():
                 text = self.write_draft
-                self.writing = self.write_for = None
-                self.write_draft = ""
+                self.writing = None
                 picks = [o["id"] for o in row["prompt"]["options"] if o.get("checked") is True]
                 fields = {"options": picks} if picks else {}
                 self.send_answer(row, "发送回答", text=text, **fields)
@@ -1089,6 +1109,7 @@ class Desk:
             self.ticked[row["pane_id"]] = (prompt, fields["option"], row["who"])
         ticket = self.client.answer(tid, prompt, **fields)
         self.flows.append(dict(ticket=ticket, prompt=prompt, id=prompt["id"], tid=tid, said=words,
+                               written=self.write_binding(row) if "text" in fields else None,
                                phase="sending", until=0, quick=quick, pane=row["pane_id"], who=row["who"],
                                title=row["title"], since=row["since"]))
         self.settle()
@@ -1112,6 +1133,10 @@ class Desk:
                 continue
             if ticket.state == "done":
                 if flow["phase"] == "sending":
+                    if bound := flow.get("written"):
+                        self.write_drafts.pop(bound, None)
+                        if self.write_for == bound:
+                            self.write_for, self.write_draft = None, ""
                     flow["phase"], flow["until"] = "done", now+(.15 if flow["quick"] else HOLD)
                     changed = True
                 elif now >= flow["until"]:
@@ -1125,6 +1150,9 @@ class Desk:
             if ticket.state == "rejected":
                 # Nothing was written. The same request can be answered again once this was in view.
                 self.answered.pop((flow["tid"], flow["id"]), None)
+                if (flow.get("written") and self.write_for == flow["written"] and not self.view
+                        and self.write_binding(self.row(self.picked)) == self.write_for):
+                    self.writing = self.write_for
                 text = f"没有{flow['said']}。{ticket.message}"
             else:
                 self.answered[flow["tid"], flow["id"]] = "unclear"

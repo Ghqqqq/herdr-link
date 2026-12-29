@@ -482,17 +482,17 @@ private extension TerminalSession.CommandLine {
 
     func testPasteWaitsForEveryAnswer() async throws {
         let steps = try XCTUnwrap(TerminalPaste("one\n\ntwo\n")).steps
-        XCTAssertEqual(steps, [.text("one"), .enter, .text("two"), .enter])
+        XCTAssertEqual(steps, [.text("one"), .enter, .enter, .text("two"), .enter])
         let run = Task { await session.paste(steps, after: session.commandLine, for: session.target) }
-        for n in 1...4 {
+        for n in 1...5 {
             await pause(0.06)
             XCTAssertEqual(keys.count, n, "One step at a time")
-            XCTAssertEqual(session.pasteLeft, 5 - n)
+            XCTAssertEqual(session.pasteLeft, 6 - n)
             try passed(n)
         }
         let result = await run.value
         XCTAssertEqual(result, PasteResult(reason: .done))
-        XCTAssertEqual(keys, ["one", "<enter>", "two", "<enter>"])
+        XCTAssertEqual(keys, ["one", "<enter>", "<enter>", "two", "<enter>"])
         XCTAssertNil(session.pasteLeft)
         XCTAssertFalse(session.isTrusted, "A paste proves nothing for the next command")
     }

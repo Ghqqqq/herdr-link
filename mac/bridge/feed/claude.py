@@ -102,6 +102,19 @@ def _link(origin):
             and origin.get("asUser") is True)
 
 
+def queued_command(row):
+    queued = obj(row.get("attachment"))
+    if queued.get("type") != "queued_command" or row.get("isMeta") or queued.get("isMeta"):
+        return None, [], {}
+    author = obj(queued.get("origin", row.get("origin")))
+    mode = queued.get("commandMode")
+    if mode == "task-notification" and author.get("kind") not in (None, "task-notification"):
+        return None, [], {}
+    prompt = queued.get("prompt")
+    blocks = [{"type": "text", "text": prompt}] if isinstance(prompt, str) else array(prompt)
+    return mode, blocks, author
+
+
 def _result(display, part, result, detail, declined):
     key = string(part.get("tool_use_id"))
     failed = part.get("is_error") or result.get("isError")
@@ -109,7 +122,7 @@ def _result(display, part, result, detail, declined):
     if status == "ok" and result.get("backgroundTaskId"):
         status = "running"
     data = {"state": state(status, result.get("exitCode", result.get("exit_code")))}
-    update = Part(data, key, result=True)
+    update = Part(data, key, result=True, background=bool(result.get("backgroundTaskId")))
     if result.get("filePath") and (result.get("structuredPatch") or "content" in result):
         op = "create" if result.get("type") in ("create", "add") or (
             not result.get("structuredPatch") and result.get("originalFile") is None) else "update"
@@ -196,6 +209,7 @@ def decode(row, pos, display, sid, detail=False, *, workers):
     if kind == "system":
         if row.get("subtype") == "turn_duration":
             event.state = "idle"
+            event.finished = True
         elif row.get("subtype") == "compact_boundary":
             add(notice("compacted"))
         elif row.get("subtype") in ("api_error", "error"):
@@ -205,20 +219,14 @@ def decode(row, pos, display, sid, detail=False, *, workers):
     if kind == "attachment":
         # What reaches Claude in the middle of a turn has no user row. It is
         # recorded only here, with the time at which it was sent.
-        queued = obj(row.get("attachment"))
-        if queued.get("type") != "queued_command" or row.get("isMeta") or queued.get("isMeta"):
-            return event
-        prompt = queued.get("prompt")
-        blocks = [{"type": "text", "text": prompt}] if isinstance(prompt, str) else array(prompt)
-        author = obj(queued.get("origin", row.get("origin")))
-        origin = author.get("kind")
-        if queued.get("commandMode") == "task-notification" and origin in (None, "task-notification"):
+        mode, blocks, author = queued_command(row)
+        if mode == "task-notification":
             add_notices(blocks)
-        elif queued.get("commandMode") == "prompt" and (origin in (None, "human") or _link(author)):
+        elif mode == "prompt" and (author.get("kind") in (None, "human") or _link(author)):
             for index, block in enumerate(blocks):
                 text = string(obj(block).get("text"))
                 if obj(block).get("type") == "text" and human(text):
-                    add({"kind": "user", "text": display.text(text, user=True)}, index)
+                    add(display.message("user", text), index)
             pasted(blocks, ("attachment", "prompt"), author)
             if event.parts:
                 event.steer = True
@@ -274,13 +282,15 @@ def decode(row, pos, display, sid, detail=False, *, workers):
         if b.get("type") == "text":
             text = string(b.get("text"))
             if text.strip() and (kind == "assistant" or human(text)):
-                add({"kind": kind, "text": display.text(text, user=kind == "user")}, index)
+                add(display.message(kind, text), index)
         elif kind == "assistant" and b.get("type") == "tool_use" and string(b.get("id")):
             add_call(b.get("name"), obj(b.get("input")), b["id"], index)
     if kind == "user":
         pasted(blocks, ("message", "content"), origin)
+        event.begins = bool(event.parts)
     if event.parts and not event.interrupt:
         event.state = "working"
     if message.get("stop_reason") == "end_turn":
         event.state = "idle"
+        event.finished = True
     return event

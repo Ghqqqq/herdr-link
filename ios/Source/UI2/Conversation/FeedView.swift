@@ -48,6 +48,11 @@ struct FeedView: View {
         let deck = memory.dealer.deck(chat)
         let new = deck.place(of: memory.mark).map { deck.rows.count - 1 - $0 } ?? 0
         messages(deck)
+        // Back can leave this column alive. A restored column follows the same rule.
+        .onChange(of: chat.newsOnReturn, initial: true) { _, news in
+            guard news != nil, memory.keeper.isReading, app.router.wantsMessage == nil, placeOfWanted(memory.dealer.deck(chat)) == nil else { return }
+            memory.keeper.toEnd(animated: false)
+        }
         // Whoever comes back for a request finds it, not the place where he read before.
         .onChange(of: [card?.prompt?.id ?? "", pane.isShown ? "shown" : ""]) { old, new in
             guard !pane.isShown, card?.prompt != nil else { return }

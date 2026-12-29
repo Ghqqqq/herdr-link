@@ -412,6 +412,7 @@ class Feeds:
         if snapshot:
             message["hasMore"] = batch.has_more
             self.page_version += 1
+            self.worker.crews.refresh.set()  # both clients clear the roster on a new generation
         else:
             message["cursor"] += revision
         self.bump(request["id"])
@@ -496,6 +497,12 @@ class Feeds:
         elif reader.pool is not pool:
             reader = reader.move(pool)
         self.cache[tid] = reader
+        if active and p.get("codex_watch") and not p.get("agent_session") and not p.get("feed_reason"):
+            # The project can paint just before thread/started. Keep the open
+            # through the bounded looks while waiting for the first ID.
+            session = self.worker.inbox.sessions.panes.get(tid)
+            if time.monotonic() < getattr(session, "codex_look_until", 0):
+                return
         # A different daemon title arrived during the index cooldown.
         # Keep the subscription until the inbox can check that title.
         if p.get("codex_retry"):

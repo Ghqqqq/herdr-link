@@ -76,7 +76,7 @@ class Live:
         self.cache = crew._Cache()
         self._rooms = []
         self._posts, self._history, self._cursors = {}, {}, {}
-        self._revision = self._snapshot = self._sent = None
+        self._revision = self._snapshot = self._sent = self.current_round = None
         for store in self.reader._stores:
             if host == "claude":
                 store.live = True
@@ -94,7 +94,7 @@ class Live:
         self._history.clear()
         self._cursors.clear()
         self.cache.entries.clear()
-        self._revision = self._snapshot = self._sent = None
+        self._revision = self._snapshot = self._sent = self.current_round = None
 
     def _title(self):
         sid = self.conversation
@@ -332,7 +332,10 @@ class Live:
             workers[index] = worker
             self._snapshot = dict(self._snapshot, workers=workers)
 
-    def _update(self):
+    def _update(self, current=None):
+        if current is not None and current is self.current_round:
+            return
+        self.current_round = object()
         reader = self.reader
         reader.poll()
         rooms, self._posts = {}, {}
@@ -402,8 +405,8 @@ class Live:
             self._cursors[ident] = token, current
         return {"cursor": token, "reset": reset, "entries" if key == "id" else "posts": deepcopy(fresh)}
 
-    def log(self, worker_id, cursor=None):
-        self._update()
+    def log(self, worker_id, cursor=None, *, current=None):
+        self._update(current)
         self._open(worker_id)
         rows = []
         worker = next((w for w in self._snapshot["workers"] if w["id"] == worker_id), None)
@@ -434,13 +437,13 @@ class Live:
         rows = [row for _, row in sorted(_timed(rows), key=lambda pair: pair[0])]
         return self._delta(worker_id, cursor, rows[-MAX_ENTRIES:])
 
-    def room(self, room_id, cursor=None):
-        self._update()
+    def room(self, room_id, cursor=None, *, current=None):
+        self._update(current)
         log = self._posts.get(room_id)
         return self._delta(room_id, cursor, log.posts if log else [], "number")
 
-    def output(self, worker_id, entry_id):
-        self._update()
+    def output(self, worker_id, entry_id, *, current=None):
+        self._update(current)
         self._open(worker_id)
         for view, number, path, store in self._history.get(worker_id, ()):
             if entry_id not in view.refs or not path:

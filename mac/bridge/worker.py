@@ -43,6 +43,16 @@ def invalid(_):
     raise Reject("invalid")
 
 
+class WindowFeeds(Feeds):
+    def bump(self, tid):
+        # A closed terminal may return with the very same id. An old
+        # peek must never match the first version of its replacement.
+        if tid in self.worker.inbox.panes:
+            self.versions[tid] = object()
+        else:
+            self.versions.pop(tid, None)
+
+
 class Worker:
     def __init__(self):
         self.loop = asyncio.get_running_loop()
@@ -61,11 +71,12 @@ class Worker:
         self.storage = ThreadPoolExecutor(1, "ledger")
         self.ledger = self.loop.run_in_executor(self.storage, Ledger)
         self.files = Files(self)
-        self.feeds = Feeds(self)
+        self.feeds = WindowFeeds(self)
         self.pictures = Pictures()
         self.crews = Crews(self)
         self.history = self.commands = None
         self.inbox = Inbox(self)
+        self.ledger.add_done_callback(lambda _: self.inbox.maintenance.set())
         self.engines = Engines(self)
         self.pending = set()
         self.acting = set()
@@ -93,14 +104,18 @@ class Worker:
             if method in ("maintain", "close"):
                 return
             self.ledger = self.loop.run_in_executor(self.storage, Ledger)
+            self.ledger.add_done_callback(lambda _: self.inbox.maintenance.set())
         ledger = await asyncio.shield(self.ledger)
-        return await self.loop.run_in_executor(self.storage, getattr(ledger, method), *args)
+        job = self.loop.run_in_executor(self.storage, getattr(ledger, method), *args)
+        if method == "complete":
+            job.add_done_callback(lambda _: self.inbox.maintenance.set())
+        return await job
 
     async def maintain(self):
         sweep = 0
         known = None
         while True:
-            await asyncio.sleep(1)
+            self.inbox.maintenance.clear()
             if self.inbox.online and (self.loop.time() >= sweep or known != self.inbox.panes.keys()):
                 known = set(self.inbox.panes)
                 sweep = self.loop.time() + 3600
@@ -108,16 +123,21 @@ class Worker:
                     await self.slow(arbiter.prune, known)
                 except OSError:
                     pass
-            if not self.ledger.done() or self.ledger.exception():
-                continue
-            await self.files.maintain()
-            ledger = self.ledger.result()
-            if not ledger.unflushed and ledger.time() < ledger.next_prune:
-                continue
+            waits = [sweep - self.loop.time()] if self.inbox.online else []
+            if self.ledger.done() and not self.ledger.exception():
+                await self.files.maintain()
+                if self.files.device:
+                    waits.append((self.files.sweep - now()) / 1000)
+                ledger = self.ledger.result()
+                if ledger.unflushed or ledger.time() >= ledger.next_prune:
+                    try:
+                        await self.persist("maintain")
+                    except Exception:
+                        pass
+                waits.append(1 if ledger.unflushed else (ledger.next_prune - ledger.time()) / 1000)
             try:
-                await self.persist("maintain")
-            except Exception:
-                # Ledger failures also fail closed on the action path.
+                await asyncio.wait_for(self.inbox.maintenance.wait(), max(1, min(waits)) if waits else None)
+            except TimeoutError:
                 pass
 
     def lock(self, kind, key):
@@ -150,7 +170,8 @@ class Worker:
         if len(raw) > DOWN:
             return False
         queue = self.bulk if kind in BULK else self.high
-        tid = message.get("id")
+        # An ordinary view cannot replace the answer to a pull.
+        tid = message.get("nonce") if kind == "inbox" else message.get("id")
         if kind == "feed.delta" and self.bulk:
             # Send the page that introduced an item before its first upsert.
             for _ in range(len(self.bulk)):
@@ -277,7 +298,7 @@ class Worker:
             self.phone = bool(self.files.device)  # the phone host binds a paired device
             self.route = metrics
             features = ["feed", "prompt", "live", "term", "preview"]
-            features.extend(("history", "commands", "send2", "menu", "engine", "feed.picture", "usage.refresh"))
+            features.extend(("history", "commands", "send2", "menu", "engine", "feed.picture", "usage.refresh", "inbox.refresh"))
             if self.look:
                 features.extend(("look", "look.picture"))
             if self.files.device:
@@ -405,6 +426,11 @@ class Worker:
             return self.spawn(serial, self.files.handle(message), key)
         if kind == "ping":
             return self.send(dict(type="pong", t=integer(message.get("t"))))
+        if kind == "inbox.refresh":
+            self.inbox.pull = nonce(message.get("nonce"))
+            if self.inbox.pull_timer is None:
+                self.inbox.pull_timer = self.loop.call_at(self.inbox.next_pull, self.inbox.resync.set)
+            return
         if kind == "look.picture":
             key = nonce(message.get("nonce"))
             require(len(self.pending) < 256, "busy")
@@ -462,7 +488,8 @@ class Worker:
                 return
             if kind == "feed.peek":
                 require(len(self.pending) < 256, "busy")
-                request["versions"] = {tid: self.feeds.versions.get(tid, 0) for tid in request["ids"]}
+                request["versions"] = {tid: self.feeds.versions.setdefault(tid, object())
+                                       if tid in self.inbox.panes else object() for tid in request["ids"]}
                 self.spawn(serial, self.feeds.peek(request, serial), key)
                 return
             active = self.feeds.active
@@ -481,9 +508,10 @@ class Worker:
             view = integer(message.get("view"))
             if kind == "term.open":
                 dims = size(message)
-                require(len(self.pending) < 256, "busy")
+                if len(self.pending) >= 256:
+                    return self.send(dict(type="term.closed", id=tid, view=view, code="busy"))
                 if self.term:
-                    self.term.close()
+                    self.term.retire()
                 self.term = Terminal(self, tid, dims, view)
                 self.spawn(serial, self.term.run())
                 return
@@ -491,11 +519,13 @@ class Worker:
                 return
             require(self.term.tid == tid, "gone")
             if kind == "term.close":
-                self.term.close()
+                self.term.retire()
             else:
                 if len(self.pending) >= 256 and kind in ("term.key", "term.text"):
                     self.term.unwritten.add(integer(message.get("n")))
                     return self.term.fail_input()
+                if len(self.pending) >= 256 and kind == "term.size":
+                    return self.term.close(code="busy")
                 require(len(self.pending) < 256, "busy")
                 self.spawn(serial, self.term.accept(message))
 

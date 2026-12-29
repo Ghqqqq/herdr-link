@@ -54,6 +54,7 @@ import SwiftUI
     @ObservationIgnored private var draftTimer: LinkTimer?
     @ObservationIgnored private var orphanedIDs = Set<SessionID>()
     private(set) var usage: [Usage] = []
+    @ObservationIgnored private var usageReset: LinkTimer?
     private(set) var hasInbox = false
     private(set) var inboxAt: Date? {
         didSet { if (oldValue == nil) != (inboxAt == nil) { hasInbox = inboxAt != nil } }
@@ -103,6 +104,10 @@ import SwiftUI
     }
     @ObservationIgnored private var interrupted: [SessionID: Interruption] = [:]
     private var read: [SessionID: String] = [:]
+    @ObservationIgnored private var firstCutoff: [String: Int64] = [:]
+    @ObservationIgnored private var clockOffset: Int64 = 0
+    /// A stale inbox hides the buttons. Keep only the fingerprint to recognize the wait afterwards.
+    @ObservationIgnored private var waitingFor: [SessionID: String] = [:]
     /// Files of the drafts, and by nonce those of messages that have left.
     private(set) var chosen: [SessionID: [Attachment]] = [:]
     private(set) var sentFiles: [String: SentFiles] = [:]
@@ -163,6 +168,7 @@ import SwiftUI
     @ObservationIgnored private var terminals: [SessionID: TerminalLink] = [:]
     @ObservationIgnored private var feed: Conversation?
     @ObservationIgnored private var subscribedID: SessionID?
+    @ObservationIgnored private var interruptedFeed: FeedRequest?
     @ObservationIgnored private var surface: TerminalLink?
     @ObservationIgnored private var terminalView = 0
     @ObservationIgnored private var record = PhoneRecord(address: "")
@@ -223,6 +229,7 @@ import SwiftUI
         connection.hello = { [weak self] in
             let open = self?.feed?.request
             self?.subscribedID = open?.id
+            self?.interruptedFeed = nil
             return open
         }
         connection.changed = { [weak self] link in
@@ -245,7 +252,8 @@ import SwiftUI
         }
         connection.lingers = { [weak self] in self.map { $0.lingers() } ?? 3 }
         connection.pathChanged = { [weak self] in
-            self?.preferOld = false
+            // Let the pong decide whether the external line needs replacing.
+            self?.preferOld = self?.usingWay == .external
             self?.nodeDeadline = nil
             self?.node.pathChanged()
         }
@@ -346,7 +354,7 @@ import SwiftUI
                 }
                 self.bindRecipients()
                 self.noteFirstSightings()
-                self.usage = cached.usage
+                self.showUsage(cached.usage)
                 self.abilities = cached.abilities ?? []
                 self.look = cached.look
                 self.inboxAt = cached.inboxAt
@@ -580,9 +588,12 @@ import SwiftUI
         focus = nil
         sessions = []
         drafts = []
-        usage = []
+        showUsage([])
         inboxAt = nil
         read = [:]
+        firstCutoff = [:]
+        clockOffset = 0
+        waitingFor = [:]
         storageIssue = nil
         cleared = [:]
         webHosts = []
@@ -618,7 +629,17 @@ import SwiftUI
     func simulateDemoDisconnect() { demo?.disconnect() }
     func simulateDemoStale(_ stale: Bool = true) { demo?.setStale(stale) }
 
+    @ObservationIgnored private var inboxRequest: String?
+    var refreshed: Bool { hasFreshInbox && inboxRequest == nil }
+
     func refresh() {
+        // The refusal guide can ask again before the last dial has answered.
+        guard !connection.isDialing else { return }
+        if isConnected, hasWeb != nil, abilities.contains("inbox.refresh") {
+            let nonce = UUID().uuidString
+            inboxRequest = nonce
+            if write(PhoneMessage(type: "inbox.refresh", nonce: nonce)) { return }
+        }
         preferOld = false
         nodeDeadline = nil
         node.retryIfNeeded()
@@ -707,24 +728,42 @@ import SwiftUI
     }
 
     private func noteFirstSightings() {
-        let previous = record.read.count
-        for card in sessions where record.read[card.id] == nil {
-            // An empty feed has still been seen. Its first subsequent item is new.
-            // One that came while nobody was looking has not, and neither has what was said
-            // after the last list: a session of the night, seen for the first time in the morning.
-            let isNews = inboxAt.map { !connection.isInFront || card.lastAt ?? 0 > $0.linkMilliseconds } ?? false
-            record.read[card.id] = isNews ? "" : card.lastItem ?? ""
+        var loading: [String: Int64] = [:]
+        var changed = false
+        for card in sessions {
+            let key = card.readKey(card.key)
+            guard record.read[key] == nil else { continue }
+            // Take over a provisional key, or a mark from before the phone knew about keys.
+            let old = card.readKey(card.was)
+            if card.key != nil, let mark = record.read.removeValue(forKey: old) ?? record.read.removeValue(forKey: card.id) {
+                record.read[key] = mark
+                changed = true
+                continue
+            }
+            let cutoff = firstCutoff[key] ?? firstCutoff[old] ?? inboxAt?.linkMilliseconds
+            // The screen can arrive before the Mac has read the record. Only a ready feed can be empty.
+            guard card.feed == .ready || card.lastItem != nil else {
+                loading[key] = cutoff ?? cache.inboxAt?.linkMilliseconds ?? clock.now.linkMilliseconds
+                continue
+            }
+            let isNews = cutoff.map { at in
+                card.lastAt.map { $0 + clockOffset > at } ?? !connection.isInFront
+            } ?? false
+            record.read[key] = isNews ? "" : card.lastItem ?? ""
+            changed = true
         }
-        if record.read.count != previous {
+        firstCutoff = loading
+        if changed {
             read = record.read
             persist()
         }
     }
 
     func markRead(_ id: SessionID) {
-        guard let card = sessions.first(where: { $0.id == id }) else { return }
-        guard read[id] != (card.lastItem ?? "") else { return }
-        read[id] = card.lastItem ?? ""
+        guard let card = card(id), let last = card.lastItem else { return }
+        let key = card.readKey(card.key)
+        guard let mark = read[key], mark != last else { return }
+        read[key] = last
         record.read = read
         persist()
     }
@@ -743,8 +782,27 @@ import SwiftUI
     }
 
     func isUnread(_ card: SessionCard) -> Bool {
-        guard let last = card.lastItem, let marker = read[card.id] else { return false }
+        guard let last = card.lastItem, let marker = read[card.readKey(card.key)] else { return false }
         return marker != last
+    }
+
+    private func dated(_ card: SessionCard) -> SessionCard {
+        var card = card
+        card.localStart = nil
+        guard card.state == .needsYou || card.state == .working else { return card }
+        var start = card.stateAt + clockOffset
+        if card.state == .needsYou, let previous = cardsByID[card.id], previous.state == .needsYou,
+           card.owns(DraftRecipient(previous)), let question = card.prompt,
+           let fingerprint = previous.prompt?.fp ?? waitingFor[card.id] {
+            if question.fp == fingerprint || previous.prompt.map({ question.sameWait(as: $0) }) == true {
+                start = previous.began
+            } else if card.stateAt <= previous.stateAt {
+                // An older Mac dates a whole succession of questions from the first one.
+                start = clock.now.linkMilliseconds
+            }
+        }
+        if start != card.stateAt { card.localStart = start }
+        return card
     }
 
     var accepts: Bool { connection.writable }
@@ -776,6 +834,7 @@ import SwiftUI
         }
     }
     func canRequest(_ id: SessionID) -> Bool { isOnline && feed?.id == id }
+    func subscribed(_ chat: Conversation) -> Bool { feed === chat && subscribedID == chat.id }
     @discardableResult func write(_ message: PhoneMessage) -> Bool { connection.send(message) }
 
     func open(_ chat: Conversation) {
@@ -801,10 +860,19 @@ import SwiftUI
     // Navigation can change while hello is on the wire or while the old
     // connection is being probed after returning to the foreground.
     private func syncFeed() {
-        guard delivers, subscribedID != feed?.id else { return }
+        guard delivers else {
+            if let subscribedID, subscribedID != feed?.id, interruptedFeed == nil {
+                interruptedFeed = conversations[subscribedID]?.request
+            }
+            return
+        }
+        guard interruptedFeed != nil || subscribedID != feed?.id else { return }
+        let replay = interruptedFeed
+        interruptedFeed = nil
         let previous = subscribedID
         subscribedID = feed?.id
-        if let request = feed?.request {
+        if var request = feed?.request {
+            if let replay, replay.id == request.id, replay.gen == request.gen { request = replay }
             write(PhoneMessage(type: "feed.open", id: request.id, gen: request.gen, cursor: request.cursor, limit: request.limit))
         } else if let previous {
             write(PhoneMessage(type: "feed.close", id: previous))
@@ -868,6 +936,7 @@ import SwiftUI
 
     private func disconnected() {
         hasFreshInbox = false
+        inboxRequest = nil
         record.lostLaunchRecipients()
         nodeDeadline = nil
         usingWay = nil
@@ -924,11 +993,15 @@ import SwiftUI
                 return
             }
             guard let cards = event.sessions, let usage = event.usage else { return }
+            if let nonce = event.nonce, nonce == inboxRequest { inboxRequest = nil }
             let previous = Set(sessions.map(\.id))
             var seen = Set<String>()
             let hadRecord = feed.flatMap { card($0.id) }?.feed == .ready
-            let fresh = cards.filter { !$0.id.isEmpty && seen.insert($0.id).inserted }
-            if sessions != fresh { sessions = fresh }
+            let fresh = cards.filter { !$0.id.isEmpty && seen.insert($0.id).inserted }.map(dated)
+            if sessions != fresh {
+                sessions = fresh
+                waitingFor = cardsByID.compactMapValues { $0.state == .needsYou ? $0.prompt?.fp : nil }
+            }
             for id in peekRequests.keys {
                 guard let owner = feedRecipient(in: id), card(id)?.owns(owner) == true else {
                     peekRequests[id] = nil
@@ -967,7 +1040,7 @@ import SwiftUI
                 chat.refreshTarget()
             }
             noteFirstSightings()
-            if self.usage != usage { self.usage = usage }
+            showUsage(usage)
             inboxAt = clock.now
             if !hasFreshInbox { hasFreshInbox = true }
             let changed = cache.inboxAt == nil || cache.sessions != sessions || cache.usage != usage
@@ -1003,6 +1076,14 @@ import SwiftUI
             let chat = conversations[id] ?? makeConversation(id)
             chat.receive(event)
         case "feed.snapshot", "feed.delta", "feed.page", "feed.detail", "feed.picture", "feed.none", "live", "crew", "crew.detail":
+            // Keep the old stream in order until we can ask again. One more
+            // delta may already be on the wire behind the pong, ahead of the replay.
+            if let interruptedFeed {
+                if event.type == "feed.delta", event.id == interruptedFeed.id, event.gen == interruptedFeed.gen {
+                    conversations[interruptedFeed.id]?.receive(event, awaitingReplay: true)
+                }
+                return
+            }
             if event.type == "feed.none", connection.waitingForHerdr {
                 // Reopen with the same cursor on recovery in case the worker
                 // dropped the subscription while the pane was unavailable.
@@ -1010,6 +1091,9 @@ import SwiftUI
                 return
             }
             feed?.receive(event)
+            if event.type == "crew", let feed, event.id == feed.id, event.workers != nil, let crew = feed.crew {
+                reconcileCleared(crew, in: feed.id)
+            }
             peekIfIdle()
         case "result":
             if event.late == true { dropped(event); return }
@@ -1039,6 +1123,7 @@ import SwiftUI
         case "node.allowed", "node.error":
             if usingWay == .external { node.answer(event) }
         case "welcome":
+            clockOffset = event.serverAt.flatMap { (1...253_402_300_799_999).contains($0) ? clock.now.linkMilliseconds - $0 : nil } ?? 0
             node.welcome(offersPermission: usingWay == .external && event.features?.contains("node.allow") == true)
             greetCommands(event)
             greetFiles(event)
@@ -1797,10 +1882,11 @@ extension AppStore {
         guard intent.session == nil || event.id == nil || event.id == intent.session else { return }
         // A changed reference creates no session. Any id in the rejection
         // belongs to the reference, never to a new conversation.
-        if status == "rejected", event.code == "changed", !intent.created {
+        let moved = event.code == "changed" || (event.code == "folder_gone" && intent.folderKey != nil)
+        if status == "rejected", moved, !intent.created {
             let handle = actions[nonce]
             handle?.resumeLaunch()
-            handle?.settle(.rejected(rejection(event)), code: event.code)
+            handle?.settle(.rejected(rejection(event)), code: "changed")
             let stillOwned = intent.overdue != true || launchIssues.contains { $0.id == nonce }
             launchIssues.removeAll { $0.id == nonce }
             record.launchIssues = launchIssues
@@ -1926,12 +2012,13 @@ extension AppStore {
     }
 
     func launch(_ kind: AgentKind, like ref: SessionID?, text: String? = nil, access: LaunchAccess? = nil) -> Pending {
-        launch(kind, like: ref, path: ref.flatMap { card($0)?.path }, text: text, access: access)
+        let reference = ref.flatMap { card($0) }
+        return launch(kind, like: ref, path: reference?.path, folderKey: reference?.folderKey, text: text, access: access)
     }
 
     /// Pass the folder shown when choosing the reference. A newer inbox may
     /// already have changed it before the tap reaches the store.
-    func launch(_ kind: AgentKind, like ref: SessionID?, path: String?, text: String? = nil, access: LaunchAccess? = nil,
+    func launch(_ kind: AgentKind, like ref: SessionID?, path: String?, folderKey: String? = nil, text: String? = nil, access: LaunchAccess? = nil,
                 engine: EngineChoice = EngineChoice()) -> Pending {
         if let text, let issue = kind == .shell ? "请在终端中确认要执行的命令" : InputRule.issue(text, submit: true) {
             restoreTask(text)
@@ -1940,13 +2027,13 @@ extension AppStore {
             return pending
         }
         let reference = ref.flatMap { card($0) }
-        guard reference?.id == ref, reference?.path == path else {
+        guard reference?.id == ref, reference?.path == path, reference?.folderKey == folderKey else {
             restoreTask(text)
             let pending = Pending()
             pending.settle(.rejected(Self.referenceChanged), code: "changed")
             return pending
         }
-        return perform(PhoneMessage(type: "launch", text: text, kind: kind, ref: ref, path: path,
+        return perform(PhoneMessage(type: "launch", text: text, kind: kind, ref: ref, path: path, folderKey: folderKey,
                                     model: engine.model, effort: engine.effort, access: kind == .shell ? nil : access),
                        reference: reference)
     }
@@ -1955,7 +2042,8 @@ extension AppStore {
 
     private func matchesReference(_ launch: LaunchIntent) -> Bool {
         guard let ref = launch.ref else { return true }
-        guard let current = card(ref), current.path == launch.path, current.agent == launch.referenceAgent else { return false }
+        guard let current = card(ref), current.path == launch.path, current.folderKey == launch.folderKey,
+              current.agent == launch.referenceAgent else { return false }
         return launch.referenceKey == nil || current.key == launch.referenceKey
     }
 
@@ -2093,7 +2181,7 @@ extension AppStore {
         }
         actions[nonce] = pending
         if command.type == "launch", let kind = command.kind {
-            let launch = LaunchIntent(kind: kind, ref: command.ref, path: command.path,
+            let launch = LaunchIntent(kind: kind, ref: command.ref, path: command.path, folderKey: command.folderKey,
                                       referenceAgent: reference?.agent, referenceKey: reference?.key,
                                       text: command.text, madeAt: clock.now.linkMilliseconds, access: command.access, title: title)
             if record.launches == nil { record.launches = [:] }
@@ -2218,10 +2306,26 @@ extension AppStore {
         }
     }
 
+    /// Each window expires on its own, even if no further inbox arrives.
+    private func showUsage(_ readings: [Usage]) {
+        let now = clock.now.linkMilliseconds
+        let current = readings.map { $0.current(at: now) }
+        guard usage != current else { return }
+        usage = current
+        let next = current.flatMap { [$0.week == nil ? nil : $0.weekAt, $0.fiveHour == nil ? nil : $0.fiveHourAt] }
+            .compactMap { $0 }.min()
+        usageReset = next.map { at in
+            clock.after(Double(at - now) / 1000) { [weak self] in
+                guard let self else { return }
+                self.showUsage(self.usage)
+            }
+        }
+    }
+
     /// The Mac reads what is left from the assistants themselves. False: it could not, the old values stay.
     func refreshUsage() async -> Bool {
         guard readsUsage, let answer = await ask(PhoneMessage(type: "usage.refresh"), for: 18), answer.code == nil, let fresh = answer.usage else { return false }
-        usage = fresh
+        showUsage(fresh)
         return true
     }
 
@@ -2324,6 +2428,19 @@ extension AppStore {
         cleared[crewKey(card)] ?? card.was.flatMap { cleared[$0] }
     }
 
+    /// A new round also restores the worker in the inbox, even if there
+    /// was no intervening snapshot that showed it running.
+    private func reconcileCleared(_ crew: CrewState, in id: SessionID) {
+        guard let card = card(id), var next = clearedCrew(card) else { return }
+        let before = next.workers.count
+        next.reconcile(crew)
+        guard next.workers.count != before else { return }
+        if let was = card.was { cleared[was] = nil }
+        cleared[crewKey(card)] = next.workers.isEmpty ? nil : next
+        record.cleared = cleared
+        persist()
+    }
+
     /// Everybody that belongs into the list. The workers themselves stay in
     /// `Conversation.crew`, for their pages.
     func listed(_ crew: CrewState?, in id: SessionID) -> CrewState? {
@@ -2353,8 +2470,8 @@ extension AppStore {
     func withoutCleared(_ card: SessionCard) -> SessionCard {
         guard let counts = card.crew, let cleared = clearedCrew(card) else { return card }
         var card = card
-        card.crew?.done = max(0, counts.done - cleared.workers.values.filter(\.isDone).count)
-        card.crew?.failed = max(0, counts.failed - cleared.workers.values.filter { !$0.isDone }.count)
+        card.crew?.done = max(0, counts.done - cleared.workers.values.filter { $0.outcome == .done }.count)
+        card.crew?.failed = max(0, counts.failed - cleared.workers.values.filter { $0.outcome == .failed }.count)
         return card
     }
 }
@@ -2807,6 +2924,7 @@ extension AppStore {
             try FileManager.default.moveItem(at: source, to: goal)
         } catch { return false }
         record.attach([file], to: id, for: recipient ?? DraftRecipient(card(id)))
+        if let files = record.attached?[id] { record.attached?[id] = desk.ordered(files, in: id) }
         publishFiles()
         conversations[id]?.refreshTarget()
         persist()

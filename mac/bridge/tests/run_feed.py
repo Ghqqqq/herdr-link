@@ -122,6 +122,40 @@ def mixed(agent, n):
             event("task_complete"))[n % 8]
 
 
+def check_portions(test, agent, portions):
+    def reader():
+        return closing(open_feed(agent, ref(agent), "", test.roots))
+
+    def apply(rows, batch):
+        if batch.reset:
+            rows.clear()
+        test.assertEqual(len({i["id"] for i in batch.items}), len(batch.items))
+        rows.update((i["id"], i) for i in batch.items)
+
+    with reader() as live:
+        old = live.snapshot(200)
+        rows = {i["id"]: i for i in old.items}
+        away, cursor = rows.copy(), old
+        for n in portions:
+            if delta := live.poll():
+                apply(rows, delta)
+                old = delta
+            with reader() as fresh, reader() as back:
+                expected = fresh.snapshot(200)
+                resumed = back.since(cursor.gen, cursor.cursor)
+                restored = away.copy()
+                if resumed is None:
+                    restored.clear()
+                    resumed = back.snapshot(200)
+                apply(restored, resumed)
+                test.assertEqual(list(rows.values()), expected.items, ("live", n))
+                test.assertEqual(list(restored.values()), expected.items, ("resume", n))
+                test.assertEqual((old.turn, resumed.turn), (expected.turn, expected.turn), n)
+                test.assertEqual(fresh.bad_records, 0)
+            if n % 3 == 0:
+                away, cursor = rows.copy(), old
+
+
 def plugin_report(**fields):
     return dict(dict(schemaVersion=2, jobId="job_rose", worker="Iris", title="核对颜色",
                      status="running", turnCount=1, backend="claude", threadId="hidden-thread",
@@ -373,6 +407,39 @@ class FeedTests(unittest.TestCase):
             row, = live.poll().items
             self.assertEqual((row["id"], live.picture(row["id"], 0)), (f"spring:p{i}", gif(i)))
         self.assertEqual([r["id"] for r in self.pages(self.reader(CODEX), 1)], ["spring:p1", "spring:p2"])
+
+    def test_captioned_paste_while_answering(self):
+        path = self.paths[CODEX]
+        for reverse in (True, False):
+            for separate in (True, False):
+                with self.subTest(wrapper_first=reverse, separate=separate):
+                    path.write_bytes(line(meta()))
+                    append(path, event("task_started"), item("UserMessage", "first", content="first"), msg(0))
+                    f = self.reader(CODEX)
+                    before = f.snapshot(20)
+                    rows = {i["id"]: i for i in before.items}
+                    for n in (1, 2):
+                        caption = f"new picture {n}"
+                        picture = response("user", caption)
+                        picture["payload"]["content"].append(dict(type="input_image",
+                            image_url="data:image/gif;base64," + b64encode(gif(n)).decode()))
+                        prompt = item("UserMessage", f"p{n}", content=[
+                            dict(type="text", text=caption), dict(type="local_image")])
+                        pair = [picture, prompt] if reverse else [prompt, picture]
+                        for chunk in ([pair[:1], pair[1:]] if separate else [pair]):
+                            append(path, *chunk)
+                            delta = f.poll()
+                            if delta.reset:
+                                rows.clear()
+                            rows.update((i["id"], i) for i in delta.items)
+                            self.assertNotIn("pictures", rows["spring:first"])
+                            self.assertEqual(list(rows.values()), self.reader(CODEX).snapshot(20).items)
+                            replay = self.reader(CODEX)
+                            resumed = replay.since(before.gen, before.cursor)
+                            self.assertEqual((resumed or replay.snapshot(20)).items, delta.items)
+                            before = delta
+                        self.assertEqual(f.picture(f"spring:p{n}", 0), gif(n))
+                    self.assertEqual(self.pages(self.reader(CODEX), 1), list(rows.values()))
 
     def test_codex_standalone_picture_does_not_resend(self):
         path = self.paths[CODEX]
@@ -742,6 +809,27 @@ class FeedTests(unittest.TestCase):
         self.assertEqual(texts(delta), ["1"])
         append(path, human(2))
         self.assertEqual(texts(f.poll()), ["2"])
+
+    def test_answer_before_long_partial_write(self):
+        for agent, path in self.paths.items():
+            with self.subTest(agent=agent):
+                append(path, human(0) if agent == CLAUDE else meta())
+                f = self.reader(agent)
+                old = f.snapshot(5)
+                def answer(n, text):
+                    if agent == CODEX:
+                        return msg(n, text)
+                    return dict(type="assistant", uuid=f"a{n}", message=dict(content=text))
+                unfinished = line(answer(2, "x" * 2**21))
+                append(path, answer(1, "ready"), answer(3, "y"*BLOCK), unfinished[:-1])
+                delta = f.poll()
+                self.assertIsNotNone(delta)
+                self.assertEqual(texts(delta), ["ready", "y"*BLOCK])
+                self.assertEqual(self.reader(agent).since(old.gen, old.cursor), delta)
+                self.assertIsNone(f.poll())
+                append(path, b"\n")
+                self.assertEqual(texts(f.poll()), ["x" * 65536])
+                self.assertIsNone(f.poll())
 
     def test_page_then_completion(self):
         from readers import Reader
@@ -1195,6 +1283,79 @@ class FeedTests(unittest.TestCase):
                         pass
                     compare(full=True)
 
+    def test_random_record_portions(self):
+        def records():
+            for n, end in enumerate(rng.sample(["error", "stop", "done", "large"], 4)):
+                turn = f"turn{n}"
+                a, b = f"a{n}", f"b{n}"
+                output = "x" * (2**20 + 1) if end == "large" else "ok"
+                image = b64encode(gif(n + 1)).decode()
+                if agent == CLAUDE:
+                    yield human(n, [dict(type="image", source=dict(type="base64", data=image)),
+                                    dict(type="text", text=turn)])
+                    yield start_call(a)
+                    yield start_call(b)
+                    result = end_call(a)
+                    result["message"]["content"][0]["content"] = output
+                    yield result
+                    yield dict(type="call-started", name="Bash", toolUseId=b, input=dict(command="date"))
+                    if end == "stop":
+                        yield human(f"stop{n}", interruptedMessageId=b)
+                        continue
+                    if end == "error":
+                        yield dict(type="system", subtype="api_error")
+                    else:
+                        yield end_call(b)
+                    yield dict(type="assistant", uuid=f"end{n}", message=dict(content=turn, stop_reason="end_turn"))
+                else:
+                    def native(row):
+                        row["payload"]["turn_id"] = turn
+                        return row
+                    yield native(event("task_started"))
+                    yield native(item("UserMessage", "start", content=turn))
+                    yield native(msg(f"note{n}"))
+                    for k in (1, 2):
+                        text = rng.choice(["caption", f"picture {k}"])
+                        pic = response("user", text)
+                        pic["payload"]["content"].append(dict(type="input_image",
+                            image_url="data:image/gif;base64," + b64encode(gif(2*n + k)).decode()))
+                        user = native(item("UserMessage", f"p{k}", content=[
+                            dict(type="text", text=text), dict(type="local_image")]))
+                        yield from rng.choice([(pic, user), (user, pic)])
+                    for key in (a, b):
+                        yield native(item("CommandExecution", key, True, command="date"))
+                    yield native(item("CommandExecution", a, command="date", output=output))
+                    if end == "stop":
+                        yield native(event("turn_aborted"))
+                        continue
+                    if end == "error":
+                        yield native(event("error"))
+                    else:
+                        yield native(item("CommandExecution", b, command="date", output="ok"))
+                    yield native(item("AgentMessage", "answer", phase="final_answer", content=turn))
+                    yield native(event("task_complete"))
+
+        def portions():
+            lines = list(map(line, records()))
+            pending = b""
+            n = 0
+            while lines:
+                count = rng.randint(1, 4)
+                chunk = pending + b"".join(lines[:count])
+                del lines[:count]
+                cut = rng.randint(1, len(chunk)) if lines and rng.randrange(3) else len(chunk)
+                append(path, chunk[:cut])
+                pending = chunk[cut:]
+                yield n
+                n += 1
+
+        for agent, path in self.paths.items():
+            for seed in (11, 14, 22, 29, 71):
+                with self.subTest(agent=agent, seed=seed):
+                    rng = random.Random(seed)
+                    path.write_bytes(line(meta() if agent == CODEX else human("first")))
+                    check_portions(self, agent, portions())
+
     def test_live_cost_and_orphan(self):
         path = self.paths[CLAUDE]
         append(path, *(human(n, "s" * 320) for n in range(12000)))
@@ -1348,6 +1509,73 @@ class FeedTests(unittest.TestCase):
         append(path, event("task_started", turn_id="new"))
         self.assertEqual(f.poll().turn, "working")
 
+    def test_dangling_command_and_background_job(self):
+        for agent, path in self.paths.items():
+            with self.subTest(agent=agent):
+                if agent == CLAUDE:
+                    append(path, human(0), start_call("job"),
+                           dict(end_call("job"), toolUseResult=dict(backgroundTaskId="job")),
+                           start_call("lost"), dict(type="system", subtype="api_error"))
+                    finish = [dict(type="assistant", uuid="a", message=dict(content="ok", stop_reason="end_turn"))]
+                    stop = [human(1), start_call("current"), human(2, interruptedMessageId="x")]
+                else:
+                    append(path, meta(), event("task_started"),
+                           item("CommandExecution", "job", True, command="date", process_id="42"),
+                           item("CommandExecution", "lost", True, command="date"), event("error"))
+                    finish = [msg(1), event("task_complete")]
+                    stop = [event("task_started", turn_id="summer"),
+                            event("item_started", turn_id="summer", item=dict(
+                                type="CommandExecution", id="current", command="date")),
+                            event("turn_aborted", turn_id="summer")]
+                f = self.reader(agent)
+                old = f.snapshot(20)
+                rows = {i["id"]: i for i in old.items}
+                def states():
+                    return [i["state"] for i in rows.values() if i["kind"] == "tool"]
+                self.assertEqual(states(), ["running", "running"])
+                for chunk, expected in [(finish, ["running", "failed"]), (stop, ["running", "failed", "cancelled"])]:
+                    append(path, *chunk)
+                    delta = f.poll()
+                    self.assertEqual(self.reader(agent).since(old.gen, old.cursor), delta)
+                    rows.update((i["id"], i) for i in delta.items)
+                    self.assertEqual(states(), expected)
+                    self.assertEqual(self.pages(self.reader(agent), 1), list(rows.values()))
+                    old = delta
+
+    def test_new_turn_end_keeps_older_page(self):
+        for agent, path in self.paths.items():
+            with self.subTest(agent=agent):
+                append(path, human("start") if agent == CLAUDE else meta(),
+                       *((human if agent == CLAUDE else msg)(n) for n in range(80)))
+                f = self.reader(agent)
+                first = f.snapshot(40).items[0]
+                append(path, *(mixed(agent, 80 + i) for i in range(8)))
+                f.poll()
+                with patch.object(f, "_record", wraps=f._record) as decode:
+                    self.assertEqual(len(f.before(first["id"], 2).items), 2)
+                    self.assertLess(decode.call_count, 10)
+
+    def test_interruption_only_settles_its_turn(self):
+        for agent, path in self.paths.items():
+            with self.subTest(agent=agent):
+                if agent == CLAUDE:
+                    append(path, human(0), dict(start_call("old"), turnId="spring"), human(1),
+                           dict(start_call("new"), turnId="summer"))
+                    stop = human(2, interruptedMessageId="x", turnId="summer")
+                else:
+                    append(path, meta(), item("CommandExecution", "old", True, command="date"),
+                           event("task_started", turn_id="summer"), event("item_started", turn_id="summer",
+                           item=dict(type="CommandExecution", id="new", command="date")))
+                    stop = event("turn_aborted", turn_id="summer")
+                f = self.reader(agent)
+                old = f.snapshot(10)
+                append(path, stop)
+                delta = f.poll()
+                self.assertNotIn(old.items[-3 if agent == CLAUDE else -2]["id"], [i["id"] for i in delta.items])
+                self.assertEqual(self.reader(agent).since(old.gen, old.cursor), delta)
+                fresh = self.reader(agent).snapshot(10)
+                self.assertEqual([i["state"] for i in fresh.items if i["kind"] == "tool"], ["running", "cancelled"])
+
     def test_fallback_duplicates_across_page_boundary(self):
         path = self.paths[CODEX]
         append(path, meta(), event("task_started"))
@@ -1402,6 +1630,21 @@ class FeedTests(unittest.TestCase):
             self.assertNotIn(secret, detail.body)
             if not diff:
                 self.assertTrue(detail.body.startswith(output.replace(secret, "[已隐藏]").split("雪")[0]))
+
+    def test_message_clipped_flag(self):
+        long = "风" * 21846
+        for agent, path in self.paths.items():
+            with self.subTest(agent=agent):
+                if agent == CLAUDE:
+                    append(path, human(1, "x"*65536), human(2, long),
+                           dict(type="assistant", uuid="a", message=dict(content=long)))
+                else:
+                    append(path, meta(), item("UserMessage", "a", content="x"*65536),
+                           item("UserMessage", "b", content=long), msg(1, long))
+                rows = self.reader(agent).snapshot(10).items
+                self.assertNotIn("clipped", rows[0])
+                self.assertEqual([r.get("clipped") for r in rows[1:]], [True, True])
+                self.assertEqual([len(r["text"].encode()) for r in rows[1:]], [65535, 65535])
 
     def test_text_preserved(self):
         cases = [
@@ -1791,6 +2034,64 @@ class FeedTests(unittest.TestCase):
         self.assertEqual((late.poll().items, late.dropped_results), ([], 0))
         self.assertEqual(states(late.snapshot(20)), [(first, "ok"), (second, "ok")])
 
+    def test_parallel_calls_across_large_result(self):
+        for agent, path in self.paths.items():
+            for size in (60000, 2**20 + 1):
+                with self.subTest(agent=agent, size=size):
+                    if agent == CLAUDE:
+                        first = [human(0), start_call("a"), start_call("b")]
+                        result = end_call("a")
+                        result["message"]["content"][0]["content"] = "x"*size
+                        last = [dict(type="call-started", name="Bash", toolUseId="b", input=dict(command="date")),
+                                end_call("b")]
+                    else:
+                        first = [meta(), item("CommandExecution", "a", True, command="date"),
+                                 item("CommandExecution", "b", True, command="date")]
+                        result = item("CommandExecution", "a", command="date", output="x"*size)
+                        last = [item("CommandExecution", "b", command="date", output="Friday")]
+                    path.write_bytes(b"".join(map(line, first)))
+                    f = self.reader(agent)
+                    before = f.snapshot(10)
+                    append(path, result)
+                    middle = f.poll()
+                    append(path, *last)
+                    delta = f.poll()
+                    self.assertEqual(self.reader(agent).since(middle.gen, middle.cursor), delta)
+                    rows = {i["id"]: i for b in (before, middle, delta) for i in b.items}
+                    self.assertEqual([i["state"] for i in rows.values() if i["kind"] == "tool"], ["ok","ok"])
+                    self.assertEqual(self.reader(agent).snapshot(10).items, list(rows.values()))
+                    self.assertEqual(self.pages(self.reader(agent), 1), list(rows.values()))
+
+    def test_delayed_dispatch_uses_the_full_call(self):
+        path = self.paths[CLAUDE]
+        calls = [start_call(k)["message"]["content"][0] for k in ("left", "right")]
+        calls[1]["input"]["description"] = "second command"
+        result = end_call("left")
+        result["message"]["content"][0]["content"] = "x" * (2**20 + 1)
+        append(path, human(0), dict(type="assistant", uuid="both", message=dict(content=calls)),
+               dict(type="assistant", uuid="note", message=dict(content="progress")), result)
+        visible, hidden = self.reader(CLAUDE), self.reader(CLAUDE)
+        before, tail = visible.snapshot(20), hidden.snapshot(1)
+        append(path, dict(type="call-started", name="Bash", toolUseId="right", input=dict(command="date")),
+               end_call("right"))
+        delta = visible.poll()
+        self.assertEqual(delta.items, [dict(before.items[2], state="ok", more=True)])
+        self.assertEqual(hidden.poll().items, [])
+        self.assertEqual(self.reader(CLAUDE).since(tail.gen, tail.cursor).items, [])
+        self.assertEqual(hidden.before("note:0", 1).items, delta.items)
+
+    def test_first_start_waits_on_the_previous_page(self):
+        path = self.paths[CLAUDE]
+        append(path, dict(type="call-started", sessionId="garden", name="Bash", toolUseId="b",
+                          input=dict(command="date")),
+               dict(type="assistant", uuid="note", message=dict(content="working")))
+        f = self.reader(CLAUDE)
+        old = f.snapshot(1)
+        append(path, start_call("b"), end_call("b"))
+        self.assertEqual(f.poll().items, [])
+        self.assertEqual(self.reader(CLAUDE).since(old.gen, old.cursor).items, [])
+        self.assertEqual(f.before("note:0", 1).items, self.reader(CLAUDE).snapshot(2).items[:1])
+
     def test_what_was_queued_while_claude_worked(self):
         path = self.paths[CLAUDE]
 
@@ -1917,6 +2218,25 @@ class FeedTests(unittest.TestCase):
         self.assertEqual(texts(f.poll()), ["5"])
         self.assertEqual(self.reader(CLAUDE).title(), "风" * 96)
 
+    def test_native_plan_and_questions(self):
+        path = self.paths[CODEX]
+        append(path, meta(), event("task_started"))
+        f = self.reader(CODEX)
+        old = f.snapshot(10)
+        questions = [dict(title="Where?", options=["A", "B"]), dict(title="Why?", options=None)]
+        append(path, item("Plan", "p", text="First step"),
+               item("AgentMessage", "q", content=[], questions=questions),
+               item("AgentMessage", "both", content="Choose", questions=questions))
+        delta = f.poll()
+        self.assertEqual(delta.items[0]["text"], "First step")
+        self.assertEqual([i["kind"] for i in delta.items], ["plan", "question", "assistant", "question"])
+        self.assertEqual(delta.items[2]["text"], "Choose")
+        for i in (1, 3):
+            self.assertEqual(delta.items[i]["questions"], [dict(questions[0], multi=False),
+                             dict(title="Why?", options=[], multi=False)])
+        self.assertEqual(self.reader(CODEX).since(old.gen, old.cursor), delta)
+        self.assertEqual(self.pages(self.reader(CODEX), 1), delta.items)
+
     def test_codex_reply_to_a_question(self):
         from feed.codex import _text
         given = json.dumps([{"answer": "归档旧数据", "question": "先做哪一件？", "questionItemId": "[]"},
@@ -2004,7 +2324,10 @@ class FeedTests(unittest.TestCase):
                 for n in range(12800):
                     out.write(line(make(n, "a" * 4096 + str(n))))
             self.assertGreaterEqual(path.stat().st_size, 50 * 1024 * 1024)
-            self.reader(agent).snapshot(60)
+            with patch("feed._files.os.pread", wraps=os.pread) as read:
+                self.reader(agent).snapshot(60)
+                self.assertLess(read.call_count, 256)
+                self.assertLessEqual(max(c.args[1] for c in read.call_args_list), 1024**2)
             t = perf_counter()
             f = self.reader(agent)
             batch = f.snapshot(60)
@@ -2030,6 +2353,11 @@ class FeedTests(unittest.TestCase):
             self.assertLess(f._log.end - f._timeline.oldest[1], 1024 * 1024)
             self.assertLess(snap, 100)
             self.assertLess(poll, 5)
+            append(path, make(12800))
+            with patch.object(f._log, "read", wraps=f._log.read) as read:
+                self.assertEqual(texts(f.poll()), ["12800"])
+                # Two boundary checks, four verification blocks and the append.
+                self.assertLessEqual(read.call_count, 9)
 
 
 def varint(n):
@@ -2677,6 +3005,141 @@ class AntigravityTests(unittest.TestCase):
         self.assertEqual([item["tool"] for item in b.items], ["read", "run", "other"])
         self.assertEqual(f.detail(b.items[1]["id"]), Detail("Friday", False, False))
         self.assertEqual(f.detail(b.items[2]["id"]), Detail("", False, False))
+
+    def test_random_step_portions(self):
+        def records():
+            idx = 0
+            for n, end in enumerate(rng.sample(["error", "stop", "done", "large"], 4)):
+                turn = f"turn{n}"
+                call = agy_call("cmd", "run_command", CommandLine="date")
+                picture = pb((2, gif(n + 1)))
+                yield (idx, 14, pb((2, turn), (9, picture))), dict(turn=turn)
+                yield (idx + 1, 15, pb((1, "draft")), 8), dict(turn=turn)
+                yield (idx + 1, 15, pb((1, turn), (7, call))), dict(turn=turn)
+                yield (idx + 2, 132, b"", 2), dict(call=call, turn=turn)
+                if end == "stop":
+                    yield (idx + 3, 15, b"", 12), dict(turn=turn)
+                else:
+                    if end == "error":
+                        yield (idx + 3, 17, b""), dict(turn=turn)
+                    else:
+                        size = 2**20 + 1 if end == "large" else rng.randrange(1, 200)
+                        yield (idx + 2, 132, agy_result("RunCommand", b"", "x"*size)), dict(call=call, turn=turn)
+                    yield (idx + 4, 15, pb((1, "done"))), dict(turn=turn)
+                idx += 5
+
+        def portions():
+            steps = list(records())
+            n = 0
+            while steps:
+                self.writer.execute("begin")
+                for _ in range(rng.randint(1, min(3, len(steps)))):
+                    args, kwargs = steps.pop(0)
+                    self.step(*args, **kwargs)
+                self.writer.execute("commit")
+                yield n
+                n += 1
+
+        for seed in (11, 29, 71):
+            with self.subTest(seed=seed):
+                rng = random.Random(seed)
+                self.writer.execute("delete from steps")
+                check_portions(self, AGY, portions())
+
+    def test_oversized_steps(self):
+        import tracemalloc
+        self.step(0, 14, pb((2, "start")))
+        f = self.reader()
+        old = f.snapshot(10)
+        large = "x" * (9 * 1024**2)
+        run = agy_call("r", "run_command", CommandLine="date")
+        self.step(1, 15, pb((7, run)))
+        self.step(2, 132, agy_result("RunCommand", b"", large), call=run)
+        edit = agy_call("e", "write_file", Path="notes")
+        diff = pb((3, pb((3, pb((1, large), (2, 1))))))
+        self.step(3, 132, agy_result("FileEdit", pb((1, 1), (2, "notes"), (3, diff))), call=edit)
+        self.step(4, 15, pb((1, "done")))
+        tracemalloc.start()
+        try:
+            delta = f.poll()
+            self.assertLess(tracemalloc.get_traced_memory()[1], 4 * 1024**2)
+        finally:
+            tracemalloc.stop()
+        self.assertEqual([i["id"] for i in delta.items], ["call:spring:r", "call:spring:e", "4:assistant"])
+        for row in delta.items[:2]:
+            self.assertIn("过长", row["label"])
+            self.assertEqual(row["state"], "ok")
+        self.assertEqual(delta.items[-1]["text"], "done")
+        self.assertEqual(self.reader().since(old.gen, old.cursor), delta)
+        self.assertEqual(self.reader().snapshot(10).items, old.items + delta.items)
+        self.assertEqual(f.detail("call:spring:r"), Detail("x" * (256 * 1024), False, True))
+        self.step(5, 132, agy_result("ReadFile", b""),
+                  call=agy_call("big", "read_file", Path="notes", toolSummary=large))
+        self.step(6, 15, pb((1, "after")))
+        skipped, last = f.poll().items
+        self.assertIn("过长", skipped["label"])
+        self.assertEqual(last["text"], "after")
+
+    def test_dangling_command_after_error(self):
+        call = agy_call("lost", "run_command", CommandLine="date")
+        self.step(0, 15, pb((7, call)))
+        self.step(1, 132, b"", status=1, call=call)
+        self.step(2, 17, pb((3, pb((3, "hidden")))))
+        f = self.reader()
+        old = f.snapshot(10)
+        self.assertEqual(old.items[0]["state"], "running")
+        self.step(3, 15, pb((1, "done")))
+        delta = f.poll()
+        self.assertEqual(delta.items, [dict(old.items[0], state="failed"), self.reader().snapshot(1).items[0]])
+        self.assertEqual(self.reader().since(old.gen, old.cursor), delta)
+        self.step(4, 15, pb((7, call)), turn="summer")
+        self.step(5, 15, pb((3, "hidden")), status=12, turn="summer")
+        self.assertEqual(f.poll().items[0]["state"], "cancelled")
+        states = [i["state"] for i in self.reader().snapshot(10).items if i["kind"] == "tool"]
+        self.assertEqual(states, ["failed", "cancelled"])
+
+    def test_command_that_executes_beside_the_answer(self):
+        # WaitMsBeforeAsync puts it there by itself. Nothing in the call says so.
+        call = agy_call("server", "run_command", CommandLine="serve", WaitMsBeforeAsync=500)
+        self.step(0, 15, pb((7, call)))
+        self.step(1, 132, b"", status=2, call=call)
+        self.step(2, 15, pb((1, "started")))
+        self.assertEqual(self.reader().snapshot(10).items[0]["state"], "running")
+        self.step(1, 132, agy_result("RunCommand", b"", "bye"), call=call)
+        self.assertEqual(self.reader().snapshot(10).items[0]["state"], "ok")
+
+    def test_end_rewritten_with_background_job(self):
+        fg = agy_call("fg", "run_command", CommandLine="date")
+        bg = agy_call("bg", "run_command", CommandLine="watch", Blocking=False)
+        self.step(0, 15, pb((7, fg), (7, bg)))
+        self.step(1, 17, b"")
+        self.step(2, 15, pb((1, "done")))
+        f = self.reader()
+        old = f.snapshot(20)
+        self.assertEqual([i["state"] for i in old.items[:2]], ["failed", "running"])
+        self.step(2, 15, pb((1, "still going")), status=8)
+        delta = f.poll()
+        self.assertEqual(delta.items[0], dict(old.items[0], state="running"))
+        self.assertEqual(self.reader().since(old.gen, old.cursor), delta)
+        self.step(3, 132, agy_result("RunCommand", b"", "done"), call=fg)
+        self.assertEqual(f.poll().items[0]["state"], "ok")
+
+    def test_oversized_messages(self):
+        long = "风" * (3 * 1024**2)
+        self.step(0, 14, pb((2, long)))
+        self.step(1, 15, pb((8, long)))
+        self.step(2, 15, pb((1, "done")))
+        rows = self.reader().snapshot(10).items
+        self.assertEqual([i.get("clipped") for i in rows], [True, True, None])
+        self.assertEqual([i["text"] for i in rows], ["风"*21845, "风"*21845, "done"])
+
+    def test_clipped_messages(self):
+        self.step(0, 14, pb((2, "风"*21846)))
+        self.step(1, 15, pb((1, "风"*21846)))
+        self.step(2, 15, pb((1, "x"*65536)))
+        rows = self.reader().snapshot(10).items
+        self.assertEqual([i.get("clipped") for i in rows], [True, True, None])
+        self.assertEqual([len(i["text"].encode()) for i in rows], [65535, 65535, 65536])
 
     def test_text_and_detail_limits(self):
         secret = "sk-" + "a"*25

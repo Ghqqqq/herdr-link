@@ -89,6 +89,11 @@ class Message:
             except UnicodeError as exc:
                 raise FeedUnavailable("unsupported") from exc
 
-    def text(self, key):
+    def text(self, key, limit=None):
+        if limit is not None:
+            for start, end in self._ranges(key, 1):
+                if end - start > limit:
+                    # A preview can end in the middle of a UTF-8 character.
+                    return self._buf[start:start + limit].decode("utf-8", "ignore")
         return next(self.strings(key, 1), "")
 

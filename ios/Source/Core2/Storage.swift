@@ -106,6 +106,7 @@ struct LaunchIntent: Codable {
     var kind: AgentKind
     var ref: SessionID?
     var path: String?
+    var folderKey: String?
     var referenceAgent: AgentKind?
     var referenceKey: String?
     var text: String?
@@ -172,6 +173,9 @@ struct ClearedCrew: Codable, Equatable {
         var round: Int
         var endedAt: Int64?
         var isDone: Bool
+        var state: Worker.State?
+
+        var outcome: Worker.State { state ?? (isDone ? .done : .failed) }
     }
 
     /// Conversations that are remembered, the latest ones.
@@ -181,13 +185,19 @@ struct ClearedCrew: Codable, Equatable {
 
     func hides(_ worker: Worker) -> Bool {
         guard worker.isSettled, let mark = workers[worker.id] else { return false }
-        return mark.round == worker.round && mark.endedAt == worker.endedAt
+        return mark.round == worker.round && mark.endedAt == worker.endedAt && mark.outcome == worker.state
+    }
+
+    mutating func reconcile(_ crew: CrewState) {
+        workers = workers.filter { id, _ in crew.workers.contains { $0.id == id && hides($0) } }
     }
 
     /// Marks of workers that are gone or work again are not kept.
     mutating func add(_ settled: [Worker], of crew: CrewState, at now: Int64) {
-        workers = workers.filter { id, _ in crew.workers.contains { $0.id == id && hides($0) } }
-        for worker in settled where worker.isSettled { workers[worker.id] = Mark(round: worker.round, endedAt: worker.endedAt, isDone: worker.state == .done) }
+        reconcile(crew)
+        for worker in settled where worker.isSettled {
+            workers[worker.id] = Mark(round: worker.round, endedAt: worker.endedAt, isDone: worker.state == .done, state: worker.state)
+        }
         at = now
     }
 }
@@ -349,7 +359,9 @@ struct PhoneRecord: Codable {
 
 struct SavedFeed: Codable {
     var gen: String
-    var cursor: String
+    var cursor: String?
+    /// Older phones kept a cursor even when they dropped part of its window.
+    var checkedCursor: Bool? = true
     var items: [FeedItem]
     var hasMore: Bool
     var turn: Turn
@@ -397,6 +409,7 @@ struct InboxCache: Codable {
             let items = Array((feeds[id]?.items ?? []).suffix(Self.maxItems))
             feeds[id]?.items = items
             feeds[id]?.hasMore = true
+            feeds[id]?.cursor = nil
         }
     }
 
@@ -422,7 +435,9 @@ struct InboxEncoder {
     }
 
     private struct Feed: Encodable {
-        let gen, cursor: String
+        let gen: String
+        var cursor: String?
+        let checkedCursor: Bool?
         var hasMore: Bool
         let turn: Turn
         let crew: CrewState?
@@ -445,11 +460,10 @@ struct InboxEncoder {
         data.append(contentsOf: #","feeds":{"#.utf8)
         var first = true
         var kept: [SessionID: Tail] = [:]
-        // Spend the remaining bytes on the newest sessions first. Even a
-        // partially kept feed has its newest item and the matching cursor.
+        // Spend the remaining bytes on the newest sessions first.
         for id in cache.recent {
             guard let feed = cache.feeds[id] else { continue }
-            var header = Feed(gen: feed.gen, cursor: feed.cursor, hasMore: feed.hasMore, turn: feed.turn,
+            var header = Feed(gen: feed.gen, cursor: feed.cursor, checkedCursor: feed.checkedCursor, hasMore: feed.hasMore, turn: feed.turn,
                               crew: feed.crew, recipient: feed.recipient, hasPictureData: feed.hasPictureData)
             let key = try json.encode(id)
             var fields = try json.encode(header)
@@ -473,6 +487,7 @@ struct InboxEncoder {
             if room < 0 || !rows.isEmpty && size == 0 { break }
             if start > 0 {
                 header.hasMore = true
+                header.cursor = nil
                 fields = try json.encode(header)
             }
             if !first { data.append(contentsOf: ",".utf8) }

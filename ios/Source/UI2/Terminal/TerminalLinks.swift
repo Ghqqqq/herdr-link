@@ -57,12 +57,12 @@ enum TerminalLinks {
         pattern: #"(?i)(?<![\w./~@:-])(?:file://)?(?:~?/)[^\s<>"'`|│┃:*?，。！？、；（）【】《》「」()\[\]{}]{1,1000}\.(?:html?|xhtml|svg|pdf|png|jpe?g|gif|webp|avif)(?![\w/-]|[.:]\w)"#)
 
     /// `rows` are the lines of one screen or a part of the older output.
-    static func find(in rows: [TerminalRow]) -> [Found] {
+    static func find(in rows: [TerminalRow], cols: Int? = nil) -> [Found] {
         var result: [Found] = []
         var start = 0
         while start < rows.count {
             var end = start
-            while end + 1 < rows.count, rows[end].runsInto(rows[end + 1]) { end += 1 }
+            while end + 1 < rows.count, rows[end].runsInto(rows[end + 1], cols: cols) { end += 1 }
             result += find(paragraph: start...end, rows)
             start = end + 1
         }

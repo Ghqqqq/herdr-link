@@ -32,6 +32,8 @@ TINT = dict.fromkeys(TONES, CARD)
 # All in the user's font, so that they have one size and one height.
 MARKS = dict(needs_you="◆", working="●", done="✓", idle="○", stopped="■", shell="›")
 HUES = dict(needs_you=LAMP, working=ACCENT, done=INK, idle=DIM, stopped=DIM, shell=DIM)
+MARKS.update(failed="✗", limit="✗")
+HUES.update(failed=BAD, limit=BAD)
 HERE = "❯"            # where you are, as in Claude Code
 BREATH = (0, .24, .48, .24)     # how far a running mark steps back, one after the other
 ROUND = "\ue0b6\ue0b4"    # the ends of a surface, half circles. The only Nerd Font signs here

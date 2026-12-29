@@ -14,7 +14,7 @@ from frame import ACCESS, access, hints, meter, page
 import mobile
 from phone_page import standing
 from glyphs import clusters, faithful
-from paint import (ACCENT, ADD, BAD, BG, CARD, DIM, FILL, HERE, INK, LAMP, MARKS, MORE, ON, PICK, QUIET, ROUND,
+from paint import (ACCENT, ADD, BAD, BG, CARD, DIM, FILL, HERE, HUES, INK, LAMP, MARKS, MORE, ON, PICK, QUIET, ROUND,
                    SEL, Canvas, exact, fit, fold, mix, width)
 from runtime import KEYS, NAMES, clean, compact
 import sky
@@ -23,6 +23,7 @@ RUNS = MARKS["working"]
 SHORT = {"codex": "Codex", "claude": "Claude", "agy": "Agy", "": "终端"}
 GROUPS = ("需要你", "进行中", "最近")
 WORDS = dict(running="在跑", waiting="在等主会话", done="已交回", failed="没做完", stopped="已停止")
+WORKER_MARKS = dict(running=RUNS, waiting="○", done="✓", failed="✗", stopped="■")
 
 # From roomy to tight. air: blank row after a heading. gap: between groups.
 # two: folded requests take two rows and a padding. rest, work: rows that are
@@ -327,6 +328,11 @@ def chip(x, text, on, act, claim, more=False):
             Piece(x+1+width(text), MORE if more else right, DIM if more else PICK, False, tone if more else None, act)]
 
 
+def hint_rows(x, hint, room, oid, act):
+    return [row for i, line in enumerate(hint.split("\n"))
+            for row in exactly(x, line, room, ("hint", oid, i), act=act)]
+
+
 def choices(prompt, index, left, w):
     """The options of a question. All of them with their explanations, whatever the width."""
     picks = options(prompt)
@@ -336,10 +342,11 @@ def choices(prompt, index, left, w):
     hints = [hint_of(prompt, o) for o in picks]
     acts = ["pick:"+o["id"] for o in picks]
     claims = [("label", o["id"]) if spelled(prompt, o) else None for o in picks]
-    about = [("hint", o["id"]) for o in picks]
+    about = [("hint", o["id"], 0) for o in picks]
+    multiline = any("\n" in h for h in hints)
     put = lambda i, x: chip(x, labels[i], i == index, acts[i], claims[i])
     sizes = [max(width(a)+2, width(whole(b))+1) for a, b in zip(labels, hints)]
-    if sum(sizes)+3*(len(picks)-1) <= room:         # side by side, explanations below
+    if not multiline and sum(sizes)+3*(len(picks)-1) <= room:         # side by side, explanations below
         line, under, x = [], [], left
         for i, size in enumerate(sizes):
             line += put(i, x)
@@ -358,14 +365,14 @@ def choices(prompt, index, left, w):
         return rows+[line]
     rows = []
     column = max(map(width, labels))+4
-    beside = column+max(width(whole(h)) for h in hints) <= room
+    beside = not multiline and column+max(width(whole(h)) for h in hints) <= room
     for i, o in enumerate(picks):
         for line, more in exact(label(o), room-2):
             rows.append(chip(left, line, i == index, acts[i], claims[i], more))
         if hints[i] and beside:
             rows[-1].append(Piece(left+column, whole(hints[i]), act=acts[i], claim=about[i]))
         elif hints[i]:
-            rows += exactly(left+3, hints[i], room-3, about[i], act=acts[i])
+            rows += hint_rows(left+3, hints[i], room-3, o["id"], acts[i])
     return rows
 
 
@@ -383,7 +390,7 @@ def extras(prompt, index, left, w, can=True):
             rows.append([Piece(left, " " if k else mark, INK if on else DIM, on, PICK if on else None, act),
                          *chip(left+1, line, on, act, ("label", o["id"]) if spelled(prompt, o) else None, more)])
         if hint:
-            rows += exactly(left+4, hint, w-left-8, ("hint", o["id"]), act=act)
+            rows += hint_rows(left+4, hint, w-left-8, o["id"], act)
     return rows+denial(prompt, left, w, can)
 
 
@@ -394,7 +401,7 @@ def denial(prompt, left, w, can):
         rows = exactly(left+2, no["label"], w-left-6, ("label", no["id"]) if spelled(prompt, no) else None, act="no")
         rows[0].insert(0, Piece(left, "N" if can else " ", act="no"))
         if hint_of(prompt, no):
-            rows += exactly(left+4, hint_of(prompt, no), w-left-8, ("hint", no["id"]), act="no")
+            rows += hint_rows(left+4, hint_of(prompt, no), w-left-8, no["id"], "no")
     return rows
 
 
@@ -574,6 +581,8 @@ def tone(row):
 
 def hue(row):
     """The colour of the mark before a name."""
+    if row.get("outcome"):
+        return HUES[row["outcome"]]
     return ACCENT if row["state"] == "working" else INK if row["unread"] else QUIET
 
 
@@ -617,7 +626,7 @@ def session(c, d, row, x, y, w, on, side):
         c.put(x+1, y, HERE, ACCENT, bg, True)
     c.hit(x, y, w, 1, "go:"+pid)
     c.put(x+3, y, c.number(pid), QUIET, bg)
-    c.put(x+6, y, MARKS[row["state"]], hue(row), bg)
+    c.put(x+6, y, MARKS[row.get("outcome") or row["state"]], hue(row), bg)
     if row["state"] == "working" and row["live"]:
         c.spin(x+6, y)
     end = x+w-2
@@ -651,9 +660,15 @@ def session(c, d, row, x, y, w, on, side):
 
 def crew_rows(crew, room):
     """The workers that fit, and how many do not."""
+    if room <= 0:
+        return [], 0
     if len(crew) <= room:
         return crew, 0
-    return crew[:max(1, room-1)], len(crew)-max(1, room-1)
+    return crew[:room-1], len(crew)-room+1
+
+
+def worker_mark(c, x, y, state):
+    c.put(x, y, WORKER_MARKS[state], ACCENT if state == "running" else BAD if state == "failed" else QUIET)
 
 
 def worker(c, d, one, x, y, w, side):
@@ -662,8 +677,7 @@ def worker(c, d, one, x, y, w, side):
     word = "返工中" if again else WORDS[state]
     if state == "done":
         word = dict(accepted="已验收", rework="等返工", reassigned="已转交").get(verdict, word)
-    mark = dict(running=RUNS, waiting="○", done="✓", failed="✗").get(state, "■")
-    c.put(x+9, y, mark, ACCENT if state == "running" else BAD if state == "failed" else QUIET)
+    worker_mark(c, x+9, y, state)
     if state == "running" and d.live:
         c.spin(x+9, y)
     end = x+w-2
@@ -718,7 +732,7 @@ def heading(c, d, x, y, w, text, count, lane=None):
 
 
 def headline(need, work, rest):
-    if need or work:
+    if need or work or any(r.get("outcome") or r["card"].get("background") for r in rest):
         return GROUPS[2], len(rest)
     fresh = sum(r["unread"] for r in rest)
     return (f"{fresh} 个新结果" if fresh else "都忙完了"), None
@@ -739,10 +753,10 @@ def measure(d, groups, w, level, crew, limit, cap):
     if level["tail"]:
         return used+bool(work or rest), blocks
     if work:
-        used += 1+level["air"]+min(len(work), level["work"])+crew+level["gap"]
+        used += 1+level["air"]+min(len(work), level["work"])+level["gap"]
     if rest:
         used += 1+level["air"]+min(len(rest), level["rest"])
-    return used, blocks
+    return used+crew, blocks
 
 
 def arrange(d, groups, w, room, crew, many):
@@ -1112,7 +1126,7 @@ def board(c, d, x, y, w, bottom):
                 c.put(cx+1, cy, HERE, ACCENT, bg, True)
             c.hit(cx, cy, size, body, "go:"+pid)
             numbers.append((order[pid], pid, cx+2, cy, bg))
-            c.put(cx+4, cy, MARKS[row["state"]], hue(row), bg)
+            c.put(cx+4, cy, MARKS[row.get("outcome") or row["state"]], hue(row), bg)
             if row["state"] == "working" and row["live"]:
                 c.spin(cx+4, cy)
             when = timing(row, d.now) if size >= 34 else ""
@@ -1130,11 +1144,14 @@ def board(c, d, x, y, w, bottom):
             cy += body
             if on and row["crew"]:
                 c.crew_of = pid
-            for one in (crew.get(pid) or [])[:extra]:
-                c.put(cx+6, cy, RUNS if one["state"] == "running" else "○" if one["state"] == "waiting" else "✓",
-                      ACCENT if one["state"] == "running" else QUIET)
+            show, left = crew_rows(crew.get(pid) or [], extra)
+            for one in show:
+                worker_mark(c, cx+6, cy, one["state"])
                 at = c.put(cx+8, cy, clean(one["name"]), INK, n=12)
                 c.put(at+1, cy, clean(one.get("activity") or one.get("task") or ""), DIM, n=cx+size-1-at-1)
+                cy += 1
+            if left:
+                c.put(cx+6, cy, f"还有 {left} 个", QUIET, n=size-7)
                 cy += 1
             cy += high > 2
         if len(shown) < len(rows):

@@ -12,6 +12,8 @@ import WebKit
     /// All connections that were ever made, by address.
     private(set) var sockets: [String: [TestChannel]] = [:]
     var disks: [ProtectedDisk] = []
+    /// Looks for the other folders that have not answered yet.
+    private var looking = 0
 
     init() { defaults.removePersistentDomain(forName: "HerdrMacsTests") }
     deinit { try? FileManager.default.removeItem(at: root) }
@@ -27,6 +29,12 @@ import WebKit
             }
         }
         shelf.now = { [clock] in clock.now }
+        if let discover = shelf.discover {
+            shelf.discover = { [unowned self] receive in
+                self.looking += 1
+                discover { [weak self] in receive($0); self?.looking -= 1 }
+            }
+        }
         return Macs(shelf)
     }
 
@@ -34,6 +42,8 @@ import WebKit
 
     /// Both file queues and what they have handed to the main queue.
     func drain() async {
+        // Not on one of these queues, and late when the computer is busy.
+        for _ in 0..<1000 where looking > 0 { try? await Task.sleep(for: .milliseconds(5)) }
         for _ in 0..<3 {
             disks.forEach { $0.flush() }
             await withCheckedContinuation { next in DispatchQueue.main.async { next.resume() } }

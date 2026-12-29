@@ -121,6 +121,20 @@ import SwiftUI
     func choose(_ access: LaunchAccess, for kind: AgentKind, on other: AppStore? = nil) {
         chosenAccess = access == (other ?? mac).look?.start(kind).access ?? .full ? nil : access
     }
+    func commonAccess(on mac: AppStore) -> LaunchAccess? {
+        let first = access(for: .claude, on: mac)
+        return [.codex, .agy].allSatisfy { access(for: $0, on: mac) == first } ? first : nil
+    }
+    func changeCommonAccess(on mac: AppStore) {
+        if let look = mac.look, [.codex, .agy].contains(where: { look.start($0).access != look.start(.claude).access }) {
+            // With different defaults there are three choices, including following the Mac.
+            switch chosenAccess {
+            case nil: chosenAccess = .ask
+            case .ask: chosenAccess = .full
+            case .full: chosenAccess = nil
+            }
+        } else { choose(access(for: .claude, on: mac) == .full ? .ask : .full, for: .claude, on: mac) }
+    }
     nonisolated static let accessKey = "launchAccess"
 
     nonisolated static func name(_ access: LaunchAccess) -> String { access == .full ? "完全放行" : "每次询问" }
@@ -139,6 +153,7 @@ import SwiftUI
         var name: String
         var like: SessionID?
         var path: String?
+        var folderKey: String?
     }
     nonisolated static let placeKey = "lastTaskPlace"
     @ObservationIgnored private var demoFolder: Folder?
@@ -147,7 +162,7 @@ import SwiftUI
         if mac.isDemo { return demoFolder }
         guard let place = defaults.data(forKey: placeKey(mac)).flatMap({ try? JSONDecoder().decode(Place.self, from: $0) }),
               place.mac == mac.pairedAddress else { return nil }
-        return place.like == nil ? .home : Folder(name: place.name, like: place.like, path: place.path)
+        return place.like == nil ? .home : Folder(name: place.name, like: place.like, path: place.path, folderKey: place.folderKey)
     }
 
     /// Every Mac has its last folder.
@@ -156,8 +171,37 @@ import SwiftUI
     private func remember(_ folder: Folder, on mac: AppStore) {
         if mac.isDemo { demoFolder = folder; return }
         target = mac.scope
-        let place = Place(mac: mac.pairedAddress ?? "", name: folder.name, like: folder.like, path: folder.path)
+        let place = Place(mac: mac.pairedAddress ?? "", name: folder.name, like: folder.like, path: folder.path, folderKey: folder.folderKey)
         defaults.set(try? JSONEncoder().encode(place), forKey: placeKey(mac))
+    }
+
+    struct FirstCommand: Equatable {
+        let command: Command
+        let text: String
+        let kind: AgentKind
+        let pairing: UUID
+    }
+
+    /// A new terminal has no command list yet. Keep the careful built-ins
+    /// from builtin_commands.py also when this is the first window on a Mac.
+    func question(_ kind: AgentKind, on mac: AppStore) -> FirstCommand? {
+        let text = mac.taskDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard kind != .shell, text.hasPrefix("/") else { return nil }
+        let common = "/clear /compact /config /exit /feedback /goal /hooks /logout /model /permissions /rename /theme"
+        let extra: String
+        switch kind {
+        case .claude:
+            extra = "/add-dir /auto-mode-setup /autocompact /autofix-pr /background /batch /bug /color /deep-research /design /design-sync /docs /effort /fast /fewer-permission-prompts /import-memory /init /loop /mcp /memory /plugin /rewind /sandbox /update-config"
+        case .codex:
+            extra = "/app /approve /archive /daemon /delete /experimental /fast /import /init /memories /new /persistent /plugins /presets /rc /stop"
+        case .agy: extra = "/add-dir /boost /browser /effort /learn /mcp /plugin /rewind /thinking"
+        case .shell: return nil
+        }
+        let names = (common + " " + extra).split(separator: " ")
+        let notes = ["/exit": "结束这次会话", "/logout": "退出当前账号", "/clear": "清空当前对话，重新开始"]
+        let items = names.map { Command(name: String($0), about: notes[String($0)] ?? "", careful: true) }
+        guard let command = CommandSearch.called(text, in: items) else { return nil }
+        return FirstCommand(command: command, text: mac.taskDraft, kind: kind, pairing: mac.pairing)
     }
 
     /// Returns why it was refused at once. The text is still in the panel then:
@@ -166,7 +210,7 @@ import SwiftUI
     /// `usesDraft`: false leaves the text of the panel where it is and only opens a session.
     /// `on`: what was shown to the user. Without it the Mac of the panel.
     func start(_ kind: AgentKind, in folder: Folder, on shown: AppStore? = nil, from column: Column = .inbox, usesDraft: Bool = true,
-               access said: LaunchAccess? = nil, engine: EngineChoice? = nil, app: AppModel) -> String? {
+               access said: LaunchAccess? = nil, engine: EngineChoice? = nil, confirmed: FirstCommand? = nil, app: AppModel) -> String? {
         let mac = shown ?? mac
         guard choosesFor != mac.pairing, Self.isThere(folder, mac.sessions) else {
             choosesFor = mac.pairing
@@ -174,8 +218,12 @@ import SwiftUI
         }
         // Without a task the session is only opened, and the first words follow there.
         let isBlank = !usesDraft || mac.taskDraft.allSatisfy(\.isWhitespace), text = kind == .shell || isBlank ? "" : mac.taskDraft
+        if !text.isEmpty, let question = question(kind, on: mac), question != confirmed {
+            return "请先确认是否发送 \(question.command.name)"
+        }
         let before = app.router.route, era = app.era
-        let pending = mac.launch(kind, like: folder.like, path: folder.sent, text: text.isEmpty ? nil : text, access: said ?? access(for: kind, on: mac),
+        let pending = mac.launch(kind, like: folder.like, path: folder.sent, folderKey: folder.folderKey,
+                                 text: text.isEmpty ? nil : text, access: said ?? access(for: kind, on: mac),
                                  engine: kind == .shell ? EngineChoice() : engine ?? engines(of: mac).choice(for: kind))
         if case .rejected(let reason) = pending.state {
             Haptic.failure.play()
@@ -385,6 +433,7 @@ import SwiftUI
         var path: String?
         /// The same as the Mac sent it, also when it was cut. It goes back with the order.
         var sent: String?
+        var folderKey: String?
         /// Written next to the name when several folders are called the same.
         var parent: String?
         var id: String { like ?? "home" }
@@ -394,10 +443,11 @@ import SwiftUI
         var told: String { parent.map { "\($0)/\(title)" } ?? title }
         static let home = Folder(name: "默认目录", like: nil)
 
-        init(name: String, like: SessionID?, path: String? = nil, parent: String? = nil) {
+        init(name: String, like: SessionID?, path: String? = nil, folderKey: String? = nil, parent: String? = nil) {
             self.name = name
             self.like = like
             self.path = path
+            self.folderKey = folderKey
             sent = path
             self.parent = parent
         }
@@ -406,9 +456,10 @@ import SwiftUI
             // A way that was cut at the front could belong to two folders.
             self.init(name: card.folder, like: card.id, path: card.path.flatMap { $0.isEmpty || $0.hasPrefix("…") ? nil : $0 })
             sent = card.path
+            folderKey = card.folderKey
         }
 
-        func isSame(as other: Folder) -> Bool { name == other.name && path == other.path }
+        func isSame(as other: Folder) -> Bool { name == other.name && path == other.path && folderKey == other.folderKey }
     }
 
     /// The folders of the sessions that exist, latest first. A task can only start
@@ -417,7 +468,8 @@ import SwiftUI
         var folders: [Folder] = []
         for card in sessions.sorted(by: { ($0.lastAt ?? $0.stateAt) > ($1.lastAt ?? $1.stateAt) }) where !card.folder.isEmpty && card.folder != "~" {
             let next = Folder(card)
-            if !folders.contains(where: next.isSame) { folders.append(next) }
+            // Clipped folders still need the session submenu to tell them apart.
+            if !folders.contains(where: { $0.name == next.name && $0.path == next.path }) { folders.append(next) }
         }
         for index in folders.indices {
             let equal = folders.indices.filter { $0 != index && folders[$0].name == folders[index].name }.compactMap { folders[$0].path }
@@ -462,7 +514,7 @@ import SwiftUI
     /// The session then says which folder is meant. Pure, tested.
     nonisolated static func unclear(_ folder: Folder, _ sessions: [SessionCard]) -> [SessionCard] {
         guard folder.like != nil, folder.path == nil else { return [] }
-        let equal = sessions.filter { folder.isSame(as: Folder($0)) }
+        let equal = sessions.filter { $0.folder == folder.name && Folder($0).path == nil }
         return equal.count < 2 ? [] : equal.sorted { ($0.lastAt ?? $0.stateAt) > ($1.lastAt ?? $1.stateAt) }
     }
 

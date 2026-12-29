@@ -24,6 +24,14 @@ def caption(title):
     return re.sub(r"^(?:[\u2800-\u28ff] )?(?:\[ [.!] \] Action Required(?: \| |$))?", "", _nfc(title))
 
 
+def plain_preview(text):
+    # The TUI flattens Markdown before showing a temporary title. Use this
+    # approximation only to veto a match, never to authorize one.
+    text = re.sub(r"!?\[([^\]]*)\]\([^)]*\)", r"\1", text[:2000])
+    text = re.sub(r"(?m)^\s*(?:#+ |[-+*] |\d+\. |> )", "", text)
+    return " ".join(re.sub(r"[*_`]", "", text).split())
+
+
 def _rendered(name):
     name = _nfc(name)
     if len(name) <= 24:
@@ -100,7 +108,7 @@ def _generation(root):
             _stamp(str(root) + "/session_index.jsonl"))
 
 
-def _threads(root, names, deadline):
+def _threads(root, names, deadline, *, focus=False):
     path = _database(root, _stamp(root))
     if not path:
         raise FileNotFoundError()
@@ -122,6 +130,18 @@ def _threads(root, names, deadline):
         columns = {r[1] for r in db.execute("pragma table_info(threads)")}
         if not {"id", "name", "cwd", "archived", "thread_source"} <= columns:
             raise sqlite3.DatabaseError()
+        if focus:
+            # A parked namesake can be resumed without a notification. Include
+            # unnamed first messages and archived rows, even outside the picker.
+            preview = "first_user_message" if "first_user_message" in columns else "title"
+            if preview not in columns:
+                raise sqlite3.DatabaseError()
+            for sid, name, cwd, first in db.execute(
+                    f"select id, name, cwd, case when coalesce(name,'')='' then substr({preview},1,2000) end from threads"):
+                label = " ".join(_nfc(name or first).split())
+                if label in names or not name and plain_preview(_nfc(first)) in names:
+                    yield sid, label, cwd
+            return
         fields = ["id", "name", "cwd"] + [k for k in ("source", "agent_path", "agent_nickname")
                                           if k in columns]
         sql = ("select " + ",".join(fields) + " from threads "
@@ -131,6 +151,41 @@ def _threads(root, names, deadline):
                 yield values[:3]
 
 
+def unique_saved(sid, name, cwd, folder):
+    """Only a complete, current read can rule out a silent /resume."""
+    from readers import roots
+    deadline = monotonic() + .2
+    found = False
+    try:
+        stores = roots()
+        for root in stores.codex:
+            before = _generation(root)
+            if not before:
+                return False
+            for other, label, path in _threads(root, {name}, deadline, focus=True):
+                if not isinstance(path, str) or not os.path.isabs(path):
+                    return False
+                if other == sid:
+                    if label != name or _nfc(os.path.normpath(path)) != _nfc(os.path.normpath(cwd)):
+                        return False
+                    found = True
+                elif folder_matches(path, folder):
+                    return False
+            # A rename or a new rollout can reach the index before SQLite.
+            if before[-1]:
+                incomplete = set()
+                for _, _, path in _index(root, {name}, stores, deadline, incomplete, exclude=sid):
+                    if not isinstance(path, str) or not os.path.isabs(path) or folder_matches(path, folder):
+                        return False
+                if incomplete:
+                    return False
+            if before != _generation(root):
+                return False
+    except (OSError, ValueError, sqlite3.Error, RecursionError, EOFError, ImportError, zstd.ZstdError):
+        return False
+    return found and monotonic() < deadline
+
+
 def _leaf(roots, sid):
     # Use the feed's id, session_meta, continuation and path checks. In
     # particular never open arbitrary rollout_path values supplied by SQLite.
@@ -138,7 +193,7 @@ def _leaf(roots, sid):
     return resolve("codex", dict(kind="id", value=sid), roots)[-1][0]
 
 
-def _index(root, names, roots, deadline, incomplete):
+def _index(root, names, roots, deadline, incomplete, *, exclude=None):
     from feed._files import FeedUnavailable, stream, valid_id
 
     latest = {}
@@ -158,6 +213,10 @@ def _index(root, names, roots, deadline, incomplete):
             if isinstance(row, dict) and valid_id(sid := row.get("id")):
                 latest[sid] = _nfc(row.get("thread_name"))
     for sid, name in latest.items():
+        if exclude:
+            if sid == exclude:
+                continue
+            name = " ".join(name.split())
         if name not in names:
             continue
         if monotonic() >= deadline:
@@ -336,11 +395,11 @@ def release(tid):
         _claims[tid] = replace(old, until=monotonic() + 20)
 
 
-def leave(tid, group, sid):
+def leave(tid, group, sid, *, ambiguous=""):
     """The window shows another conversation than sid, or there are two like it."""
     old = _claims.get(tid)
-    if group and (not old or old.group != group or old.sid == sid):
-        _claims[tid] = Claim(group, None)
+    if group and (not old or old.group != group or old.sid in (None, sid)):
+        _claims[tid] = Claim(group, None, title=ambiguous)
 
 
 def _claimed(p):
@@ -368,10 +427,16 @@ def repair(panes, screen):
     # Inbox, feed.open and the last action checks can take overlapping
     # snapshots. Share both the cooldown and ownership of an inferred id.
     unknown = {}
+    titles = Counter(caption(p.get("terminal_title_stripped") or p.get("terminal_title"))
+                     for p in panes.values() if p["kind"] == "codex")
     for tid in _claims.keys() - panes.keys():
         _claims.pop(tid, None)
     for tid, p in panes.items():
-        if p["kind"] != "codex" or p["agent_session"] and not p.get("argv_session"):
+        if p["kind"] != "codex":
+            continue
+        if titles[caption(p.get("terminal_title_stripped") or p.get("terminal_title"))] > 1:
+            p["codex_competing"] = True
+        if p["agent_session"] and not p.get("argv_session"):
             continue
         if known := _claimed(p):
             p["codex_watch"] = p["codex_claimed"] = True
@@ -379,6 +444,14 @@ def repair(panes, screen):
             p["project"] = known.cwd or p["project"]
         elif not p["agent_session"] or known is False:
             p["agent_session"] = None
+            old = _claims.get(tid)
+            if (known is False and old and not old.sid and old.title
+                    and old.title == caption(p.get("terminal_title_stripped") or p.get("terminal_title"))):
+                # A loaded rival may have no saved name yet.
+                p["codex_watch"] = True
+                p["feed_reason"] = "ambiguous"
+                p["codex_pending"] = observed_title(p)
+                continue
             unknown[tid] = p
     with _lock:
         if not unknown:
@@ -392,7 +465,7 @@ def repair(panes, screen):
         windows = {}
         due = set()
         for tid, p in unknown.items():
-            key = tid, p["pane_id"], p["agent_name"], paths
+            key = tid, p["pane_id"], p["agent_name"], paths, p.get("argv_group"), p.get("foreground_cwd") or p.get("cwd")
             window = (_windows.get(key) or Window()).observe(p, now)
             _windows[key] = windows[tid] = window
             p["codex_watch"] = True
@@ -429,6 +502,7 @@ def repair(panes, screen):
 
 def _assign(panes, windows, screen, stores, now):
     taken = set()
+    claimed = set()
     paths = []
     for p in panes.values():
         ref = p["agent_session"]
@@ -437,6 +511,8 @@ def _assign(panes, windows, screen, stores, now):
                 paths.append(Path(ref["value"]).name.removesuffix(".zst").removesuffix(".jsonl"))
             else:
                 taken.add(ref["value"])
+                if p.get("codex_claimed"):
+                    claimed.add(ref["value"])
     for window in windows.values():
         for sid in window.choices or ():
             if any(path.endswith(("-" + sid, "_" + sid)) or "-" + sid + "_" in path for path in paths):
@@ -450,18 +526,26 @@ def _assign(panes, windows, screen, stores, now):
     proposals = {}
     for tid, choices in eligible.items():
         w = windows[tid]
+        p = panes[tid]
+        cwd = p.get("foreground_cwd") or p.get("cwd") or ""
+        local = folder_matches(cwd, w.title[1])
+        if local or not claimed.isdisjoint(w.choices):
+            # Two panes can show the same conversation. Removing an occupied
+            # id must not make the last namesake look unique.
+            choices = eligible[tid] = w.choices
         if w.bound not in choices:
             w.bound = w.sample = None
         if w.incomplete:
             continue
         if (len(choices) == 1 and demand[next(iter(choices))] == 1
+                and (not local or _nfc(os.path.normpath(cwd)) == _nfc(next(iter(choices.values()))))
                 and _nfc(os.path.basename(next(iter(choices.values())))) == w.title[1]):
             proposals[tid] = next(iter(choices))
         elif choices and (sid := w.probe(panes[tid], screen, choices, stores, now) or w.bound):
             proposals[tid] = sid
     counts = Counter(proposals.values())
     for tid, sid in proposals.items():
-        windows[tid].bound = sid if counts[sid] == 1 else None
+        windows[tid].bound = sid if counts[sid] == 1 and sid not in taken else None
 
     for tid, w in windows.items():
         p = panes[tid]

@@ -86,12 +86,21 @@ struct PromptAnswers: View {
     /// The Mac did not get the text that this is about.
     private var elsewhere: some View {
         VStack(spacing: Space.s) {
-            if prompt.kind == .plan, isInbox {
+            if prompt.kind == .choice || prompt.kind == .text {
+                hint("窗口里只显示了部分问题，请到终端里回答")
+                terminal("打开终端")
+            } else if prompt.kind == .plan, isInbox {
                 Button("打开会话看计划") { app.router.open(card.id) }.buttonStyle(.pill(.lit)).accessibilityIdentifier("openPlan-\(card.id)")
                 hint("看过计划再回答")
             } else {
                 terminal("在终端里查看")
                 hint(prompt.kind == .plan ? "手机上没有完整的计划" : "手机没有收到具体内容")
+            }
+            if prompt.kind == .plan || prompt.kind == .approval, let reject = choices.reject {
+                pill(prompt.kind == .plan ? "继续规划" : "拒绝", .lit, by: "reject") { answer(.option(reject.id), by: "reject") }
+                    .disabled(blocked != nil)
+                    .accessibilityIdentifier("reject-\(card.id)")
+                    .background { CardProbe(watch: watch, part: .buttons, mark: mark, decisions: app.decisions) }
             }
         }
     }

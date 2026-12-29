@@ -260,7 +260,7 @@ import SwiftUI
     var leftovers: [Leftover] { all.flatMap(\.leftovers) }
     var stuck: [SessionID: Stuck] { all.count == 1 ? all[0].stuck : all.reduce(into: [:]) { $0.merge($1.stuck) { first, _ in first } } }
     var launchIssues: [LaunchIssue] { all.flatMap(\.launchIssues) }
-    var usage: [Usage] { all.flatMap(\.usage) }
+    var usage: [Usage] { all.filter(\.hasFreshInbox).flatMap(\.usage) }
     var hasHistory: Bool { all.contains(where: \.hasHistory) }
     var storageIssue: String? { all.lazy.compactMap(\.storageIssue).first }
     /// The newest word of any Mac.

@@ -66,6 +66,7 @@ final class LinkTimer {
     private var socket: LiveSocket?
     private var foreground = true
     private var online = false
+    private var hasConnected = false
     // The worker can keep the socket healthy while it cannot reach Herdr.
     // Neither welcome nor pong confirms the contents of the inbox.
     private var herdrStaleSince: Date?
@@ -84,8 +85,7 @@ final class LinkTimer {
     private var sequence: Int64 = 0
     private var foregroundProbe: Int64?
     private var route = AppStore.Route(kind: .unknown, rtt: 0)
-    /// Files are on their way. They make every answer late, and a message that
-    /// waits for them still goes out when the phone was locked right after it.
+    /// A message that waits for files still goes out after the phone locks.
     var carries: () -> Bool = { false }
     var expectsLargeReply: () -> Bool = { false }
     /// For how long it may stay behind other apps. Nil: the app goes on there, and so does this.
@@ -93,6 +93,7 @@ final class LinkTimer {
     var isKept: Bool { !foreground && lingers() == nil }
     var isInFront: Bool { foreground }
     var isConnected: Bool { online }
+    var isDialing: Bool { handshake != nil && socket != nil }
     /// The app is on its way to the front. The line is asked already, and nothing else happens yet.
     private var isComing: Bool { cameAt != nil }
     private var cameAt: Date?
@@ -150,6 +151,7 @@ final class LinkTimer {
     func stop() {
         path.stop()
         create = nil
+        hasConnected = false
         firstRefusal = nil
         refused = false
         herdrStaleSince = nil
@@ -303,7 +305,7 @@ final class LinkTimer {
             firstRefusal = nil
             refused = false
             online = true
-            if first { established?() }
+            if first { hasConnected = true; established?() }
             handshake = nil
             resetRetry()
             if let start = herdrStaleSince { changed?(.waiting(since: start)) }
@@ -332,6 +334,7 @@ final class LinkTimer {
     @discardableResult func send(_ command: PhoneMessage, ping: Bool = false) -> Bool {
         // Pages of the Mac do not need Herdr. Behind other apps they rest, only files still need the way.
         let isFree = command.type == "term.close" || command.type == "web.open" || (command.type == "web.watch" && command.on == false)
+            || (command.type == "inbox.refresh" && foreground)
             || (command.type.hasPrefix("web.") && foreground)
             || (command.type == "node.allow" && foreground && foregroundProbe == nil)
         guard writable || (online && isFree) || delivers && Self.quiet.contains(command.type), socket?.offer(command) == true else { return false }
@@ -358,7 +361,8 @@ final class LinkTimer {
     }
 
     private func watchProbe() {
-        longProbe = carries() || expectsLargeReply()
+        // Uploads use their own stream and cannot hold up a handoff pong.
+        longProbe = expectsLargeReply() || foregroundProbe == nil && carries()
         let timeout = foregroundProbe != nil ? (longProbe ? 15.0 : 2.5) : max(longProbe ? 15 : 3, Double(route.rtt) * 0.004)
         deadline = clock.after(timeout) { [weak self] in self?.failed(nil) }
     }
@@ -416,6 +420,7 @@ final class LinkTimer {
         showConnecting()
         let delays = [0.0, 0.5, 1, 2, 4, 8]
         var delay = retry < delays.count ? delays[retry] : 15 + jitter()
+        if foreground, hasConnected, let since, clock.now.timeIntervalSince(since) < 60 { delay = min(3, delay) }
         // The Mac may sleep all night, and nobody is looking.
         if isKept, retry >= delays.count { delay = retry < delays.count + 5 ? 60 : 300 }
         retry += 1

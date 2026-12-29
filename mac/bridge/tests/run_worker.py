@@ -3412,7 +3412,8 @@ if __name__ == "__main__":
                 if mode == "remote":
                     return "unix://" + os.environ["HERDR_LINK_CODEX_DIR"] + "/123456abcdef.sock"
 
-        async def grant(address, sid):
+        async def grant(address, sid, cwd):
+            assert json.loads((Path(os.environ["HOME"]) / "host-starts").read_text().splitlines()[-1])[0] == cwd
             return address.endswith("/123456abcdef.sock")
 
         import codex_server

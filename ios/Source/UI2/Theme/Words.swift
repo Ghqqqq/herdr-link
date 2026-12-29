@@ -22,6 +22,13 @@ enum Words {
     static func whole(_ card: SessionCard) -> String { [place(card), card.mac].compactMap { $0 }.joined(separator: "，") }
 
     static func state(_ card: SessionCard) -> String {
+        if card.state == .done || card.state == .idle, let outcome = card.outcome {
+            switch outcome {
+            case .failed: return "出错了"
+            case .limit: return "额度用完了"
+            case .stopped: return "已停止"
+            }
+        }
         switch card.state {
         case .needsYou:
             switch card.prompt?.kind {
@@ -38,9 +45,13 @@ enum Words {
 
     /// What a session is doing right now, in one line.
     static func activity(_ card: SessionCard) -> String? {
+        if let count = card.background { return background(count) }
         if card.state == .working, let crew = card.crew, crew.running + crew.waiting > 0 { return self.crew(crew) }
+        if card.outcome != nil { return nil }
         return card.state == .working ? card.activity : card.preview
     }
+
+    static func background(_ count: Int) -> String { "后台还有 \(count) 个任务" }
 
     /// A session whose message did not arrive, or may not have.
     static func stuck(_ stuck: Stuck) -> String { stuck.failed > 0 ? "有消息没发出去" : "送达待核对" }

@@ -20,7 +20,7 @@ from urllib.parse import unquote, urlsplit
 
 from feed import FeedUnavailable, agy, claude, codex
 from feed._files import valid_id
-from feed._shared import Display, human, obj, string
+from feed._shared import Display, array, human, obj, string
 import herdr
 from readers import roots
 from wire import AGENTS, integer, nonce, require, token
@@ -97,15 +97,44 @@ def windows(path, size, limit=WINDOW):
                 full = size <= 2 * limit and len(header) + len(body) < 2 * limit and body.endswith(b"\n")
                 yield len(header), body, full
             return
-        data = f.read(size if size <= 2 * limit else limit)
-        yield 0, data, len(data) == size and data.endswith(b"\n")
-        if size > 2 * limit:
-            start = size - limit - 1
-            f.seek(start)
-            data = f.read(limit + 1)
-            skip = data.find(b"\n") + 1
-            if skip:
-                yield start + skip, data[skip:], False
+        if size <= 2 * limit:
+            data = f.read(size)
+            yield 0, data, len(data) == size and data.endswith(b"\n")
+            return
+        # A paste can straddle the first cut. A tool result can fill the
+        # entire last window. Grow only the missing end, up to 4 MiB.
+        cap = 16 * limit if limit == WINDOW else limit
+        head = f.read(limit)
+        while True:
+            # Often only the header fits before a large paste.
+            end = head.find(b"\n") + 1
+            if end and head.find(b"\n", end) >= 0:
+                end = head.rfind(b"\n") + 1
+            if (len(head) >= min(size, cap) or head.find(b'"user"', 0, end) >= 0
+                    or head.find(b'"UserMessage"', 0, end) >= 0 or head.find(b'"user_message"', 0, end) >= 0):
+                break
+            more = f.read(min(size - len(head), len(head)))
+            if not more:
+                break
+            head += more
+        yield 0, head[:end], False
+        start = size
+        tail = b""
+        step = limit
+        while start > end:
+            previous = start
+            start = max(end, size - step)
+            tail = os.pread(f.fileno(), previous - start, start) + tail
+            skip = 0 if start == end else tail.find(b"\n") + 1
+            data = tail[skip:] if skip or start == end else b""
+            if (step == cap or start == end or data.rfind(b'"assistant"') >= 0
+                    or data.rfind(b'"user"') >= 0 and b'"tool_result"' not in data
+                    or b'"AgentMessage"' in data or b'"agent_message"' in data
+                    or b'"UserMessage"' in data or b'"user_message"' in data):
+                if data:
+                    yield start + skip, data, False
+                break
+            step *= 2
 
 
 def lines(path, size, limit=WINDOW):
@@ -193,6 +222,11 @@ class Segment:
         return self.sid != parent.sid and bool(self.fork) and self.fork in (parent.sid, parent.thread)
 
 
+# One pass over long progress records, including when a window had to grow.
+CLAUDE_ENTRY = re.compile(rb'"(?:user|assistant|custom-title|ai-title|continued-in|'
+                          rb'(?:continued|resumed|forked)FromSessionId|continuedInSessionId)"')
+
+
 def claude_log(path, size, display):
     sid = path.stem
     if not identifier(sid) or sid.startswith("agent-"):
@@ -205,9 +239,7 @@ def claude_log(path, size, display):
     bound = False
     links, fork = set(), ""
     for off, ordinal, line, full in lines(path, size):
-        if not any(tag in line for tag in (b'"user"', b'"assistant"', b'-title"', b'continued-in',
-                                           b'FromSessionId"', b'continuedInSessionId"')) and (
-                bound or b'"sessionId"' not in line):
+        if not CLAUDE_ENTRY.search(line) and (bound or b'"sessionId"' not in line):
             continue
         row = codex._object(line)
         if row.get("isSidechain") or row.get("sessionId", sid) != sid:
@@ -235,19 +267,21 @@ def claude_log(path, size, display):
         if (row.get("toolUseResult") is not None or obj(row.get("origin")).get("kind") == "task-notification"
                 or obj(row.get("message")).get("role", kind) != kind):
             continue
-        # Project only text. Exclude mixed tool results before decoding so
+        # Exclude mixed tool results before decoding so
         # indexing cannot fan out to worker records, tool arguments or diffs.
         msg = obj(row.get("message"))
         content = msg.get("content")
         if isinstance(content, list):
             if any(obj(b).get("type") == "tool_result" for b in content):
                 continue
-            msg["content"] = [b for b in content if obj(b).get("type") == "text"]
+            msg["content"] = [b for b in content if obj(b).get("type") in ("text", "image")]
         if kind == "assistant":
             trailing.append((off, ordinal, row))
             continue
         event = claude.decode(row, (0, off), display, sid, workers=None)
         text = "\n".join(p.data["text"] for p in event.parts if p.data["kind"] == kind)
+        if not text.strip() and any(p.pictures for p in event.parts):
+            text = "图片"
         if text.strip():
             last = off, ordinal, kind, text
             first = first or last
@@ -268,15 +302,38 @@ def codex_log(path, size, display):
     sid = cwd = ""
     base = None
     links, fork = (), ""
-    messages, fallback = [], []
+    messages = []
+    source = None
+    boundary = 0
+    turn = ""
+
+    def add(role, text, rank):
+        nonlocal source, boundary
+        # Compatibility records flank the item in the same turn. A later
+        # turn may have been written by a different version of Codex.
+        if not text.strip():
+            return
+        if source is None or messages[-1][2] != role:
+            boundary = len(messages)
+        elif rank < source:
+            return
+        elif rank > source:
+            del messages[boundary:]
+        source = rank
+        messages.append((off, ordinal, role, text))
+
     for off, ordinal, line, full in lines(path, size):
         if not any(tag in line for tag in (b'"session_meta"', b'"history_base"', b'"UserMessage"',
                                            b'"AgentMessage"', b'"message"', b'"user_message"',
-                                           b'"agent_message"', b'"turn_context"')):
+                                           b'"agent_message"', b'"turn_context"', b'"task_started"')):
             continue
         row = codex._object(line)
         payload = obj(row.get("payload"))
         kind, subtype = row.get("type"), payload.get("type")
+        if current := string(payload.get("turn_id")):
+            if turn and current != turn:
+                source = None
+            turn = current
         if kind == "session_meta":
             sid = payload.get("id")
             if (not identifier(sid) or sid not in path.name or automated(payload)
@@ -292,32 +349,40 @@ def codex_log(path, size, display):
             base = payload
         elif kind == "turn_context":
             cwd = cwd or absolute(payload.get("cwd"))
+            source = None
+        elif kind == "event_msg" and subtype == "task_started":
+            source = None
         elif (kind == "event_msg" and subtype == "item_completed"
               and obj(payload.get("item")).get("type") in ("UserMessage", "AgentMessage")):
-            part = codex._item(payload["item"], display, False, False)
+            item = payload["item"]
+            part = codex._item(item, display, False, False)
             if part:
-                messages.append((off, ordinal, part.data["kind"], part.data["text"]))
+                add(part.data["kind"], part.data["text"] or ("图片" if part.data["kind"] == "user" else ""), 2)
+            elif item["type"] == "UserMessage" and ("origin" not in item or obj(item["origin"]).get("kind") == "human"):
+                # UserInput images can be references rather than response_item bytes.
+                blocks = [obj(b) for b in array(item.get("content"))]
+                if (not any(string(b.get("text")).strip() for b in blocks)
+                        and any(b.get("type") == "image" and (b.get("url") or b.get("file_id") or b.get("fileId"))
+                                for b in blocks)):
+                    add("user", "图片", 2)
         elif kind == "response_item" and subtype == "message":
             if "origin" in payload and obj(payload["origin"]).get("kind") != "human":
                 continue
             part = codex._fallback(payload, display, False)
             if part:
-                fallback.append((off, ordinal, part.data["kind"], part.data["text"]))
+                add(part.data["kind"], part.data["text"] or ("图片" if part.pictures else ""), 0)
         elif kind == "event_msg" and subtype in ("user_message", "agent_message"):
             # Pre-item rollouts. Never inspect task_complete summaries or reasoning.
             role = "user" if subtype == "user_message" else "assistant"
             text = string(payload.get("message"))
             if (human(text) and ("origin" not in payload or obj(payload["origin"]).get("kind") == "human")
                     and payload.get("phase") in (None, "commentary", "final_answer")):
-                messages.append((off, ordinal, role, display.text(text, user=role == "user")))
+                add(role, display.text(text, user=role == "user"), 1)
     if not sid:
         return
     suffix = path.name.removesuffix(".zst").removesuffix(".jsonl").partition("-" + sid + "_")[2]
     thread = suffix if identifier(suffix) else sid
-    # The authoritative and compatibility streams usually duplicate each other.
-    roles = {m[2] for m in messages}
-    messages.extend(m for m in fallback if m[2] not in roles)
-    return Segment(sid, cwd, None, tuple(sorted(messages)), thread, base, full, links, fork)
+    return Segment(sid, cwd, None, tuple(messages), thread, base, full, links, fork)
 
 
 def database(path):
@@ -788,16 +853,18 @@ class History:
 
     def labels(self):
         panes = self.worker.inbox.panes if self.worker.inbox.online else {}
-        by_ref = {}
+        by_ref, keys = {}, {}
         for tid, pane in panes.items():
             if ref := herdr.session_ref(pane):
                 value = ref["value"] if ref["kind"] == "id" else Path(ref["value"]).expanduser()
                 by_ref.setdefault((pane["kind"], value), tid)
-        return by_ref, {tid: pane.get("user_title") for tid, pane in panes.items()}
+                if "unsupported" in pane:
+                    keys[tid] = pane.get("provisional") or herdr.recipient(pane)
+        return by_ref, {tid: pane.get("user_title") for tid, pane in panes.items()}, keys
 
     async def select(self, source, start, criteria, labels, floor, limit, serial):
         agent, folder, words = criteria
-        by_ref, titles = labels
+        by_ref, titles, _ = labels
         selected = []
         until = time.monotonic() + .001
         for i in range(start, len(source)):
@@ -881,7 +948,7 @@ class History:
             return
         if source is None and self.task.done():
             self.task.result()
-        by_ref, titles = labels
+        by_ref, titles, keys = labels
         items = []
         for row in rows:
             tid = row.active(by_ref)
@@ -890,6 +957,8 @@ class History:
                         title=herdr.display(title)[:96] if title else row.title,
                         last=next(iter(row.last.splitlines()), "")[:200],
                         **herdr.project_labels({"project": row.cwd}))
+            if tid in keys:
+                item["openKey"] = keys[tid]
             if row.turns is not None:
                 item["turns"] = row.turns
             if row.gone:

@@ -34,9 +34,9 @@ struct InboxDigest: Equatable {
         // The longest wait comes first and new requests join at the end, so that
         // no button moves away under a finger.
         waiting = sessions.filter { $0.state == .needsYou || held[$0.id] != nil }.map { held[$0.id] ?? $0 }
-            .sorted { ($0.stateAt, $0.id) < ($1.stateAt, $1.id) }
+            .sorted { ($0.began, $0.id) < ($1.began, $1.id) }
         let rest = sessions.filter { $0.state != .needsYou && held[$0.id] == nil }
-        let working = rest.filter { $0.state == .working }.sorted { ($0.stateAt, $0.id) < ($1.stateAt, $1.id) }
+        let working = rest.filter { $0.state == .working }.sorted { ($0.began, $0.id) < ($1.began, $1.id) }
         let recent = rest.filter { $0.state != .working }.sorted { ($0.lastAt ?? $0.stateAt, $0.id) > ($1.lastAt ?? $1.stateAt, $1.id) }
         groups = (working.isEmpty ? [] : [Group(title: "进行中", count: working.count, day: .now, cards: working)])
             + Self.days(recent, first: Set(stuck.keys), now: now, calendar: calendar)
@@ -45,6 +45,9 @@ struct InboxDigest: Equatable {
         // The sentence follows the Mac, like the sun does.
         let asks = sessions.filter { $0.state == .needsYou }.count
         let runs = sessions.filter { $0.state == .working }.count
+        let background = sessions.reduce(0) { $0 + ($1.background ?? 0) }
+        let tasks = background > 0 ? Words.background(background) : nil
+        let otherTasks = background > 0 ? "\(background) 个后台任务" : nil
         let news = sessions.filter { $0.state != .needsYou && $0.state != .working && unread.contains($0.id) }.count
         let trouble = stuck.isEmpty ? nil : Words.stuck(sessions.compactMap { stuck[$0.id] })
         isKnown = known || !sessions.isEmpty
@@ -57,17 +60,23 @@ struct InboxDigest: Equatable {
         } else if asks > 0 {
             title = "\(asks) 件事等你"
             // Two of them fit on one line. A second line would push the whole list down.
-            let others = [runs > 0 ? "\(runs) 个进行中" : nil, trouble ?? (news > 0 ? "\(news) 个新结果" : nil)].compactMap { $0 }
+            let others = [runs > 0 ? "\(runs) 个进行中" : nil, trouble ?? otherTasks ?? (news > 0 ? "\(news) 个新结果" : nil)].compactMap { $0 }
             subtitle = others.isEmpty ? "没有别的任务在跑" : "另有 " + others.joined(separator: "，")
         } else if runs > 0 {
             title = "\(runs) 个进行中"
-            let others = [news > 0 ? "\(news) 个新结果" : nil, trouble].compactMap { $0 }
+            let others = [news > 0 ? "\(news) 个新结果" : nil, trouble ?? otherTasks].compactMap { $0 }
             subtitle = others.isEmpty ? "没有事等你" : "另有 " + others.joined(separator: "，")
         } else if news > 0 {
             title = "\(news) 个新结果"
-            subtitle = trouble.map { "另有 " + $0 } ?? "没有任务在跑"
+            subtitle = trouble.map { "另有 " + $0 } ?? tasks ?? "没有任务在跑"
         } else if let trouble = trouble ?? open {
             title = trouble
+            subtitle = tasks ?? "没有任务在跑"
+        } else if let tasks {
+            title = tasks
+            subtitle = "没有事等你"
+        } else if sessions.count == 1, let card = sessions.first, card.outcome != nil {
+            title = Words.state(card)
             subtitle = "没有任务在跑"
         } else {
             title = "都忙完了"
@@ -158,11 +167,14 @@ struct RowText: Equatable {
             line = Words.activity(card)
             footer = [alert ?? (draft == nil ? nil : "有草稿"), place].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: "，")
         } else {
-            isNew = unread && alert == nil
+            isNew = unread && alert == nil && card.outcome == nil
             // “终端” is name and state of a shell without a name.
-            let state = alert ?? (unread ? "新结果" : bare && card.agent == .shell && !place.isEmpty ? "" : Words.state(card))
-            footer = [state, place == state ? "" : place].filter { !$0.isEmpty }.joined(separator: "，")
-            if let draft {
+            let state = alert ?? (isNew ? "新结果" : bare && card.agent == .shell && !place.isEmpty ? "" : Words.state(card))
+            let outcome = alert != nil && card.outcome != nil ? Words.state(card) : ""
+            footer = [state, outcome, place == state ? "" : place].filter { !$0.isEmpty }.joined(separator: "，")
+            if card.background != nil {
+                line = Words.activity(card)
+            } else if let draft {
                 line = draft
                 isDraft = true
             } else if unread || bare {

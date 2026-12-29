@@ -45,6 +45,7 @@ MESSAGES = {
     "not_sent": "会话已创建，第一条消息未发送。",
     "dropped": "打断时它还在排队，没有被读到。",
     "at_work": "会话刚刚开始工作，没有关闭。请再确认一次。",
+    "close_unclear": "没能看清会话是否还在工作，没有关闭。请再确认一次。",
     "still_open": "没有关闭，请在 Mac 上查看这个会话。",
 }
 
@@ -129,6 +130,11 @@ def action(message):
             require(isinstance(message["path"], str))
             require(len(message["path"]) <= 200, "too_long")
             data["path"] = message["path"]
+        if "folderKey" in message:
+            key = message["folderKey"]
+            require("ref" in message and data.get("path", "").startswith("…")
+                    and isinstance(key, str) and re.fullmatch(r"[a-f0-9]{64}", key), "folder_gone")
+            data["folderKey"] = key
         if "text" in message:
             # Never turn a launch draft into an unconfirmed shell command.
             require(data["kind"] != "shell")
@@ -233,7 +239,7 @@ def result(nonce, status, code="", tid=None, *, kind=None, screen=None, draft=No
         record["code"] = "invalid"
     if code == "ticks_changed":
         record["code"] = "prompt_changed"
-    if code in ("bottom", "submit_uncertain", "still_open"):
+    if code in ("bottom", "submit_uncertain", "still_open", "close_unclear"):
         record["code"] = "unavailable"
     if code == "at_work":
         record["code"] = "busy"

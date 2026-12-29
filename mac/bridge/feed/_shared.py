@@ -27,6 +27,7 @@ class Part:
     pictures: tuple = ()
     source: tuple | None = None   # (file, offset, line length, digest), only for pictures
     target: tuple | None = None   # known (position, turn) of a native worker completion
+    background: bool = False
 
 
 @dataclass(slots=True)
@@ -42,6 +43,8 @@ class Event:
     provisional: bool = False     # Claude call-started without an assistant UUID
     final: bool = False          # Codex final_answer awaiting task_complete
     steer: bool = False          # Claude read a queued message inside the running turn
+    begins: bool = False
+    finished: bool = False       # a service error alone can be retried
 
 
 def string(value):
@@ -120,6 +123,14 @@ class Display:
 
     def text(self, value, *, user=False):
         return clip(self.clean(value, user=user), 64 * 1024)
+
+    def message(self, role, value):
+        text = self.clean(value, user=role == "user")
+        shown = text[:64 * 1024] if text.isascii() else clip(text, 64 * 1024)
+        item = {"kind": role, "text": shown}
+        if len(shown) < len(text):
+            item["clipped"] = True
+        return item
 
     def title(self, value):
         text = self.clean(value).strip()

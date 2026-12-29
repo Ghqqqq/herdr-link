@@ -740,6 +740,18 @@ class TestLive(unittest.TestCase):
         row, = live.log(key, first["cursor"])["entries"]
         self.assertEqual(live.output(key, row["id"])["text"], "new")
 
+    def test_one_inventory_for_selected_log_and_output(self):
+        path = self.job("leaf", status="completed", completedAt=T, activity=[
+            dict(type="commandExecution", command="make", callId="cmd", stdout="old")])
+        live = self.live()
+        with patch.object(live.reader, "poll", wraps=live.reader.poll) as polls:
+            live.poll()
+            options = dict(current=live.current_round)
+            row, = live.log("job-leaf", **options)["entries"]
+            path.write_bytes(path.read_bytes().replace(b'"old"', b'"new"'))
+            self.assertEqual(live.output("job-leaf", row["id"], **options)["text"], "new")
+            self.assertEqual(polls.call_count, 1)
+
     def test_costs(self):
         for i in range(60):
             self.job(str(i))

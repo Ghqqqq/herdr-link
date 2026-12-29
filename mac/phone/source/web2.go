@@ -181,8 +181,31 @@ func (g *browserGateway) startWeb(c *live2Conn, nonce string) *webLease {
 		slots: make(chan struct{}, 128), lookups: make(chan struct{}, 16), drained: make(chan struct{})}
 	context.AfterFunc(ctx, l.close)
 	go l.accept()
-	c.sendWeb("web.ready", map[string]any{"nonce": nonce, "ticket": l.ticket, "port": port, "hosts": webHosts(ctx, g.previewHost)})
+	// A replacement lease need not wait for the first lookup to finish.
+	c.startWebHosts(g.previewHost)
+	go func() {
+		select {
+		case <-ctx.Done():
+			return
+		case <-c.hostsReady:
+		}
+		if ctx.Err() == nil {
+			c.sendWeb("web.ready", map[string]any{"nonce": nonce, "ticket": l.ticket, "port": port, "hosts": c.hostNames})
+		}
+	}()
 	return l
+}
+
+// Only the command reader starts discovery. A slow scutil must not hold up later commands.
+func (c *live2Conn) startWebHosts(tailnet string) {
+	if c.hostsReady != nil {
+		return
+	}
+	c.hostsReady = make(chan struct{})
+	go func() {
+		c.hostNames = webHosts(c.ctx, tailnet)
+		close(c.hostsReady)
+	}()
 }
 
 func webHosts(ctx context.Context, tailnet string) []string {

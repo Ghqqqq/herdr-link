@@ -13,7 +13,7 @@ from . import Batch, Feed, _fugato
 from ._files import FeedUnavailable, digest, identity, valid_id
 from ._pictures import MAX_BYTES, decode, header
 from ._proto import Message, require
-from ._shared import Detail, Display, change, clip, human, notice, obj, questions, string, tool
+from ._shared import Detail, Display, change, clip, file_label, human, notice, obj, questions, string, tool
 
 
 # Step.type -> field of its oneof. Field 5 holds CortexStepMetadata.
@@ -27,6 +27,7 @@ _SOURCES = ("herdr:agy", "herdr:antigravity_cli", "herdr:antigravity-cli", "herd
 _TAIL = 24
 _STALE = 120
 _CHUNK = 256 * 1024
+_LARGE = 8 * 1024 * 1024
 
 
 def _path(ref, roots):
@@ -131,12 +132,14 @@ def _answered(display, payload):
     return dict(kind="question", questions=result), skipped
 
 
-def _call(display, call, turn, state, result, detail):
+def _call(display, call, turn, state, result, detail, large):
     # ChatToolCall. Never display arguments_json, thinking signatures, or an
     # untyped result. Only command output and structured edits have details.
     key, name = call.text(1), call.text(2)
     require(valid_id(key) and name)
-    arguments = call.text(3)
+    # A prefix of arguments_json cannot be interpreted as a call.
+    omitted = large and any(end - start > _CHUNK for start, end in call._ranges(3, 1))
+    arguments = "" if omitted else call.text(3)
     try:
         args = json.loads(arguments or "{}")
         require(isinstance(args, dict))
@@ -163,20 +166,26 @@ def _call(display, call, turn, state, result, detail):
     if name == "run_command" or (name.endswith("_bash") and string(args.get("command"))):
         raw = args.get("CommandLine") or args.get("command")
         if payload is not None:
-            raw = payload.text(6) or raw
+            raw = payload.text(6, _CHUNK if large else None) or raw
             if state == "ok" and (payload.number(1) or payload.number(2)):
                 state = "failed"
-        require(state != "ok" or string(raw))
+        require(state != "ok" or string(raw) or omitted)
         description = args.get("description") or args.get("toolSummary")
         item = tool(display, "bash", {"command": raw, "description": description})
+        if large:
+            item["label"] = "命令内容过长，已截短"
         if name == "run_command" and 1 in result:
-            output = result.text(1)
+            limit = 2 * _CHUNK if detail else 4
+            output = result.text(1, limit if large else None)
             if output:
                 item["more"] = True
                 if detail:
                     body = display.clean(output)
     elif name in ("edit_file", "write_file"):
-        if payload is not None:
+        if large:
+            label = file_label(display.filename(path), 48)
+            item = dict(kind="edit", tool="edit", label=label + "（改动过长，已省略详情）")
+        elif payload is not None:
             item, body = _edit(display, payload, detail)
         else:
             item = tool(display, "edit", {"path": path})
@@ -195,6 +204,8 @@ def _call(display, call, turn, state, result, detail):
         plan = payload.text(3) if payload is not None else ""
         plan = plan or string(args.get("Input")) or string(args.get("toolSummary")) or "更新任务"
         item = tool(display, "plan", {"plan": plan})
+    elif name == "read_file" and omitted:
+        item = dict(kind="tool", tool="read", label="读取参数过长，已省略详情")
     elif name in ("read_file", "list_dir") or (path and name.endswith(("_read", "_list"))):
         require(name != "read_file" or state != "ok" or string(path))
         item = tool(display, "read", {"path": path})
@@ -207,7 +218,7 @@ def _call(display, call, turn, state, result, detail):
     else:
         item = tool(display, "other", {})
     item.update(id=f"call:{turn}:{key}", state=state)
-    return item, body
+    return item, body, args.get("Blocking") is False
 
 
 @dataclass(slots=True)
@@ -220,6 +231,8 @@ class _Step:
     calls: dict | None = None
     receipt: _fugato.Receipt | None = None
     pictures: tuple = ()
+    end: tuple | None = None
+    foreground: set | None = None
 
 
 def _media(step, item, buf, message, field):
@@ -259,7 +272,7 @@ def _media(step, item, buf, message, field):
         item["pictures"] = sizes
 
 
-def _add_call(step, display, call, turn, state, result, detail, size):
+def _add_call(step, display, call, turn, state, result, detail, size, executes=False):
     name = call.text(2)
     key = f"call:{turn}:{call.text(1)}"
     require(key not in step.calls)
@@ -275,8 +288,16 @@ def _add_call(step, display, call, turn, state, result, detail, size):
                 return next((p.body for p in receipt.parts if p.body), "")
         # Unknown servers and malformed receipts remain opaque tools.
         item, body = dict(tool(display, "other", {}), state=state, id=key), ""
+    elif size > _LARGE and name not in ("run_command", "edit_file", "write_file", "read_file"):
+        require(valid_id(call.text(1)) and name)
+        item, body = dict(kind="tool", tool="other", label="内容过长，已省略详情", state=state, id=key), ""
     else:
-        item, body = _call(display, call, turn, state, result, detail)
+        item, body, background = _call(display, call, turn, state, result, detail, size > _LARGE)
+        # A step that executes beside the answer is in the background, whatever the call asked for.
+        if item.get("tool") == "run" and state == "running" and not background and not executes:
+            if step.foreground is None:
+                step.foreground = set()
+            step.foreground.add(key)
     step.items.append(item)
     return body
 
@@ -306,12 +327,22 @@ def _decode(display, idx, kind, status, buf, checksum, detail=False):
     step.updated = max(at, _timestamp(meta, 22), _timestamp(meta, 32))
     step.active = status in _ACTIVE
     body = ""
+    limit = _CHUNK if len(buf) > _LARGE else None
     if kind == USER:
         # Ignore implicit prompts, scope items, attached state, and user_config.
-        text = data.text(2) or "".join(part.text(1) for part in data.many(3))
-        text = display.text(text, user=True)
+        text = data.text(2, limit)
+        if not text:
+            pieces = []
+            for part in data.many(3):
+                pieces.append(part.text(1, limit))
+                if limit is not None:
+                    limit -= len(pieces[-1].encode())
+                    if limit <= 3:
+                        break
+            text = "".join(pieces)
+        item = display.message("user", text)
+        text = item["text"]
         if human(text) or not text.strip():
-            item = dict(kind="user", text=text)
             _media(step, item, buf, data, 9)
             if item["text"].strip() or step.pictures:
                 if 19 in data:
@@ -325,14 +356,16 @@ def _decode(display, idx, kind, status, buf, checksum, detail=False):
     elif kind == PLANNER:
         # Only responses are visible. Neither thinking nor raw_thinking is text.
         require(status != 3 or any(i in data for i in (1, 3, 7, 8, 16, 20)))
-        text = display.text(data.text(8) or data.text(1))
-        if text.strip():
-            step.items.append(dict(kind="assistant", text=text))
+        item = display.message("assistant", data.text(8, limit) or data.text(1, limit))
+        if item["text"].strip():
+            step.items.append(item)
         step.calls = {}
         for call in data.many(7, 256):
             state = "running" if status == 3 else _state(status)
             _add_call(step, display, call, turn, state, Message(), False, len(buf))
             step.active |= state == "running"
+        if status == 3 and not step.calls and step.items:
+            step.end = turn, "failed"
     elif kind == GENERIC:
         call = meta.child(4)
         state = "cancelled" if status in (4, 7) and _declined(envelope) else _state(status)
@@ -343,14 +376,15 @@ def _decode(display, idx, kind, status, buf, checksum, detail=False):
             if call.text(2) != "call_mcp_tool":
                 raise
             result = Message()
-        body = _add_call(step, display, call, turn, state, result, detail, len(buf))
+        body = _add_call(step, display, call, turn, state, result, detail, len(buf), executes=status == 2)
         if step.items and step.items[-1]["kind"] == "tool":
             _media(step, step.items[-1], buf, result, 4)
     elif kind == CHECKPOINT:
-        step.title = display.title(data.text(10))
+        step.title = display.title(data.text(10, limit))
         step.items.append(notice("compacted"))
     if status == 12 or (kind == PLANNER and status == 6):
         step.items.append(notice("interrupted"))
+        step.end = turn, "cancelled"
     elif kind == ERROR or (kind == PLANNER and status in (4, 7)):
         step.items.append(notice("error"))
     for item in step.items:
@@ -450,17 +484,16 @@ class Antigravity(Feed):
     def _read(self, idx, kind, status, length, detail=False):
         # Stream the checksum of oversized steps (usually read_file media).
         # Decode just their wire headers and visible fields by offset.
-        require(isinstance(length, int) and 0 <= length <= 128 * 1024 * 1024)
+        require(isinstance(length, int) and length >= 0)
         with self._db.blobopen("steps", "step_payload", idx, readonly=True) as blob:
             if len(blob) != length:
                 raise _Busy()  # in flight, retry on next poll
-            if length > 1024 * 1024 and (kind == USER or (kind == GENERIC and
+            if length > _LARGE or length > 1024 * 1024 and (kind == USER or (kind == GENERIC and
                     Message(blob).child(5).child(4).text(2) in ("read_file", "call_mcp_tool"))):
                 checksum = 0
-                while chunk := blob.read(_CHUNK):
+                while chunk := blob.read(2 * _CHUNK):
                     checksum = crc32(chunk, checksum)
                 return self._decoded(idx, kind, status, blob, checksum, detail)
-            require(length <= 8 * 1024 * 1024)
             buf = blob.read()
         return self._decoded(idx, kind, status, buf, crc32(buf), detail)
 
@@ -587,6 +620,8 @@ class Antigravity(Feed):
     def _project_steps(self, steps):
         items, details, pictures = {}, {}, {}
         self._receipts = {}
+        pending = {}
+        self._settled = {}
         rounds, names = {}, {}
         latest = first = None
         self._expires = 0
@@ -618,12 +653,27 @@ class Antigravity(Feed):
                 if key in items and "at" in items[key]:
                     item = dict(item, at=items[key]["at"])
                 items[key] = item
+                if item.get("tool") == "run":
+                    turn = item.get("turn", "")
+                    if step.foreground and key in step.foreground:
+                        pending.setdefault(turn, set()).add(key)
+                    elif turn in pending:
+                        pending[turn].discard(key)
+                    self._settled.pop(key, None)
                 if item.get("pictures"):
                     pictures[key] = idx
                 else:
                     pictures.pop(key, None)
                 if item.get("more"):
                     details[key] = idx
+            if step.end:
+                turn, state = step.end
+                for key in pending.pop(turn, ()):
+                    # Keep the decoded step intact. The mutable tail can
+                    # turn a final answer back into a draft on the next read.
+                    items[key] = dict(items[key], state=state)
+                    self._settled[key] = idx
+        self._pending = pending
         self._title = latest or first
         rewritten = any(pictures.get(key) != idx or self._steps[idx].checksum != steps[idx].checksum
                         for key, idx in getattr(self, "_pictures", {}).items())
@@ -663,11 +713,16 @@ class Antigravity(Feed):
                 or not re.fullmatch(f"[0-9a-f]{{{8 * min(n, _TAIL)}}}", tail)):
             return None
         changed = set(self._indices[n:])
+        rewritten = False
         for i, idx in enumerate(self._indices[max(0, n - _TAIL):n]):
             if self._steps[idx].checksum != int(tail[8 * i:8 * i + 8], 16):
                 changed.add(idx)
+                rewritten = True
         ids = {item["id"] for idx in changed for item in self._steps[idx].items if item["kind"] != "worker"}
         ids.update(key for key, idx in self._receipts.items() if idx in changed)
+        ids.update(key for key, idx in self._settled.items() if idx in changed)
+        if rewritten:
+            ids.update(key for keys in self._pending.values() for key in keys)
         return visible, ids
 
     def _batch(self, items, more=False):

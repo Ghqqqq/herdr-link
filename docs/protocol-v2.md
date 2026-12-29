@@ -63,10 +63,14 @@ SessionCard {
   title: string         // ≤ 96: a name the user gave the pane or tab; else the title from the session record; else its first user message; else the agent name
   folder: string        // ≤ 58, display name
   path?: string         // ≤ 200, the whole folder with the home folder as ~; tells folders of the same name apart
+  folderKey?: string    // opaque identity of the full folder, only when path is clipped
   state: "needs_you"|"working"|"done"|"idle"|"stopped"|"shell"
   stateAt: int          // when this state began
-  activity?: string     // one line, ≤ 120: running tool label or last assistant line
-  preview?: string      // ≤ 160: first line of the last assistant message, plain text
+  outcome?: "failed"|"limit"|"stopped" // assistant or service error, usage limit, or interrupted turn
+  end?: string          // short opaque identity of the latest completed main turn
+  background?: int      // confirmed shells or tasks still running after the main turn, excluding crew
+  activity?: string     // one line, ≤ 120: running tool or crew activity
+  preview?: string      // ≤ 160: first line of the latest assistant message in this turn, plain text
   lastItem?: string     // id of the newest feed item, for unread marks
   lastAt?: int
   feed: "ready"|"none"  // none: open the terminal instead
@@ -74,7 +78,7 @@ SessionCard {
   was?: string          // the provisional key of this same conversation before the agent had reported it; text written for it is meant for this one
   turn?: "working"|"idle"   // the main turn itself; "idle" while only its workers are running. Only a working turn can be stopped. Left out for shells
   prompt?: Prompt       // only when state is needs_you and it was parsed safely
-  crew?: {running: int, waiting: int, done: int, failed: int}   // section 11, left out when all are 0
+  crew?: {running: int, waiting: int, done: int, failed: int}   // section 11, left out on the phone when all are 0
 }
 Usage {
   label: string
@@ -90,7 +94,16 @@ Usage {
 ```
 
 `needs_you` without `prompt` means that something waits but could not be described safely. The phone then offers “在终端里查看”.
-`inbox` is always complete and replaces the previous one. It is sent only when it changed, at most every 250 ms.
+For `needs_you`, `stateAt` dates the current question. The next question gets its own time even when the state stays the same. Moving the selection or toggling a checkbox keeps the time. The bridge uses the request time when available, otherwise the first observation.
+
+`outcome` is absent after success and as soon as another turn starts. An unsuccessful end still has the usual `done` or `idle` state. A result from an earlier turn cannot supply its preview. A tool's label ends with that tool. Background work alone leaves `turn` idle and does not enable Stop. Crew activity still follows section 11.
+
+When a completion is identifiable, `end` stays the same across bridge restarts and changes with the next completion, even if the client missed all intermediate states. Use the conversation `key` and `end` together to recognize a result already announced. Neither the bridge epoch nor `stateAt` identifies a result. A late tool update does not create a new end. For unread marks, compare `lastItem` within one `key` and treat an unavailable tail separately from an empty ready feed.
+
+`inbox` is always complete and replaces the previous one. Ordinary updates are sent only when it changed, at most every 250 ms.
+With `inbox.refresh` in `welcome.features`, the phone can send `{"type":"inbox.refresh","nonce":"refresh_1"}` without opening another connection.
+The next successful snapshot begun after the request returns an `inbox` with the matching `nonce`, even if unchanged. Pulls trigger at most one read per second and only the latest needs an answer.
+If a complete inbox exceeds the frame limit, the worker sends a small `stale` inbox without cards, usage rows or a refresh nonce.
 
 **An empty list means that there is no session, never that the worker does not know.** The first `inbox` after `conn.open` waits for the first successful snapshot of Herdr. When Herdr cannot be reached (no snapshot within 1 s after `conn.open`, or a lost subscription that is not back within 1 s), the worker sends one `inbox` with `"stale":true`: the sessions are the last known ones without any `prompt`, or an empty list when it has never seen any. As soon as Herdr answers again a normal `inbox` without the field follows.
 
@@ -123,6 +136,7 @@ Item {
   turn?: string
   state?: "running"|"ok"|"failed"|"cancelled"
   text?: string         // user and assistant: Markdown, ≤ 64 KiB; notice: plain text
+  clipped?: true        // only when the bridge shortened user or assistant text at the 64 KiB UTF-8 limit
   label?: string        // tool: “运行 pytest”, “读取 app.py”, or the purpose the agent gave for a command, ≤ 80; edit: file name
   sub?: string          // tool: command or argument, ≤ 200
   tool?: "run"|"read"|"search"|"edit"|"web"|"agent"|"other"
@@ -192,11 +206,12 @@ Prompt {
   fp: string            // fingerprint, opaque
   kind: "approval"|"choice"|"plan"|"text"|"menu"
   title: string         // ≤ 160
-  detail?: string       // command or path alone, ≤ 4 KiB. For kind "plan", up to 24 KiB of Markdown
+  detail?: string       // command, path with optional preview, or other request details, ≤ 4 KiB. Plans allow 24 KiB
   note?: string         // what the agent says about it, for example its description of a command or a reason, ≤ 1 KiB
   warning?: string      // a warning of the agent about this request, ≤ 1 KiB. Always shown, never folded
   diff?: string         // unified diff, ≤ 32 KiB, when it is known
   step?: string         // “2/3”
+  more?: true           // part of the question or list is outside the window
   options: [{id: string, label: string, hint?: string, role: "accept"|"accept_more"|"reject"|"neutral"}]
   freeText: bool
   assurance: "bound"|"checked"
@@ -205,7 +220,11 @@ Prompt {
 
 `accept_more` marks an option that grants more than this one request, such as “always allow”. The phone never shows it as the main button.
 
-For Claude Code plans the Mac uses the Markdown file named in the dialog footer when it can verify the visible passage against that file. The fingerprint covers the full file, which the Mac reads again before answering. If verification fails, a complete preview uses its screen text. A partial preview stays in `needs_you` without a prompt.
+A question with `more` waits until the whole question fits. There are no answer options or text field while it is cropped. A missing command, file target or edit preview allows only refusal. A long diff may still show whole changed lines with a truncation notice. A replacement patch gets a new prompt id.
+
+A Codex plan uses the verified conversation’s completed turn and the visible implementation dialog. A conflicting preview prevents approval. When the text is missing the user can still stay in plan mode.
+
+For Claude Code plans the Mac uses the Markdown file named in the dialog footer when it can verify the visible passage against that file. The fingerprint covers the full file, which the Mac reads again before answering. If verification fails, a complete preview uses its screen text. A partial preview stays in `needs_you` and can offer Esc to keep planning when the dialog is verified.
 
 `checked` means: the Mac reads the screen again and compares the fingerprint immediately before it presses a key. This leaves a window of a few milliseconds. `bound` means that the answer travels on the request's own reply channel, see 6b.
 
@@ -244,7 +263,9 @@ The bridge talks to an assistant itself wherever it can, and to its screen where
 
 - **Never into a conversation the window does not show.** Codex names it in its title, Claude's module is part of the process, Antigravity holds a lock for it. This is checked again before every write. While it changes, messages wait; if it is not certain, the text is typed into the window, where the user sees it.
 - One action has one driver. What may have been written is `unknown` and is never tried again in the other way.
-- A request that the backend cannot show whole, or announced without sending it, is read from the screen like before. A question that does not hold up the assistant locks nothing, and one that does comes first.
+- Blocking questions come first. A request that Codex leaves to the terminal does not disable another request’s reply channel. A terminal-only request can appear as `needs_you` without a prompt or screen excerpt.
+- Codex submits each asynchronous answer immediately. Skip dismisses one question locally. A timed question keeps its identity as the countdown changes. Notes, confirmed empty answers and optional form fields use ordinary options and text. The note can name the worker when the assistant identifies it.
+- For a bound Codex answer, `delivered` can mean that the request was resolved while the reply was in flight. The phone reports resolution without claiming which client answered.
 - A draft in the input field of the Mac does not stop a message through a backend. It stays where it is.
 - `delivered` for a message into a running turn means that the assistant has it in its queue.
 
@@ -310,6 +331,10 @@ For Claude Code and Antigravity the worker appends one space after an odd number
 
 **launch.** While Herdr says that the new shell is not at its prompt yet, the agent start is retried for up to 10 seconds; no other error is retried. When only the shell could be created, the result is `delivered` with code `busy` and a message that says so. `ref` is optional. Without it the new session opens in the focused workspace, in the home directory. With an unknown `ref`: `rejected`, `gone`. `path` is optional and is the `path` of the card the user chose: when the folder of `ref` is another one now, the result is `rejected`, `changed`, and nothing is created.
 
+When the chosen card has `folderKey`, the phone echoes it with `ref` and `path` in `launch`. The Mac compares it with the full folder at creation. An unknown or mismatched key returns `rejected`, `folder_gone` without creating a window. With older peers the display path check still applies.
+
+Before launching with a first message, the phone asks for confirmation of careful built-in commands such as `/logout` and `/exit`. If a sign-in or update needs manual input, the worker releases the terminal and returns `not_sent` while the draft is still untouched.
+
 **access.** `launch` may carry `access`. It has no meaning for a shell.
 
 | access | Meaning |
@@ -319,6 +344,8 @@ For Claude Code and Antigravity the worker appends one space after an odd number
 
 The user makes this choice in the panel that starts the session, on the phone and on the Mac. The panel says what `full` means, and it remembers the last choice on that device.
 
+History uses the default for the assistant of the selected conversation unless the person chose an override. Private Codex launches pass the chosen directory to the remote server and terminal, including on resume. A folder with no trust decision can therefore ask for consent under `ask`. Under `full` the same startup guard applies as for other launches.
+
 **The question about the folder.** “Trust this folder?” of the three assistants is a known question, `kind` `approval`, with the folder in `detail` and the answers yes (role `accept`) and no (role `reject`). Its buttons follow the rules of every other prompt. A sign-in, a payment or any other question at the start is still `needs_you` without `prompt`.
 
 **send.** `mode` is `submit` or `fill`. Maximum 16 KiB, no control characters except line feed. For agents: `agent.prompt` when no prompt is pending; `rejected`/`prompt_pending` otherwise. For shells: bracketed paste, then Enter. The delay before Enter must not block other work. The phone asks the user to confirm shell commands as it does today.
@@ -326,6 +353,8 @@ The user makes this choice in the panel that starts the session, on the phone an
 **stop.** The optional `turnAt` is the `stateAt` of the card the user saw. If the running turn began later, the worker returns `rejected` with `not_running` without pressing a key. Only when the main turn is running and no prompt is on screen: one Esc. `delivered` only when the turn has really ended (Herdr's state, or the agent's own line about the interruption), `unknown` after 5 seconds. A turn that ended by itself before the key press: `rejected`, `not_running`.
 
 **close.** Ends the program in the terminal and takes the terminal away; Herdr takes an emptied tab and an emptied workspace away with it. The agent's own record of the conversation stays on the Mac and can be resumed there. `agent` and `key` name the recipient, as for `send`; when they differ nothing is closed: `rejected`, `changed`. `working` is `true` when the user was told that running work ends with it. A session that is at work or waits for an answer is closed only then, otherwise `rejected`, `busy`, so that a confirmation given for a resting session never ends a turn that began meanwhile. For a shell the phone always says so and sends `true`. `delivered` means that the terminal has really gone from Herdr's list. A terminal that is already gone: `rejected`, `gone`. The home pane of Herdr Link is never in the list and cannot be closed. Like `stop`, it is dropped with `offline` when the connection ended before its effect, and the phone never resends it by itself.
+
+Running and waiting workers count as work. An inconclusive screen inspection returns `rejected`, `unavailable` with a message explaining that nothing closed. A further confirmation for the same recipient warns that unfinished work will stop before sending `working: true`.
 
 **nonce in the feed** is a hint for the display only. It joins the local bubble with the recorded message; it never changes the outcome of an action.
 
@@ -478,6 +507,8 @@ Run { goal: string, startedAt: int, criteria: int, closed?: "passed"|"blocked"|"
 ```
 
 - `crew` is sent after `feed.open` and then whenever it changed, at most every 500 ms, while that feed is open. It is always complete: at most 60 workers, running and waiting ones first, then the latest. `crew.detail` is bulk: at most 120 log entries of 600 characters each.
+- A new `feed.snapshot` on the same subscription is followed by the current `crew` even when the roster has not changed. A replacement generation can therefore discard the previous roster.
+- Stopped workers retain their own state in the roster. On the local Home connection a roster of only stopped workers has four zero counters, so Home can still open it.
 - **State of the card.** While at least one worker is running or waiting and the main conversation is idle, the card's `state` is `working` and `activity` is, for example, “5 个 worker 在跑”. A dialog of the main session still wins: `needs_you`.
 - A waiting worker asks the main session, not the user. The phone shows the question and never answers it.
 - **Feed items.** Dispatching an agent, sending it a message and its completion are `kind: "worker"` items, not tools with raw arguments: `label` is the name, `sub` the task or the first line of the message, `text` the readable summary of a report, never its raw JSON. Automatic notifications never appear as messages from a person.
@@ -510,6 +541,8 @@ class Crew:                                        # one per Claude session, use
 - `title` as in the inbox. `last` is the first line of the last message, at most 200 characters. `at` is the last change.
 - `ref` is made by the worker, opaque and only valid for this worker's life; an unknown one is `rejected`, `gone`. The phone never sends a path or an id of its own.
 - `open` names the session when the conversation is open in Herdr now. A `launch` with such a `ref` starts nothing: `delivered`, `id` of that session, code `open`.
+- Optional `openKey` is the recipient key sampled together with `open`. The phone checks it against the current card before opening a session directly. With older bridges it compares the card from before the list request. When the owner changes it asks the Mac via `launch.resume`.
+- While another worker is starting the same conversation and its terminal has no confirmed session yet, a second resume returns `rejected`, `busy`. The reservation lasts at most 20 seconds after creation.
 - `launch` with `resume` starts in the folder of the conversation (`folder_gone` when it no longer exists), with `claude --resume <id>`, `codex resume <id>`, `agy --conversation <id>` and the switches of `access`. `ref`/`path` of a normal launch are not allowed together with it. A warning of the assistant that the conversation is open elsewhere is shown to the user like any other text; the worker does not answer it.
 - The list is an index in memory, built in the background at the first `history.list` and kept current. The first page comes within 300 ms when the index is there, and within 2 s the first time, with what is known until then and `after` set. It never delays a message of a session.
 

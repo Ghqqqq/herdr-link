@@ -1446,7 +1446,7 @@ class Server(unittest.IsolatedAsyncioTestCase):
         self.fake.turns[SID] = [dict(TURN, items=[ASYNC_ITEM])]
         d = await self.join()
         req, = d.requests.values()
-        answers = tuple(Answer(q.id, text="Pear") for q in req.questions)
+        answers = (Answer(req.questions[0].id, text="Pear"),)
         for error in (not_steerable("compact"), dict(code=-32600, message="no active turn to steer"),
                       dict(code=-32600, message="expected active turn id `spring` but found `summer`")):
             self.fake.fault["turn/steer"] = self.fake.fault["turn/interrupt"] = error
@@ -1499,12 +1499,284 @@ class Server(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(Uncertain):
             await stop
 
+    async def test_unreadable_change_replaces_known_lines_and_keeps_its_neighbour(self):
+        d = await self.join()
+        d._patch("flower", [dict(path="a", diff="+pear")])
+        shown = await self.prompt(d, request(cx.FILE))
+        self.fake.ask(request(number=9, **COMMAND))
+        await until(lambda: len(d.requests) == 2)
+        for changes in ([dict(path="a", diff="   ")], [dict(diff="+pear")], [dict(path="", diff="+pear")]):
+            with self.subTest(changes=changes):
+                d._patch("flower", changes)
+                current, other = d.requests.values()
+                self.assertNotEqual(shown.id, current.id)
+                self.assertEqual(current.questions[0].options, (STOP,))
+                self.assertIn(YES, other.questions[0].options)
+                with self.assertRaisesRegex(Reject, "prompt_changed"):
+                    await d.answer(shown.id, (Answer("decision", ("accept",)),))
+        self.assertFalse(self.fake.replies)
+
+    async def test_missing_command_allows_only_advertised_refusals(self):
+        d = await self.join()
+        for kind in ("command", "humanCommand", "writeStdin"):
+            with self.subTest(kind=kind):
+                self.fake.ask(request(kind=kind, command=" ", availableDecisions=["accept", "decline", "cancel"]))
+                await d.refresh_queue()
+                req, = d.requests.values()
+                self.assertEqual([o.id for o in req.questions[0].options], ["decline", "cancel"])
+                with self.assertRaises(Reject):
+                    await d.answer(req.id, (Answer("decision", ("accept",)),))
+                await d.answer(req.id, (Answer("decision", ("cancel",)),))
+
+    async def test_optional_secret_input_stays_with_terminal_without_locking_send(self):
+        d = await self.join()
+        d.event("turn/started", event("turn/started", turn=TURN))
+        self.fake.ask(request(cx.INPUT, isBlocking=False, questions=[dict(id="secret", question="Code?", isSecret=True)]))
+        self.fake.emit(event("thread/status/changed", status=dict(ACTIVE, activeFlags=["waitingOnUserInput"])))
+        await d.refresh_queue()
+        self.assertTrue(d.terminal_request)
+        self.assertFalse(d.requests)
+        self.assertEqual(d.state, "needs_you")
+        self.assertIn("send", d.can)
+        await d.send("next", (), "phone305")
+        self.fake.resolve(8)
+        self.fake.emit(event("thread/status/changed", status=ACTIVE))
+        await until(lambda: d.state == "working")
+        self.assertFalse(d.terminal_request)
+
+    async def test_terminal_only_request_does_not_hide_timed_input(self):
+        d = await self.join()
+        d.event("turn/started", event("turn/started", turn=TURN))
+        d.event("thread/status/changed", event("thread/status/changed", status=WAITING))
+        d.event(cx.MCP, request(cx.MCP, number=9, mode="url"))
+        req = await self.prompt(d, request(cx.INPUT, isBlocking=False, questions=[dict(id="fruit", question="Which?")]))
+        self.assertTrue({"requests", "answer", "stop"} <= d.can)
+        self.assertNotIn("send", d.can)
+        self.assertTrue(d.terminal_request)
+        await d.answer(req.id, (Answer("fruit", text="pear"),))
+        # Alone it is one for the screen, as without a server.
+        self.assertFalse(d.can & {"requests", "answer", "send"})
+        self.assertEqual(d.state, "needs_you")
+
+    async def test_two_opposite_answers_can_share_one_resolution(self):
+        d = await self.join()
+        async with cx.CodexServer(lambda tid: None) as other:
+            other.update({TARGET.terminal_id: TARGET})
+            await until(lambda: other.backends)
+            peer = other.backends[TARGET.terminal_id]
+            req = await self.prompt(d, request(**COMMAND))
+            await until(lambda: peer.requests)
+            peer_req, = peer.requests.values()
+            self.fake.fault[None] = ["silent"]
+            phone = asyncio.create_task(d.answer(req.id, (Answer("decision", ("accept",)),)))
+            await until(lambda: self.fake.replies)
+            await peer.answer(peer_req.id, (Answer("decision", ("cancel",)),))
+            await phone
+            self.assertEqual([r["result"]["decision"] for r in self.fake.replies], ["accept", "cancel"])
+            self.assertFalse(d.requests or peer.requests)
+
+    async def test_patch_needs_both_a_destination_and_the_change(self):
+        d = await self.join()
+        for changes in ([], [dict(path="a")], [dict(path="b", diff="+shown"), dict(path="a")]):
+            d._patch("flower", changes)
+            req = await self.prompt(d, request(cx.FILE))
+            self.assertIn("answer", d.can)
+            self.assertEqual(req.questions[0].options, (STOP,))
+            with self.assertRaises(Reject):
+                await d.answer(req.id, (Answer("decision", ("acceptForSession",)),))
+            await d.answer(req.id, (Answer("decision", ("cancel",)),))
+        self.assertEqual([v["result"] for v in self.fake.replies], [dict(decision="cancel")] * 3)
+
+    async def test_unsupported_request_alongside_a_command(self):
+        d = await self.join()
+        req = await self.prompt(d, request(**COMMAND))
+        for mode in ("url", "openai/form", "openaiForm", "openai/userVerification", "form"):
+            self.fake.ask(request(cx.MCP, number=9, mode=mode, serverName="shed", message="Count",
+                                  requestedSchema=dict(type="object", properties=dict(count=dict(type="number")))))
+            await d.refresh_queue()
+            self.assertEqual(d.requests, {req.id: req})
+            self.assertTrue(d.attached)
+            self.assertTrue({"answer", "requests", "stop"} <= d.can)
+            with self.assertRaises(Reject):
+                await d.send("next", (), "phone303")
+        await d.answer(req.id, (Answer("decision", ("accept",)),))
+        self.assertEqual(d.state, "needs_you")
+        self.assertTrue(d.attached)
+        self.fake.resolve(9)
+        await until(lambda: d.state == "idle")
+
+    async def test_mcp_uses_the_terminals_display_parameters(self):
+        meta = dict(codex_approval_kind="mcp_tool_call", tool_name="pick", tool_params=dict(internal="private"),
+                    tool_params_display=[dict(name="tree", display_name="果树", value="pear")])
+        req, _ = cx._request(cx.MCP, dict(mode="form", serverName="shed", message="Pick fruit?", _meta=meta,
+                                         requestedSchema=dict(type="object", properties={})))
+        shown = req.questions[0].detail
+        self.assertIn("果树", shown)
+        self.assertIn("pear", shown)
+        self.assertNotIn("private", shown)
+
+    async def test_plain_confirmation_with_advertised_persistence(self):
+        d = await self.join()
+        for pick, result in (("always", dict(action="accept", _meta=dict(persist="always"))),
+                             ("decline", dict(action="decline")), ("cancel", dict(action="cancel"))):
+            self.fake.ask(request(cx.MCP, mode="form", serverName="shed", message="Pick fruit?",
+                                  requestedSchema=dict(type="object", properties={}), _meta=dict(persist=["always"])))
+            await d.refresh_queue()
+            req, = d.requests.values()
+            self.assertEqual([o.id for o in req.questions[0].options], ["accept", "always", "decline", "cancel"])
+            await d.answer(req.id, (Answer("decision", (pick,)),))
+            self.assertEqual(self.fake.replies[-1]["result"], result)
+
+    async def test_mcp_choices_and_parameters(self):
+        d = await self.join()
+        base = dict(mode="form", serverName="shed", message="Pick fruit?",
+                    requestedSchema=dict(type="object", properties={}))
+        meta = dict(codex_approval_kind="mcp_tool_call", tool_name="pick", tool_params=dict(tree="pear"),
+                    persist=["always", "session"])
+        for pick, result in [("accept", dict(action="accept")),
+                             ("session", dict(action="accept", _meta=dict(persist="session"))),
+                             ("always", dict(action="accept", _meta=dict(persist="always"))),
+                             ("cancel", dict(action="cancel", _meta=dict(codex_approval_cancellation_reason="user")))]:
+            d.event(cx.MCP, request(cx.MCP, _meta=meta, **base))
+            req, = d.requests.values()
+            q, = req.questions
+            self.assertIn("pear", q.detail)
+            self.assertIn("pick", q.detail)
+            self.assertEqual([o.id for o in q.options], ["accept", "session", "always", "cancel"])
+            self.assertEqual([o.role for o in q.options], ["accept", "accept_more", "accept_more", "reject"])
+            self.fake.open[8] = request(cx.MCP, **base)
+            await d.answer(req.id, (Answer(q.id, (pick,)),))
+            self.assertEqual(self.fake.replies[-1]["result"], result)
+        req, _ = cx._request(cx.MCP, dict(base, _meta=dict(meta, persist="session")))
+        self.assertNotIn("always", [o.id for o in req.questions[0].options])
+        req, _ = cx._request(cx.MCP, base)
+        self.assertEqual([o.id for o in req.questions[0].options], ["accept", "decline", "cancel"])
+
+    async def test_mcp_typed_fields_are_not_display_labels(self):
+        d = await self.join()
+        fields = dict(name=dict(type="string"), ripe=dict(type="boolean"),
+                      tree=dict(type="string", oneOf=[dict(title="梨", const="pear"), dict(title="桃", const="peach")]),
+                      count=dict(type="string", enum=["one", "two"]))
+        msg = request(cx.MCP, serverName="shed", message="Choose", mode="form",
+                      requestedSchema=dict(type="object", required=["name", "ripe", "tree"], properties=fields))
+        self.fake.ask(msg)
+        await d.refresh_queue()
+        req, = d.requests.values()
+        self.assertEqual(req.kind, "choice")
+        for q in req.questions:
+            self.assertIn("shed", q.note)
+            self.assertIn("Choose", q.note)
+        await d.answer(req.id, (Answer("name", text=" 春 "), Answer("ripe", ("2",)),
+                                Answer("tree", ("1",)), Answer("count", ("skip",))))
+        self.assertEqual(self.fake.replies[-1]["result"], dict(action="accept", content=dict(name="春", ripe=False, tree="pear")))
+
+    async def test_optional_input_waiting_flag_and_expiry(self):
+        d = await self.join()
+        self.fake.emit(event("turn/started", turn=TURN))
+        req = await self.prompt(d, request(cx.INPUT, isBlocking=False, questions=[dict(id="tree", question="Tree?")]))
+        def flags(*values):
+            d.event("thread/status/changed", event("thread/status/changed", status=dict(ACTIVE, activeFlags=list(values))))
+        flags("waitingOnUserInput")
+        self.assertTrue(req.optional)
+        self.assertTrue({"answer", "requests", "send"} <= d.can)
+        await d.send("next", (), "phone304")
+        flags("waitingOnUserInput", "waitingOnApproval")
+        self.assertFalse({"answer", "send"} & d.can)
+        flags("waitingOnUserInput")
+        self.fake.resolve(8)
+        await until(lambda: not d.requests)
+        with self.assertRaises(Reject):
+            await d.answer(req.id, (Answer("tree", text="pear"),))
+        self.assertFalse(self.fake.replies)
+
+    async def test_permission_scopes_and_second_confirmation(self):
+        d = await self.join()
+        profile = dict(network=dict(enabled=True))
+        for i, result in enumerate([dict(permissions=profile, scope="turn"),
+                                    dict(permissions=profile, scope="turn", strictAutoReview=True),
+                                    dict(permissions=profile, scope="session"),
+                                    dict(permissions={}, scope="turn")]):
+            req = await self.prompt(d, request(cx.PERMISSIONS, permissions=profile))
+            q, = req.questions
+            self.assertEqual([o.hint for o in q.options], ["y", "r", "a", "d"])
+            self.assertEqual(q.options[2].role, "accept_more")
+            await d.answer(req.id, (Answer(q.id, (q.options[i].id,)),))
+            self.assertEqual(self.fake.replies[-1]["result"], result)
+
+    async def test_words_beside_the_options(self):
+        from sessions import QuestionView
+        d = await self.join()
+        question = dict(id="tree", question="Which?", options=[dict(label="梨"), dict(label="桃")])
+        for other in (False, True):
+            req = await self.prompt(d, request(cx.INPUT, questions=[dict(question, isOther=other)]))
+            # Nothing that is not in the terminal stands between the options.
+            self.assertEqual([o["label"] for o in QuestionView(SID, req).prompt["options"]][:2], ["梨", "桃"])
+            self.assertLessEqual(len(QuestionView(SID, req).prompt["options"]), 3)
+            await d.answer(req.id, (Answer("tree", (req.questions[0].options[0].id,), " 留一棵 "),))
+            self.assertEqual(self.fake.replies[-1]["result"]["answers"]["tree"]["answers"], ["梨", "user_note: 留一棵"])
+        for options, text, wanted in [(None, "三棵", ["user_note: 三棵"]),
+                                      (question["options"], "树", ["None of the above", "user_note: 树"])]:
+            req = await self.prompt(d, request(cx.INPUT, questions=[dict(question, options=options, isOther=True)]))
+            view = QuestionView(SID, req)
+            with self.assertRaises(Reject):
+                view.accept(dict(text="  "))
+            await d.answer(req.id, view.accept(dict(text=text)))
+            self.assertEqual(self.fake.replies[-1]["result"]["answers"]["tree"]["answers"], wanted)
+
+    async def test_first_async_answer_precedes_interruption_and_skip_is_local(self):
+        from sessions import QuestionView
+        d = await self.join()
+        for skip in (True, False):
+            self.fake.emit(event("turn/started", turn=TURN))
+            self.fake.emit(event("item/completed", turnId="spring", item=ASYNC_ITEM))
+            await until(lambda: d.requests)
+            req, = d.requests.values()
+            view = QuestionView(SID, req)
+            answer = view.accept(dict(option="skip" if skip else "1"))
+            self.assertIsNotNone(answer)
+            await d.answer(req.id, answer)
+            rest, = d.requests.values()
+            self.assertEqual(rest.questions, req.questions[1:])
+            self.assertEqual(QuestionView(SID, rest).prompt.get("step"), "2/2")
+            self.assertEqual(len(self.fake.calls("turn/steer")), int(not skip))
+            self.fake.emit(event("turn/completed", turn=dict(TURN, status="interrupted")))
+            await until(lambda: not d.requests)
+        text = self.fake.calls("turn/steer")[0]["input"][0]["text"]
+        self.assertEqual(json.loads(text[len(cx.OPEN):-len(cx.CLOSE)]),
+                         [dict(answer="Apple", question="Fruit?", questionItemId=req.questions[0].id)])
+        self.assertIn(r"\u0040", cx._async_text([replace(req.questions[0], title="@a")],
+                                                 {req.questions[0].id: dict(answers=["Yes"])}))
+
+    async def test_plan_only_belongs_to_an_observed_completed_turn(self):
+        d = await self.join()
+        def emit(method, **params):
+            d.event(method, event(method, **params))
+        plan = dict(type="plan", text="Pick pears", id="p")
+        emit("turn/started", turn=TURN)
+        emit("item/completed", turnId="other", item=plan)
+        emit("turn/completed", turn=dict(TURN, status="completed"))
+        self.assertIsNone(d.proposal)
+        emit("turn/started", turn=TURN)
+        emit("item/completed", turnId="spring", item=plan)
+        self.assertIsNone(d.proposal)
+        emit("thread/status/changed", status=dict(type="idle"))
+        self.assertIsNone(d.proposal)
+        emit("turn/completed", turn=dict(TURN, id="other", status="completed"))
+        self.assertIsNone(d.proposal)
+        emit("turn/completed", turn=dict(TURN, status="completed"))
+        self.assertEqual(d.proposal, ("spring", "Pick pears"))
+        emit("turn/started", turn=dict(TURN, id="summer"))
+        self.assertIsNone(d.proposal)
+        emit("item/completed", turnId="summer", item=plan)
+        emit("turn/completed", turn=dict(TURN, id="summer", status="interrupted"))
+        self.assertIsNone(d.proposal)
+
     async def test_all_approval_responses(self):
         d = await self.join()
         command = dict(acceptWithExecpolicyAmendment=dict(execpolicy_amendment=["printf", "plum"]))
         network = dict(applyNetworkPolicyAmendment=dict(network_policy_amendment=dict(host="example.test", action="allow")))
         profile = dict(network=dict(enabled=True))
-        self.fake.emit(event("item/started", item=dict(type="fileChange", id="flower", changes=[dict(path="tree")])))
+        self.fake.emit(event("item/started", item=dict(type="fileChange", id="flower", changes=[dict(path="tree", diff="+pear")])))
         for msg, option, result in [
             (request(**COMMAND), "accept", dict(decision="accept")),
             (request(command="printf plum", availableDecisions=[command]), "exec", dict(decision=command)),
@@ -1601,6 +1873,8 @@ class Server(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(p.warning, q.warning)
         self.assertFalse(p.detail)
         self.assertEqual([o.label for o in p.options], ["Yes, grant these permissions for this turn",
+                                                        "Yes, grant for this turn with strict auto review",
+                                                        "Yes, grant these permissions for this session",
                                                         "No, continue without permissions"])
 
     async def test_edits_show_unified_diff_and_file_scope(self):
@@ -1632,8 +1906,9 @@ class Server(unittest.IsolatedAsyncioTestCase):
     async def test_late_patch_updates_in_place_and_invalidates_old_answers(self):
         d = await self.join()
         old = await self.prompt(d, request(cx.FILE))
-        self.assertFalse(d.can & {"requests", "answer"})
-        with self.assertRaisesRegex(Reject, "unavailable"):
+        self.assertTrue({"requests", "answer"} <= d.can)
+        self.assertEqual(old.questions[0].options, (STOP,))
+        with self.assertRaisesRegex(Reject, "invalid"):
             await d.answer(old.id, (Answer("decision", ("accept",)),))
         self.fake.ask(request(number=9, **COMMAND))
         await until(lambda: len(d.requests) == 2)
@@ -1712,7 +1987,7 @@ class Server(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(self.fake.replies)
         await d.answer(req.id, (Answer("how", text="3"), first))
         self.assertEqual(self.fake.replies[0]["result"], dict(answers={
-            "fruit": dict(answers=["Apple", "Pear", "Lime"]), "how": dict(answers=["3"])}))
+            "fruit": dict(answers=["Apple", "Pear", "Lime"]), "how": dict(answers=["user_note: 3"])}))
 
     async def test_async_recovered_and_answered_like_terminal(self):
         self.fake.threads[SID] = thread(status=ACTIVE)
@@ -1721,12 +1996,17 @@ class Server(unittest.IsolatedAsyncioTestCase):
         req, = d.requests.values()
         one, two = req.questions
         self.assertEqual(one.id, '["request_user_input_async","call_a",0]')
-        await d.answer(req.id, (Answer(two.id, text="Three"), Answer(one.id, ("2",))))
+        await d.answer(req.id, (Answer(one.id, ("2",)),))
+        rest, = d.requests.values()
+        self.assertEqual(rest.questions, (two,))
+        await d.answer(rest.id, (Answer(two.id, text="Three"),))
         expected = ('<send_user_message_question_reply>\n'
                     r'[{"answer":"Pear","question":"Fruit?","questionItemId":"[\"request_user_input_async\",\"call_a\",0]"},'
                     r'{"answer":"Three","question":"How many?","questionItemId":"[\"request_user_input_async\",\"call_a\",1]"}]'
                     '\n</send_user_message_question_reply>')
-        self.assertEqual(self.fake.calls("turn/steer")[0]["input"][0]["text"], expected)
+        self.assertEqual([c["input"][0]["text"] for c in self.fake.calls("turn/steer")],
+                         [cx.OPEN + "\n[" + row + "]\n" + cx.CLOSE
+                          for row in expected.splitlines()[1][1:-1].replace("},{", "}|{").split("|")])
         self.assertFalse(d.requests or self.fake.replies)
         self.fake.emit(event("item/completed", turnId="spring", item=dict(ASYNC_ITEM, id="call_b")))
         await until(lambda: d.requests)
@@ -1742,10 +2022,12 @@ class Server(unittest.IsolatedAsyncioTestCase):
         for msg in (request("item/new/requestApproval"), request(command="date", availableDecisions=["future"]),
                     request(cx.INPUT, questions=[dict(id="secret", question="Code?", isSecret=True)])):
             self.fake.ask(msg)
-            await until(lambda: not d.attached)
-            self.assertFalse(d.can or self.server.backends)
+            await until(lambda: d.state == "needs_you" and "requests" not in d.can)
+            self.assertIs(self.server.backends[TARGET.terminal_id], d)
+            self.assertFalse(d.can & {"answer", "send", "files"})
+            self.assertFalse(d.requests or d.terminal_request)
             self.fake.resolve(msg["id"])
-            await until(lambda: d.attached)
+            await until(lambda: d.can == ABILITIES)
         self.assertFalse(self.fake.replies)
         self.fake.emit(event("item/completed", item=dict(type="plan", id="v1", text="plant seeds")))
         await until(lambda: "requests" not in d.can)
@@ -1957,6 +2239,20 @@ class Server(unittest.IsolatedAsyncioTestCase):
         self.assertNotEqual(key, remaining("spring", ASYNC_ITEM, 1))
         self.assertNotEqual(key, remaining("summer", ASYNC_ITEM, 0))
         self.assertNotEqual(key, remaining("spring", dict(ASYNC_ITEM, id="call_b"), 0))
+
+    async def test_async_replay_and_early_terminal_reply(self):
+        d = await self.join()
+        d.event("turn/started", event("turn/started", turn=TURN))
+        one, two = cx._choices(ASYNC_ITEM["questions"], ASYNC_ITEM["id"])
+        reply = cx._async_text([one], {one.id: dict(answers=["Pear"])})
+        d._item(dict(type="userMessage", id="reply", content=[dict(type="text", text=reply)]), "spring")
+        d._item(ASYNC_ITEM, "spring")
+        remaining, = d.requests.values()
+        self.assertEqual(remaining.questions, (two,))
+        await d.answer(remaining.id, (Answer(two.id, ("skip",)),))
+        d._item(ASYNC_ITEM, "spring")
+        self.assertFalse(d.requests)
+        self.assertFalse(self.fake.calls("turn/steer"))
 
     async def test_partial_terminal_answer_invalidates_group(self):
         d = await self.join()

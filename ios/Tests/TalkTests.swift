@@ -338,6 +338,38 @@ final class TalkTests: XCTestCase {
         XCTAssertEqual(many.added, 3)
     }
 
+    func testOnlyAppliedChangesCountOnTheLineAndInVoiceOver() {
+        let applied = edit("done", "work/new.swift", 3, 1)
+        for (state, words) in [(FeedItem.State.cancelled, "已取消"), (.running, "等待结果"), (.failed, "没改成")] {
+            var deletion = edit("proposal", "work/old.swift", 0, 22, op: .delete)
+            deletion.state = state
+            let one = FeedWords.change([deletion])
+            XCTAssertEqual(one.title, "old.swift")
+            XCTAssertEqual(one.added, 0)
+            XCTAssertEqual(one.deleted, 0)
+            let spoken = FeedWords.spoken(one)
+            XCTAssertTrue(spoken.contains(words), spoken)
+            XCTAssertFalse(spoken.contains("已删除"), spoken)
+            XCTAssertFalse(spoken.contains(" 行"), spoken)
+            let mixed = FeedWords.change([deletion, applied])
+            XCTAssertEqual(mixed.title, "new.swift")
+            XCTAssertEqual(mixed.added, 3)
+            XCTAssertEqual(mixed.deleted, 1)
+            let summary = FeedWords.spoken(mixed)
+            XCTAssertTrue(summary.contains(words), summary)
+            XCTAssertTrue(summary.contains("新增 3 行，删除 1 行"), summary)
+            var same = applied
+            same.state = state
+            let twice = FeedWords.change([applied, same])
+            XCTAssertNotEqual(twice.remark, "2 次")
+            XCTAssertEqual(twice.added, 3)
+            XCTAssertTrue(FeedWords.spoken(twice).contains(words))
+        }
+        var legacy = applied
+        legacy.state = nil
+        XCTAssertEqual(FeedWords.change([legacy]), FeedWords.change([applied]))
+    }
+
     /// UX06. A line opens only when there is something behind it, and two files with one name are told apart.
     func testChangesSayWhatTheyAre() {
         func edit(_ paths: [String], more: Bool?) -> FeedItem {
@@ -412,6 +444,24 @@ final class TalkTests: XCTestCase {
         XCTAssertEqual(deck.lastAsk, 5)
         // Only a real pause, and only above a message by the user.
         XCTAssertEqual(deck.times, ["5": 90 * 60_000])
+    }
+
+    func testClippedMessagesKeepTheWarningThroughTheWireAndCache() throws {
+        for kind in ["user", "assistant"] {
+            let text = String(repeating: "字", count: 21_845)
+            let wire = #"{"id":"m","kind":"\#(kind)","text":"\#(text)","clipped":true}"#
+            let item = try JSONDecoder().decode(FeedItem.self, from: Data(wire.utf8))
+            let old = FeedItem(id: "m", kind: try XCTUnwrap(.init(rawValue: kind)), text: text)
+            XCTAssertNotEqual(item, old, "The row must change even if only the flag changed")
+            XCTAssertEqual(item.text, text)
+            let encoded = try JSONEncoder().encode(item)
+            let fields = try XCTUnwrap(JSONSerialization.jsonObject(with: encoded) as? [String: Any])
+            XCTAssertEqual(fields["clipped"] as? Bool, true)
+            XCTAssertEqual(try JSONDecoder().decode(FeedItem.self, from: encoded), item)
+            XCTAssertFalse(String(decoding: try JSONEncoder().encode(old), as: UTF8.self).contains("clipped"))
+            XCTAssertEqual(FeedWords.copy(text, clipped: item.clipped == true), text + "\n\n（其余内容在 Mac 上）")
+            XCTAssertEqual(FeedWords.copy(text, clipped: old.clipped == true), text)
+        }
     }
 
     func testAsks() {
@@ -667,6 +717,31 @@ final class TalkTests: XCTestCase {
         XCTAssertFalse(FeedView.moves(nil, isFollowing: false))
     }
 
+    @MainActor func testASmallExpansionKeepsFollowingTheNewestMessage() throws {
+        let memory = FeedMemory(), keeper = memory.keeper
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.first as? UIWindowScene)
+        let window = UIWindow(windowScene: scene)
+        let scroll = UIScrollView(frame: CGRect(x: 0, y: 0, width: 300, height: 500))
+        scroll.contentInsetAdjustmentBehavior = .never
+        scroll.contentSize = CGSize(width: 300, height: 2_000)
+        window.rootViewController = UIViewController()
+        window.rootViewController?.view.addSubview(scroll)
+        window.isHidden = false
+        defer { window.isHidden = true }
+        scroll.addSubview(FeedProbe.ProbeView(keeper))
+        XCTAssertEqual(scroll.contentOffset.y, 1_500, accuracy: 1)
+        memory.toggle("small")
+        scroll.contentSize.height += 48
+        XCTAssertFalse(keeper.isReading)
+        scroll.contentSize.height += 500
+        XCTAssertEqual(scroll.contentOffset.y, 2_048, accuracy: 1)
+        keeper.restore(.init(row: "above", depth: 0, height: 100))
+        scroll.contentOffset.y = 1_000
+        memory.toggle("small")
+        scroll.contentSize.height += 48
+        XCTAssertEqual(scroll.contentOffset.y, 1_000, accuracy: 1, "A reader who scrolled up stays there")
+    }
+
     /// UX01. The page stands at its place before anything is drawn. Otherwise it jumps while the column still slides.
     @MainActor func testAPlaceIsThereInTheFirstPicture() throws {
         struct Page: View {
@@ -876,6 +951,57 @@ extension TalkTests {
 }
 
 extension TalkTests {
+    @MainActor func testOnlyNewWordsEndARestoredReadingPlace() throws {
+        let rig = Rig(), store = try rig.online(), chat = store.conversation(rig.id)
+        let old = FeedItem(id: "old", kind: .assistant, text: "旧消息")
+        let earlier = FeedItem(id: "earlier", kind: .user, text: "更早")
+        chat.open()
+        for kind in [FeedItem.Kind.assistant, .user, .question, .tool] {
+            rig.current.snapshot(chat.id, items: [old])
+            chat.close()
+            let new = FeedItem(id: "new", kind: kind, text: "新消息")
+            chat.receive(.init(type: "feed.peek", id: chat.id, gen: "g1", cursor: "peek", items: [old, new], hasMore: true, turn: .idle))
+            chat.open()
+            rig.current.snapshot(chat.id, items: [earlier, old, new])
+            XCTAssertEqual(chat.newsOnReturn != nil, kind != .tool)
+            chat.close()
+            chat.open()
+            rig.current.snapshot(chat.id, items: [earlier, old, new])
+            XCTAssertNil(chat.newsOnReturn)
+            rig.current.emit(.init(type: "feed.delta", id: chat.id, gen: "g1", cursor: "live", items: [.init(id: "live", kind: .assistant)], turn: .idle))
+            XCTAssertNil(chat.newsOnReturn, "Live replies must leave a reader alone")
+        }
+    }
+
+    @MainActor func testNewsWhileClosedEndsReadingOnTheKeptPage() async throws {
+        let rig = Rig(), app = AppModel(store: try rig.online()), pane = app.pane(.session)
+        pane.isShown = true
+        app.router.open(rig.id)
+        let chat = app.store.conversation(rig.id), memory = FeedMemory(), keeper = memory.keeper
+        let items = (1...16).map { FeedItem(id: "a\($0)", kind: .user, text: "消息 \($0)") }
+        rig.current.snapshot(chat.id, items: items)
+        let window = try feedWindow(FeedView(chat: chat, card: rig.card(), memory: memory).environment(app).environment(pane))
+        defer { window.isHidden = true }
+        let scroll = try XCTUnwrap(keeper.viewport)
+        for _ in 0..<100 where keeper.measured["a3"] == nil { try await Task.sleep(for: .milliseconds(20)) }
+        let height = try XCTUnwrap(keeper.measured["a3"]?.height)
+        keeper.restore(.init(row: "a3", depth: 0, height: height))
+        try await Task.sleep(for: .milliseconds(100))
+        XCTAssertTrue(keeper.isReading)
+        for kind in [FeedItem.Kind.tool, .assistant] {
+            app.router.back()
+            pane.isShown = false
+            try await Task.sleep(for: .milliseconds(100))
+            app.router.open(chat.id)
+            pane.isShown = true
+            let news = FeedItem(id: kind.rawValue, kind: kind, text: "新消息")
+            rig.current.emit(.init(type: "feed.delta", id: chat.id, gen: "g1", cursor: kind.rawValue, items: [news], turn: .idle))
+            try await Task.sleep(for: .milliseconds(350))
+            XCTAssertEqual(keeper.isReading, kind == .tool)
+        }
+        XCTAssertEqual(scroll.contentOffset.y + scroll.bounds.height, scroll.contentSize.height + scroll.adjustedContentInset.bottom, accuracy: 1)
+    }
+
     @MainActor func testTheQuestionStaysAtTheTopWhileMoreAnswersArriveAboveIt() async throws {
         let rig = Rig(), app = AppModel(store: try rig.online()), pane = app.pane(.session)
         pane.isShown = true

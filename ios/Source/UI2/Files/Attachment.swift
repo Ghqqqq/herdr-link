@@ -19,6 +19,7 @@ struct Attachment: Codable, Equatable, Identifiable {
     /// What can be shown small. The assistants take the same four.
     static let pictures: Set = ["image/jpeg", "image/png", "image/gif", "image/webp"]
     var isPicture: Bool { Self.pictures.contains(kind) }
+    var isPDF: Bool { kind == "application/pdf" || name.lowercased().hasSuffix(".pdf") }
     func isThere(_ now: Int64) -> Bool { token != nil && now - (tokenAt ?? 0) < 20 * 3_600_000 }
 
     /// A message that is sent once more needs new words.

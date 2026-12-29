@@ -7,6 +7,7 @@ positions for calls which might receive an update.
 from collections import OrderedDict
 from dataclasses import dataclass
 import json
+import re
 
 from ._shared import obj, string
 
@@ -53,9 +54,15 @@ def _called(feed, pos, name):
     """The full call before a start record. Of several calls in one message, Claude records
     all first and then starts one after the other."""
     log = feed._logs[pos[0]]
-    for off, raw in log.matching(pos[1], json.dumps(name, ensure_ascii=False).encode("utf-8", "replace"),
-                                 max(0, pos[1] - SEARCH)):
-        if b'"tool_use"' not in raw:
+    needle = json.dumps(name, ensure_ascii=False).encode("utf-8", "replace")
+    for n, (off, raw) in enumerate(log.backwards(pos[1])):
+        if n >= CALLS:
+            break
+        if raw is None:
+            if b'"assistant"' not in log.read(off, min(off + 2048, pos[1])):
+                continue
+            raw = log.line(off)
+        if needle not in raw or b'"tool_use"' not in raw:
             continue
         event = feed._record((pos[0], off), raw)
         for n, part in enumerate(event.parts if event and not event.provisional else ()):
@@ -68,7 +75,8 @@ class Origin:
     pos: tuple
     turn: str
     patches: tuple = ()
-    cancelled: bool = False
+    settled: str = ""
+    background: bool = False
     provisional: bool = False
 
 
@@ -86,22 +94,29 @@ def _picture_matches(log, end, needle):
             yield off, line if line is not None else log.line(off)
 
 
-def _local_before(feed, pos):
-    # A picture without a caption may be the only user record in an
-    # otherwise authoritative turn. Only fold it into a local-image item.
+def _local_before(feed, pos, wrapper):
+    # Equal captions (including empty ones) can alternate item, wrapper,
+    # item, wrapper or the reverse. Pair from the start of that run.
     log = feed._logs[pos[0]]
+    local = False
     for n, (off, line) in enumerate(log.backwards(pos[1])):
-        if n == 12 or pos[1] - off > 48 * SEARCH:
+        if n == CALLS or pos[1] - off > 48 * SEARCH:
             break
         if line is None:
             line = log.line(off)
-        if b'"local_image"' in line:
-            event = feed._record((pos[0], off), line)
-            return any(p.companion and p.data.get("kind") == "user" and not p.data["text"]
-                       for p in event.parts) if event else False
-        if any(tag in line for tag in (b'"response_item"', b'"item_completed"', b'"task_started"', b'"task_complete"')):
+        if b'"local_image"' not in line and b'"response_item"' not in line:
+            if any(tag in line for tag in (b'"item_completed"', b'"task_started"', b'"task_complete"')):
+                break
+            continue
+        event = feed._record((pos[0], off), line)
+        if not event or not event.parts:
             break
-    return False
+        part = event.parts[0]
+        if (part.data.get("kind") != "user" or part.data["text"] != wrapper.data["text"]
+                or not (part.fallback and part.pictures if local else part.companion)):
+            break
+        local = not local
+    return local
 
 
 def _companion(feed, pos, part):
@@ -123,7 +138,8 @@ def _companion(feed, pos, part):
             if not candidate.fallback:
                 return
             if part.data["kind"] == "user":
-                if candidate.data.get("kind") != "user" or bool(candidate.data["text"]) != bool(part.data["text"]):
+                if (candidate.data.get("kind") != "user" or candidate.data["text"] != part.data["text"]
+                        or _local_before(feed, (pos[0], off), candidate)):
                     return
             elif not candidate.result or candidate.key != part.key:
                 return
@@ -138,7 +154,7 @@ class Row:
     __slots__ = ("origin", "key", "data", "detail", "pictures")
 
     def __init__(self, feed, pos, part, turn):
-        self.origin = Origin(pos, turn)
+        self.origin = Origin(pos, turn, background=part.background)
         self.key = ("" if feed._claude else turn, part.key) if part.key else None
         self.data = part.data.copy()
         if part.result and part.pictures and not feed._claude:
@@ -189,13 +205,16 @@ class Row:
                 data.pop("at", None)
             if feed._claude and data.get("kind") == "worker":
                 feed._workers.resolve(data, part.key)
+            if "text" in data:
+                self.data.pop("clipped", None)
             self.data.update(data)
             self._answers(part.answers)
             if data.get("more"):
                 self.detail = pos
         # A start can be followed by the full call, receipt and background completion.
         self.origin.patches = (*self.origin.patches[-3:], pos)
-        self.origin.cancelled = False
+        self.origin.settled = ""
+        self.origin.background |= part.background
         self.origin.provisional = False
 
     @classmethod
@@ -208,13 +227,16 @@ class Row:
             patch = _part(feed, pos)
             if patch:
                 row.patch(feed, pos, patch)
-        if origin.cancelled:
-            row.cancel()
+        if origin.settled:
+            row.settle(origin.settled)
         return row
 
-    def cancel(self):
-        self.data["state"] = "cancelled"
-        self.origin.cancelled = True
+    def settle(self, state):
+        if (not self.origin.background and self.data.get("state") == "running"
+                and (state == "cancelled" or self.data.get("tool") == "run")):
+            self.data["state"] = self.origin.settled = state
+            return True
+        return False
 
 
 class Starts:
@@ -223,25 +245,36 @@ class Starts:
     Search one shared interval per group of calls. Ordinary Codex completions
     have no item_started, and must not cause a scan per command.
     """
-    def __init__(self):
-        self.index = self.low = -1
+    def __init__(self, initial=None):
+        self.index = self.low = self.high = -1
+        self.initial = initial
         self.found = {}
 
     def get(self, feed, pos, key):
         index, offset = pos[:2]
         log = feed._logs[index]
-        if index != self.index or offset < self.low:
-            if offset > SEARCH and not log.compressed and b"\n" not in log.read(offset - SEARCH - 1, offset - 1):
-                # One spanning result fills the whole look-behind.
-                self.index, self.low = index, offset
-                self.found.clear()
-                return None
-            self.index, self.low = index, max(0, offset - SEARCH)
+        if index != self.index or not self.low <= offset <= self.high:
+            self.index, self.low, self.high = index, 0, offset
+            # Include the small tail after the last call so the first live
+            # append can reuse the snapshot's index of earlier starts.
+            if self.initial and index == self.initial[0] and 0 < self.initial[1] - offset <= 65536:
+                self.high = self.initial[1]
             self.found.clear()
-            marker = b'"call-started"' if feed._claude else b'"item_started"'
-            for off, line in log.matching(offset, marker, max(0, self.low - SEARCH)):
+            marker = re.compile(b'"call-started"' if feed._claude else b'"item_started"')
+            # Count records across spanning results. Only starts need their
+            # entire line. Refresh halfway through the indexed interval.
+            scanned = 0
+            for n, (off, line) in enumerate(log.backwards(self.high)):
+                if not self.low and (n >= CALLS or scanned >= SEARCH):
+                    self.low = off
+                if n >= 2 * CALLS or scanned >= 2 * SEARCH:
+                    break
+                head = line if line is not None else log.read(off, min(off + 2048, self.high))
+                scanned += len(head)
+                if not marker.search(head):
+                    continue
                 try:
-                    row = obj(json.loads(line))
+                    row = obj(json.loads(line if line is not None else log.line(off)))
                 except (ValueError, RecursionError):
                     continue
                 if feed._claude:
@@ -259,7 +292,7 @@ class Starts:
                 if len(self.found) >= CALLS:
                     break
         start = self.found.get(key)
-        if start is None or not 0 < offset - start <= SEARCH:
+        if start is None or start >= offset:
             return None
         # Some empty FileChange and message starts produce no item at all.
         # They cannot own the position of a later visible completion.
@@ -320,8 +353,9 @@ class Timeline:
         self.details = OrderedDict()
         self.pictures = {}
         self.user = None
+        self.begin = None
         self.jobs = OrderedDict()
-        self.starts = Starts()
+        self.starts = Starts(self.initial)
         self.anchor = None
         self.pages = None
         self.peek = None
@@ -349,12 +383,12 @@ class Timeline:
 
     def backwards(self, feed, seed=False):
         """Reverse projection holds offsets of results until the call is reached."""
-        want = interrupt = None
+        want = settlement = None
         live = True
         pending, jobs, called = OrderedDict(), OrderedDict(), OrderedDict()
         media, paired, generated = OrderedDict(), OrderedDict(), OrderedDict()
         paste = None
-        starts = Starts()
+        starts = self.starts if seed else Starts()
         turn = ""
         authority = checked = False
         context = None
@@ -412,13 +446,20 @@ class Timeline:
                     wrapper = event.parts[0]
                     if not wrapper.pictures or pos in paired:
                         continue
-                    if not wrapper.result and (wrapper.data.get("text") or _local_before(feed, pos)):
-                        paste = (turn, wrapper)
-                        continue
+                    if not wrapper.result:
+                        if _local_before(feed, pos, wrapper):
+                            paste = (turn, wrapper)
+                            continue
+                        if wrapper.data.get("text"):
+                            continue  # wait for the matching local image
             if seed and not self.state and event.state:
                 self.state = "final" if event.final else event.state
-            if event.interrupt:
-                interrupt = pos
+            if event.begins:
+                settlement = None
+                if seed and self.begin is None:
+                    self.begin = pos
+            if event.interrupt or event.finished:
+                settlement = (turn, "cancelled" if event.interrupt else "failed")
             if event.state == "idle" or (not event.steer and any(
                     p.data.get("kind") == "user" for p in event.parts)):
                 live = False
@@ -443,8 +484,9 @@ class Timeline:
                 if result or shell or (name and not event.provisional and starts.get(feed, pos, key)):
                     if name:
                         remember(pending, key, (*pending.get(key, ())[-3:], loc))
-                        if part.pictures or (feed._claude and part.result and not part.body
-                                             and not part.answers and "kind" not in part.data):
+                        if (part.pictures or part.data.get("tool") == "run"
+                                or (feed._claude and part.result and not part.body
+                                    and not part.answers and "kind" not in part.data)):
                             # No body or image bytes. Avoid parsing a multi-MB result twice.
                             remember(media, loc, part)
                         if not part.result and not shell:
@@ -471,9 +513,8 @@ class Timeline:
                     paste = None
                 if row.pictures and row.pictures[0][:2] < pos:
                     remember(paired, row.pictures[0][:2], True)
-                if (interrupt and row.data.get("state") == "running"
-                        and (not row.origin.patches or row.origin.patches[-1][:2] <= interrupt)):
-                    row.cancel()
+                if settlement and (not turn or not settlement[0] or turn == settlement[0]):
+                    row.settle(settlement[1])
                 yield row
 
     def restore(self, feed, floor):
@@ -615,13 +656,17 @@ class Timeline:
                         self.fallback = True
             if event.state:
                 self.state = "final" if event.final else event.state
+            if event.begins:
+                self.begin = event.pos
             for i, part in enumerate(event.parts):
                 loc = (*event.pos, i)
                 shell = _shell(feed, event.pos, part)
                 name = part.maybe_shell if shell else part.key
                 key = ("" if feed._claude else turn, name)
                 if part.fallback and self.authoritative and part.data.get("kind") == "user":
-                    if not part.data["text"] and (not _local_before(feed, event.pos) or self._has_picture(feed)):
+                    if not _local_before(feed, event.pos, part) or self._has_picture(feed):
+                        if part.data["text"]:
+                            continue  # a wrapper can precede the next prompt
                         origin = None
                     elif not self.user or self.user.turn != turn:
                         continue
@@ -641,15 +686,21 @@ class Timeline:
                         self.pages = self.peek = None
                         feed.dropped_results += 1
                         continue
-                elif not origin and name and not event.provisional:
+                elif not origin and name and not event.provisional and (self.peek or self.oldest != (0, 0)):
                     # Only the part of the file predating this live subscription
                     # is unindexed. New starts enter the call cache immediately.
                     origin = self.starts.get(feed, self.initial, key)
+                elif (feed._claude and event.provisional and not origin
+                      and (self.begin is None or self.begin < self.floor[:2])):
+                    if full := _called(feed, event.pos, name):
+                        origin = Origin(full, turn)
                 if origin:
                     row = Row.read(feed, origin)
                     if not row:
                         return None
-                    row.patch(feed, loc, part)
+                    # A delayed dispatch can lack the full call's description.
+                    if not (feed._claude and event.provisional and not origin.provisional):
+                        row.patch(feed, loc, part)
                 else:
                     if not name and part.data.get("kind") == "worker" and part.data["id"] in self.jobs:
                         continue
@@ -684,15 +735,17 @@ class Timeline:
             if self.provisional and (event.state == "idle" or not event.steer and any(
                     p.data.get("kind") == "user" for p in event.parts)):
                 return None  # an abandoned provisional start is no longer visible
-            if event.interrupt:
-                self.pages = self.peek = None
-                for key, origin in list(self.running.items()):
+            if event.interrupt or event.finished:
+                if self.begin is None or self.begin < self.floor[:2]:
+                    self.pages = self.peek = None  # an unseen call may have ended
+                for origin in list(self.running.values()):
+                    if (origin.background or (self.begin and origin.pos[:2] < self.begin)
+                            or (turn and origin.turn and origin.turn != turn)):
+                        continue
                     if origin.pos >= self.floor:
                         row = Row.read(feed, origin)
-                        if row:
-                            row.cancel()
+                        if row and row.settle("cancelled" if event.interrupt else "failed"):
                             self.keep(row)
                             changes[row.data["id"]] = row
-                self.running.clear()
         return [row.data for row in sorted(changes.values(), key=lambda r: r.origin.pos)]
 

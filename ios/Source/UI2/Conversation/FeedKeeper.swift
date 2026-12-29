@@ -38,6 +38,8 @@ import UIKit
     @ObservationIgnored private weak var scroll: UIScrollView?
     @ObservationIgnored private var watches: [NSKeyValueObservation] = []
     @ObservationIgnored private var sticks = true
+    @ObservationIgnored private var expandingAtEnd = false
+    private static let readingDistance: CGFloat = 90
     @ObservationIgnored private var anchor: String?
     @ObservationIgnored private var isMoving = false
     @ObservationIgnored private var marks: [String: WeakView] = [:]
@@ -83,6 +85,7 @@ import UIKit
 
     /// Goes there as soon as that row is laid out, before the first picture.
     func restore(_ spot: Spot) {
+        expandingAtEnd = false
         sticks = false
         isReading = true
         want(spot)
@@ -155,13 +158,15 @@ import UIKit
     /// retained row, not the change of total height, belongs above the eye.
     func willMoveRows() { anchor = sticks ? nil : atEdge?.row }
 
-    /// A row opens under the finger. Its line stays, even at the end of the feed.
-    func hold() {
+    /// A large expansion stays under the finger. A small one keeps following the end.
+    func hold(expanding: Bool = false) {
+        expandingAtEnd = expanding && sticks && !isPart
         sticks = false
         wanted = nil
     }
 
     func toEnd(animated: Bool = true) {
+        expandingAtEnd = false
         sticks = true
         wanted = nil
         anchor = nil
@@ -219,6 +224,10 @@ import UIKit
     }
 
     private func resized() {
+        if expandingAtEnd, let scroll {
+            expandingAtEnd = false
+            sticks = end(scroll) - scroll.contentOffset.y <= Self.readingDistance
+        }
         follow()
         settle()
         report()
@@ -233,6 +242,7 @@ import UIKit
         }
         edge = scroll.contentOffset.y + scroll.adjustedContentInset.top
         if scroll.isTracking || scroll.isDragging || scroll.isDecelerating {
+            expandingAtEnd = false
             isMoving = false
             let rest = end(scroll) - scroll.contentOffset.y
             sticks = !isPart && rest < 24 && (request == nil || rest > -24)
@@ -242,7 +252,7 @@ import UIKit
 
     private func report() {
         guard let scroll, scroll.bounds.height > 0 else { return }
-        let away = wanted != nil || isPart && !sticks || !isMoving && end(scroll) - scroll.contentOffset.y > 90
+        let away = wanted != nil || isPart && !sticks || !isMoving && end(scroll) - scroll.contentOffset.y > Self.readingDistance
         // Three screens ahead, so that older messages are there before the reader.
         // During a jump the offset already names the destination. Let the
         // spring get there before laying out more messages above it.

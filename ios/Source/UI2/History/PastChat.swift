@@ -12,6 +12,7 @@ struct PastChat: Codable, Equatable, Identifiable {
     var last: String?
     /// The session in which it is open now.
     var open: SessionID?
+    var openKey: String?
     /// Its folder is missing, so nobody can go on there.
     var gone: Bool?
     var id: String { ref }

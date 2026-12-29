@@ -26,6 +26,7 @@ from feed._files import FeedUnavailable
 from feed._proto import Message
 from feed._shared import Display
 import files as attachments
+from readers import failure
 from wire import Reject, encode, integer, nonce as check_nonce, require, token, typed
 
 
@@ -512,6 +513,8 @@ class _Conversation:
         self._size = 0
         self._execution = None
         self._execution_index = 0
+        self.finished = self._ending = None
+        self._cancelling = False
         self._idle = True
         self.doubt, self.stands = 0, None
         self.born = time.monotonic()
@@ -532,6 +535,16 @@ class _Conversation:
         if meta.get("executionId") and index >= self._execution_index:
             self._execution = token(meta["executionId"])
             self._execution_index = index
+        kind = step["type"].removeprefix("CORTEX_STEP_TYPE_")
+        if kind in ("USER_INPUT", "ERROR", "PLANNER_RESPONSE") and (
+                not self._ending or index >= self._ending[0]):
+            status = step["status"].removeprefix("CORTEX_STEP_STATUS_")
+            outcome = None
+            if status in ("CANCELLED", "CANCELED", "ABORTED", "INTERRUPTED"):
+                outcome = "stopped"
+            elif kind == "ERROR" or kind == "PLANNER_RESPONSE" and status in ("ERROR", "FAILED"):
+                outcome = failure(step.get("error"))
+            self._ending = index, self._execution, outcome
         self._waiting.pop(index, None)
         self._seen.pop(index, None)
         if step["status"] == _WAIT:
@@ -580,8 +593,16 @@ class _Conversation:
         echoes = {key: f"{i}:user" for i, key in sorted(self._seen.items())}
         if update.get("executorMetadata", {}).get("executionId"):
             self._execution = token(update["executorMetadata"]["executionId"])
+        finished = None
         if status == "IDLE":
+            if self._cancelling and self._execution:
+                self._ending = self._execution_index, self._execution, "stopped"
+            if self._ending:
+                _, ident, outcome = self._ending
+                if not self._execution or ident == self._execution:
+                    finished = ident, outcome
             self._execution = None
+        self._cancelling = status == "CANCELING"
         self._idle = status == "IDLE"
         turn = self._execution
         state = "needs_you" if self._waiting else "idle" if self._idle else "working"
@@ -592,11 +613,11 @@ class _Conversation:
             can.add("queue")
         if turn and status in ("RUNNING", "BUSY"):
             can.add("stop")
-        new = (frozenset(can), state, turn, requests, queued, echoes)
+        new = (frozenset(can), state, turn, requests, queued, echoes, finished)
         changed = (pending != self._pending or
-                   new != (self.can, self.state, self.turn, self.requests, self.queued, self.echoes))
+                   new != (self.can, self.state, self.turn, self.requests, self.queued, self.echoes, self.finished))
         if changed:
-            self.can, self.state, self.turn, self.requests, self.queued, self.echoes = new
+            self.can, self.state, self.turn, self.requests, self.queued, self.echoes, self.finished = new
             self.link._attach(self)
             if self._observe:
                 self._observe()
@@ -983,6 +1004,11 @@ class _Conversation:
                 await self._until(lambda: self.can and (self._idle or self.turn and self.turn != turn))
 
             await self._write("CancelCascadeInvocation", {}, turn, check, confirm)
+            # The server may skip CANCELING and go straight to IDLE.
+            if self._idle and (not self.finished or self.finished[0] == turn and not self.finished[1]):
+                self._ending = self._execution_index, turn, "stopped"
+                self.finished = turn, "stopped"
+                self._notify()
 
     async def set_engine(self, model, effort):
         raise Reject("engine")

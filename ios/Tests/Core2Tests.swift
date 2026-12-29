@@ -878,6 +878,45 @@ extension Core2Tests {
 }
 
 extension Core2Tests {
+    @MainActor func testReopeningDuringAProbeReplaysFromTheLastGoodCursor() throws {
+        for switchAway in [false, true] {
+            let rig = Rig(), store = try rig.online(), socket = rig.current
+            let chat = store.conversation(rig.id)
+            let first = FeedItem(id: "first", kind: .user, text: "开始")
+            let missed = FeedItem(id: "missed", kind: .assistant, text: "第一段")
+            let last = FeedItem(id: "last", kind: .assistant, text: "第二段")
+            chat.open()
+            socket.snapshot(chat.id, items: [first])
+            store.scene(.background)
+            store.scene(.active)
+            let ping = try XCTUnwrap(socket.sent("ping").last?.t)
+            if switchAway { store.conversation("other").open() } else { chat.close() }
+            socket.emit(.init(type: "feed.delta", id: chat.id, gen: "g1", cursor: "c2", items: [missed], turn: .working))
+            chat.open()
+            if switchAway {
+                socket.emit(.init(type: "feed.delta", id: chat.id, gen: "g1", cursor: "c3", items: [last], turn: .idle))
+            }
+            XCTAssertEqual(socket.sent("feed.open").count, 1)
+            socket.onWrite = { [weak socket] request in
+                guard request.type == "feed.open", request.cursor == "c1" else { return }
+                // The old subscription can have one more delta in flight after the pong.
+                if !switchAway {
+                    socket?.emit(.init(type: "feed.delta", id: request.id, gen: request.gen, cursor: "c3", items: [last], turn: .idle))
+                }
+                socket?.emit(.init(type: "feed.delta", id: request.id, gen: request.gen, cursor: "c3", items: [missed, last], turn: .idle))
+            }
+            socket.emit(.init(type: "pong", t: ping))
+            XCTAssertEqual(socket.sent("feed.open").map(\.id), [chat.id, chat.id])
+            XCTAssertEqual(socket.sent("feed.open").last?.cursor, "c1")
+            XCTAssertEqual(chat.items, [first, missed, last])
+            XCTAssertEqual(chat.request.cursor, "c3")
+            store.scene(.background)
+            store.scene(.active)
+            socket.emit(.init(type: "pong", t: try XCTUnwrap(socket.sent("ping").last?.t)))
+            XCTAssertEqual(socket.sent("feed.open").count, 2, "No navigation, no replay")
+        }
+    }
+
     @MainActor func testNavigationDuringHandshakeAndProbeOnlySubscribesCurrentFeed() throws {
         let rig = Rig()
         let store = rig.make()
@@ -964,6 +1003,82 @@ private extension TestChannel {
 }
 
 extension Core2Tests {
+    @MainActor func testAnOldToolCannotReturnBelowTheAnswerAfterRetirement() throws {
+        let rig = Rig(), store = try rig.online(), chat = store.conversation(rig.id)
+        var tool = FeedItem(id: "early", kind: .tool, state: .running, tool: .run)
+        let answers = (1...200).map { FeedItem(id: "a\($0)", kind: .assistant, text: "答 \($0)") }
+        chat.open()
+        rig.current.snapshot(chat.id, items: [tool] + answers)
+        chat.close()
+        XCTAssertEqual(chat.items, answers)
+        XCTAssertTrue(chat.hasMore)
+        chat.open()
+        let open = try XCTUnwrap(rig.current.sent("feed.open").last)
+        XCTAssertNil(open.gen)
+        XCTAssertNil(open.cursor)
+        tool.state = .ok
+        // A delta from the old subscription can still be on the wire.
+        rig.current.emit(.init(type: "feed.delta", id: chat.id, gen: "g1", cursor: "c2", items: [tool], turn: .idle))
+        XCTAssertEqual(chat.items.last, answers.last)
+        if open.cursor == nil { rig.current.snapshot(chat.id, items: Array(answers.suffix(60)), more: true) }
+        XCTAssertEqual(chat.items.last, answers.last)
+        XCTAssertEqual(chat.request.cursor, "c1")
+        chat.close()
+        chat.open()
+        XCTAssertEqual(rig.current.sent("feed.open").last?.cursor, "c1", "The Mac supplied this whole window")
+    }
+
+    @MainActor func testRestartKeepsTheSavedTailButNotItsWiderCursor() throws {
+        let rig = Rig(), store = try rig.online(), chat = store.conversation(rig.id)
+        let tool = FeedItem(id: "early", kind: .tool, state: .running, tool: .run)
+        let answers = (1...80).map { FeedItem(id: "a\($0)", kind: .assistant, text: "答 \($0)") }
+        chat.open()
+        rig.current.snapshot(chat.id, items: [tool] + answers)
+        XCTAssertEqual(chat.request.cursor, "c1", "Saving must not shorten the open subscription")
+        let tail = try XCTUnwrap(chat.saved)
+        let cache = InboxCache(address: rig.address, sessions: [rig.card()], feeds: [rig.id: tail])
+        rig.disk.snapshot = try JSONDecoder().decode(InboxCache.self, from: cache.encoded())
+        rig.disk.record = PhoneRecord(address: rig.address, focus: rig.id)
+        let next = rig.make(), restored = next.conversation(rig.id)
+        XCTAssertEqual(restored.items, answers)
+        XCTAssertTrue(restored.hasMore)
+        XCTAssertEqual(rig.current.sent("hello").first?.open, FeedRequest(id: rig.id))
+        rig.current.welcome()
+        var done = tool
+        done.state = .ok
+        rig.current.emit(.init(type: "feed.delta", id: rig.id, gen: "g1", cursor: "c2", items: [done], turn: .idle))
+        XCTAssertEqual(restored.items.last, answers.last)
+        rig.current.snapshot(rig.id, items: Array(answers.suffix(60)), more: true)
+        XCTAssertEqual(restored.request.cursor, "c1")
+    }
+
+    @MainActor func testCacheCutsAtEitherBoundInvalidateOnlyTheShortenedFeed() throws {
+        let rig = Rig(), store = try rig.online()
+        let text = String(repeating: "x", count: 65_536)
+        let rows = (1...80).map { FeedItem(id: "a\($0)", kind: .assistant, text: text) }
+        let feed = SavedFeed(gen: "g", cursor: "all", items: rows, hasMore: false, turn: .idle)
+        var cache = InboxCache(address: rig.address)
+        for i in 0..<4 {
+            let card = rig.card("chat-\(i)", at: Int64(4 - i))
+            cache.sessions.append(card)
+            cache.feeds[card.id] = feed
+        }
+        cache.feeds["chat-0"]?.items.insert(.init(id: "early", kind: .tool), at: 0)
+        let bytes = try cache.encoded()
+        XCTAssertLessThanOrEqual(bytes.count, InboxCache.maxBytes)
+        let saved = try JSONDecoder().decode(InboxCache.self, from: bytes)
+        for i in 0..<4 {
+            let id = "chat-\(i)"
+            let tail = try XCTUnwrap(saved.feeds[id])
+            let restored = Conversation(id: id, store: store, draft: "", feed: tail, locals: [])
+            XCTAssertEqual(restored.items.last, rows.last)
+            XCTAssertEqual(restored.hasMore, i == 0 || i == 3)
+            XCTAssertEqual(restored.request.cursor, i == 0 || i == 3 ? nil : "all")
+        }
+        let older = try JSONDecoder().decode(SavedFeed.self, from: Data(#"{"gen":"g","cursor":"old","hasPictureData":true,"items":[{"id":"a","kind":"user"}],"turn":"idle","hasMore":true}"#.utf8))
+        XCTAssertNil(Conversation(id: rig.id, store: store, draft: "", feed: older, locals: []).request.cursor)
+    }
+
     @MainActor func testPeekPublishesBeforeFirstOpenAndResumesFromTheReturnedCursor() throws {
         let rig = Rig()
         let store = try rig.online()

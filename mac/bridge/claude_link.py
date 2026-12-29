@@ -313,6 +313,10 @@ def _approval(raw, tool, body, cwd):
     if len("\n".join([*cuts, note]).encode()) > 1024:
         cuts.append("Note truncated.")
         note = _clip(note, 1024 - len("\n".join(cuts).encode()) - 1)
+    if (tool in ("Bash", "Read") and not detail.strip() or tool == "WebFetch" and not url.strip()
+            or tool in FILE_TOOLS and (not detail.strip() or not any(
+                line.startswith(("+", "-")) for line in diff.splitlines()[3:]))):
+        options = [o for o in options if o.role == "reject"]
     return Question("1", title, tuple(options), detail, free_text=bool(options),
                     note="\n".join(filter(None, [*cuts, note])), warning=warning, diff=diff)
 
@@ -376,16 +380,26 @@ def _answers(request, answers):
 
 
 class ClaudeBackend:
-    def __init__(self, target, peer):
+    def __init__(self, target, peer, changed=None):
         self.target = target
         self.peer = peer
+        self.changed = changed
         self.conversation = peer.session
         self.attached = True
+        self.turn = self.finished = self._stopped = None
         self.refresh()
 
     def refresh(self):
         view = self.peer.view
         self.cwd = view["cwd"]
+        if view["turn"]:
+            self.finished = None
+        elif self.turn:
+            # Esc and an acknowledged abort are explicit. Other endings are in the record.
+            stopped = view.get("held") is True or self.turn == self._stopped
+            self.finished = self.turn, "stopped" if stopped else None
+        elif self.finished and view.get("held") is True:
+            self.finished = self.finished[0], "stopped"
         self.turn = view["turn"]
         self.waiting_for = view.get("waitingFor")
         self.status = view["status"]
@@ -450,6 +464,11 @@ class ClaudeBackend:
     async def stop(self, turn):
         require("stop" in self.can and turn == self.turn, "not_running")
         await self.peer.call("stop", turn=turn)
+        self._stopped = turn
+        if self.finished and self.finished[0] == turn:
+            self.finished = turn, "stopped"
+            if self.changed:
+                self.changed(self.target.terminal_id)
 
     async def set_engine(self, model, effort):
         require("engine" in self.can, "unavailable")
@@ -730,7 +749,7 @@ class ClaudeLink(Provider):
                 if old:
                     self.backends.pop(tid).detach()
                 if peer:
-                    self.backends[tid] = ClaudeBackend(target, peer)
+                    self.backends[tid] = ClaudeBackend(target, peer, self.changed)
             else:
                 continue
             self.changed(tid)

@@ -387,6 +387,35 @@ final class AskTests: XCTestCase {
         XCTAssertTrue(Ask(prompt("p", detail: nil)).isIncomplete)
     }
 
+    func testPartialQuestionHasNoAnswersUntilItFits() {
+        var cropped = prompt("q", .choice, "Which?", detail: nil, options: [option("1", "A")], free: true)
+        cropped.more = true
+        XCTAssertTrue(Ask(cropped).isIncomplete)
+        XCTAssertFalse(AnswerGate.fits(.option("1"), picture(cropped)))
+        XCTAssertFalse(AnswerGate.fits(.text("other"), picture(cropped)))
+        cropped.more = nil
+        XCTAssertFalse(Ask(cropped).isIncomplete)
+        XCTAssertTrue(AnswerGate.fits(.option("1"), picture(cropped)))
+    }
+
+    func testOnlyRefusalForMissingOrTruncatedChanges() {
+        var edit = prompt("e", .approval, "Would you like to make the following edits?", detail: "unavailable")
+        for cut in [false, true] {
+            if cut {
+                edit.diff = "--- a/x\n+++ b/x\n@@ -1 +1 @@\n-x\n+y"
+                edit.note = "Diff truncated at a line boundary (32 KiB limit)."
+            }
+            XCTAssertTrue(Ask(edit).isIncomplete)
+            XCTAssertFalse(AnswerGate.fits(.option("1"), picture(edit)))
+            XCTAssertFalse(AnswerGate.fits(.option("2"), picture(edit, asking: edit.options[1])))
+            XCTAssertTrue(AnswerGate.fits(.option("3"), picture(edit)))
+        }
+        // A large edit names the target and shows whole lines with a cut notice.
+        edit.detail = "x"
+        XCTAssertFalse(Ask(edit).isIncomplete)
+        XCTAssertTrue(AnswerGate.fits(.option("1"), picture(edit)))
+    }
+
     func testFiles() {
         let edit = Ask(prompt("p", .approval, "Do you want to make this edit to src/a b.css?", detail: "src/a b.css", diff: "--- a/src/a b.css\n+++ b/src/a b.css\n@@ -1 +1 @@\n-a\n+b"))
         XCTAssertEqual([edit.lead, edit.body], ["想修改", "src/a b.css"])

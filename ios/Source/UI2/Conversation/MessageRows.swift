@@ -24,6 +24,7 @@ struct UserRow: View {
                     .padding(.horizontal, Space.m).frame(minHeight: 30).background(Tone.raised.opacity(0.6), in: Capsule())
             }
             if !ask.text.isEmpty { bubble(ask).padding(.leading, ask.text.count > 60 ? 28 : 48) }
+            if item.clipped == true { Text(FeedWords.remainder).role(.note).foregroundStyle(Tone.dim) }
             status
         }
         .frame(maxWidth: .infinity, alignment: .trailing)
@@ -36,7 +37,7 @@ struct UserRow: View {
                 .fixedSize(horizontal: false, vertical: true)
             if ask.isLong {
                 Button { memory.toggle(key) } label: {
-                    Text(open ? "收起" : "全部显示").role(.liveStrong).foregroundStyle(Tone.dim).frame(minHeight: Size.touch).padding(.trailing, Space.l)
+                    Text(open ? "收起" : item.clipped == true ? "展开" : "全部显示").role(.liveStrong).foregroundStyle(Tone.dim).frame(minHeight: Size.touch).padding(.trailing, Space.l)
                 }
                 .buttonStyle(.fade).padding(.bottom, -10).accessibilityIdentifier("askFold")
             }
@@ -53,7 +54,8 @@ struct UserRow: View {
     private func menu(_ ask: FeedWords.Ask, isSpoken: Bool = false) -> some View {
         let hasFiles = ask.pictures > 0 || item.text?.contains("/link-files/") == true || app.store.of(chat.id).files(of: item, in: chat.id) != nil
         let canReuse = !item.recorded && !item.nonceEcho && !item.mayDuplicate
-        return MessageMenu(text: hasFiles ? ask.text : item.text ?? "", chat: canReuse ? chat : nil, memory: memory, isOwn: true, hasFiles: hasFiles, isSpoken: isSpoken)
+        return MessageMenu(text: hasFiles ? ask.text : item.text ?? "", chat: canReuse ? chat : nil, memory: memory,
+                           clipped: item.clipped == true, isOwn: true, hasFiles: hasFiles, isSpoken: isSpoken)
     }
 
     @ViewBuilder private var status: some View {
@@ -231,6 +233,7 @@ struct AssistantRow: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             MarkdownView(text: item.text ?? "", prepared: page) { memory.reading = $0 }
+            if item.clipped == true { Text(FeedWords.remainder).role(.note).foregroundStyle(Tone.dim).padding(.top, Space.xs) }
             // An older Mac cannot give them. There they stay links.
             let paths = app.store.of(chat.id).abilities.contains("feed.picture") ? page.pictures : []
             if !paths.isEmpty { PictureStrip(shots: paths.map { Shot(item: item.id, path: $0) }, chat: chat) }
@@ -238,9 +241,9 @@ struct AssistantRow: View {
             .frame(maxWidth: .infinity, alignment: .leading)
             .watchesLinks(page, row: item.id, in: chat.id, app.router.pages)
             .contentShape(Rectangle())
-            .contextMenu { MessageMenu(text: item.text ?? "", chat: chat, memory: memory) }
+            .contextMenu { MessageMenu(text: item.text ?? "", chat: chat, memory: memory, clipped: item.clipped == true) }
             // A long press is hard to find with VoiceOver.
-            .accessibilityActions { MessageMenu(text: item.text ?? "", chat: chat, memory: memory) }
+            .accessibilityActions { MessageMenu(text: item.text ?? "", chat: chat, memory: memory, clipped: item.clipped == true) }
     }
 }
 
@@ -249,6 +252,7 @@ struct MessageMenu: View {
     /// nil: the message cannot be quoted.
     let chat: Conversation?
     let memory: FeedMemory
+    var clipped = false
     var isOwn = false
     /// Pictures and files stay with the message that brought them.
     var hasFiles = false
@@ -256,8 +260,9 @@ struct MessageMenu: View {
     var isSpoken = false
 
     var body: some View {
+        let copy = FeedWords.copy(text, clipped: clipped)
         Button("复制", systemImage: "doc.on.doc") {
-            UIPasteboard.general.string = text
+            UIPasteboard.general.string = copy
             Haptic.tick.play()
         }
         if let chat {
@@ -276,7 +281,7 @@ struct MessageMenu: View {
                 }
             } else { Button("引用", systemImage: "text.quote") { memory.quote(text, into: chat) } }
         }
-        Button("选择文字", systemImage: "text.cursor") { memory.reading = Reading(title: "选择文字", kind: .words(text)) }
-        ShareLink(item: text) { Label("分享", systemImage: "square.and.arrow.up") }
+        Button("选择文字", systemImage: "text.cursor") { memory.reading = Reading(title: "选择文字", kind: .words(copy)) }
+        ShareLink(item: copy) { Label("分享", systemImage: "square.and.arrow.up") }
     }
 }

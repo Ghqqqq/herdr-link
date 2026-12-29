@@ -345,7 +345,8 @@ struct InboxScreen: View {
         switch pull.result(expired: true) {
         case .answered: tell("刚刚和 Mac 核对过")
         case .failed: tell(app.store.inboxAt.map { "没有连上，内容截至 \(Words.clock($0))" } ?? "没有连上 Mac")
-        case .partial, .pending: break
+        case .partial: tell("只有部分 Mac 回应了")
+        case .pending: break
         }
     }
 }
@@ -630,7 +631,7 @@ struct NewTaskBar: View {
     func result(expired: Bool = false) -> Result {
         var answered = 0
         for mac in macs {
-            if mac.hasFreshInbox { answered += 1; continue }
+            if mac.refreshed { answered += 1; continue }
             switch mac.steadyLink {
             case .refused, .none: break
             case .online, .connecting, .waiting: if !expired { return .pending }

@@ -60,7 +60,7 @@ struct ReadingPlace: Equatable {
     }
 
     func toggle(_ id: String) {
-        keeper.hold()
+        keeper.hold(expanding: true)
         Motion.expand.run {
             withMutation(keyPath: \.[open: id]) { if open.remove(id) == nil { open.insert(id) } }
         }

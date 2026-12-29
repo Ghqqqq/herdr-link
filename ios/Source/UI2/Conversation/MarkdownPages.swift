@@ -120,7 +120,7 @@ enum MarkdownPages {
 
     /// More of them are links, as before.
     static let mostPictures = 6
-    private static let pictureKinds: Set<String> = ["png", "jpg", "jpeg", "gif", "webp"]
+    private static let pictureKinds: Set<String> = ["png", "jpg", "jpeg", "gif", "webp", "heic"]
 
     /// Paragraphs and list items of one message that are laid out. A message of
     /// 64 KB can be twenty thousand lines of one letter.

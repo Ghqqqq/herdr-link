@@ -237,7 +237,15 @@ import UIKit
             }
         }
         if code == .keyboardTab { return .key(flags.contains(.shift) ? .backtab : .tab) }
-        if let key = named[code] { return .key(key) }
+        if let key = named[code] {
+            if key == .enter, flags.contains(.shift) || flags.contains(.alternate) { return .key(.newline) }
+            if [.up, .down, .left, .right].contains(key) {
+                let modifiers = [(UIKeyModifierFlags.shift, "shift"), (.alternate, "alt"), (.control, "ctrl")]
+                    .compactMap { flags.contains($0.0) ? $0.1 : nil }
+                if !modifiers.isEmpty { return .key(ControlKey(rawValue: (modifiers + [key.rawValue]).joined(separator: "-"))) }
+            }
+            return .key(key)
+        }
         if flags.contains(.control) { return plain.count == 1 ? plain.first.flatMap { ControlKey(control: $0) }.map { .key($0) } : nil }
         guard !composes, let first = characters.unicodeScalars.first, first.value >= 32, first.value != 127, !characters.hasPrefix("UIKeyInput") else { return nil }
         return .text(characters)

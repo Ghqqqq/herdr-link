@@ -52,13 +52,18 @@ class Reader:
         self.message = dict(run=None, workers=[])
         self.checked = -2
         self.checked_for = self.sent_to = None
+        self.page = None
+        self.busy = time.monotonic()  # when somebody was last at work here
 
     # Construct, poll, inspect and close on the same dedicated thread. Copy
     # results before giving them to the event loop in case Crew reuses them.
-    def read(self):
+    def read(self, inventory=None):
         if self.handle is None:
             self.handle = open_reader(*self.sid, roots())
-        data = self.handle.poll()
+        if inventory is not None and self.sid[0] == "claude":
+            data = self.handle.poll(inventory)
+        else:
+            data = self.handle.poll()
         counts = self.handle.counts()
         card = {k: counts.get(k, 0) for k in ("running", "waiting", "done", "failed")}
         message = None
@@ -106,15 +111,29 @@ class Crews:
             if p and feed and feed.source == source(p) and feed.card.get("feed") == "ready":
                 return active
 
-    async def poll(self, tid, reader, owner):
+    def pace(self, tid, p, reader, owner):
+        """A worker begins in a turn. Beside a quiet conversation with nobody at work
+        there is nothing to wait for, and with a long history of jobs each look costs."""
+        now = time.monotonic()
+        counts = reader.counts
+        if (p.get("agent_status") in ("working", "blocked") or counts and (counts["running"] or counts["waiting"])
+                or self.worker.inbox.states.get(tid, (None,))[0] in ("working", "needs_you")):
+            reader.busy = now
+        quiet = now - reader.busy > 6
+        return (2 if quiet else .5) if owner else 10 if quiet else 2
+
+    async def poll(self, tid, reader, owner, inventory=None):
         serial = self.worker.serial
 
         def read():
             # A slow detail can leave this poll queued through a disconnect.
             if self.worker.serial == serial and (not owner or self.worker.feeds.active is owner):
-                return reader.read()
+                return reader.read(inventory)
 
         reader.checked_for = owner
+        page = self.worker.feeds.page_version
+        if owner and reader.page != page:
+            reader.page, reader.sent_to = page, None
         try:
             result = await self.run(read)
             if result is None:
@@ -124,10 +143,15 @@ class Crews:
             if changed:
                 reader.message = data
                 reader.sent_to = None
-            if (owner and self.owner(tid) is owner and reader.sent_to is not owner
+            if counts is None and not self.worker.phone and reader.message["workers"]:
+                # Home opens the roster only when it sees crew. Stopped workers
+                # have no counter of their own and aren't failures.
+                counts = dict(running=0, waiting=0, done=0, failed=0)
+            if (owner and self.owner(tid) is owner and page == self.worker.feeds.page_version
+                    and reader.sent_to is not owner
                     and session_id(self.worker.inbox.panes.get(tid)) == reader.sid):
-                self.worker.send(dict(type="crew", id=tid, **reader.message), owner=owner)
-                reader.sent_to = owner
+                if self.worker.send(dict(type="crew", id=tid, **reader.message), owner=owner):
+                    reader.sent_to = owner
         except Exception:
             # A broken optional reader cannot take down feeds or the worker.
             counts = None
@@ -150,7 +174,11 @@ class Crews:
                 if reader.sid != session_id(panes.get(tid)):
                     del self.cache[tid]
                     await self.run(reader.close)
-            due = time.monotonic() + 2
+            # Give readers due together the same next deadline. Timing from
+            # each completion would split a round into one scan per reader.
+            started = time.monotonic()
+            batch = []
+            due = None
             for tid in sorted(panes, key=lambda tid: self.owner(tid) is None):
                 if not self.worker.inbox.online or panes is not self.worker.inbox.panes:
                     break
@@ -161,12 +189,28 @@ class Crews:
                 if reader is None:
                     reader = self.cache[tid] = Reader(sid)
                 owner = self.owner(tid)
-                period = .5 if owner else 2
-                if (owner and reader.checked_for is not owner) or time.monotonic() >= reader.checked + period:
-                    await self.poll(tid, reader, owner)
-                due = min(due, reader.checked + period)
+                period = self.pace(tid, panes[tid], reader, owner)
+                if (owner and (reader.checked_for is not owner or reader.page != self.worker.feeds.page_version)
+                        or started >= reader.checked + period):
+                    batch.append((tid, reader, owner))
+                    continue
+                deadline = reader.checked + period
+                due = deadline if due is None else min(due, deadline)
+            inventory = None
+            if batch and hasattr(Crew, "Inventory"):
+                inventory = Crew.Inventory({r.sid[1] for _, r, _ in batch if r.sid[0] == "claude"})
+            checked = None
+            for tid, reader, owner in batch:
+                if not self.worker.inbox.online or panes is not self.worker.inbox.panes:
+                    break
+                await self.poll(tid, reader, owner, inventory)
+                if not owner and reader.sid[0] == "claude":
+                    checked = checked or reader.checked
+                    reader.checked = checked
+                deadline = reader.checked + self.pace(tid, panes[tid], reader, owner)
+                due = deadline if due is None else min(due, deadline)
             try:
-                await asyncio.wait_for(self.refresh.wait(), max(0, due - time.monotonic()))
+                await asyncio.wait_for(self.refresh.wait(), None if due is None else max(0, due - time.monotonic()))
             except TimeoutError:
                 pass
 

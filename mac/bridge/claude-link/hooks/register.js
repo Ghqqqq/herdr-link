@@ -181,6 +181,16 @@ async function ask($, e, next) {
   }
 }
 
+// Claude reads the words of a hook as a rule of the machine and looks for
+// another way. These are its own, for a No at the dialog.
+function refusal(text, agent) {
+  const no = "The user doesn't want to proceed with this tool use. The tool use was rejected " +
+    '(eg. if it was a file edit, the new_string was NOT written to the file).'
+  if (text) return {behavior: 'deny', message: `${no} To tell you how to proceed, the user said:\n${text}`}
+  const stop = `${no} STOP what you are doing and wait for the user to tell you how to proceed.`
+  return agent ? {behavior: 'deny', message: stop} : {behavior: 'deny', message: stop, interrupt: true}
+}
+
 function resolveAnswer($, m) {
   const v = visible
   if (!v || v.raw.id !== m.request || v.claimed || v.raw.via !== 'hook')
@@ -194,7 +204,7 @@ function resolveAnswer($, m) {
     else if (option === 'always' && !a.text && v.permission.suggestions?.length)
       decision = {behavior: 'allow', updatedPermissions: v.permission.suggestions}
     else if (option === 'no' || (!option && a.text))
-      decision = {behavior: 'deny', message: a.text || undefined}
+      decision = refusal(a.text, v.raw.agent)
     else return reply($, m, 'invalid')
     v.claimed = m
     v.permission.finish(decision)

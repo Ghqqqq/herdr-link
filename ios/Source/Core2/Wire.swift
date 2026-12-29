@@ -38,6 +38,7 @@ struct PhoneMessage: Encodable, Equatable {
     var kind: AgentKind?
     var ref: SessionID?
     var path: String?
+    var folderKey: String?
     /// Old conversations: which ones to list, and the one that a launch goes on with.
     var query: String?
     var after: String?
@@ -92,6 +93,7 @@ struct FilePut: Encodable, Equatable {
 // base64, so a frame callback never has to validate or decode a frame string.
 struct HostMessage: Decodable {
     var type: String
+    var serverAt: Int64?
     var t: Int64?
     var sessions: [SessionCard]?
     var usage: [Usage]?

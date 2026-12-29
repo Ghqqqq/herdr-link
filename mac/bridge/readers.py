@@ -126,6 +126,123 @@ def preview(item):
     return re.sub(r"^(\*\*|__|`)(.+)\1$", r"\2", line)[:160]
 
 
+_LIMIT = re.compile(r"usage[ _-]?limit|rate[ _-]?limit|quota[ _-]?(?:exceeded|exhausted)|"
+                    r"resource_exhausted|hit your (?:.*? )?limit|too many requests|\b429\b", re.I)
+
+
+def failure(error, depth=0):
+    """Only inspect an error reported by the service, never ordinary message or tool text."""
+    if isinstance(error, dict) and depth < 5:
+        for key in ("codexErrorInfo", "codex_error_info", "code", "type", "status", "error", "message", "content"):
+            value = error.get(key)
+            if isinstance(value, dict):
+                if any(_LIMIT.search(k[:128]) for k in value) or failure(value, depth+1) == "limit":
+                    return "limit"
+            elif key == "content" and isinstance(value, list):
+                if any(failure(b.get("text")) == "limit" for b in value[:8] if isinstance(b, dict)):
+                    return "limit"
+            elif value == 429 or isinstance(value, str) and _LIMIT.search(value[:2048]):
+                return "limit"
+    elif isinstance(error, str) and _LIMIT.search(error[:2048]):
+        return "limit"
+    return "failed"
+
+
+def record_error(handle, item):
+    """The public notice deliberately contains no provider error text."""
+    try:
+        if hasattr(handle, "_db"):
+            from feed._proto import Message
+            idx = int(item["id"].split(":")[0])
+            row = handle._db.execute("select step_payload from steps where idx=? and step_type=17 "
+                                     "and length(step_payload)<=65536", (idx,)).fetchone()
+            if row and handle._version_now() == handle._version:
+                error = Message(row[0]).child(24)
+                if failure(error.text(1)) == "limit":
+                    return "limit"
+                return failure(error.child(3).text(3))
+        elif hasattr(handle, "_log"):
+            log = handle._log
+            ident = item["id"].rsplit(":", 1)
+            for offset, raw in log.matching(log.end, b'rror', max(0, log.end-256*1024)):
+                try:
+                    row = json.loads(raw)
+                except (ValueError, RecursionError):
+                    continue
+                if not isinstance(row, dict):
+                    continue
+                if handle._claude:
+                    if (row.get("sessionId", log.sid) == log.sid and not row.get("isSidechain")
+                            and (row.get("uuid") or str(offset)) == ident[0]
+                            and (row.get("isApiErrorMessage") or row.get("subtype") in ("api_error", "error"))):
+                        return failure(row)
+                elif row.get("type") == "event_msg" and isinstance(row.get("payload"), dict):
+                    payload = row["payload"]
+                    data = payload.get("item") or payload
+                    if (isinstance(data, dict) and data.get("type") in (
+                            "error", "turn_error", "task_error", "Error", "ErrorMessage")
+                            and ident[-1] == (data.get("id") or f"r{len(handle._logs)-1}-{offset}")):
+                        return failure(data)
+    except (OSError, ValueError, TypeError, RecursionError, sqlite3.Error, feed.FeedUnavailable):
+        pass
+    return "failed"
+
+
+def background_calls(handle, batch):
+    """Require a receipt or an executing step. A proposed call can remain unanswered."""
+    result = set()
+    if hasattr(handle, "_db"):
+        if batch.turn == "working":
+            return result
+        # A planner step and the command it requests share the same item id.
+        pending = {}
+        for idx in handle._indices[-128:]:
+            step = handle._steps[idx]
+            if step.active and step.calls:
+                for key, name in step.calls.items():
+                    if name == "run_command" and handle._items.get(key, {}).get("state") == "running":
+                        pending[idx] = key
+        if not pending:
+            return result
+        try:
+            rows = handle._db.execute("select idx from steps where idx>=? and step_type=132 and status=2 limit 128",
+                                      (min(pending),))
+            result = {pending[idx] for idx, in rows if idx in pending}
+            return result if handle._version_now() == handle._version else set()
+        except (sqlite3.Error, feed.FeedUnavailable):
+            return set()
+    if not getattr(handle, "_timeline", None):
+        return result
+
+    def line(pos):
+        log = handle._logs[pos[0]]
+        return json.loads(log.read(pos[1], min(pos[1]+65536, log.end)).split(b"\n", 1)[0])
+
+    for (turn, key), origin in handle._timeline.running.items():
+        if handle._claude and not origin.patches:
+            continue
+        try:
+            row = line(origin.patches[-1] if origin.patches else origin.pos)
+            if not handle._claude:
+                payload = row.get("payload", {})
+                if (payload.get("type") == "item_completed" and payload["item"]["type"] == "CommandExecution"
+                        and payload["item"].get("status", "").lower() in ("running", "in_progress", "inprogress")):
+                    result.add(f"{turn or handle._logs[origin.pos[0]].sid}:{key}")
+                continue
+            if not row.get("toolUseResult", {}).get("backgroundTaskId"):
+                continue
+            call = line(origin.pos)
+            blocks = [call] if call["type"] == "call-started" else call["message"]["content"]
+            for index, block in enumerate(blocks):
+                if block.get("id", block.get("toolUseId")) == key and block.get("name") not in (
+                        "Agent", "Task", "SendMessage"):
+                    result.add(f"{call.get('uuid') or key}:{index}")
+                    break
+        except (OSError, ValueError, TypeError, AttributeError, KeyError, RecursionError, feed.FeedUnavailable):
+            continue
+    return result
+
+
 class Reader:
     def __init__(self, p, pool):
         self.pool = pool
@@ -151,6 +268,8 @@ class Reader:
         self.urls = []
         self.recent = None
         self.sizes = {}
+        self.active = {}
+        self.background = set()
 
     def move(self, pool):
         # A handle (notably SQLite) must stay on its creating thread. Hand
@@ -159,6 +278,8 @@ class Reader:
         other.pool = pool
         other.handle = None
         other.seen = self.seen.copy()
+        other.active = self.active.copy()
+        other.background = self.background.copy()
         other.lock = asyncio.Lock()
         self.run(self.close)
         return other
@@ -248,25 +369,78 @@ class Reader:
                 first = None
             if snapshot and not batch.has_more:
                 first = ""
-            if batch.turn != "working":
-                card.pop("activity", None)
+            if snapshot:
+                self.active.clear()
+                self.background.clear()
+            card.pop("activity", None)
+            if (hasattr(self.handle, "_db") and batch.turn == "idle") or any(
+                    i.get("state") == "running" and i["kind"] == "tool" for i in batch.items):
+                self.background = background_calls(self.handle, batch)
+            turn, last, kind, _ = card.get("_record", (None, None, None, False))
+            error = None
             for item in batch.items:
                 if item["kind"] == "user" and first == "":
                     text = herdr.display(item.get("text", "")).strip()
                     if text:
                         first = text.splitlines()[0][:96]
-                if snapshot or (batch.gen, item["id"]) not in self.seen:
-                    card["lastItem"] = item["id"]
+                ident = item["id"]
+                fresh = snapshot or (batch.gen, ident) not in self.seen
+                if fresh:
+                    card["lastItem"] = ident
                     if type(item.get("at")) is int:
                         card["lastAt"] = item["at"]
-                if item["kind"] == "assistant":
-                    card["preview"] = preview(item)
+                    else:
+                        card.pop("lastAt", None)
+                if (fresh or ident == last) and (item["kind"] in ("assistant", "user")
+                                               or item.get("notice") in ("error", "interrupted")):
+                    turn, previous = item.get("turn"), turn
+                    last, kind = ident, item["kind"]
+                    if kind == "user" and (not turn or turn != previous):
+                        self.active.clear()
+                    if turn != previous or kind == "user" or not turn and kind == "notice":
+                        card.pop("preview", None)
+                    card.pop("outcome", None)
+                    error = None
+                    if kind == "assistant":
+                        card["preview"] = preview(item)
+                    elif kind == "notice":
+                        if item["notice"] == "interrupted":
+                            card["outcome"] = "stopped"
+                        else:
+                            error = item
                 if item.get("text") or item.get("sub"):
                     found = links(herdr.plain(item.get("text") or item.get("sub"))[-4096:])
                     if found:
                         urls = list(dict.fromkeys(found + urls))[:12]
-                if item.get("state") == "running" and item.get("label") and batch.turn == "working":
-                    card["activity"] = herdr.display(item["label"]).split("\n", 1)[0][:120]
+                if item.get("state") == "running" and item.get("label") and item["kind"] != "worker":
+                    if ident not in self.background and batch.turn == "working":
+                        self.active[ident] = herdr.display(item["label"]).split("\n", 1)[0][:120]
+                        if len(self.active) > 1024:
+                            del self.active[next(iter(self.active))]
+                    else:
+                        self.active.pop(ident, None)
+                elif "state" in item:
+                    self.active.pop(ident, None)
+                    self.background.discard(ident)
+            if error:
+                card["outcome"] = record_error(self.handle, error)
+            timeline = getattr(self.handle, "_timeline", None)
+            if timeline and timeline.turn:
+                if timeline.turn != turn:
+                    turn, last, kind = timeline.turn, None, None
+                    card.pop("preview", None)
+                    card.pop("outcome", None)
+                if timeline.state == "idle" and kind in (None, "user"):
+                    kind = "complete"  # task_complete need not have a visible reply
+            card["_record"] = turn, last, kind, batch.turn == "idle"
+            if batch.turn != "working":
+                self.active.clear()
+            elif self.active:
+                card["activity"] = next(reversed(self.active.values()))
+            if self.background:
+                card["background"] = len(self.background)
+            else:
+                card.pop("background", None)
         return card, urls, first
 
     def batch(self, p, request):

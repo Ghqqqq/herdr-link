@@ -157,9 +157,11 @@ struct Composer: View {
 
     private var rules: ComposerRules {
         let turn = FeedWords.turn(chat.turn, card, hasRecord: chat.unavailable == nil)
-        return ComposerRules(card: card, turn: turn, draft: chat.draft, online: app.canAct, marked: focus.isMarked, gone: chat.isGone, target: chat.draftTarget,
-                             accepts: app.decisions.accepts(chat.id), files: app.store.files(in: chat.id),
-                             reading: app.store.of(chat.id).desk.reading[chat.id]?.isEmpty == false)
+        var rules = ComposerRules(card: card, turn: turn, draft: chat.draft, online: app.canAct, marked: focus.isMarked, gone: chat.isGone, target: chat.draftTarget,
+                                  accepts: app.decisions.accepts(chat.id), files: app.store.files(in: chat.id),
+                                  reading: app.store.of(chat.id).desk.reading[chat.id]?.isEmpty == false)
+        if chat.isPreparing { rules.send = nil; rules.messageInstead = nil }
+        return rules
     }
 
     var body: some View {

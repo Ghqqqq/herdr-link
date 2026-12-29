@@ -4,7 +4,7 @@ import json
 import re
 
 from ._pictures import collect
-from ._shared import (Event, Part, answers, array, change, file_label, human, notice, obj, state,
+from ._shared import (Event, Part, answers, array, change, file_label, human, notice, obj, questions, state,
                       string, timestamp, tool)
 
 
@@ -120,7 +120,7 @@ def _item(item, display, detail, started):
         local = (role == "user" and item.get("id") and any(obj(b).get("type") == "local_image" for b in blocks)
                  and not any(string(obj(b).get("text")).strip() for b in blocks))
         if text.strip() or pictures or local:
-            data = {"kind": role, "text": display.text(text, user=role == "user")}
+            data = display.message(role, text)
             # The bridge marks what it sends. A terminal gives ids as well.
             client = string(item.get("client_id") or item.get("clientId")).removeprefix("herdr-link:")
             if role == "user" and 8 <= len(client) <= 64:
@@ -143,13 +143,16 @@ def _item(item, display, detail, started):
             name = "request_user_input"
         args = _object(item.get("arguments", item))
         result = _object(item.get("result"))
-        data = tool(display, name, args)
+        data = ({"kind": "plan", "text": display.text(item["text"])}
+                if kind == "Plan" and isinstance(item.get("text"), str) else tool(display, name, args))
         part = Part(data)
         if data["kind"] == "tool":
             part.pictures = _images(item.get("content_items"), ("payload", "item", "content_items"))
         if data["kind"] == "question":
             part.answers = answers(display, args, result or item)
         elif data.get("tool") == "run":
+            part.background = bool(item.get("process_id")
+                                   or not started and state(item.get("status"), code) == "running")
             output = string(item.get("aggregated_output") or item.get("output"))
             if not output:
                 output = "\n".join(s for s in (string(item.get("stdout")), string(item.get("stderr"))) if s)
@@ -177,8 +180,7 @@ def _fallback(payload, display, detail):
         text = _text(payload.get("content"), role)
         pictures = _pasted(payload, ("payload",), text) if role == "user" else ()
         if text.strip() or pictures:
-            return Part({"kind": role, "text": display.text(text, user=role == "user")},
-                        fallback=True, pictures=pictures)
+            return Part(display.message(role, text), fallback=True, pictures=pictures)
     if kind == "image_generation_call":
         return _generated(payload, ("payload",))
     key = string(payload.get("call_id"))
@@ -210,6 +212,7 @@ def decode(row, pos, display, sid, detail=False, *, workers=None):
     event = Event(pos, turn=string(payload.get("turn_id")))
     subtype = payload.get("type")
     item = payload
+    extra = None
     if kind == "turn_context":
         return event
     if kind == "response_item":
@@ -224,6 +227,8 @@ def decode(row, pos, display, sid, detail=False, *, workers=None):
         part = _generated(payload, ("payload",))
     elif subtype in ("task_started", "task_complete"):
         event.state = "working" if subtype == "task_started" else "idle"
+        event.begins = subtype == "task_started"
+        event.finished = subtype == "task_complete"
         return event
     elif subtype == "turn_aborted":
         event.state, event.interrupt = "idle", True
@@ -255,6 +260,14 @@ def decode(row, pos, display, sid, detail=False, *, workers=None):
                     part.data["at"] = at
             return event
         part = _item(item, display, detail, started)
+        if (not started and item.get("type") == "AgentMessage" and item.get("questions")
+                and item.get("phase") in (None, "commentary", "final_answer")):
+            data = questions(display, item)
+            if data["questions"]:
+                if part:
+                    extra = Part(data)
+                else:
+                    part = Part(data)
         if part:
             part.companion = (item.get("type") in ("McpToolCall", "DynamicToolCall") or
                               (item.get("type") == "UserMessage" and any(
@@ -282,4 +295,9 @@ def decode(row, pos, display, sid, detail=False, *, workers=None):
         if at is not None:
             part.data["at"] = at
     event.parts.append(part)
+    if extra:
+        extra.data["id"] = part.data["id"] + ":questions"
+        if "at" in part.data:
+            extra.data["at"] = part.data["at"]
+        event.parts.append(extra)
     return event

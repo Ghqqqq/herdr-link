@@ -451,7 +451,7 @@ class Examples(unittest.TestCase):
     seen = set()
 
     def check(self, agent, name, kind, title, detail=None, options=(), *, note=None, step=None, diff=None,
-              selected=1, checked=(), mode="", navkey=None, bindings=None, draft=""):
+              selected=1, checked=(), mode="", navkey=None, bindings=None, draft="", refuse_only=False):
         with self.subTest(agent=agent, name=name):
             self.seen.add((agent, name))
             result = read(agent, name)
@@ -519,6 +519,9 @@ class Examples(unittest.TestCase):
                 actions["text"] = [Step(keys=["tab"], commits=False),
                                    Step(text="$text", before=editor, recheck=True),
                                    Step(keys=["enter"], before=replace(editor, draft="$text"), recheck=True)]
+            if refuse_only:
+                opt = [o for o in opt if o["role"] == "reject"]
+                actions = {o["id"]: actions[o["id"]] for o in opt}
             prompt = dict(title=title, kind=kind, options=opt, freeText="text" in actions,
                           assurance="checked")
             if mode == "multi":
@@ -557,10 +560,10 @@ class Examples(unittest.TestCase):
                    None, [once, conversation, STOP], selected=2, bindings=["y", "a", "esc"])
         self.check("codex", "edits", "approval", EDITS,
                    "~/demo/guide.md", [PROCEED, FILES, STOP],
-                   note="Update the example snippets", bindings=["y", "a", "esc"])
+                   note="Update the example snippets", bindings=["y", "a", "esc"], refuse_only=True)
         self.check("codex", "edits46", "approval", EDITS,
                    "~/demo/docs/handbook.md", [PROCEED, FILES, (STOP[0], "reject", "n")],
-                   note="Apply proposed file edits", selected=3, bindings=["y", "a", "n"])
+                   note="Apply proposed file edits", selected=3, bindings=["y", "a", "n"], refuse_only=True)
         self.check("codex", "choice", "choice", "Which renderer should we use?", "Notes for: Canvas",
                    [neutral("Canvas", "Draw on demand"), neutral("SVG", "Save each path separately")],
                    step="1/2", mode="choice")
@@ -569,7 +572,7 @@ class Examples(unittest.TestCase):
                                        neutral("JSON", "Retain the original value types")],
                    step="1/1", selected=2, mode="choice")
         self.check("codex", "plan", "plan", "Implement this plan?", None, [CODING,
-                   ("Yes, clear context and implement", "accept", "Start a fresh thread"), STAY], navkey="enter")
+                   ("Yes, clear context and implement", "accept", "Start a fresh thread"), STAY], navkey="enter", refuse_only=True)
         self.check("codex", "plan46", "plan", "Implement this plan?", "Split the renderer and add a smoke test.",
                    [CODING, ("Yes, clear context and implement", "accept", "Fresh thread with this plan"), STAY],
                    selected=2, navkey="enter")
@@ -756,7 +759,8 @@ class Examples(unittest.TestCase):
                    note="Environment: local\n\nThe sandbox blocked writing notes_a.txt. Allow Codex to run "
                         "the exact command outside the sandbox?")
         self.check("codex", "codex-edit", "approval", EDITS,
-                   "/Users/dem/Documents/herdr-link/.lab/proj/calc.py",
+                   "/Users/dem/Documents/herdr-link/.lab/proj/calc.py\n• Edited calc.py (+1 -0)\n"
+                   '    2 +    """Return the sum of a and b."""\n    + Show details',
                    [PROCEED, FILES, STOP], note="Apply proposed file edits", bindings=["y", "a", "esc"])
         for name, folder in [("agy-command", "agy_b"), ("agy-command-deny", "agy_c")]:
             cmd = f"mkdir -p {folder} && date > {folder}/stamp.txt"
@@ -807,6 +811,49 @@ def lab_prompt(agent, name):
 
 
 class LiveLayouts(unittest.TestCase):
+    def test_checked_patch_needs_changes_and_destination(self):
+        for title in ("~/demo/guide.md", "unavailable"):
+            hidden = read("codex", "edits", ("~/demo/guide.md", title))
+            self.assertEqual([o["role"] for o in hidden.prompt["options"]], ["reject"])
+            self.assertEqual(hidden.actions, {"3": [Step(keys=["esc"])]})
+        for name in ("edit", "create"):
+            shown = lab_prompt("codex", name)
+            self.assertIn("Mercury", shown.prompt["detail"])
+            self.assertEqual(shown.actions["1"], [Step(text="y")])
+        wrong = repaint(LAB["codex", "edit"], "Edited ink22.md", "Edited other.md")
+        self.assertNotIn("1", parse("codex", wrong).actions)
+
+    def test_agy_path_only_allows_refusal(self):
+        for name, reject in (("edits", "2"), ("edits46", "3")):
+            view = SCREENS["agy", name]
+            lines = [s for s in view.text.splitlines() if not s.strip().startswith(("--- ", "+++ ", "@@ ", "+", "-"))]
+            parsed = parse("agy", frame("\n".join(lines), view.cols))
+            self.assertEqual([o["role"] for o in parsed.prompt["options"]], ["reject"])
+            self.assertEqual(parsed.actions, {reject: [Step(text=reject)]})
+
+    def test_countdown_is_not_a_new_question(self):
+        view = SCREENS["codex", "choice"]
+        original = parse("codex", view)
+        for time in ("1m 00s", "59s", "1s"):
+            timed = repaint(view, "unanswered)", "unanswered) · auto-resolves in " + time)
+            self.assertEqual(original, parse("codex", timed))
+        self.assertIsNone(parse("codex", repaint(view, "unanswered)", "unanswered) · auto-resolves in 0s")))
+
+    def test_incomplete_plan_only_offers_stay(self):
+        parsed = read("codex", "plan")
+        self.assertEqual([o["role"] for o in parsed.prompt["options"]], ["reject"])
+        self.assertEqual(set(parsed.actions), {"3"})
+
+    def test_plan_with_its_time_and_its_markdown(self):
+        view = SCREENS["codex", "plan46"]
+        timed = repaint(view, "smoke test.", "smoke test.\n\n  Worked for 2s • 03:48")
+        shown = parse("codex", timed)
+        self.assertEqual(shown.prompt["detail"], "Split the renderer and add a smoke test.")
+        source = "Split the **renderer** and\nadd a `smoke test`."
+        self.assertEqual(prompts.codex_plan(shown, ("spring", source), bool).prompt["detail"], source)
+        for other in (None, ("spring", "Drop the renderer.")):
+            self.assertIs(prompts.codex_plan(shown, other, bool), shown)
+
     def test_adjacent_preview(self):
         for caption in ("Show details", "Show diff", "显示详情"):
             with self.subTest(caption=caption):
@@ -841,7 +888,7 @@ class LiveLayouts(unittest.TestCase):
             first = parse("codex", view)
             changed = parse("codex", repaint(view, "Step one", "Step two"))
             self.assertNotEqual(first.prompt["fp"], changed.prompt["fp"])
-            self.assertFalse(ready(first, changed, first.actions["2"][-1], None))
+            self.assertFalse(ready(first, changed, first.plan_choices[1]["2"][-1], None))
 
     def test_all_lab_frames(self):
         self.assertEqual(len(LAB), 101)
@@ -1805,6 +1852,29 @@ class ComposerTests(unittest.TestCase):
                 self.assertFalse(clear("agy", screen(*note, **idle)))
         idle = screen(*news, field=">", foot="? for shortcuts" + " " * 50 + "auto · Gemini Neon · high")
         self.assertFalse(looks_open("agy", idle))
+
+    def test_agy_tasks_below_the_editor(self):
+        """Commands and helpers that go on are listed there. Not a question, however long they take."""
+        def screen(*tasks, field=">", foot="? for shortcuts", width=100, head=()):
+            rule = "─" * width
+            foot += "auto · Gemini Neon · high · 4 task(s) · /tasks".rjust(width - len(foot))
+            rows = ["  ok", *head, "", rule, field, rule, *tasks, rule, foot]
+            ansi = [s if s != rule else "\x1b[38;2;1;1;1m" + s + "\x1b[0m" for s in rows]
+            return Screen(text="\n".join(rows), ansi="\n".join(ansi), cols=width, rows=40, scrolled=False)
+        run = "  ● [03:17:17] sleep 74 running"
+        for tasks in ((run,), (run, run, run, run, "  ↓ 5 more"), ("  ↑ 2 more", run),
+                      ("  ● Agent(self: Sleep Runner) · Gemini Neon  Working · 2s", run)):
+            for foot in ("? for shortcuts", "esc to cancel"):
+                with self.subTest(tasks=tasks, foot=foot):
+                    self.assertEqual(composer("agy", screen(*tasks, foot=foot)), "")
+                    self.assertTrue(clear("agy", screen(*tasks, foot=foot)))
+                    self.assertFalse(looks_open("agy", screen(*tasks, foot=foot)))
+                    self.assertEqual(composer("agy", screen(*tasks, field="> hello", foot=foot)), "hello")
+        for tasks in (("> ● [03:17:17] sleep 74 running",), ("Requesting permission for:", run), ("  Stop sleep 74?",),
+                      (run, "  enter to select"), ("  1. Yes", "  2. No")):
+            with self.subTest(other=tasks):
+                self.assertIsNone(composer("agy", screen(*tasks)))
+                self.assertFalse(clear("agy", screen(*tasks)))
 
     def test_claude_footers(self):
         mode = "⏵⏵ bypass permissions on"
@@ -3089,6 +3159,8 @@ class Safety(unittest.TestCase):
         count = 0
         for (agent, name), screen in SCREENS.items():
             first = parse(agent, screen)
+            if (agent, name) == ("codex", "plan"):
+                first = prompts.codex_plan(first, ("spring", "Pick pears"), lambda: True)
             for option, plan in first.actions.items():
                 if len(plan) == 1:
                     continue
@@ -3366,7 +3438,13 @@ class Safety(unittest.TestCase):
                         if numbered and not appended:
                             self.fail("a missing or corrupt numbered row was accepted")
                         self.assertEqual(first.prompt["kind"], parsed.prompt["kind"])
-                        if first.prompt["kind"] == "approval":
+                        if ((agent, name) == ("codex", "codex-edit") and "1" not in parsed.actions
+                                or (agent, name, i) == ("agy", "edits46", 1) and not appended):
+                            self.assertEqual(parsed.actions, {"3": first.actions["3"]})
+                            self.assertEqual(parsed.prompt["options"], [first.prompt["options"][2]])
+                            self.assertNotEqual(parsed.prompt["fp"], first.prompt["fp"])
+                            self.assertEqual(first.state, parsed.state)
+                        elif first.prompt["kind"] == "approval":
                             self.assertEqual(first.actions, parsed.actions)
                             self.assertEqual(first.state, parsed.state)
                             self.assertEqual([(o["id"], o["role"], o.get("hint")) for o in first.prompt["options"]],
@@ -3496,7 +3574,7 @@ class AskScreens(unittest.TestCase):
                     self.assertIsNone(partial)
                     continue
                 self.assertTrue(partial.preview and partial.prompt["more"])
-                self.assertEqual(partial.prompt["options"], original.prompt["options"])
+                self.assertFalse(partial.prompt["options"] or partial.actions or partial.prompt["freeText"])
                 if start > rows.index("Question") + 3:
                     self.assertNotIn("step", partial.prompt)
 
@@ -3554,6 +3632,19 @@ class AskScreens(unittest.TestCase):
         partial = parse("codex", frame(view.text[view.text.index("• Queued"):]))
         self.assertEqual(partial.prompt["options"], opened.prompt["options"])
 
+    def test_cropped_question_is_read_only_until_reflow(self):
+        for agent, marker in (("claude", "  │ "), ("agy", "Question")):
+            whole = self.view(agent, "long-1")
+            rows = whole.text.splitlines()
+            start = next(i for i, row in enumerate(rows) if row.startswith(marker))
+            cut = parse(agent, frame("\n".join(rows[start + 1:])))
+            self.assertTrue(cut.prompt["more"])
+            self.assertFalse(cut.prompt["freeText"] or cut.actions or cut.prompt["options"])
+            self.assertIsNone(selections(agent, cut, []))
+            full = parse(agent, whole)
+            self.assertIn("1", full.actions)
+            self.assertNotEqual(cut.prompt["fp"], full.prompt["fp"])
+
     def test_ask_slices(self):
         rows = self.view("claude", "long-1").text.splitlines()
         bar = next(i for i, row in enumerate(rows) if row.startswith("  │ "))
@@ -3564,8 +3655,8 @@ class AskScreens(unittest.TestCase):
         for part in (rows[bar+1:], rows[:third]+["  ↓", "", rows[-1]]):
             question = parse("claude", frame("\n".join(part)))
             self.assertTrue(question.preview and question.prompt["more"])
-            self.assertEqual(question.actions["1"], [Step(text="1")])
-        self.assertEqual(set(question.actions), {"1", "2"})
+            self.assertEqual(question.actions, {})
+        self.assertEqual(question.prompt["options"], [])
         self.assertNotIn("text", question.actions)
         long = frame("\n".join(rows).replace("旧的搜索服务", "甲"*1800))
         self.assertTrue(parse("claude", long).preview)
@@ -3599,7 +3690,7 @@ class AskScreens(unittest.TestCase):
         rows[start+1] = rows[start+1].replace("旧", "新", 1)
         visible = parse("claude", lab_frame(rows[start-3:], view.cols, view.rows))
         self.assertTrue(visible.preview)
-        self.assertEqual(visible.actions["2"], [Step(text="2")])
+        self.assertFalse(visible.actions or visible.prompt["options"] or visible.prompt["freeText"])
 
     def test_long_write_in_and_multi(self):
         view = self.view("claude", "long-1")
@@ -4561,6 +4652,26 @@ class EditorChrome(unittest.TestCase):
             self.assertEqual(parsed.actions, {k: [Step(text=k)] for k in "1234"})
             for bad in (panel[:-1], panel[1:], panel[:7] + panel[8:], panel + ["enter to accept"]):
                 self.assertIsNone(parse("agy", lab_frame([*bad, status], 119, 40)))
+
+    def test_agy_edit_outside_of_the_workspace(self):
+        # agy 1.6.5, isolated lab, 119 columns. In accept-edits mode an edit elsewhere
+        # still asks, without the hint for shift+tab.
+        top = ["Pending edit", "─" * 119, "", "/Users/me/notes/y2  +1", "  1     hello", "  2  +  world 你好",
+               "Reason: outside workspace"]
+        rest = ["", "Accept this file edit?", "> 1. Yes, accept this change",
+                "  2. Yes, and always allow non-workspace access", "  3. No, reject this change", "",
+                "  ↑/↓ Navigate · f full diff"]
+        right = "accept-edits · Gemini Neon · high · ⚑ 1 needs you · alt+[ agents"
+        status = "esc to cancel".ljust(119 - len(right)) + right
+        for hint in ([], ["", "shift+tab to auto-approve file edits"]):
+            parsed = parse("agy", lab_frame([*top, *hint, *rest, status], 119, 40))
+            self.assertIsNotNone(parsed)
+            self.assertEqual((parsed.prompt["detail"], [o["role"] for o in parsed.prompt["options"]]),
+                             ("/Users/me/notes/y2", ["accept", "accept_more", "reject"]))
+            self.assertIn("+world 你好", parsed.prompt["diff"])
+            self.assertIn("outside workspace", parsed.prompt["note"])
+        for bad in (top[:5] + top[6:], [top[0], *top[2:]]):  # the counted line, the rule
+            self.assertIsNone(parse("agy", lab_frame([*bad, *rest, status], 119, 40)))
 
     def test_agy_media(self):
         collapsed = "▸ 📎 1 media attached (a (copy).png, 11 KB)  (alt+o to expand)"

@@ -104,13 +104,17 @@ class Reader(threading.Thread):
             if not self.current():
                 self.nudge.set()
                 return True
+            options.clear()
             began = time.monotonic()
             return False
 
         # poll sends each change only once. Keep it across a failed second
         # check, until current() confirms this handle or throws it away.
+        options = {}
         if self.pending is None:
             self.pending = live.poll()
+            if hasattr(live, "current_round"):
+                options["current"] = live.current_round
         if moved():
             return True
         snapshot, self.pending = self.pending, None
@@ -124,12 +128,12 @@ class Reader(threading.Thread):
         chosen = self.chosen
         requests = []
         if any(r["id"] == chosen for r in self.snapshot.get("rooms") or ()):
-            got = live.room(chosen, self.cursors.get(chosen))
+            got = live.room(chosen, self.cursors.get(chosen), **options)
             if moved():
                 return True
             news |= self.add(chosen, got, "posts", "number")
         elif any(w["id"] == chosen for w in self.snapshot["workers"]):
-            got = live.log(chosen, self.cursors.get(chosen))
+            got = live.log(chosen, self.cursors.get(chosen), **options)
             if moved():
                 return True
             news |= self.add(chosen, got, "entries", "id")
@@ -150,7 +154,7 @@ class Reader(threading.Thread):
                 continue
             # Try the next ordinary read once, then leave a growing pause.
             self.retries[key] = time.monotonic()+delay, min(60, max(2*REST, 2*delay))
-            result = live.output(worker, entry)
+            result = live.output(worker, entry, **options)
             if moved():
                 return True
             # Older readers also return an empty string when the file moved.

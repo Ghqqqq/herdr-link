@@ -5,6 +5,7 @@ because the control panel (HerdrPanel.app) reads it from the hd_state token.
 """
 from __future__ import annotations
 
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 import fcntl
 import hashlib
 import json
@@ -31,6 +32,7 @@ KEYS = {"c":"codex", "a":"claude", "g":"agy", "t":""}
 ALIASES = {"antigravity-cli":"agy", "antigravity_cli":"agy", "antigravity":"agy", "claude-code":"claude"}
 LABELS = dict(needs_you="等你确认", working="进行中", done="已完成", idle="空闲",
               stopped="已停止", shell="终端")
+OUTCOMES = dict(failed="没做完", stopped="已停止", limit="额度用完")
 STATES = dict(blocked="needs_you", working="working", booting="working", done="done", idle="idle",
               unknown="idle", stopped="stopped", background="stopped", shell="shell")
 RANK = ["blocked","stopped","done","working","booting","background","idle","unknown","shell"]
@@ -84,13 +86,21 @@ def resolve(s):
     return s
 
 
+_probes = ThreadPoolExecutor(4, "handoff")
+_priority = ()
+
+
 def verified(s, book=None, owner=None):
     """Replace Herdr's reference only with a provider's word for this foreground group."""
+    global _priority
     if book is None:
         book=conversations.read(SOCK)
     if not book:
+        if owner is None:
+            _priority=()
         return s
     until=time.monotonic()+.4
+    candidates={}
     for p in s["panes"]:
         pid, tid=p.get("pane_id"),p.get("terminal_id")
         row=book.get(tid)
@@ -102,18 +112,58 @@ def verified(s, book=None, owner=None):
         p["desk_pending"]=True
         if not sid or p.get("launch_pending") or p.get("agent_status")=="stopped":
             continue
-        if p.get("foreground_process_group_id") not in (None,group) or (left:=until-time.monotonic())<=0:
-            continue
+        if p.get("foreground_process_group_id") in (None,group):
+            candidates[tid]=(p,pid,group,sid)
+
+    def probe(pid):
+        left=until-time.monotonic()
+        if left<=0:
+            return
         try:
             info=api("pane.process_info",pane_id=pid,timeout=left)["process_info"]
-            current=info.get("foreground_process_group_id")
-            if (info.get("pane_id",pid)==pid and info.get("terminal_id",tid)==tid
-                    and type(current) is int and current==group and current!=info.get("shell_pid")):
-                p["desk_session"]=p["agent_session"]=dict(kind="id",value=sid)
-                p["key"]=recipient(p)
-                p["desk_pending"]=False
+            if time.monotonic()<=until:
+                return info
         except (OSError,DeskError,ValueError,KeyError,AttributeError):
-            pass
+            return
+
+    def accept(tid, info):
+        p,pid,group,sid=candidates[tid]
+        if not isinstance(info,dict):
+            return
+        current=info.get("foreground_process_group_id")
+        if (info.get("pane_id",pid)==pid and info.get("terminal_id",tid)==tid
+                and type(current) is int and current==group and current!=info.get("shell_pid")):
+            p["desk_session"]=p["agent_session"]=dict(kind="id",value=sid)
+            p["key"]=recipient(p)
+            p["desk_pending"]=False
+
+    if len(candidates)<=1:
+        if owner is None:
+            _priority=()
+        for tid,(_,pid,_,_) in candidates.items():
+            accept(tid,probe(pid))
+        return s
+    # Only this thread may change the snapshot. A late probe cannot
+    # grant a handoff after its deadline or in the next snapshot.
+    order=list(dict.fromkeys([tid for tid in _priority if tid in candidates]+list(candidates)))
+    running={}
+    index=0
+    while time.monotonic()<until:
+        while index<len(order) and len(running)<4:
+            tid=order[index]
+            running[_probes.submit(probe,candidates[tid][1])]=tid
+            index+=1
+        if not running:
+            break
+        done,_=wait(running,timeout=max(0,until-time.monotonic()),return_when=FIRST_COMPLETED)
+        if not done:
+            break
+        for job in done:
+            accept(running.pop(job),job.result())
+    for job in running:
+        job.cancel()
+    # Untried rows first, then those still waiting when the budget ran out.
+    _priority=tuple(order[index:]+[tid for tid in order[:index] if candidates[tid][0]["desk_pending"]])
     return s
 
 SAID=("terminal_id","agent","agent_session","agent_status","cwd","foreground_cwd","label","workspace_id","tab_id")
@@ -370,7 +420,7 @@ def launch(ref,kind,force=False,place=None,access="full",**engine):
     """
     if kind and kind not in NAMES:raise DeskError("kind")
     if kind and access not in ("full","ask"):raise DeskError("invalid")
-    with (ROOT/"launch.lock").open("a") as lock:
+    with (ROOT/"launch.lock").open("a+") as lock:
         try:fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
         except BlockingIOError:raise DeskError("already_starting")
         s=snapshot()
@@ -380,19 +430,45 @@ def launch(ref,kind,force=False,place=None,access="full",**engine):
         if place and project(ref)!=place:
             near=[p for p in s["panes"] if not home(p) and project(p)==place]
             ref=next((p for p in near if p["workspace_id"]==ref["workspace_id"]),near[0] if near else None)
+        # One-shot invocations share this lock. Remember only the new panes
+        # whose agents Herdr has not identified yet, for at most 20 seconds.
+        if kind:
+            lock.seek(0)
+            now=time.time()
+            try:
+                saved=json.loads(lock.read(65536) or "{}")
+                pending={pid:(key,until) for pid,(key,until) in saved.items()
+                         if now<until<=now+20 and (p:=current(s,pid)) and not p.get("agent")}
+            except (ValueError,TypeError,AttributeError,RecursionError):
+                pending={}  # A previous launcher may have stopped mid-write.
+            def save():
+                lock.seek(0)
+                lock.truncate()
+                json.dump(pending,lock)
+            save()
+            key=hashlib.sha256(json.dumps([str(SOCK),kind,project(ref) if ref else str(place)]).encode()).hexdigest()
         if kind and ref and not force:
             hits=matching(s,ref,kind)
             if hits:
                 best=min(hits,key=lambda item:RANK.index(task_state(item)))
                 focus(best["pane_id"])
                 return best["pane_id"]
+            for pid,(waiting,_) in pending.items():
+                p=current(s,pid)
+                if waiting==key and p["workspace_id"]==ref["workspace_id"] and project(p)==project(ref):
+                    focus(pid)
+                    return pid
         if ref:
             opts=dict(workspace_id=ref["workspace_id"],focus=True,cwd=project(ref))
             if kind:opts["label"]=NAMES[kind]
         else:
             if not os.path.isdir(place):raise DeskError("folder_gone")
             opts=dict(cwd=str(place),label=clean(Path(place).name)[:40] or "/",focus=True)
-        if kind:return _start_assistant(kind,access,opts,engine)
+        if kind:
+            pid=_start_assistant(kind,access,opts,engine)
+            pending[pid]=(key,time.time()+20)
+            save()
+            return pid
         return api("tab.create" if ref else "workspace.create",**opts)["root_pane"]["pane_id"]
 
 def quick_state(p):
@@ -463,6 +539,7 @@ def collect(s,look=task_state):
 
 def word(p):
     """The state of a session in the words of the screen. A question is not a request to confirm."""
+    if p.get("outcome"):return OUTCOMES[p["outcome"]]
     if p["state"]=="needs_you" and p.get("prompt") and p["prompt"]["kind"] in ("choice","text"):return "问你"
     return LABELS[p["state"]]
 

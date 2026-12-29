@@ -9,7 +9,8 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import AsyncMock, Mock, patch
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+HERE = Path(__file__).resolve().parent
+sys.path[:0] = [str(HERE), str(HERE.parent)]
 import arbiter
 from actions import Action
 from backend import ABILITIES, Answer, Option, Question, Queued, Request, Uncertain
@@ -713,6 +714,71 @@ class Sessions(unittest.IsolatedAsyncioTestCase):
         self.change()
         self.assertEqual(self.card()["prompt"]["title"], "Which fruit?")
         self.assertEqual([call[0] for call in self.b.calls], ["send", "answer"])
+
+    async def test_optional_terminal_question_keeps_the_editor(self):
+        self.b.state, self.b.terminal_request, self.b.terminal_optional = "needs_you", True, True
+        self.change()
+        self.assertEqual(self.card()["state"], "needs_you")
+        self.assertFalse(self.s.fenced or self.s.locked)
+        self.assertEqual((await self.op("send").execute())["status"], "delivered")
+
+    async def test_terminal_only_question_has_neither_screen_guess_nor_preview(self):
+        self.b.state, self.b.terminal_request = "needs_you", True
+        self.change()
+        inbox = self.w.inbox
+        inbox.previews[TID] = ["private form"]
+        self.assertEqual(self.card()["state"], "needs_you")
+        self.assertNotIn("screen", self.card())
+        self.assertFalse(self.s.fenced)
+        parsed = SimpleNamespace(prompt=dict(fp="sky", kind="approval"))
+        inbox.observe(self.p, parsed, True, ("appearance", 1, False))
+        self.assertNotIn("prompt", self.card())
+        self.b.requests = {ASK.id: ASK}
+        self.change()
+        self.assertEqual(self.card()["prompt"]["assurance"], "bound")
+
+    async def test_a_bad_page_does_not_hide_another_request(self):
+        big = replace(ASK, id="big", questions=(replace(ASK.questions[0], detail="x" * 5000),))
+        self.b.requests = {big.id: big, ASK.id: ASK}
+        self.change()
+        self.assertEqual(self.card()["prompt"]["assurance"], "bound")
+        self.assertEqual((await self.op("answer").execute())["status"], "delivered")
+        self.assertEqual(self.b.calls[0][1], ASK.id)
+
+    async def test_worker_on_the_bound_question(self):
+        self.b.requests = {ASK.id: replace(ASK, subagent="helper")}
+        self.change()
+        self.assertIn("helper", self.card()["prompt"]["note"])
+
+    async def test_plan_card_follows_turn_and_popup(self):
+        from run_prompts import read
+        self.b.can -= {"requests", "answer", "send", "files"}
+        self.b.proposal = ("spring", "Pick pears")
+        self.change()
+        def show(name):
+            self.w.inbox.observe(self.p, read("codex", name), True, ("appearance", 1, False))
+            return self.card()["prompt"]
+        shown = show("plan")
+        self.assertEqual(shown["detail"], "Pick pears")
+        self.assertEqual([o["id"] for o in shown["options"]], ["1", "2", "3"])
+        old = self.op("answer")
+        self.b.proposal = ("summer", "Pick pears")
+        self.change()
+        self.assertNotEqual(shown["id"], show("plan")["id"])
+        with self.assertRaises(Reject):
+            self.w.inbox.verify(old.data, self.p)
+        # Another one stands above the popup: that one is shown, and that one is answered.
+        other = show("plan46")
+        self.assertEqual((other["detail"], len(other["options"])), ("Split the renderer and add a smoke test.", 3))
+        self.b.proposal = None
+        self.change()
+        self.assertEqual([o["role"] for o in show("plan")["options"]], ["reject"])
+        self.b.proposal = ("summer", "Split the renderer and add a smoke test.")
+        self.change()
+        self.assertEqual(len(show("plan46")["options"]), 3)
+        self.b.checking = True
+        self.change()
+        self.assertEqual([o["role"] for o in show("plan")["options"]], ["reject"])
 
     async def test_a_question_it_cannot_show_is_the_screens(self):
         inbox = self.w.inbox
