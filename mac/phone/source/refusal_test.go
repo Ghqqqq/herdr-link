@@ -98,12 +98,13 @@ func TestAHangingBridgeIsReplaced(t *testing.T) {
 	h := g.owner
 	c := dialLive(t, g, "v2")
 	readV2(t, c, "welcome")
-	old := currentV2(t, h).worker
+	first := currentV2(t, h)
+	old := first.worker
 	sendV2(t, c, `{"type":"block"}`)
 	readV2(t, c, "blocked")
 	c.CloseNow()
 	c = dialLive(t, g, "v2")
-	live := currentV2(t, h)
+	live := nextV2(t, h, first)
 	h.Lock()
 	live.opened = live.opened.Add(-v2Silence) // as if it had waited
 	old.heard = live.opened.Add(-time.Second)

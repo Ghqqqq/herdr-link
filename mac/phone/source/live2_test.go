@@ -215,12 +215,25 @@ func closedV2(t *testing.T, c *websocket.Conn) {
 
 func currentV2(t *testing.T, h *hub) *live2Conn {
 	t.Helper()
-	h.Lock()
-	defer h.Unlock()
-	if h.v2.worker == nil || h.v2.worker.current == nil {
-		t.Fatal("no attached worker")
+	return nextV2(t, h, nil)
+}
+
+// The socket is open a moment before the connection is attached to the worker.
+func nextV2(t *testing.T, h *hub, last *live2Conn) *live2Conn {
+	t.Helper()
+	for end := time.Now().Add(2 * time.Second); time.Now().Before(end); time.Sleep(time.Millisecond) {
+		h.Lock()
+		var live *live2Conn
+		if h.v2.worker != nil {
+			live = h.v2.worker.current
+		}
+		h.Unlock()
+		if live != nil && live != last {
+			return live
+		}
 	}
-	return h.v2.worker.current
+	t.Fatal("no attached worker")
+	return nil
 }
 
 func reapedV2(t *testing.T, w *bridgeWorker, pid any) {
