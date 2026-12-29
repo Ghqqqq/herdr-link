@@ -13,6 +13,11 @@ final class TalkHost {
     private var cards: [Message] = []
     private var feeds: [String: [Message]] = [:]
     private var bodies: [String: (String, Bool)] = [:]
+    /// Items of which only the beginning is given.
+    private var parts: Set<String> = []
+    /// Older messages do not come while this is true. How often they were asked for.
+    var losesPages = false
+    private(set) var pageAsks = 0
     private var crews: [String: Message] = [:]
     private var results: [String: Message] = [:]
     private var openFeed: String?
@@ -35,6 +40,10 @@ final class TalkHost {
     var commands: [Message]?
     /// What a command opens: values of the card.
     var pages: [String: Message] = [:]
+    /// The pages of a long list, which “prev” and “next” turn, and how long one takes.
+    var book: [Message] = []
+    var turnTakes = 0.3
+    private var leaf = 0
     private(set) var port: UInt16 = 0
     /// Pages of this Mac. Nil: a Mac that cannot do that yet.
     var lab: WebLab?
@@ -60,6 +69,8 @@ final class TalkHost {
     /// What the terminal shows, and what the phone did with it.
     var screen = ""
     private(set) var terminal: [Message] = []
+    /// Goes on with a conversation that the phone knows, as the real one does, instead of sending all of it.
+    var resumes = false
     /// Seconds for one round trip of every message.
     var roundTrip = 0.0
     /// Old conversations, newest first. Nil: a Mac that cannot do that yet.
@@ -171,7 +182,15 @@ final class TalkHost {
         }
     }
 
-    func body(_ item: String, _ text: String, diff: Bool = false) { queue.sync { bodies[item] = (text, diff) } }
+    func body(_ item: String, _ text: String, diff: Bool = false, isPart: Bool = false) {
+        queue.sync { bodies[item] = (text, diff); if isPart { parts.insert(item) } }
+    }
+
+    /// The turn ends with this. The list hears of it as well.
+    func finish(_ id: String, _ item: Message) {
+        push(id, [item])
+        change(id, ["state": "done", "lastItem": item["id"] ?? ""])
+    }
 
     func change(_ id: String, _ values: Message) {
         queue.sync {
@@ -236,6 +255,11 @@ final class TalkHost {
     /// How often the phone has come, and when it was heard last.
     var visits: Int { queue.sync { came } }
     var heard: Date { queue.sync { spoke } }
+    /// The last connection to get this far, so a new launch cannot use an old handshake.
+    var startup: (connected: Int, hello: Int, welcome: Int, inbox: Int) {
+        queue.sync { (came, greeted, welcomed, sentInbox) }
+    }
+    private var greeted = 0, welcomed = 0, sentInbox = 0
     private var came = 0
     private var spoke = Date.distantPast
 
@@ -267,13 +291,21 @@ final class TalkHost {
         }
         guard let link, let data = try? JSONSerialization.data(withJSONObject: message) else { return }
         let context = NWConnection.ContentContext(identifier: "text", metadata: [NWProtocolWebSocket.Metadata(opcode: .text)])
-        if roundTrip > 0 { queue.exactly(at: .now() + roundTrip / 2) { link.send(content: data, contentContext: context, completion: .idempotent) } }
-        else { link.send(content: data, contentContext: context, completion: .idempotent) }
+        let type = message["type"] as? String
+        let sent: NWConnection.SendCompletion = type == "welcome" || type == "inbox" ? .contentProcessed { [weak self] error in
+            guard let self, error == nil, link === self.link else { return }
+            if type == "welcome" { self.welcomed = self.came } else { self.sentInbox = self.came }
+        } : .idempotent
+        if roundTrip > 0 { queue.exactly(at: .now() + roundTrip / 2) { link.send(content: data, contentContext: context, completion: sent) } }
+        else { link.send(content: data, contentContext: context, completion: sent) }
     }
 
-    private func snapshot(_ id: String) {
+    private func snapshot(_ id: String, since known: Message = [:]) {
         openFeed = id
         guard let rows = feeds[id] else { return write(["type": "feed.none", "id": id, "reason": "no_record"]) }
+        if resumes, known["gen"] as? String == gen, let cursor = Int(known["cursor"] as? String ?? ""), cursor <= rows.count {
+            return write(["type": "feed.delta", "id": id, "gen": gen, "cursor": String(rows.count), "items": Array(rows[cursor...]), "turn": "idle"])
+        }
         write(["type": "feed.snapshot", "id": id, "gen": gen, "cursor": String(rows.count), "items": Array(rows.suffix(60)), "hasMore": rows.count > 60, "turn": "idle"])
         if let crew = crews[id] { write(crew) }
     }
@@ -309,7 +341,8 @@ final class TalkHost {
             engine.merge(next) { $1 }
         }
         cards[index]["engine"] = engine
-        write(["type": "result", "id": id, "nonce": nonce, "status": waits ? "queued" : "delivered", "engine": engine])
+        let when = cards[index]["agent"] as? String == "claude" ? "等 Mac 上空出来就立即生效。" : "这一轮结束后生效。"
+        write(["type": "result", "id": id, "nonce": nonce, "status": waits ? "queued" : "delivered", "engine": engine, "message": waits ? when : ""])
         write(inbox)
     }
 
@@ -372,11 +405,12 @@ final class TalkHost {
         let id = message["id"] as? String ?? "", nonce = message["nonce"] as? String ?? ""
         switch message["type"] as? String {
         case "hello":
+            greeted = came
             let features = (lab == nil && name == nil ? [] : ["web"]) + (commands == nil ? [] : ["commands", "send2", "menu"]) + (takesFiles ? ["files"] : []) + ["feed.picture"]
             write(features.isEmpty ? ["type": "welcome"] : ["type": "welcome", "features": features])
             watchesPorts = false
             write(inbox)
-            if let open = message["open"] as? Message, let id = open["id"] as? String { snapshot(id) }
+            if let open = message["open"] as? Message, let id = open["id"] as? String { snapshot(id, since: open) }
         case "ping": write(["type": "pong", "t": message["t"] ?? 0])
         case "web.open":
             if let name { return write(["type": "web.ready", "nonce": nonce, "port": 40000, "ticket": String(repeating: "a", count: 48), "hosts": [name + ".local"]]) }
@@ -413,14 +447,16 @@ final class TalkHost {
         case "look.get": write((look ?? [:]).merging(["type": "look", "nonce": nonce]) { $1 })
         case "look.set": write(change(message, nonce))
         case "launch": launch(message, nonce)
-        case "feed.open": snapshot(id)
+        case "feed.open": snapshot(id, since: message)
         case "feed.close": openFeed = nil
         case "feed.before":
+            pageAsks += 1
+            guard !losesPages else { return }
             let rows = feeds[id] ?? [], end = rows.firstIndex { $0["id"] as? String == message["before"] as? String } ?? 0
             write(["type": "feed.page", "id": id, "gen": gen, "nonce": nonce, "items": Array(rows[..<end].suffix(60)), "hasMore": end > 60])
         case "feed.detail":
             let item = message["item"] as? String ?? "", body = bodies[item] ?? ("", false)
-            write(["type": "feed.detail", "id": id, "gen": gen, "item": item, "nonce": nonce, "body": body.0, "diff": body.1, "truncated": false])
+            write(["type": "feed.detail", "id": id, "gen": gen, "item": item, "nonce": nonce, "body": body.0, "diff": body.1, "truncated": parts.contains(item)])
         case "feed.picture":
             pictureAsks.append(message)
             if brokenPictures > 0 { brokenPictures -= 1; return write(["type": "error", "nonce": nonce, "code": "unavailable"]) }
@@ -473,6 +509,16 @@ final class TalkHost {
         case "answer":
             answers.append(message)
             var result: Message = ["type": "result", "id": id, "nonce": nonce, "status": "delivered"]
+            if let way = ["prev": -1, "next": 1][message["option"] as? String ?? ""], book.indices.contains(leaf + way) {
+                leaf += way
+                queue.asyncAfter(deadline: .now() + turnTakes) { [self] in
+                    guard let index = cards.firstIndex(where: { $0["id"] as? String == id }) else { return }
+                    cards[index]["prompt"] = book[leaf]
+                    write(result)
+                    write(inbox)
+                }
+                return
+            }
             if refusal.isEmpty { shut(id) } else {
                 for key in ["status", "code", "message"] { result[key] = refusal[key] }
                 refusal = [:]

@@ -276,6 +276,40 @@ final class LocalTunnelTests: XCTestCase {
         XCTAssertEqual(lab.targets, ["file:" + token])
     }
 
+    func testAChangingListKeepsLiveReloadAndFiles() async throws {
+        let port = freePort(), file = port + 1
+        try lab.serve(port + 10_000) { _ in .text("hello") }
+        let token = lab.share { .text("file " + $0.path) }
+        _ = await tunnel.open(file, to: .file(token))
+        func follow(_ ports: Set<UInt16>) async {
+            await withCheckedContinuation { done in tunnel.follow(ports, keeping: []) { done.resume() } }
+        }
+        await follow([port, file])
+        let socket = Self.session.webSocketTask(with: try XCTUnwrap(URL(string: "ws://127.0.0.1:\(port)/")))
+        socket.resume()
+        defer { socket.cancel() }
+        func echo(_ text: String) async throws {
+            try await socket.send(.string(text))
+            guard case .string(let answer) = try await socket.receive() else { return XCTFail("No text") }
+            XCTAssertEqual(answer, text)
+        }
+        try await echo("before")
+        await follow([])
+        try await echo("after")
+        XCTAssertEqual(tunnel.listeners.ports, [port, file])
+        socket.cancel(with: .normalClosure, reason: nil)
+        let retired = await until { self.tunnel.listeners.ports == [file] }
+        XCTAssertTrue(retired)
+        let (data, _) = try await get("http://127.0.0.1:\(file)/page")
+        XCTAssertEqual(String(decoding: data, as: UTF8.self), "file /page")
+        tunnel.close()
+        try lab.serve(file + 10_000) { _ in .text("new server") }
+        await follow([file])
+        tunnel.point(file, to: .file(token))
+        let (new, _) = try await get("http://localhost:\(file)/again")
+        XCTAssertEqual(String(decoding: new, as: UTF8.self), "new server")
+    }
+
     /// One side has said everything, the other one still answers.
     func testHalfClosedConnections() async throws {
         let port = freePort()
@@ -556,6 +590,58 @@ extension LocalTunnelTests {
         XCTAssertTrue(rig.sockets.allSatisfy { $0.sent("web.watch").isEmpty }, "No page is open")
     }
 
+    func testOnlyTheLatestPortsAndThePageComeBack() async throws {
+        let rig = Rig(), store = rig.make()
+        try store.pair(rig.address)
+        rig.current.emit(HostMessage(type: "welcome", features: ["web"]))
+        let pages = WebPages(store: store)
+        LocalTunnel.fixtureOffset = 10_000
+        defer { pages.forget(); LocalTunnel.fixtureOffset = 0 }
+        rig.current.emit(HostMessage(type: "web.ready", nonce: rig.current.sent("web.open").last?.nonce, port: Int(lab.tunnelPort), ticket: lab.ticket))
+        let port = UInt16.random(in: 30_000...34_000)
+        try lab.serve(port + 10_000) { _ in .text("hello") }
+        let url = try XCTUnwrap(URL(string: "http://localhost:\(port)/"))
+        pages.open(try XCTUnwrap(pages.link(url, session: rig.id)))
+        let page = try XCTUnwrap(pages.current)
+        for _ in 0..<100 where rig.current.sent("web.watch").isEmpty { try await Task.sleep(for: .milliseconds(10)) }
+        func report(_ ports: [UInt16]) {
+            rig.current.emit(HostMessage(type: "web.ports", ports: ports.map { Int($0) + 10_000 }))
+        }
+        for step in 1...8 {
+            let first = port + UInt16(step * 4)
+            report([first, first + 1, first + 2])
+            try await Task.sleep(for: .milliseconds(30))
+        }
+        let last: Set<UInt16> = [port, port + 32, port + 33, port + 34]
+        let before = pages.tunnel.listeners
+        XCTAssertEqual(before.ports, last)
+        pages.scene(.background)
+        report([port + 40])
+        pages.scene(.active)
+        for _ in 0..<100 where pages.tunnel.listeners.attempts - before.attempts < last.count * 2 { try await Task.sleep(for: .milliseconds(10)) }
+        let resumed = pages.tunnel.listeners
+        print("WEB rotating retained=\(before.ports.count) resume_attempts=\(resumed.attempts - before.attempts)")
+        XCTAssertEqual(resumed.ports, last)
+        XCTAssertEqual(resumed.attempts - before.attempts, last.count * 2)
+        report([])
+        try await Task.sleep(for: .milliseconds(50))
+        XCTAssertEqual(pages.tunnel.listeners.ports, [port])
+        for step in 1...10 { report([port + UInt16(step)]) }
+        XCTAssertEqual(pages.tunnel.listeners.ports, [port, port + 10])
+        report([port + 41])
+        pages.close()
+        report([port + 42])
+        let late = await pages.reach(port + 43, for: page)
+        XCTAssertFalse(late)
+        XCTAssertFalse(pages.tunnel.listeners.ports.contains(port + 42))
+        try await Task.sleep(for: .milliseconds(750))
+        XCTAssertTrue(pages.tunnel.listeners.ports.isEmpty)
+        pages.forget()
+        let forgotten = await pages.reach(port + 44, for: page)
+        XCTAssertFalse(forgotten)
+        XCTAssertTrue(pages.tunnel.listeners.ports.isEmpty)
+    }
+
     func testWhichAnswersLinkToTheMac() {
         for text in ["It runs at http://localhost:5173/", "`docs/a.html`", "- [a](/Users/me/a.html)", "> see `localhost:3000`", "| a |\n| --- |\n| `a.html` |"] { XCTAssertTrue(MarkdownPages.page(text).linksMac, text) }
         for text in ["https://example.com", "index.html", "```\nhttp://localhost:3000\n```", "[a](mailto:a@b.c)", ""] { XCTAssertFalse(MarkdownPages.page(text).linksMac, text) }
@@ -732,6 +818,71 @@ extension LocalTunnelTests {
         XCTAssertNil(app.router.route.page)
     }
 
+    func testAPageOnlyStopsDrawingInOneColumn() async throws {
+        let rig = Rig(), app = AppModel(store: try rig.online())
+        let controller = ShellController(app: app)
+        let phone = Screenful(size: CGSize(width: 402, height: 874))
+        let wide = Screenful(size: CGSize(width: 951, height: 669))
+        func show(_ screen: Screenful) { controller.apply(screen: screen, route: app.router.route, animated: false) }
+        app.router.open(rig.id, terminal: true)
+        show(phone)
+        let session = app.terminals.session(rig.id), canvas = session.canvas
+        defer { session.end(); app.router.pages.forget() }
+        canvas.frame = CGRect(x: 0, y: 0, width: 366, height: 500)
+        canvas.layoutIfNeeded()
+        session.open()
+        let view = session.link.view
+        rig.current.emit(HostMessage(type: "term.ready", id: rig.id, view: view))
+        func frame(_ text: String, full: Bool = false) {
+            rig.current.emit(HostMessage(type: "term.frame", id: rig.id, cols: 44, rows: 28, full: full, bytes: Data(text.utf8), view: view))
+        }
+        frame("old http://localhost:3000", full: true)
+        XCTAssertTrue(app.router.openPage(site, from: rig.id, over: .terminal))
+        show(phone)
+        XCTAssertFalse(app.pane(.terminal).isShown)
+        canvas.layoutIfNeeded()
+        let layouts = canvas.layouts, draws = canvas.redraws, places = canvas.placements, searches = canvas.linkSearches
+        let requests = rig.current.sent("term.history").count
+        session.readyChanged(true, online: true)
+        frame("new ", full: true)
+        frame("\u{1B}[3")
+        frame("1mhttp://localhost:")
+        frame("4321")
+        try await Task.sleep(for: .milliseconds(160))
+        canvas.layoutIfNeeded()
+        XCTAssertEqual(canvas.latest.lines[0].text, "new http://localhost:4321")
+        XCTAssertEqual(canvas.latest.lines[0][4].ink, TerminalCell.paletteBit | 1)
+        print("TERMINAL covered layouts=\(canvas.layouts - layouts) redraws=\(canvas.redraws - draws) placements=\(canvas.placements - places) scans=\(canvas.linkSearches - searches)")
+        XCTAssertEqual(canvas.layouts, layouts)
+        XCTAssertEqual(canvas.redraws, draws)
+        XCTAssertEqual(canvas.placements, places)
+        XCTAssertEqual(canvas.linkSearches, searches)
+        XCTAssertEqual(rig.current.sent("term.history").count, requests)
+        show(wide)
+        XCTAssertTrue(app.pane(.terminal).isShown)
+        XCTAssertTrue(app.pane(.page).isShown)
+        XCTAssertEqual(canvas.redraws, draws + 1)
+        XCTAssertEqual(canvas.placements, places + 1)
+        XCTAssertEqual(canvas.shown, canvas.latest)
+        XCTAssertEqual(canvas.linkSearches, searches + 1)
+        XCTAssertEqual(rig.current.sent("term.history").count, requests + 1)
+        frame("!")
+        XCTAssertEqual(canvas.shown.lines[0].text, "new http://localhost:4321!")
+        show(phone)
+        frame("back", full: true)
+        let before = canvas.redraws
+        app.router.back()
+        show(phone)
+        XCTAssertEqual(canvas.redraws, before + 1)
+        XCTAssertEqual(canvas.shown.lines[0].text, "back")
+        app.terminals.isBehind = true
+        frame(" in front")
+        XCTAssertEqual(canvas.redraws, before + 1)
+        app.terminals.isBehind = false
+        XCTAssertEqual(canvas.redraws, before + 2)
+        XCTAssertEqual(canvas.shown.lines[0].text, "back in front")
+    }
+
     func testTheSameLinkShowsTheSamePage() async throws {
         let app = try await demo(), pages = app.router.pages
         app.router.open("term_done")
@@ -795,6 +946,20 @@ extension LocalTunnelTests {
         app.router.openPage(site, from: "term_done", over: .session)
         for _ in 0..<50 where app.router.pages.current?.problem == nil { try await Task.sleep(for: .milliseconds(20)) }
         XCTAssertEqual(app.router.pages.current?.problem, .demo)
+    }
+
+    /// A prepared view that is still busy with its own empty page takes nothing back.
+    func testAnEmptyPageOnItsWayKeepsWhatWentWrong() async throws {
+        let app = try await demo()
+        app.router.open("term_done")
+        app.router.openPage(site, from: "term_done", over: .session)
+        let page = try XCTUnwrap(app.router.pages.current)
+        for _ in 0..<50 where page.problem == nil { try await Task.sleep(for: .milliseconds(20)) }
+        XCTAssertEqual(page.problem, .demo)
+        page.web.loadHTMLString("", baseURL: nil)
+        try await Task.sleep(for: .milliseconds(600))
+        XCTAssertEqual(page.problem, .demo)
+        XCTAssertFalse(page.hasPainted)
     }
 
     func testOneSentenceForEverything() {

@@ -41,12 +41,12 @@ final class SettingsUITests: WalkCase {
 
     private func says(_ id: String, _ text: String, file: StaticString = #filePath, line: UInt = #line) {
         let match = app.descendants(matching: .any).matching(NSPredicate(format: "identifier == %@ AND (label CONTAINS %@ OR value CONTAINS %@)", id, text, text)).firstMatch
-        XCTAssertTrue(match.waitForExistence(timeout: 5), "\(id) does not say “\(text)”, but “\(item(id).label) \(item(id).value ?? "")”", file: file, line: line)
+        XCTAssertTrue(match.appears(within: 5), "\(id) does not say “\(text)”, but “\(item(id).label) \(item(id).value ?? "")”", file: file, line: line)
     }
 
     private func settings() {
         tap("inboxMore")
-        app.buttons["设置"].firstMatch.tap()
+        app.buttons["设置"].firstMatch.tapAtRest()
         wait("setting-look")
         settle()
     }
@@ -55,13 +55,15 @@ final class SettingsUITests: WalkCase {
         reach(row)
         item(row).tap()
         let entry = app.buttons[name].firstMatch
-        XCTAssertTrue(entry.waitForExistence(timeout: 4))
+        XCTAssertTrue(entry.appears(within: 4))
         settle(0.6)
         entry.tap()
-        XCTAssertTrue(entry.waitForNonExistence(timeout: 4), "The menu has not taken “\(name)”")
+        XCTAssertTrue(entry.disappears(within: 4), "The menu has not taken “\(name)”")
     }
 
     func testModelForANewSession() {
+        // After the first launch two sessions say “atlas”. Holding the key needs a known folder.
+        host.change(a, ["path": "~/work/atlas"])
         start()
         tap("newTask")
         tap("agent-claude")
@@ -91,12 +93,15 @@ final class SettingsUITests: WalkCase {
         XCTAssertEqual(host.launches.last?["effort"] as? String, "xhigh")
         // Kept, and holding the key uses it as well.
         app.terminate()
+        let before = host.visits
         start()
+        XCTAssertTrue(eventually(6) { host.startup.inbox > before }, "No new inbox: \(host.startup)")
         reachable("newTask")
         item("newTask").press(forDuration: 1)
         wait("draft", 8)
         XCTAssertEqual(host.launches.count, 2)
         XCTAssertEqual(host.launches.last?["model"] as? String, "comet")
+        XCTAssertEqual(host.launches.last?["path"] as? String, "~/work/atlas")
         // Back to what the Mac says.
         app.terminate()
         start()
@@ -110,7 +115,8 @@ final class SettingsUITests: WalkCase {
     /// With the largest text the panel is much longer than what the keyboard leaves of it.
     private func scrollToEngine() {
         let from = item("agent-codex"), end = item("startTask")
-        for _ in 0..<12 where !(item("engine").isHittable && item("engine").frame.minY + 40 < end.frame.minY) {
+        for _ in 0..<12 {
+            if item("engine").isHittable && item("engine").frame.minY + 40 < end.frame.minY { break }
             let start = app.coordinate(withNormalizedOffset: .zero).withOffset(CGVector(dx: from.frame.midX, dy: end.frame.minY - 30))
             start.press(forDuration: 0.05, thenDragTo: start.withOffset(CGVector(dx: 0, dy: -90)), withVelocity: .slow, thenHoldForDuration: 0.1)
             settle(0.3)
@@ -168,7 +174,7 @@ final class SettingsUITests: WalkCase {
         reach("start-claude")
         tap("start-claude")
         tap("model-pebble")
-        says("effort-medium", "medium")
+        says("effort-medium", "思考深度 中")
         tap("access")
         settle()
         capture("settings-start-\(look)")
@@ -185,6 +191,12 @@ final class SettingsUITests: WalkCase {
     }
 
     func testEveryWayIsStillThere() {
+        // Both the departing panel and the arriving one have a Done key.
+        func closePanel() {
+            XCTAssertTrue(item("panelDone").stands())
+            tap("panelDone")
+            gone("panelDone")
+        }
         host.look = nil
         start()
         settings()
@@ -192,20 +204,21 @@ final class SettingsUITests: WalkCase {
         XCTAssertFalse(item("start-claude").exists)
         tap("settingsLink")
         wait("forget")
-        tap("panelDone")
+        closePanel()
         settings()
         tap("settingsUsage")
         gone("setting-look")
-        tap("panelDone")
+        closePanel()
         settings()
         reach("settingsForget")
         tap("settingsForget")
         wait("forgetConfirm")
+        XCTAssertTrue(item("forgetBack").stands())
         tap("forgetBack")
         wait("forget")
-        tap("panelDone")
+        closePanel()
         tap("inboxMore")
-        app.buttons["连接"].firstMatch.tap()
+        app.buttons["连接"].firstMatch.tapAtRest()
         wait("forget")
     }
 
@@ -225,11 +238,11 @@ final class SettingsUITests: WalkCase {
         start()
         func take(_ name: String, of menu: String) {
             let entry = app.buttons[name].firstMatch
-            XCTAssertTrue(entry.waitForExistence(timeout: 4))
+            XCTAssertTrue(entry.appears(within: 4))
             settle(0.6)
             host.murmur(30)
             entry.tap()
-            XCTAssertTrue(entry.waitForNonExistence(timeout: 3), "“\(name)” of \(menu) has not taken the finger")
+            XCTAssertTrue(entry.disappears(within: 3), "“\(name)” of \(menu) has not taken the finger")
         }
         func choose(_ name: String, in menu: String) {
             tap(menu)
@@ -256,7 +269,7 @@ final class SettingsUITests: WalkCase {
         // The key is called like the entry afterwards, so it is asked itself.
         tap("folder")
         let home = app.buttons["主目录"].firstMatch
-        XCTAssertTrue(home.waitForExistence(timeout: 4))
+        XCTAssertTrue(home.appears(within: 4))
         settle(0.6)
         host.murmur(30)
         home.tap()
@@ -310,7 +323,8 @@ final class SettingsUITests: WalkCase {
         app.launch()
         settings()
         let list = item("setting-look").coordinate(withNormalizedOffset: CGVector(dx: 0.3, dy: 0.5)), last = item("setting-mac-icon")
-        for _ in 0..<12 where !(last.exists && last.isHittable && last.frame.maxY < app.frame.maxY) {
+        for _ in 0..<12 {
+            if last.exists && last.isHittable && last.frame.maxY < app.frame.maxY { break }
             list.withOffset(CGVector(dx: 0, dy: app.frame.midY - item("setting-look").frame.midY)).press(forDuration: 0.05, thenDragTo: list.withOffset(CGVector(dx: 0, dy: -item("setting-look").frame.midY + 120)), withVelocity: .default, thenHoldForDuration: 0.1)
             settle(0.4)
         }
@@ -347,6 +361,23 @@ final class SettingsUITests: WalkCase {
                     app.terminate()
                 }
             }
+        }
+    }
+
+    /// 额度 of both services, how old it is, and the key that reads it anew.
+    func testTheUsageCanBeReadAnew() {
+        for (size, name) in [("L", "usual"), ("AccessibilityXXXL", "largest")] {
+            app.launchArguments = ["--demo", "--screen", "usage", "--appearance", look, "-UIPreferredContentSizeCategoryName", "UICTContentSizeCategory\(size)"]
+            app.launch()
+            let key = wait("usageRefresh")
+            XCTAssertTrue(app.staticTexts["刚刚更新"].waitForExistence(timeout: 5), "Whoever opens it gets the newest")
+            XCTAssertTrue(app.staticTexts["Antigravity · Gemini"].exists)
+            capture("usage-\(name)")
+            for _ in 0..<12 where !key.isHittable { app.swipeUp() }
+            capture("usage-\(name)-end")
+            key.tap()
+            XCTAssertTrue(app.staticTexts["刚刚更新"].waitForExistence(timeout: 5))
+            app.terminate()
         }
     }
 }

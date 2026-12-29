@@ -17,7 +17,10 @@ struct PastChat: Codable, Equatable, Identifiable {
     var id: String { ref }
 
     /// The same conversation in a newer list, where it may have another `ref`.
-    func isSame(as other: PastChat) -> Bool { agent == other.agent && title == other.title && path == other.path }
+    func isSame(as other: PastChat) -> Bool {
+        agent == other.agent && title == other.title && path?.isEmpty == false && path == other.path &&
+            at > 0 && at == other.at && last?.isEmpty == false && last == other.last
+    }
 
     /// The rule of the Mac, for what is on the phone already: every word has to occur. Pure, tested.
     func matches(_ query: String, _ agent: AgentKind?) -> Bool {

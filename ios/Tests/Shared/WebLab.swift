@@ -46,15 +46,19 @@ final class WebLab: @unchecked Sendable {
     private var links: [NWConnection] = []
     private var files: [String: Handler] = [:]
     /// Connections of the phone that have not said anything yet, and all that ever came.
-    private var silent: [ObjectIdentifier: NWConnection] = [:]
+    private var silent: [ObjectIdentifier: (link: NWConnection, opens: DispatchTime)] = [:]
     private var came = 0
     var idle: Int { queue.sync { silent.count } }
+    /// A connection can be accepted while its simulated handshake is still on its way.
+    func ready(for seconds: Double = 0) -> Int {
+        queue.sync { silent.values.filter { $0.opens + seconds <= .now() }.count }
+    }
     var accepted: Int { queue.sync { came } }
     /// How long each connection had been there when it said its first word.
     var ages: [Double] { queue.sync { spoken } }
     private var spoken: [Double] = []
     /// Ends the ones that wait, as a network does without telling.
-    func cutIdle() { queue.sync { silent.values.forEach { $0.forceCancel() }; silent = [:] } }
+    func cutIdle() { queue.sync { silent.values.forEach { $0.link.forceCancel() }; silent = [:] } }
     /// Targets that the phone asked for, in order.
     private var asked: [String] = []
     var targets: [String] { queue.sync { asked } }
@@ -103,7 +107,12 @@ final class WebLab: @unchecked Sendable {
         if !everywhere { parameters.requiredLocalEndpoint = .hostPort(host: "127.0.0.1", port: number) }
         let listener = everywhere ? try NWListener(using: parameters, on: number) : try NWListener(using: parameters)
         let ready = DispatchSemaphore(value: 0)
-        listener.stateUpdateHandler = { if case .ready = $0 { ready.signal() } }
+        listener.stateUpdateHandler = { state in
+            switch state {
+            case .ready, .failed, .waiting(.posix(.EADDRINUSE)): ready.signal()
+            default: break
+            }
+        }
         listener.newConnectionHandler = { [weak self] link in
             guard let self else { return }
             self.links.append(link)
@@ -111,7 +120,14 @@ final class WebLab: @unchecked Sendable {
             accept(link)
         }
         listener.start(queue: queue)
-        guard ready.wait(timeout: .now() + 5) == .success, let number = listener.port?.rawValue else { throw URLError(.cannotConnectToHost) }
+        guard ready.wait(timeout: .now() + 5) == .success, case .ready = listener.state, let number = listener.port?.rawValue else {
+            let state = listener.state
+            listener.cancel()
+            switch state {
+            case .failed(let error), .waiting(let error): throw error
+            default: throw URLError(.cannotConnectToHost)
+            }
+        }
         queue.sync { listeners[number] = listener }
         return number
     }
@@ -121,7 +137,7 @@ final class WebLab: @unchecked Sendable {
     private func tunnel(_ phone: NWConnection) {
         // Nothing can arrive before the handshake is over.
         let open = DispatchTime.now() + roundTrip, born = ContinuousClock.now
-        silent[ObjectIdentifier(phone)] = phone
+        silent[ObjectIdentifier(phone)] = (phone, open)
         came += 1
         phone.receive(minimumIncompleteLength: 1, maximumLength: 65_536) { [weak self] data, _, isDone, error in
             self?.silent[ObjectIdentifier(phone)] = nil

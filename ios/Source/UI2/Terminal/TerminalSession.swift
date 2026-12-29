@@ -199,7 +199,7 @@ import SwiftUI
             isLost = false
             // Behind the same prompt there may be another machine by now.
             isTrusted = false
-            link.history(historyLimit)
+            canvas.requestHistory(historyLimit)
             return
         }
         isLive = false
@@ -369,7 +369,7 @@ import SwiftUI
         if !isLive { isLive = true; isLost = false; watch?.cancel() }
         canvas.show(frame)
         // The line may begin above the screen, and an earlier question is lost.
-        if isRenewed, !canvas.knowsAbove { link.history(historyLimit) }
+        if isRenewed, !canvas.knowsAbove { canvas.requestHistory(historyLimit) }
         echo.compare(with: canvas.latest)
         glance()
         showEcho()
@@ -471,10 +471,12 @@ import SwiftUI
 /// Keeps the one terminal that is or was on the screen, and the last pictures
 /// of the others, so that opening one shows something at once.
 @MainActor final class TerminalRack {
-    private struct Picture { var id: SessionID; var grid: TerminalGrid; var history: [TerminalRow] }
+    private struct Picture { var id: SessionID; var grid: TerminalGrid; var history: [TerminalCanvas.HistoryLine] }
     private let store: Macs
     private var current: TerminalSession?
     private var pictures: [Picture] = []
+    var isHidden = false { didSet { current?.canvas.isSuspended = isHidden || isBehind } }
+    var isBehind = false { didSet { current?.canvas.isSuspended = isHidden || isBehind } }
 
     convenience init(store: AppStore) { self.init(store: Macs(store)) }
     init(store: Macs) { self.store = store }
@@ -487,6 +489,7 @@ import SwiftUI
         current?.end()
         let isShell = store.sessions.first { $0.id == id }.map { $0.agent == .shell } ?? true
         let canvas = TerminalCanvas(size: TerminalInk.current())
+        canvas.isSuspended = isHidden || isBehind
         if let known = pictures.first(where: { $0.id == id }) { canvas.recall(known.grid, history: known.history) }
         let next = TerminalSession(id: id, link: link, canvas: canvas, predicts: isShell, accepts: { [weak mac] in mac?.accepts == true },
                                    occupant: { [weak mac] in mac?.sessions.first { $0.id == id }.map { ($0.agent, $0.key) } })

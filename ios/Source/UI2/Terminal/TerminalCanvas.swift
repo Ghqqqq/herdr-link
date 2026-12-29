@@ -20,12 +20,38 @@ import UIKit
 
     // MARK: Content
 
-    /// What the Mac sent last, and what is shown. They differ while text is
-    /// selected, so that nothing moves under the finger, and by typed characters.
+    /// What the Mac sent last, and what is shown. A selection or a page holds
+    /// the picture still. Typed characters may also be ahead of the Mac.
     private(set) var latest = TerminalGrid(cols: 48, rows: 30)
     private(set) var shown = TerminalGrid(cols: 48, rows: 30)
     private var guess = TerminalGuess()
-    private var history: [TerminalRow] = []
+    /// Most of an answer is never scrolled into view. Keep the plain lines
+    /// until their cells are needed. Lines from the live screen keep their ink.
+    @MainActor final class HistoryLine {
+        let plain: String
+        lazy var cells: TerminalRow = {
+            let row = TerminalRow(plain: plain)
+            #if DEBUG
+            Self.made += row.count
+            #endif
+            return row
+        }()
+        #if DEBUG
+        static var made = 0
+        #endif
+        // Tabs, zero-width characters and trailing spaces compare as on screen.
+        lazy var text: String = plain.utf8.last == 32 || plain.utf8.contains(where: { $0 < 32 || $0 >= 127 }) ? cells.text : plain
+
+        init(plain: String) { self.plain = plain.utf8.count <= 1000 ? plain : String(plain.prefix(1000)) }
+        init(_ row: TerminalRow) {
+            plain = row.text
+            cells = row
+            text = plain
+        }
+
+        func matches(_ other: HistoryLine) -> Bool { plain == other.plain || text == other.text }
+    }
+    private var history: [HistoryLine] = []
     /// Number of the first line of `history`. A line keeps its number while others come and go.
     private var first = 1_000_000
     /// Width at which the older output was broken into lines.
@@ -67,6 +93,28 @@ import UIKit
 
     /// False while the column waits beside the screen. Nothing is animated there.
     var isOnStage = false { didSet { catcher.isWelcome = isOnStage } }
+
+    /// A page can hide a terminal that still owns the line. Apply every frame,
+    /// but only lay out the newest picture, before the column comes into view.
+    var isSuspended = false {
+        didSet {
+            guard isSuspended != oldValue else { return }
+            if isSuspended {
+                linkWork?.cancel(); linkWork = nil
+                refresh?.cancel(); refresh = nil
+                stopGlide()
+                stopSliding()
+                settleLean()
+                return
+            }
+            dim(!isLive)
+            redraw(linksNow: true)
+            if let deferredHistory { requestHistory(deferredHistory) }
+            else if isOutdated, isLive { refreshSoon() }
+        }
+    }
+    private var deferredHistory: Int?
+    private var movedWhileHidden = 0
 
     /// A finger moves the edge below. Then the page follows it at once.
     var isPulled = false
@@ -146,7 +194,7 @@ import UIKit
         if !isLive { goLive() }
         if risen > 0, isKnown, !history.isEmpty || hasMore { held += before.lines.prefix(risen) }
         else if risen > 0 || latest.differs(from: before) { isOutdated = true; refreshSoon() }
-        settleWheel(risen, before)
+        if !isSuspended { settleWheel(risen, before) }
         if held.count > Self.mostHeld {
             // The Mac tells again what is missing here.
             held.removeFirst(held.count - Self.mostHeld)
@@ -166,7 +214,7 @@ import UIKit
     }
 
     /// Shows the last picture until the live one is there.
-    func recall(_ grid: TerminalGrid, history: [TerminalRow]) {
+    func recall(_ grid: TerminalGrid, history: [HistoryLine]) {
         latest = grid
         self.history = history
         historyCols = grid.cols
@@ -185,7 +233,7 @@ import UIKit
     }
 
     /// The row before the screen, for a line that began there.
-    var rowAbove: TerminalRow? { history.last }
+    var rowAbove: TerminalRow? { history.last?.cells }
     /// Nothing is missing between the older output and the screen.
     var knowsAbove: Bool { isKnown && !isOutdated && (!history.isEmpty || !hasMore) }
 
@@ -194,12 +242,20 @@ import UIKit
 
     /// For the tests: lines that wait for the end of a selection.
     var heldCount: Int { held.count }
+    #if DEBUG
+    var historyCells: Int { HistoryLine.made }
+    private(set) var layouts = 0
+    private(set) var redraws = 0
+    private(set) var placements = 0
+    private(set) var linkSearches = 0
+    #endif
 
     var hasPicture: Bool { latest.lines.contains { $0.inked > 0 } }
 
-    var keepsake: (grid: TerminalGrid, history: [TerminalRow]) { (latest, history.suffix(200).map { $0 }) }
+    var keepsake: (grid: TerminalGrid, history: [HistoryLine]) { (latest, Array(history.suffix(200))) }
 
     private func dim(_ flag: Bool) {
+        guard !isSuspended else { return }
         let value: CGFloat = flag ? 0.5 : 1
         for row in rowViews { row.alpha = value }
         paintCaret()
@@ -212,7 +268,7 @@ import UIKit
         held = []
         // The Mac may have counted them already.
         if tail.count == lines.count, zip(tail, lines).allSatisfy({ $0.text == $1.text }), lines.contains(where: { $0.inked > 0 }) { return }
-        history += lines
+        history += lines.map(HistoryLine.init)
         trim()
     }
 
@@ -226,6 +282,7 @@ import UIKit
     /// Lines above were dropped or added. What is on the screen stays where it is.
     private func move(by lines: Int) {
         first += lines
+        if isSuspended { movedWhileHidden += lines; return }
         isPlacing = true
         contentOffset.y -= CGFloat(lines) * ink.cell.height
         isPlacing = false
@@ -236,27 +293,38 @@ import UIKit
         isOutdated = false
         isKnown = true
         self.hasMore = hasMore
-        var next = lines.suffix(Self.longest).map { TerminalRow(plain: String($0.prefix(1000))) }
+        let incoming = lines.suffix(Self.longest)
+        if historyCols == latest.cols, incoming.count == history.count,
+           zip(history, incoming).allSatisfy({ $0.plain == $1 }) { return }
+        var next = incoming.map(HistoryLine.init(plain:))
         // Lines that the phone has seen itself keep their colours. Find where both overlap.
         // With another width every long line breaks elsewhere, and nothing can be compared.
-        let known = historyCols == latest.cols ? history.map(\.text) : []
+        let known = historyCols == latest.cols ? history : []
         historyCols = latest.cols
-        let texts = next.map(\.text)
         var shift: Int?
-        if !known.isEmpty, !texts.isEmpty {
-            let probe = (0..<known.count).suffix(40).filter { !known[$0].isEmpty }
+        if !known.isEmpty, !next.isEmpty {
+            let probe = known.indices.suffix(40).filter { !known[$0].text.isEmpty }
             search: for index in probe.reversed() {
-                for place in texts.indices.reversed() where texts[place] == known[index] {
+                for place in next.indices.reversed() where next[place].matches(known[index]) {
                     let reach = min(6, index, place)
-                    if (0...reach).allSatisfy({ texts[place - $0] == known[index - $0] }) { shift = index - place; break search }
+                    if (0...reach).allSatisfy({ next[place - $0].matches(known[index - $0]) }) { shift = index - place; break search }
                 }
             }
         }
+        var sameEnd = false
         if let shift {
-            for place in next.indices where known.indices.contains(place + shift) && texts[place] == known[place + shift] { next[place] = history[place + shift] }
+            sameEnd = shift + next.count == known.count
+            for place in next.indices where known.indices.contains(place + shift) {
+                let old = known[place + shift]
+                if next[place].plain == old.plain { next[place] = old }
+                else if next[place].text == old.text { next[place].cells = old.cells }
+                else { sameEnd = false }
+            }
         }
-        if highlight != nil { clearSelection() }
-        held = []
+        if !sameEnd {
+            if highlight != nil { clearSelection() }
+            held = []
+        }
         if let shift, shift > 0 {
             // Only the end was read again. What came before is still true.
             history = history.prefix(shift) + next
@@ -270,7 +338,7 @@ import UIKit
 
     /// Reads the older output again, but not more often than every few seconds.
     private func refreshSoon() {
-        guard refresh == nil else { return }
+        guard !isSuspended, refresh == nil else { return }
         let wait = max(1.2, 6 + (refreshed?.timeIntervalSinceNow ?? -6))
         refresh = Task { [weak self] in
             try? await Task.sleep(for: .seconds(wait))
@@ -285,6 +353,12 @@ import UIKit
     private func ask(_ lines: Int) {
         if let asked, asked.timeIntervalSinceNow > -4 { return }
         asked = Date()
+        requestHistory(lines)
+    }
+
+    func requestHistory(_ lines: Int) {
+        if isSuspended { deferredHistory = lines; return }
+        deferredHistory = nil
         wantsHistory?(lines)
     }
 
@@ -309,6 +383,9 @@ import UIKit
     }
 
     override func layoutSubviews() {
+        #if DEBUG
+        layouts += 1
+        #endif
         super.layoutSubviews()
         guard bounds.width > 1, bounds.height > 1 else { return }
         if bounds.size != fitted {
@@ -357,17 +434,25 @@ import UIKit
     }
 
     /// Takes over a new state: size of the page, position, rows, cursor.
-    private func redraw() {
+    private func redraw(linksNow: Bool = false) {
+        guard !isSuspended else { return }
+        #if DEBUG
+        redraws += 1
+        #endif
         // Selected text stands still, whatever happens to size and font meanwhile.
         if highlight == nil { shown = guess.applied(to: latest) }
         guard fitted != .zero else { return }
         isPlacing = true
         let height = ink.cell.height
         let page = CGSize(width: bounds.width, height: CGFloat(history.count) * height + max(CGFloat(shown.rows) * height, opening))
+        if movedWhileHidden != 0 {
+            if isReading || isMoving { contentOffset.y -= CGFloat(movedWhileHidden) * height }
+            movedWhileHidden = 0
+        }
         if contentSize != page { contentSize = page }
         if !isReading, !isMoving { contentOffset.y = rest }
         isPlacing = false
-        findLinksSoon()
+        if linksNow { links = findLinks() } else { findLinksSoon() }
         placeRows()
         placeCaret()
         placeHandles()
@@ -382,7 +467,7 @@ import UIKit
             self.verticalScrollIndicatorInsets.bottom = self.covered
             self.redraw()
         }
-        guard isOnStage, superview?.window != nil, fitted != .zero, !isReading, !isPulled, !UIAccessibility.isReduceMotionEnabled else { change(); return }
+        guard !isSuspended, isOnStage, superview?.window != nil, fitted != .zero, !isReading, !isPulled, !UIAccessibility.isReduceMotionEnabled else { change(); return }
         trail = abs(covered - old)
         // The keyboard moves with this curve.
         UIView.animate(withDuration: 0.36, delay: 0, usingSpringWithDamping: 1, initialSpringVelocity: 0, options: [.allowUserInteraction, .beginFromCurrentState]) { change() } completion: { [weak self] _ in
@@ -393,6 +478,10 @@ import UIKit
     }
 
     private func placeRows() {
+        guard !isSuspended else { return }
+        #if DEBUG
+        placements += 1
+        #endif
         let height = ink.cell.height
         let low = max(first, first + Int(((contentOffset.y - trail) / height).rounded(.down)))
         let high = min(end, first + Int(((contentOffset.y + bounds.height) / height).rounded(.up)))
@@ -419,9 +508,10 @@ import UIKit
             // Numbers can become negative when much older output arrives again and again.
             let row = rowViews[((number % rowViews.count) + rowViews.count) % rowViews.count]
             let live = number >= top
-            row.show(number, live ? shown.lines[number - top] : history[number - first],
+            let cells = live ? shown.lines[number - top] : history[number - first].cells
+            row.show(number, cells,
                      links: live ? liveLinks(number - top) : nil,
-                     chosen: highlight?.columns(in: number, count: live ? shown.cols : history[number - first].count), ink: ink)
+                     chosen: highlight?.columns(in: number, count: cells.count), ink: ink)
             let frame = CGRect(x: 0, y: y(number), width: bounds.width, height: height)
             if row.frame != frame { row.frame = frame }
             if row.isHidden { row.isHidden = false }
@@ -430,7 +520,7 @@ import UIKit
 
     private func line(_ number: Int) -> TerminalRow? {
         if number >= top { return shown.lines.indices.contains(number - top) ? shown.lines[number - top] : nil }
-        return history.indices.contains(number - first) ? history[number - first] : nil
+        return history.indices.contains(number - first) ? history[number - first].cells : nil
     }
 
     // MARK: Cursor
@@ -464,7 +554,7 @@ import UIKit
     }
 
     func scrollViewDidScroll(_ scrollView: UIScrollView) {
-        guard !isPlacing, bounds.size == fitted else { return }
+        guard !isSuspended, !isPlacing, bounds.size == fitted else { return }
         if isMoving { reading(contentOffset.y < rest - 3) }
         if isMoving, isLive, hasMore, history.count < Self.deepest, contentOffset.y < opening { ask(min(Self.deepest, max(384, history.count) * 3)) }
     }
@@ -583,7 +673,7 @@ import UIKit
         lean = 0
         leanEnd?.cancel()
         layer.sublayerTransform = CATransform3DIdentity
-        guard !UIAccessibility.isReduceMotionEnabled else { return }
+        guard !isSuspended, !UIAccessibility.isReduceMotionEnabled else { return }
         let back = CABasicAnimation(keyPath: "sublayerTransform.translation.y")
         back.fromValue = from
         back.toValue = 0
@@ -610,13 +700,20 @@ import UIKit
 
     private func liveLinks(_ row: Int) -> [Range<Int>] { links.flatMap { $0.spans.filter { $0.row == row }.map(\.cols) } }
 
+    private func findLinks() -> [TerminalLinks.Found] {
+        #if DEBUG
+        linkSearches += 1
+        #endif
+        return TerminalLinks.find(in: shown.lines)
+    }
+
     private func findLinksSoon() {
         guard linkWork == nil else { return }
         linkWork = Task { [weak self] in
             try? await Task.sleep(for: .milliseconds(90))
             guard let self, !Task.isCancelled else { return }
             self.linkWork = nil
-            let found = TerminalLinks.find(in: self.shown.lines)
+            let found = self.findLinks()
             guard found != self.links else { return }
             self.links = found
             self.placeRows()

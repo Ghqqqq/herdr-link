@@ -19,6 +19,10 @@ struct PromptAnswers: View {
     @State private var opened: Prompt.ID?
     /// Where the main buttons stand inside of the card.
     @State private var shelf: CGFloat = 0
+    /// The key that was touched without effect. It says so for a moment.
+    @State private var nudged: Nudged?
+
+    private struct Nudged: Equatable { var key: String; var words: Nudge; var prompt: Prompt.ID; var at = CACurrentMediaTime() }
 
     private var choices: PromptChoices { PromptChoices(prompt) }
     private var isInbox: Bool { spot.place == .inbox }
@@ -122,19 +126,43 @@ struct PromptAnswers: View {
     /// A question in words is answered in the composer. Its card has nothing to tap.
     private var hasButtons: Bool { !prompt.options.isEmpty }
 
-    private func answer(_ answer: Answer, asking: Prompt.Option? = nil) {
-        app.decisions.answer(prompt, on: card, with: answer, asking: asking, at: spot.place)
+    private func answer(_ answer: Answer, asking: Prompt.Option? = nil, by key: String) {
+        guard !app.decisions.answer(prompt, on: card, with: answer, asking: asking, at: spot.place) else { return }
+        let new = Nudged(key: key, words: app.decisions.nudge(prompt, at: spot), prompt: prompt.id)
+        Haptic.failure.play()
+        UIAccessibility.post(notification: .announcement, argument: new.words.text)
+        // At the place of the finger, and without a line of its own: a card that moves cannot be answered.
+        nudged = new
+        Task {
+            try? await Task.sleep(for: .seconds(2))
+            if nudged == new { nudged = nil }
+        }
     }
 
+    private func nudge(_ key: String) -> Nudge? { nudged.flatMap { $0.key == key && $0.prompt == prompt.id ? $0.words : nil } }
+
+    /// The words of a key, or what it has to say about the last tap.
+    private func pill(_ title: String, _ kind: PillStyle.Kind, by key: String, act: @escaping () -> Void) -> some View {
+        let nudge = nudge(key)
+        // One goes in the same picture in which the other comes. Together they cannot be read.
+        return Button(action: act) { Text(title).opacity(nudge == nil ? 1 : 0).transaction(value: nudge) { $0.animation = nil } }
+            .buttonStyle(.pill(kind))
+            .overlay {
+                if let nudge { NudgeText(nudge: nudge, ink: kind == .lamp ? Tone.onLamp : kind == .ink ? Tone.ground : Tone.ink).padding(.horizontal, Space.m) }
+            }
+            .accessibilityLabel(title).accessibilityValue(nudge?.text ?? "")
+    }
+
+    /// While the link is only being checked everything stays as it is. It would flash each time
+    /// somebody comes back to the app, and a tap says what is going on.
+    private var isSilent: Bool { app.store.of(card.id).isSilent }
+
     private var blocked: String? {
-        // While the link is only being checked the words stay. They would flash.
-        if !app.canAct(card.id) { return app.store.of(card.id).waitingReason != nil ? "Herdr 恢复后才能" : app.isOffline(card.id) ? "连上后才能" : "" }
+        if isSilent { return app.store.of(card.id).waitingReason != nil ? "Herdr 恢复后才能" : "连上后才能" }
         // A long change is still being laid out, or lines of it were not in view yet.
         let isGrowing = fold == .unknown && (!isInbox || app.decisions.isUnfolded(prompt))
         return isGrowing || watch.hasMore(prompt) ? "看完才能" : nil
     }
-
-    private var why: String? { blocked?.isEmpty == true ? nil : blocked }
 
     // MARK: Yes and no
 
@@ -157,18 +185,18 @@ struct PromptAnswers: View {
     private func decide(_ choices: PromptChoices) -> some View {
         Proportional(ratio: 1.7) {
             if let reject = choices.reject {
-                Button(choices.label(reject, in: prompt)) { answer(.option(reject.id)) }.buttonStyle(.pill(.lit))
+                pill(choices.label(reject, in: prompt), .lit, by: "reject") { answer(.option(reject.id), by: "reject") }
                     .disabled(blocked != nil)
                     .accessibilityHint(OptionWords.meaning(reject) ?? "")
                     .accessibilityIdentifier("reject-\(card.id)")
             } else if prompt.kind == .plan, prompt.freeText {
                 Button("说说怎么改", action: startWriting).buttonStyle(.pill(.lit)).accessibilityIdentifier("write-\(card.id)")
-                    .disabled(!app.canAct(card.id))
+                    .disabled(isSilent)
             }
             if let accept = choices.accept {
                 let word = prompt.kind == .choice ? "提交" : "批准"
-                Button(why.map { $0 + word } ?? choices.label(accept, in: prompt)) { answer(.option(accept.id)) }
-                    .buttonStyle(.pill(.lamp)).disabled(blocked != nil)
+                pill(blocked.map { $0 + word } ?? choices.label(accept, in: prompt), .lamp, by: "accept") { answer(.option(accept.id), by: "accept") }
+                    .disabled(blocked != nil)
                     .accessibilityHint(OptionWords.meaning(accept) ?? "")
                     .accessibilityIdentifier("approve-\(card.id)")
             }
@@ -178,8 +206,8 @@ struct PromptAnswers: View {
     private func confirm(_ option: Prompt.Option) -> some View {
         HStack(spacing: Space.s) {
             Button("返回") { open { confirming = nil } }.buttonStyle(.pill(.lit)).accessibilityIdentifier("widerBack")
-            Button(why.map { $0 + "确认" } ?? (option.role == .acceptMore ? "确认允许" : "确认")) { answer(.option(option.id), asking: option) }
-                .buttonStyle(.pill(.lit)).disabled(blocked != nil)
+            pill(blocked.map { $0 + "确认" } ?? (option.role == .acceptMore ? "确认允许" : "确认"), .lit, by: "confirm") { answer(.option(option.id), asking: option, by: "confirm") }
+                .disabled(blocked != nil)
                 .accessibilityIdentifier("widerConfirm")
         }
     }
@@ -205,7 +233,7 @@ struct PromptAnswers: View {
                 ForEach(choices.wider) { option in
                     Button { open { confirming = option } } label: { WiderLabel(option: option, single: choices.wider.count == 1) }
                         .buttonStyle(.link)
-                        .disabled(!app.canAct(card.id)).opacity(app.canAct(card.id) ? 1 : 0.5)
+                        .disabled(isSilent).opacity(isSilent ? 0.5 : 1)
                         .accessibilityHint("会再确认一次")
                         .accessibilityIdentifier("wider-\(card.id)-\(option.id)")
                 }
@@ -230,13 +258,13 @@ struct PromptAnswers: View {
                 ForEach(choices.picks) { option in
                     let isTick = option.checked != nil && ticks != nil
                     Button {
-                        if isTick { app.decisions.toggle(option, of: prompt, in: card.id) } else { answer(.option(option.id)) }
+                        if isTick { app.decisions.toggle(option, of: prompt, in: card.id) } else { answer(.option(option.id), by: option.id) }
                     } label: {
                         OptionTile(option: option, prompt: prompt, ticked: isTick ? ticks?.chosen.contains(option.id) : nil,
-                                   tall: choices.picks.contains { $0.hint != nil })
+                                   tall: choices.picks.contains { $0.hint != nil }, nudge: nudge(option.id))
                     }
                     .buttonStyle(FadeStyle(pressed: 0.7))
-                    .disabled(fixed || (isTick ? !app.canAct(card.id) : blocked != nil))
+                    .disabled(fixed || (isTick ? isSilent : blocked != nil))
                     .accessibilityIdentifier("option-\(card.id)-\(option.id)")
                 }
             }
@@ -244,18 +272,18 @@ struct PromptAnswers: View {
         }
         .background { CardProbe(watch: watch, part: .buttons, mark: mark, decisions: app.decisions) }
         // Outside of what is measured: it leaves when all of that was seen.
-        if prompt.multi != true, let why { hint(why + "回答") }
+        if prompt.multi != true, let blocked { hint(blocked + "回答") }
     }
 
     private func submit(_ ticks: Ticks, _ choices: PromptChoices, fixed: Bool) -> some View {
         let ids = ticks.ids(prompt)
         let word = choices.submit.map { OptionWords.label($0) } ?? "提交"
-        let title = why.map { $0 + "提交" } ?? (fixed ? word : ids.isEmpty ? "至少选一项" : word == "下一题" ? "选好 \(ids.count) 项，下一题" : "提交 \(ids.count) 项")
-        let isReady = blocked == nil && (fixed ? choices.submit != nil : !ids.isEmpty)
-        return Button(title) {
-            if fixed, let submit = choices.submit { answer(.option(submit.id)) } else { answer(.options(ids)) }
+        let none = card.takesEveryTick ? word == "下一题" ? "都不选，下一题" : "都不选，提交" : "至少选一项"
+        let title = blocked.map { $0 + "提交" } ?? (fixed ? word : ids.isEmpty ? none : word == "下一题" ? "选好 \(ids.count) 项，下一题" : "提交 \(ids.count) 项")
+        let isReady = blocked == nil && (fixed ? choices.submit != nil : !ids.isEmpty || card.takesEveryTick)
+        return pill(title, isReady ? .ink : .lit, by: "submit") {
+            if fixed, let submit = choices.submit { answer(.option(submit.id), by: "submit") } else { answer(.options(ids), by: "submit") }
         }
-        .buttonStyle(.pill(isReady ? .ink : .lit))
         .disabled(!isReady)
         .accessibilityIdentifier("submit-\(card.id)")
     }
@@ -273,12 +301,23 @@ struct PromptAnswers: View {
     }
 }
 
+/// As much of it as the key has room for. It never makes the key larger.
+private struct NudgeText: View {
+    let nudge: Nudge
+    var ink = Tone.ink
+    var body: some View {
+        ViewThatFits(in: .horizontal) { Text(nudge.text); Text(nudge.short).minimumScaleFactor(0.5) }
+            .role(.name).lineLimit(1).foregroundStyle(ink).allowsHitTesting(false).accessibilityHidden(true)
+    }
+}
+
 /// One answer to a question, with a box when several can be chosen.
 private struct OptionTile: View {
     let option: Prompt.Option
     let prompt: Prompt
     let ticked: Bool?
     let tall: Bool
+    var nudge: Nudge?
     @Environment(\.isEnabled) private var enabled
 
     var body: some View {
@@ -303,11 +342,15 @@ private struct OptionTile: View {
             Spacer(minLength: 0)
         }
         .multilineTextAlignment(.leading)
+        .opacity(nudge == nil ? 1 : 0).transaction(value: nudge) { $0.animation = nil }
+        .overlay(alignment: .leading) { if let nudge { NudgeText(nudge: nudge) } }
         .padding(.horizontal, 14).padding(.vertical, Space.s)
         .frame(maxWidth: .infinity, minHeight: tall ? 56 : 48, alignment: .leading)
         .background(Tone.litFill, in: RoundedRectangle.soft(Radius.option))
-        .accessibilityElement(children: .combine)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel([label.text, label.isRecommended ? "推荐" : nil, OptionWords.hint(option, in: prompt)].compactMap { $0 }.joined(separator: "，"))
         .accessibilityAddTraits(ticked == true ? .isSelected : [])
+        .accessibilityValue(nudge?.text ?? "")
     }
 }
 

@@ -52,6 +52,7 @@ private struct TerminalBody: View {
         }
         .panel("关闭会话", isPresented: $closes, asks: true) { ClosePanel(id: session.id, column: .terminal) { closes = false } }
         .onAppear(perform: connect)
+        .onChange(of: app.isBehind, initial: true) { _, behind in app.terminals.isBehind = behind }
         .onChange(of: isOpen, initial: true) { _, open in
             if open {
                 session.open()

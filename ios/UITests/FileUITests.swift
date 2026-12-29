@@ -46,7 +46,7 @@ final class FileUITests: WalkCase {
     private func choose(_ entry: String = "照片") {
         tap("addFiles")
         let button = app.buttons[entry]
-        XCTAssertTrue(button.waitForExistence(timeout: 4))
+        XCTAssertTrue(button.appears(within: 4))
         button.tap()
     }
 
@@ -55,7 +55,7 @@ final class FileUITests: WalkCase {
     func testChooseAndSendWithText() {
         open("picture,wide,document")
         item("draft").tap()
-        let hasKeys = app.keyboards.firstMatch.waitForExistence(timeout: 3)
+        let hasKeys = app.keyboards.firstMatch.appears(within: 3)
         choose()
         wait("file-3")
         until("All of them get there while nothing is sent") { (1...3).allSatisfy { self.state($0) == "已就绪" } }
@@ -77,7 +77,7 @@ final class FileUITests: WalkCase {
         settle()
         capture("files-large")
         app.swipeLeft()
-        XCTAssertTrue(app.images["第 2 张，共 2 张"].waitForExistence(timeout: 3))
+        XCTAssertTrue(app.images["第 2 张，共 2 张"].appears(within: 3))
         tap("closePicture")
         gone("closePicture")
         // The second one begins with itself.
@@ -98,7 +98,7 @@ final class FileUITests: WalkCase {
         wait("file-3")
         tap("send")
         capture("files-waiting")
-        XCTAssertTrue(labelled("正在上传").waitForExistence(timeout: 3))
+        XCTAssertTrue(labelled("正在上传").appears(within: 3))
         XCTAssertEqual(host.sends.count, 0)
         until("It goes by itself", 20) { self.host.sends.count == 1 }
         XCTAssertEqual(host.sent, [""])
@@ -197,7 +197,7 @@ final class FileUITests: WalkCase {
         settle()
         item("draft").press(forDuration: 1.1)
         let paste = app.descendants(matching: .any).matching(NSPredicate(format: "label IN {'粘贴', 'Paste'}")).firstMatch
-        XCTAssertTrue(paste.waitForExistence(timeout: 4))
+        XCTAssertTrue(paste.appears(within: 4))
         paste.tap()
         until("It stands on the shelf") { self.state(1) == "已就绪" }
         XCTAssertEqual(host.files.count, 1)
@@ -210,10 +210,10 @@ final class FileUITests: WalkCase {
         item("draft").tap()
         choose()
         let picture = app.images.matching(NSPredicate(format: "label CONTAINS '照片' OR label CONTAINS 'Photo'")).firstMatch
-        guard picture.waitForExistence(timeout: 15) else { capture("files-library"); throw XCTSkip("The library of this simulator is empty") }
+        guard picture.appears(within: 15) else { capture("files-library"); throw XCTSkip("The library of this simulator is empty") }
         picture.tap()
         let add = app.buttons.matching(NSPredicate(format: "label IN {'添加', 'Add', '完成', 'Done'}")).firstMatch
-        XCTAssertTrue(add.waitForExistence(timeout: 5))
+        XCTAssertTrue(add.appears(within: 5))
         add.tap()
         until("It is made ready and brought", 20) { self.state(1) == "已就绪" }
         XCTAssertEqual(host.files.first?.kind, "image/jpeg")
@@ -236,7 +236,7 @@ final class FileUITests: WalkCase {
         item("draft").enter(isPaper ? "Do not open the file. One word: which fruit gave its name to a colour" : "Which colour is the round shape? Answer with one word")
         capture("real-\(agent)-1-chosen")
         tap("send")
-        let answer = app.staticTexts.matching(NSPredicate(format: "label BEGINSWITH[c] 'Orange'")).firstMatch.waitForExistence(timeout: 90)
+        let answer = app.staticTexts.matching(NSPredicate(format: "label BEGINSWITH[c] 'Orange'")).firstMatch.appears(within: 90)
         settle(1.5)
         capture("real-\(agent)-2-answer")
         XCTAssertTrue(answer, "No answer")

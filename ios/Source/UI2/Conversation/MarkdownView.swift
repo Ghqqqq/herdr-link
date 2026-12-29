@@ -3,6 +3,7 @@ import SwiftUI
 /// Text by an assistant. `MarkdownPages` has everything prepared.
 struct MarkdownView: View {
     let text: String
+    var prepared: MarkdownPages.Page?
     /// What the text stands on. Fades of wide code and tables end in it.
     var ground: Color = Tone.ground
     /// Headings that stand below a title of their own, in plans and reports.
@@ -13,14 +14,14 @@ struct MarkdownView: View {
     @Environment(\.showsAllCode) private var showsAll
 
     var body: some View {
-        let page = MarkdownPages.page(text, exact: showsAll)
+        let page = prepared ?? MarkdownPages.page(text, exact: showsAll)
         VStack(alignment: .leading, spacing: Space.m) {
             MarkdownColumn(blocks: page.blocks, ground: ground, isPart: isPart, read: read).foregroundStyle(Tone.ink)
             if page.isCut {
                 Text("很长，这里只显示开头。").role(.note).foregroundStyle(Tone.dim)
                 if let read {
-                    Button("看全部") { read(Reading(title: "全文", kind: .words(text))) }.role(.liveStrong).foregroundStyle(Tone.ink)
-                        .frame(minHeight: Size.touch).buttonStyle(.fade).accessibilityIdentifier("readAll")
+                    Button { read(Reading(title: "全文", kind: .words(text))) } label: { Text("看全部").role(.liveStrong).foregroundStyle(Tone.ink).frame(minWidth: Size.touch, minHeight: Size.touch, alignment: .leading) }
+                        .buttonStyle(.fade).accessibilityIdentifier("readAll")
                 }
             }
         }
@@ -93,7 +94,8 @@ private struct MarkdownItem: View {
     }
 }
 
-/// Code moves sideways. Long code shows its beginning, the rest is one tap away.
+/// Code moves sideways. Long code shows its beginning, and all of it is one tap
+/// away, as it is when lines are wider than the column.
 struct CodeBlock: View {
     let code: CodeText
     var read: ((Reading) -> Void)?
@@ -104,13 +106,13 @@ struct CodeBlock: View {
             if showsAll {
                 WholeCode(source: code.source).padding(.leading, 14).padding(.trailing, 44).padding(.vertical, 12)
             } else {
-                SideScroll(ground: Tone.surface) {
+                SideScroll(ground: Tone.surface, open: read.map { read in { read(whole) } }) {
                     Text(code.text).role(.code).foregroundStyle(Tone.ink).fixedSize()
                         .padding(.leading, 14).padding(.trailing, 44).padding(.vertical, 12)
                 }
             }
             if !showsAll, code.isCut, let read {
-                Button { read(Reading(title: "代码", kind: .code(code.source, language: code.language))) } label: {
+                Button { read(whole) } label: {
                     Text(code.hidden > 0 ? "看全部 \(code.lines) 行" : "看全部").role(.liveStrong).foregroundStyle(Tone.ink)
                         .frame(maxWidth: .infinity, minHeight: Size.touch).hairline(.top)
                 }
@@ -122,6 +124,8 @@ struct CodeBlock: View {
         .overlay(alignment: .topTrailing) { CopyKey(text: code.source, label: "复制代码", ground: Tone.surface) }
         .clipShape(RoundedRectangle.soft(Radius.code))
     }
+
+    private var whole: Reading { Reading(title: "代码", kind: .code(code.source, language: code.language)) }
 }
 
 /// All of a text, with broken lines. In parts, because one picture has a limit.
@@ -196,17 +200,19 @@ private struct MarkdownTable: View {
                 ViewThatFits(in: .horizontal) {
                     grid(floor: 88)
                     if showsAll { WholeCode(source: TableText.plain([table.header] + table.rows, aligned: false)) }
-                    else { SideScroll(ground: ground) { grid(floor: 190) } }
+                    else { SideScroll(ground: ground, open: read.map { read in { read(whole) } }) { grid(floor: 190) } }
                 }
             }
-            if !showsAll, let source = table.source {
+            if !showsAll, table.source != nil {
                 if let read {
-                    Button("看全部 \(table.total) 行") { read(Reading(title: "表格", kind: .code(source, language: nil))) }
-                        .role(.liveStrong).foregroundStyle(Tone.ink).frame(minHeight: Size.touch).buttonStyle(.fade)
+                    Button { read(whole) } label: { Text("看全部 \(table.total) 行").role(.liveStrong).foregroundStyle(Tone.ink).frame(minHeight: Size.touch) }
+                        .buttonStyle(.fade)
                 } else { Text("还有 \(table.total - table.rows.count) 行没有显示。").role(.note).foregroundStyle(Tone.dim).padding(.top, Space.s) }
             }
         }
     }
+
+    private var whole: Reading { Reading(title: "表格", kind: .table(table.source ?? TableText.plain([table.header] + table.rows))) }
 
     private func grid(floor: CGFloat) -> some View {
         ColumnsLayout(columns: table.header.count, spacing: 14, floor: floor) {

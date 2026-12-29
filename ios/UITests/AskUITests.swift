@@ -38,24 +38,30 @@ final class AskUITests: XCTestCase {
 
     @discardableResult
     private func wait(_ id: String, _ seconds: TimeInterval = 6, line: UInt = #line) -> XCUIElement {
-        XCTAssertTrue(item(id).waitForExistence(timeout: seconds), "\(id) is missing", line: line)
+        XCTAssertTrue(item(id).appears(within: seconds), "\(id) is missing", line: line)
         return item(id)
     }
 
     private func isIt(_ id: String, _ condition: String, _ seconds: TimeInterval = 4, line: UInt = #line) {
-        let match = XCTNSPredicateExpectation(predicate: NSPredicate(format: condition), object: item(id))
-        XCTAssertEqual(XCTWaiter.wait(for: [match], timeout: seconds), .completed, "\(id): \(condition), \(item(id).exists ? item(id).label : "missing")", line: line)
+        XCTAssertTrue(item(id).matches(NSPredicate(format: condition), within: seconds), "\(id): \(condition), \(item(id).exists ? item(id).label : "missing")", line: line)
     }
 
-    private func find(_ id: String, line: UInt = #line) {
+    private func find(_ id: String, reading: Bool = false, line: UInt = #line) {
         wait("inboxTitle", line: line)
-        for _ in 0..<40 where !(item(id).exists && item(id).isHittable) {
-            nudge()
+        let target = item(id)
+        for _ in 0..<40 {
+            if target.exists && target.isHittable { break }
+            if reading { read(from: 0.52, to: 0.32) } else { nudge() }
         }
-        if !(item(id).exists && item(id).isHittable) { capture("unreachable-\(id)"); print(app.debugDescription) }
-        XCTAssertTrue(item(id).exists && item(id).isHittable, "\(id) cannot be reached", line: line)
-        // Scrolling has come to rest.
-        Thread.sleep(forTimeInterval: 0.6)
+        if !(target.exists && target.isHittable) { capture("unreachable-\(id)"); print(app.debugDescription) }
+        XCTAssertTrue(target.exists && target.isHittable, "\(id) cannot be reached", line: line)
+        XCTAssertTrue(target.stands(), "\(id) is still moving", line: line)
+    }
+
+    /// Let each part of the text stay in view, including what the keys covered.
+    private func read(from: CGFloat, to: CGFloat) {
+        let start = app.coordinate(withNormalizedOffset: CGVector(dx: 0.08, dy: from))
+        start.press(forDuration: 0.05, thenDragTo: app.coordinate(withNormalizedOffset: CGVector(dx: 0.08, dy: to)), withVelocity: 200, thenHoldForDuration: 0.3)
     }
 
     /// A short pull that does not run on.
@@ -73,9 +79,10 @@ final class AskUITests: XCTestCase {
     func testDoubleTapAnswersOnce() {
         launch(latency: 1200)
         let approve = wait("approve-term_p1")
+        XCTAssertTrue(approve.stands())
         let below = wait("option-term_p2-auto").frame, place = approve.frame
         approve.doubleTap()
-        XCTAssertTrue(item("answered-term_p1").waitForExistence(timeout: 1))
+        XCTAssertTrue(item("answered-term_p1").appears(within: 1))
         XCTAssertEqual(item("option-term_p2-auto").frame, below)
         // A finger that goes on tapping there hits nothing else, and holds the card in place.
         let spot = app.coordinate(withNormalizedOffset: .zero).withOffset(CGVector(dx: place.midX, dy: place.midY))
@@ -83,7 +90,7 @@ final class AskUITests: XCTestCase {
         XCTAssertTrue(item("answered-term_p1").exists)
         XCTAssertEqual(item("option-term_p2-auto").frame, below)
         XCTAssertFalse(item("answered-term_p2").exists)
-        XCTAssertTrue(item("card-term_p1").waitForNonExistence(timeout: 12))
+        XCTAssertTrue(item("card-term_p1").disappears(within: 12))
         XCTAssertFalse(item("answered-term_p2").exists)
         XCTAssertEqual(item("inboxTitle").label, "3 件事等你")
     }
@@ -111,28 +118,60 @@ final class AskUITests: XCTestCase {
         }
     }
 
+    /// A tap that comes too early is not lost in silence: the key says so in its own place, nothing
+    /// moves, nothing is sent, and the next tap counts, once.
+    func testATapThatIsTooEarlyIsAnsweredByTheKey() {
+        launch("-stand", "6", latency: 300)
+        for (key, card) in [("approve-term_p1", "term_p1"), ("option-term_p2-auto", "term_p2")] {
+            wait(key)
+            Thread.sleep(forTimeInterval: 0.5)
+            let before = item(key).frame, below = item("card-term_p2").frame
+            item(key).tap()
+            // It says so for two seconds, so nothing may wait here.
+            let said = item(key).value as? String
+            capture("nudge-\(card)")
+            XCTAssertEqual(said, "停稳后再点一下")
+            XCTAssertEqual(item(key).frame, before, "The card stands still")
+            XCTAssertEqual(item("card-term_p2").frame, below)
+            XCTAssertFalse(item("answered-\(card)").exists)
+            Thread.sleep(forTimeInterval: 6)
+            XCTAssertEqual(item(key).value as? String ?? "", "")
+            XCTAssertFalse(item("answered-\(card)").exists, "It does not go out by itself")
+            item(key).tap()
+            XCTAssertTrue(item("answered-\(card)").appears(within: 1))
+            XCTAssertTrue(item("card-\(card)").disappears(within: 12))
+        }
+    }
+
     func testLongCommandInTheInbox() {
         launch("--state", "full")
         find("unfold-term_command")
         XCTAssertFalse(item("approve-term_command").exists, "Nothing to approve before it was read")
         capture("inbox-long-cut")
         item("unfold-term_command").tap()
-        XCTAssertTrue(item("unfold-term_command").waitForNonExistence(timeout: 2))
+        XCTAssertTrue(item("unfold-term_command").disappears(within: 2))
         capture("inbox-long-open")
-        find("approve-term_command")
+        find("approve-term_command", reading: true)
+        let approve = item("approve-term_command")
+        if !approve.isEnabled {
+            read(from: 0.38, to: 0.5)
+            read(from: 0.5, to: 0.26)
+        }
         isIt("approve-term_command", "enabled == true AND label == '批准'")
+        XCTAssertTrue(approve.stands())
         capture("inbox-long-end")
-        item("approve-term_command").tap()
-        XCTAssertTrue(item("answered-term_command").waitForExistence(timeout: 1))
+        approve.tap()
+        XCTAssertTrue(item("answered-term_command").appears(within: 1))
     }
 
     func testSeveralChoices() {
         launch("--state", "full", latency: 4000)
         find("submit-term_multi")
         // The bar at the bottom can still cover it, or the pull was too fast to read the question.
-        for turn in 0..<8 where !item("submit-term_multi").isEnabled {
+        for turn in 0..<8 {
+            if item("submit-term_multi").isEnabled { break }
             let from = turn < 4 ? 0.5 : 0.38, to = turn < 4 ? 0.4 : 0.48
-            app.coordinate(withNormalizedOffset: CGVector(dx: 0.08, dy: from)).press(forDuration: 0.05, thenDragTo: app.coordinate(withNormalizedOffset: CGVector(dx: 0.08, dy: to)), withVelocity: 200, thenHoldForDuration: 0.3)
+            read(from: from, to: to)
         }
         XCTAssertEqual(item("submit-term_multi").label, "提交 1 项")
         item("option-term_multi-2").tap()
@@ -141,10 +180,10 @@ final class AskUITests: XCTestCase {
         item("option-term_multi-4").tap()
         isIt("submit-term_multi", "label == '提交 2 项'", 4)
         XCTAssertTrue(item("option-term_multi-4").isSelected)
-        Thread.sleep(forTimeInterval: 0.4)
+        XCTAssertTrue(item("submit-term_multi").stands())
         capture("inbox-choices")
         item("submit-term_multi").tap()
-        XCTAssertTrue(item("answered-term_multi").waitForExistence(timeout: 1))
+        XCTAssertTrue(item("answered-term_multi").appears(within: 1))
         XCTAssertTrue(item("answered-term_multi").label.hasPrefix("已选 2 项：代码格式、"), item("answered-term_multi").label)
         capture("inbox-choices-sent")
     }
@@ -162,28 +201,42 @@ final class AskUITests: XCTestCase {
         XCTAssertTrue(start.isHittable)
         XCTAssertEqual(start.frame.minY, rest.minY, accuracy: 1, "It stands still while the text moves")
         capture("session-plan-middle")
-        for _ in 0..<10 where !start.isEnabled { app.swipeUp(velocity: .slow) }
+        for _ in 0..<10 {
+            if start.isEnabled { break }
+            app.swipeUp(velocity: .slow)
+        }
         isIt("approve-term_plan", "enabled == true")
         capture("session-plan-end")
-        Thread.sleep(forTimeInterval: 0.5)
+        XCTAssertTrue(start.stands())
         start.tap()
-        XCTAssertTrue(item("answered-term_plan").waitForExistence(timeout: 1))
+        XCTAssertTrue(item("answered-term_plan").appears(within: 1))
+    }
+
+    private func writeAboutPlan() {
+        let write = wait("write-term_plan")
+        for _ in 0..<40 {
+            if item("approve-term_plan").isEnabled && write.isHittable { break }
+            nudge()
+        }
+        capture("session-plan-read")
+        XCTAssertTrue(item("approve-term_plan").isEnabled)
+        XCTAssertTrue(write.stands() && write.isEnabled, "The write key is not ready")
+        write.tap()
+        let focus = item("dismissKeyboard"), keyboard = app.keyboards.firstMatch
+        let ready = eventually(3) { focus.exists && keyboard.exists }
+        if !ready { capture("plan-focus") }
+        XCTAssertTrue(ready, "After one tap: editor focused \(focus.exists), keyboard \(keyboard.exists)")
     }
 
     func testChangesToAPlanAreOneTapAway() {
         launch("--state", "full", "--screen", "session", "--session", "term_plan", latency: 2500)
-        wait("write-term_plan")
-        for _ in 0..<40 where !(item("approve-term_plan").isEnabled && item("write-term_plan").isHittable) { nudge() }
-        capture("session-plan-read")
-        XCTAssertTrue(item("approve-term_plan").isEnabled)
-        item("write-term_plan").tap()
-        XCTAssertTrue(app.keyboards.firstMatch.waitForExistence(timeout: 3))
+        writeAboutPlan()
         let draft = wait("draft")
         draft.enter("keep the old index")
-        Thread.sleep(forTimeInterval: 0.6)
+        XCTAssertTrue(item("send").stands())
         capture("session-plan-words-end")
         item("send").tap()
-        let isSent = item("answered-term_plan").waitForExistence(timeout: 1)
+        let isSent = item("answered-term_plan").appears(within: 1)
         capture("session-plan-words-sent")
         XCTAssertTrue(isSent)
         XCTAssertEqual(draft.value as? String ?? "", "")
@@ -192,10 +245,7 @@ final class AskUITests: XCTestCase {
     /// The keyboard still moves the card when the send key is tapped. The tap is not lost.
     func testSendWhileTheKeyboardComes() {
         launch("--state", "full", "--screen", "session", "--session", "term_plan", latency: 2500)
-        wait("write-term_plan")
-        for _ in 0..<40 where !(item("approve-term_plan").isEnabled && item("write-term_plan").isHittable) { nudge() }
-        item("write-term_plan").tap()
-        XCTAssertTrue(app.keyboards.firstMatch.waitForExistence(timeout: 3))
+        writeAboutPlan()
         wait("draft").enter("keep the old index")
         for _ in 0..<3 {
             item("dismissKeyboard").tap()
@@ -203,7 +253,7 @@ final class AskUITests: XCTestCase {
             item("draft").tap()
         }
         item("send").tap()
-        XCTAssertTrue(item("answered-term_plan").waitForExistence(timeout: 3))
+        XCTAssertTrue(item("answered-term_plan").appears(within: 3))
         XCTAssertEqual(item("draft").value as? String ?? "", "")
     }
 
@@ -211,7 +261,7 @@ final class AskUITests: XCTestCase {
         launch("--screen", "session", "--session", "term_p1")
         wait("approve-term_p1")
         item("sessionMore").tap()
-        app.buttons["模拟断线"].firstMatch.tap()
+        app.buttons["模拟断线"].firstMatch.tapAtRest()
         isIt("approve-term_p1", "label == '连上后才能批准' AND enabled == false", 4)
         capture("session-offline")
         isIt("approve-term_p1", "label == '批准' AND enabled == true", 9)
@@ -231,7 +281,7 @@ final class AskUITests: XCTestCase {
         Thread.sleep(forTimeInterval: 1.2)
         capture("tall-confirm")
         item("widerConfirm").tap()
-        XCTAssertTrue(item("answered-term_p1").waitForExistence(timeout: 1))
+        XCTAssertTrue(item("answered-term_p1").appears(within: 1))
     }
 
     /// Answers the next request of a real agent through mac/qa/simhost.zsh.
@@ -244,7 +294,10 @@ final class AskUITests: XCTestCase {
         let name = "real-" + deed.prefix { $0.isLetter }
         let card = app.descendants(matching: .any).matching(NSPredicate(format: "identifier BEGINSWITH 'card-' AND label BEGINSWITH %@", title)).firstMatch
         wait("inboxTitle")
-        for turn in 0..<40 where !card.waitForExistence(timeout: 1.5) { if turn % 14 < 7 { nudge() } else { app.swipeDown() } }
+        for turn in 0..<40 {
+            if card.appears(within: 1.5) { break }
+            if turn % 14 < 7 { nudge() } else { app.swipeDown() }
+        }
         XCTAssertTrue(card.exists, "No request of \(title)")
         let id = String(card.identifier.dropFirst("card-".count))
         if values["HL_SESSION"] != nil {
@@ -254,7 +307,10 @@ final class AskUITests: XCTestCase {
             Thread.sleep(forTimeInterval: 1.5)
         }
         func press(_ button: String) {
-            for _ in 0..<40 where !(item(button).exists && item(button).isHittable && item(button).isEnabled) { nudge() }
+            for _ in 0..<40 {
+                if item(button).exists && item(button).isHittable && item(button).isEnabled { break }
+                nudge()
+            }
             Thread.sleep(forTimeInterval: 0.5)
             capture(name + "-asked")
             item(button).tap()
@@ -267,10 +323,10 @@ final class AskUITests: XCTestCase {
             started = Date()
         case "pick", "tick":
             let options = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH %@", "option-\(id)"))
-            XCTAssertTrue(options.firstMatch.waitForExistence(timeout: 5))
+            XCTAssertTrue(options.firstMatch.appears(within: 5))
             for label in parts[1].split(separator: ",") {
                 let option = options.matching(NSPredicate(format: "label CONTAINS[c] %@", String(label))).firstMatch
-                XCTAssertTrue(option.waitForExistence(timeout: 3), String(label))
+                XCTAssertTrue(option.appears(within: 3), String(label))
                 press(option.identifier)
             }
             if parts[0] == "tick" { press("submit-\(id)") }
@@ -284,12 +340,11 @@ final class AskUITests: XCTestCase {
             item("send").tap()
             started = Date()
         }
-        XCTAssertTrue(item("answered-\(id)").waitForExistence(timeout: 2), "Nothing happened")
+        XCTAssertTrue(item("answered-\(id)").appears(within: 2), "Nothing happened")
         print("REAL", deed, item("answered-\(id)").exists ? item("answered-\(id)").label : "")
         capture(name + "-sending")
-        let done = XCTNSPredicateExpectation(predicate: NSPredicate(format: "label CONTAINS '已送达'"), object: item("answered-\(id)"))
-        let result = XCTWaiter.wait(for: [done], timeout: 12)
-        print("REAL", deed, result == .completed ? item("answered-\(id)").label : "gone or changed", Int(Date().timeIntervalSince(started) * 1000), "ms")
+        let delivered = item("answered-\(id)").matches(NSPredicate(format: "label CONTAINS '已送达'"), within: 12)
+        print("REAL", deed, delivered ? item("answered-\(id)").label : "gone or changed", Int(Date().timeIntervalSince(started) * 1000), "ms")
         capture(name + "-delivered")
         XCTAssertFalse(item("remark-\(id)").exists, item("remark-\(id)").exists ? item("remark-\(id)").label : "")
         Thread.sleep(forTimeInterval: 4)

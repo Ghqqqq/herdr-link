@@ -8,7 +8,25 @@ struct Reading: Equatable {
         case words(String)
         case output(String)
         case code(String, language: String?)
+        case table(String)
         case diff(DiffRows)
+
+        /// Under which name the phone remembers whether lines break. nil: they always do.
+        var name: String? {
+            switch self {
+            case .words: return nil
+            case .output: return "output"
+            case .code: return "code"
+            case .table: return "table"
+            case .diff: return "diff"
+            }
+        }
+
+        /// The way it was left the last time. At first only output breaks.
+        var wraps: Bool {
+            get { name.map { UserDefaults.standard.object(forKey: "readerWraps." + $0) as? Bool ?? ($0 == "output") } ?? true }
+            nonmutating set { if let name { UserDefaults.standard.set(newValue, forKey: "readerWraps." + name) } }
+        }
     }
     var title: String
     var kind: Kind
@@ -21,24 +39,30 @@ struct ReaderPanel: View {
     let reading: Reading
     /// Puts selected words into the composer.
     let quote: (String) -> Void
-    @State private var wraps = true
+    @State private var wraps: Bool
+
+    init(reading: Reading, quote: @escaping (String) -> Void) {
+        self.reading = reading
+        self.quote = quote
+        _wraps = State(initialValue: reading.kind.wraps)
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: Space.s) {
                 Text(facts).role(.note).foregroundStyle(Tone.dim).monospacedDigit().lines(2)
                 Spacer(minLength: 0)
-                if canWrap {
-                    Button(wraps ? "不换行" : "换行") { wraps.toggle() }
-                        .role(.liveStrong).foregroundStyle(Tone.ink).frame(minWidth: Size.touch, minHeight: Size.touch).buttonStyle(.fade)
-                        .accessibilityIdentifier("readerWrap")
+                if reading.kind.name != nil {
+                    Button { wraps.toggle(); reading.kind.wraps = wraps } label: {
+                        Text(wraps ? "不换行" : "换行").role(.liveStrong).foregroundStyle(Tone.ink).frame(minWidth: Size.touch, minHeight: Size.touch)
+                    }
+                    .buttonStyle(.fade).accessibilityIdentifier("readerWrap")
                 }
-                if let source { CopyKey(text: source, label: "全部复制") }
+                CopyKey(text: source, label: "全部复制")
             }
             .padding(.trailing, -10)
             content.frame(maxWidth: .infinity, maxHeight: .infinity)
         }
-        .onAppear { if case .code = reading.kind { wraps = false } }
     }
 
     @ViewBuilder private var content: some View {
@@ -46,21 +70,15 @@ struct ReaderPanel: View {
         case .words(let text): TextReader(source: text, style: .words, wraps: true, quote: quote)
         case .output(let text): TextReader(source: text, style: .output, wraps: wraps, quote: quote)
         case .code(let text, let language): TextReader(source: text, style: .code(language), wraps: wraps, quote: quote)
-        case .diff(let diff): DiffPage(diff: diff)
+        case .table(let text): TextReader(source: text, style: .code(nil), wraps: wraps, quote: quote)
+        case .diff(let diff): DiffPage(diff: diff, wraps: wraps)
         }
     }
 
-    private var canWrap: Bool {
+    private var source: String {
         switch reading.kind {
-        case .output, .code: return true
-        case .words, .diff: return false
-        }
-    }
-
-    private var source: String? {
-        switch reading.kind {
-        case .words(let text), .output(let text), .code(let text, _): return text
-        case .diff: return nil
+        case .words(let text), .output(let text), .code(let text, _), .table(let text): return text
+        case .diff(let diff): return diff.source
         }
     }
 
@@ -68,7 +86,7 @@ struct ReaderPanel: View {
         let part = reading.isPart ? "，太长，这里只有一部分" : ""
         switch reading.kind {
         case .words: return "长按选择，可以复制或引用"
-        case .output(let text), .code(let text, _):
+        case .output(let text), .code(let text, _), .table(let text):
             return "\(text.utf8.reduce(1) { $0 + ($1 == 10 ? 1 : 0) }) 行" + part
         case .diff(let diff): return "新增 \(diff.added) 行，删除 \(diff.deleted) 行" + part
         }
@@ -186,17 +204,18 @@ private struct TextReader: UIViewRepresentable {
 }
 
 /// A long diff. Only the lines on the screen exist, and all of them move
-/// sideways together.
+/// sideways together, or break.
 private struct DiffPage: View {
     let diff: DiffRows
+    let wraps: Bool
     @State private var width: CGFloat = 0
     @ScaledMetric(relativeTo: .footnote) private var column: CGFloat = 7.85
 
     var body: some View {
-        let needed = DiffLine.width(diff, column: column, least: width)
+        let needed = wraps ? width : DiffLine.width(diff, column: column, least: width)
         ScrollView([.horizontal, .vertical]) {
             LazyVStack(alignment: .leading, spacing: 0) {
-                ForEach(diff.rows) { DiffLine(row: $0).equatable() }
+                ForEach(wraps ? diff.pieces : diff.rows) { DiffLine(row: $0, wraps: wraps).equatable() }
             }
             .frame(width: needed, alignment: .leading)
             .padding(.bottom, Space.xxl)

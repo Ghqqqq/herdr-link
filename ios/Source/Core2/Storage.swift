@@ -1,4 +1,6 @@
 import Foundation
+import os
+import UIKit
 
 struct OutgoingItem: Codable, Equatable {
     var id: SessionID
@@ -21,6 +23,7 @@ struct OutgoingItem: Codable, Equatable {
     var deliveryCode: String?
     var restoredDraft: Bool?
     var launchConfirmed: Bool?
+    var awaitingRecipient: Bool?
     var title: String?
     // A resolved recipient can be used for recovery, but a replay of a
     // previously attempted nonce must retain the exact original payload.
@@ -211,21 +214,37 @@ struct PhoneRecord: Codable {
     /// Files of the drafts, and by nonce those of messages that have left.
     var attached: [SessionID: [Attachment]]?
     var sent: [String: SentFiles]?
+    var sentRecipients: [String: DraftRecipient]?
 
     func hasFiles(_ id: SessionID) -> Bool { attached?[id]?.isEmpty == false }
 
-    mutating func attach(_ files: [Attachment], to id: SessionID) {
+    mutating func attach(_ files: [Attachment], to id: SessionID, for recipient: DraftRecipient? = nil) {
         guard !files.isEmpty else { return }
+        let owner = mergedRecipient(recipient, in: id)
         attached = (attached ?? [:]).merging([id: files]) { $0 + $1 }
+        setDraft(drafts[id] ?? "", in: id, for: owner)
     }
 
     /// Apply only a bridge-confirmed provisional → permanent binding. Update
     /// deferred returns too, so unmarking text cannot bring the old key back.
     mutating func resolveRecipients(_ cards: [SessionCard], preparing: Set<String>) -> Bool {
+        var changed = false
+        // Creation can precede the first card of the new session.
+        for index in outbox.indices where outbox[index].awaitingRecipient == true {
+            let item = outbox[index]
+            guard let card = cards.first(where: { $0.id == item.id && $0.agent == item.agent && $0.canReceiveDraft }) else { continue }
+            outbox[index].key = card.key
+            outbox[index].awaitingRecipient = nil
+            changed = true
+        }
         var bindings: [SessionID: SessionCard] = [:]
         for card in cards where card.was != nil && card.canReceiveDraft { bindings[card.id] = card }
-        guard !bindings.isEmpty else { return false }
-        var changed = false
+        guard !bindings.isEmpty else { return changed }
+        for (nonce, owner) in sentRecipients ?? [:] {
+            guard let id = sent?[nonce]?.id, let card = bindings[id], card.replaces(owner.key, for: owner.agent) else { continue }
+            sentRecipients?[nonce]?.key = card.key
+            changed = true
+        }
         for (id, card) in bindings {
             if let owner = recipients?[id], owner.mixed != true, card.replaces(owner.key, for: owner.agent) {
                 recipients?[id]?.key = card.key
@@ -270,16 +289,19 @@ struct PhoneRecord: Codable {
             return
         }
         let existing = drafts[id] ?? ""
-        var owner = recipient ?? recipients?[id]
-        if !existing.isEmpty, recipients?[id]?.isUncertain == true { owner?.isUncertain = true }
-        if owner?.request == nil, !existing.isEmpty { owner?.request = recipients?[id]?.request }
-        if let previous = recipients?[id], let next = owner, !existing.isEmpty,
-           previous.agent != next.agent || previous.key != next.key || previous.mixed == true {
-            // Mixed text requires a fresh explicit choice, whichever pane is current.
-            owner?.mixed = true
-        }
         let combined = existing.isEmpty || existing == text ? text : text + "\n" + existing
-        setDraft(combined, in: id, for: owner)
+        setDraft(combined, in: id, for: mergedRecipient(recipient, in: id))
+    }
+
+    private func mergedRecipient(_ recipient: DraftRecipient?, in id: SessionID) -> DraftRecipient? {
+        guard let previous = recipients?[id] else { return recipient }
+        guard var owner = recipient else { return previous }
+        if previous.isUncertain == true { owner.isUncertain = true }
+        if owner.request == nil { owner.request = previous.request }
+        if previous.agent != owner.agent || previous.key != owner.key || previous.mixed == true {
+            owner.mixed = true
+        }
+        return owner
     }
 
     mutating func finishComposition(in id: SessionID) {
@@ -297,6 +319,9 @@ struct SavedFeed: Codable {
     var hasMore: Bool
     var turn: Turn
     var crew: CrewState?
+    var recipient: DraftRecipient?
+    /// Absent in feeds saved by phones that dropped the picture sizes.
+    var hasPictureData: Bool? = true
 }
 
 struct InboxCache: Codable {
@@ -325,6 +350,13 @@ struct InboxCache: Codable {
     mutating func trim() {
         let keep = Set(recent)
         feeds = feeds.filter { keep.contains($0.key) }
+        for card in sessions where feeds[card.id] != nil {
+            if let owner = feeds[card.id]?.recipient, !card.owns(owner) { feeds[card.id] = nil }
+            else {
+                // Older feeds took their identity from the card saved alongside them.
+                feeds[card.id]?.recipient = DraftRecipient(card)
+            }
+        }
         commands = commands?.filter { keep.contains($0.key) }
         for id in feeds.keys where (feeds[id]?.items.count ?? 0) > Self.maxItems {
             let items = Array((feeds[id]?.items ?? []).suffix(Self.maxItems))
@@ -333,25 +365,98 @@ struct InboxCache: Codable {
         }
     }
 
-    // The limit is measured on actual encoded bytes. Drop the least recent
-    // history first, keeping the whole inbox and the newest cursor intact.
     func encoded() throws -> Data {
-        var copy = self
-        copy.trim()
-        let encoder = JSONEncoder()
-        let initial = try encoder.encode(copy)
-        guard initial.count > Self.maxBytes else { return initial }
-        var excess = initial.count - Self.maxBytes
-        for id in copy.recent.reversed() where excess > 0 {
-            guard var feed = copy.feeds[id] else { continue }
-            while excess > 0, !feed.items.isEmpty {
-                excess -= try encoder.encode(feed.items.removeFirst()).count
-                feed.hasMore = true
+        var encoder = InboxEncoder()
+        return try encoder.encode(self)
+    }
+}
+
+/// Keep the same JSON object on disk. Only the arrays of recorded items are
+/// expensive, and the cursor, crew and inbox can all change without them.
+struct InboxEncoder {
+    private struct Header: Encodable {
+        let address: String
+        let sessions: [SessionCard]
+        let usage: [Usage]
+        let inboxAt: Date?
+        let history: [PastChat]?
+        let abilities: Set<String>?
+        let look: MacLook?
+        let commands: [SessionID: CommandList]?
+        let takesFiles: Bool?
+    }
+
+    private struct Feed: Encodable {
+        let gen, cursor: String
+        var hasMore: Bool
+        let turn: Turn
+        let crew: CrewState?
+        let recipient: DraftRecipient?
+        let hasPictureData: Bool?
+    }
+
+    private typealias Tail = (items: [FeedItem], rows: [Data])
+    private var tails: [SessionID: Tail] = [:]
+    private(set) var encodedTails = 0
+
+    mutating func encode(_ snapshot: InboxCache) throws -> Data {
+        var cache = snapshot
+        cache.trim()
+        let json = JSONEncoder()
+        var data = try json.encode(Header(address: cache.address, sessions: cache.sessions, usage: cache.usage,
+                                          inboxAt: cache.inboxAt, history: cache.history, abilities: cache.abilities,
+                                          look: cache.look, commands: cache.commands, takesFiles: cache.takesFiles))
+        data.removeLast()
+        data.append(contentsOf: #","feeds":{"#.utf8)
+        var first = true
+        var kept: [SessionID: Tail] = [:]
+        // Spend the remaining bytes on the newest sessions first. Even a
+        // partially kept feed has its newest item and the matching cursor.
+        for id in cache.recent {
+            guard let feed = cache.feeds[id] else { continue }
+            var header = Feed(gen: feed.gen, cursor: feed.cursor, hasMore: feed.hasMore, turn: feed.turn,
+                              crew: feed.crew, recipient: feed.recipient, hasPictureData: feed.hasPictureData)
+            let key = try json.encode(id)
+            var fields = try json.encode(header)
+            let items = #","items":["#.utf8
+            // Colon, optional comma, the removed brace and four closing brackets.
+            let room = InboxCache.maxBytes - data.count - key.count - fields.count - items.count - (first ? 4 : 5)
+            let rows: [Data]
+            if let tail = tails[id], tail.items == feed.items { rows = tail.rows }
+            else {
+                rows = try feed.items.map { try json.encode($0) }
+                encodedTails += 1
             }
-            copy.feeds[id] = feed.items.isEmpty ? nil : feed
+            kept[id] = (feed.items, rows)
+            var size = 0, start = rows.endIndex
+            for index in rows.indices.reversed() {
+                let next = size + rows[index].count + (start == rows.endIndex ? 0 : 1)
+                guard next <= room else { break }
+                size = next
+                start = index
+            }
+            if room < 0 || !rows.isEmpty && size == 0 { break }
+            if start > 0 {
+                header.hasMore = true
+                fields = try json.encode(header)
+            }
+            if !first { data.append(contentsOf: ",".utf8) }
+            first = false
+            data.append(key)
+            data.append(contentsOf: ":".utf8)
+            fields.removeLast()
+            data.append(fields)
+            data.append(contentsOf: items)
+            for index in start..<rows.endIndex {
+                if index != start { data.append(contentsOf: ",".utf8) }
+                data.append(rows[index])
+            }
+            data.append(contentsOf: "]}".utf8)
+            if start > 0 { break }
         }
-        let data = try encoder.encode(copy)
-        guard data.count <= Self.maxBytes else { throw LinkIssue.storage }
+        tails = kept
+        data.append(contentsOf: "}}".utf8)
+        guard data.count <= InboxCache.maxBytes else { throw LinkIssue.storage }
         return data
     }
 }
@@ -361,6 +466,7 @@ struct InboxCache: Codable {
     func save(_ record: PhoneRecord, completion: @escaping @MainActor (Bool) -> Void)
     func withdraw(_ record: PhoneRecord) -> Bool
     func cache(_ snapshot: InboxCache)
+    func finishJournal()
     func flush()
     /// Only for a user who forgets the Mac.
     func erase() throws
@@ -368,11 +474,43 @@ struct InboxCache: Codable {
     var hasRecord: Bool { get }
     /// Where the chosen files lie. Goes with everything else in `erase`.
     var files: URL { get }
+    func cleanFiles(keeping names: Set<String>)
+    func reserveFile(_ name: String) -> Bool
 }
 
 extension CoreDisk {
+    func finishJournal() { flush() }
     var hasRecord: Bool { false }
     var files: URL { URL.temporaryDirectory.appending(path: "files", directoryHint: .isDirectory) }
+    func cleanFiles(keeping names: Set<String>) {}
+    func reserveFile(_ name: String) -> Bool { true }
+}
+
+/// Only the handoff is locked. Encoding and writing run together on the history queue.
+private final class CacheWriter: @unchecked Sendable {
+    private let handoff = OSAllocatedUnfairLock(initialState: (running: false, next: InboxCache?.none))
+    private var encoder = InboxEncoder()
+
+    func submit(_ snapshot: InboxCache, on queue: DispatchQueue, write: @escaping (Data) throws -> Void) {
+        let start = handoff.withLock { state in
+            state.next = snapshot
+            guard !state.running else { return false }
+            state.running = true
+            return true
+        }
+        guard start else { return }
+        queue.async { [self] in
+            while let value = take() { try? write(encoder.encode(value)) }
+        }
+    }
+
+    private func take() -> InboxCache? {
+        handoff.withLock { state in
+            guard let value = state.next else { state.running = false; return nil }
+            state.next = nil
+            return value
+        }
+    }
 }
 
 @MainActor final class ProtectedDisk: CoreDisk {
@@ -380,15 +518,28 @@ extension CoreDisk {
     var files: URL { directory.appending(path: "files", directoryHint: .isDirectory) }
     private let journal = DispatchQueue(label: "HerdrLink.outbox", qos: .userInitiated)
     private let history = DispatchQueue(label: "HerdrLink.cache", qos: .utility)
+    private var writer = CacheWriter()
+    private let writingCache: ((Data) -> Void)?
+    private let listingFiles: (URL) -> [String]
+    private let sweep = OSAllocatedUnfairLock(initialState: (known: Set<String>?.none, removing: String?.none))
+    private var foundRecord: Bool?
 
-    init(directory: URL = URL.applicationSupportDirectory.appending(path: "HerdrLink2", directoryHint: .isDirectory)) {
+    init(directory: URL = URL.applicationSupportDirectory.appending(path: "HerdrLink2", directoryHint: .isDirectory),
+         writingCache: ((Data) -> Void)? = nil,
+         listingFiles: @escaping (URL) -> [String] = { (try? FileManager.default.contentsOfDirectory(atPath: $0.path)) ?? [] }) {
         self.directory = directory
+        self.writingCache = writingCache
+        self.listingFiles = listingFiles
     }
 
     func load(_ receive: @escaping @MainActor (PhoneRecord?, InboxCache?) -> Void) {
-        journal.async { [directory] in
+        journal.async { [weak self, directory, history] in
             let decoder = JSONDecoder()
-            let record = try? decoder.decode(PhoneRecord.self, from: Data(contentsOf: directory.appending(path: "phone")))
+            let phone = directory.appending(path: "phone")
+            let record = try? decoder.decode(PhoneRecord.self, from: Data(contentsOf: phone))
+            let found = record != nil || Self.mayExist(phone)
+            // A demo can end before the last real snapshot has finished.
+            history.sync {}
             let cacheURL = directory.appending(path: "inbox")
             var snapshot: InboxCache?
             if let address = record?.address,
@@ -399,7 +550,11 @@ extension CoreDisk {
                 cache.trim()
                 snapshot = cache
             }
-            DispatchQueue.main.async { [snapshot] in receive(record, snapshot) }
+            DispatchQueue.main.async { [weak self, snapshot] in
+                self?.foundRecord = found
+                receive(record, snapshot)
+                self?.foundRecord = nil
+            }
         }
     }
 
@@ -415,8 +570,34 @@ extension CoreDisk {
     }
 
     func cache(_ snapshot: InboxCache) {
-        history.async { [directory] in
-            try? Self.write(snapshot.encoded(), to: "inbox", in: directory)
+        writer.submit(snapshot, on: history) { [directory, writingCache] bytes in
+            writingCache?(bytes)
+            try Self.write(bytes, to: "inbox", in: directory)
+        }
+    }
+
+    // File names are unique. Reserve a new one before creating its folder,
+    // even if a directory listing is already on its way.
+    func reserveFile(_ name: String) -> Bool {
+        sweep.withLock { state in
+            guard state.removing != name else { return false }
+            state.known?.insert(name)
+            return true
+        }
+    }
+
+    func cleanFiles(keeping names: Set<String>) {
+        sweep.withLock { $0.known = names }
+        history.async { [files, sweep, listingFiles] in
+            for name in listingFiles(files) {
+                let remove = sweep.withLock { state in
+                    guard state.known?.contains(name) == false else { return false }
+                    state.removing = name
+                    return true
+                }
+                if remove { try? FileManager.default.removeItem(at: files.appending(path: name)) }
+            }
+            sweep.withLock { $0 = (nil, nil) }
         }
     }
 
@@ -445,6 +626,17 @@ extension CoreDisk {
         try url.setResourceValues(flags)
     }
 
+    func finishJournal() {
+        var task = UIBackgroundTaskIdentifier.invalid
+        @MainActor func done() {
+            guard task != .invalid else { return }
+            UIApplication.shared.endBackgroundTask(task)
+            task = .invalid
+        }
+        task = UIApplication.shared.beginBackgroundTask { MainActor.assumeIsolated { done() } }
+        journal.async { DispatchQueue.main.async { done() } }
+    }
+
     func flush() {
         journal.sync {}
         history.sync {}
@@ -452,12 +644,13 @@ extension CoreDisk {
 
     func erase() throws {
         flush()
+        writer = CacheWriter()
         if FileManager.default.fileExists(atPath: directory.path) {
             try FileManager.default.removeItem(at: directory)
         }
     }
 
-    var hasRecord: Bool { Self.mayExist(directory.appending(path: "phone")) }
+    var hasRecord: Bool { foundRecord ?? Self.mayExist(directory.appending(path: "phone")) }
 
     /// False only when the system says that there is nothing. A question that failed is no answer.
     nonisolated static func mayExist(_ url: URL) -> Bool {

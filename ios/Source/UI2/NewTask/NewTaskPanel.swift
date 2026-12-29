@@ -12,6 +12,8 @@ struct NewTaskPanel: View {
     @State private var focus = EditorFocus()
     /// Fixed from the moment the panel opens. News from the Mac never move it.
     @State private var folder: Launches.Folder?
+    /// Where the last task started, when no session is there any more. Until the user has chosen.
+    @State private var lost: String?
     /// Why the Mac did not take the task at once. The text is still here then.
     @State private var refusal: String?
     @State private var isFinding = false
@@ -128,6 +130,7 @@ struct NewTaskPanel: View {
         // Its folders are other ones.
         folder = nil
         refusal = nil
+        lost = nil
         fix()
     }
 
@@ -181,7 +184,8 @@ struct NewTaskPanel: View {
     /// Folders, or model and effort: they lie over the panel, which keeps its size.
     @ViewBuilder private var pageAbove: some View {
         if isFinding {
-            FolderFinder(folders: folders, sessions: mac.sessions, chosen: isThere ? place : nil, title: app.actions.title) { choice in
+            FolderFinder(folders: folders, sessions: mac.sessions, chosen: isThere ? place : nil, title: app.actions.title,
+                         search: mac.hasHistory ? { look(for: $0) } : nil, terminal: mac.accepts ? { goThere() } : nil) { choice in
                 if let choice { choose(choice) }
                 // The keyboard goes back to the task before the field is gone.
                 if app.launches.agent != .shell { focus.focus() }
@@ -195,6 +199,20 @@ struct NewTaskPanel: View {
             }
             .transition(.opacity)
         }
+    }
+
+    /// A conversation from before goes on in its folder, whether anybody is there or not.
+    private func look(for name: String) {
+        focus.dismiss()
+        done()
+        app.history.show(in: pane.column, of: mac, looking: name)
+    }
+
+    /// No session has been there yet: a terminal can go to every folder, and is one itself then.
+    private func goThere() {
+        app.launches.chose()
+        refusal = app.launches.start(.shell, in: .home, on: mac, from: pane.column, usesDraft: false, app: app)
+        if refusal == nil { done() } else { isFinding = false }
     }
 
     private func engineRow(_ kind: AgentKind) -> some View {
@@ -221,17 +239,20 @@ struct NewTaskPanel: View {
         .buttonStyle(.link).accessibilityIdentifier("taskHistory")
     }
 
-    private var opening: Launches.Folder {
-        Launches.start(Launches.folders(mac.sessions), sessions: mac.sessions, here: [here ?? app.store.focus].compactMap { $0 }.first { app.store.of($0) === mac }, last: app.launches.lastFolder)
-    }
+    /// The session that it is about.
+    private var begun: SessionID? { [here ?? app.store.focus].compactMap { $0 }.first { app.store.of($0) === mac } }
+    private var opening: Launches.Folder { Launches.start(folders, sessions: mac.sessions, here: begun, last: app.launches.lastFolder) }
 
     private func fix() {
-        if folder == nil, !app.launches.mustChoose, !mac.sessions.isEmpty { folder = opening }
+        guard folder == nil, !app.launches.mustChoose, !mac.sessions.isEmpty else { return }
+        folder = opening
+        if !mac.sessions.contains(where: { $0.id == begun }), let last = app.launches.lastFolder, Launches.isLost(last, folders) { lost = last.title }
     }
 
     private func choose(_ option: Launches.Folder) {
         folder = option
         refusal = nil
+        lost = nil
         app.launches.chose()
     }
 
@@ -249,12 +270,14 @@ struct NewTaskPanel: View {
 
     /// Which of several folders with this name it is.
     private func detail(_ place: Launches.Folder) -> String? {
+        if let lost { return "上次的 \(lost) 没开着" }
         if isTight { return app.store.title(mac) }
-        if let parent = place.parent { return "在 \(parent) 里" }
+        if let parent = place.parent { return Self.inside(parent) }
         guard let card = Launches.unclear(place, mac.sessions).first(where: { $0.id == place.like }) else { return nil }
         return Self.beside(app.actions.title(card))
     }
 
+    fileprivate static func inside(_ parent: String) -> String { "在 \(parent) 里" }
     fileprivate static func beside(_ title: String) -> String { "和「\(title)」在同一个目录" }
 
     private func spoken(_ place: Launches.Folder, _ isThere: Bool) -> String {
@@ -301,7 +324,9 @@ struct NewTaskPanel: View {
                 Image(systemName: place.like == nil ? "house" : "folder").font(.system(.footnote, weight: .medium)).foregroundStyle(Tone.dim)
             }
             VStack(alignment: .leading, spacing: 0) {
-                Text(isThere ? place.title : "选目录").role(.liveStrong).foregroundStyle(Tone.ink).lineLimit(1).truncationMode(.middle)
+                // Without a second line for it the name says itself which of two it is.
+                let says = type.isAccessibilitySize || detail != place.parent.map(Self.inside)
+                Text(isThere ? says ? place.told : place.title : "选目录").role(.liveStrong).foregroundStyle(Tone.ink).lineLimit(1).truncationMode(.middle)
                 // Inside of the button, so that the panel is as high for every folder.
                 // Very large text cuts it to nothing. The menu and VoiceOver say it.
                 if isThere, !type.isAccessibilitySize, let detail {
@@ -348,7 +373,7 @@ private struct EngineSheet: View {
             ScrollView {
                 EnginePicker(models: models, current: engines.choice(for: kind),
                              follow: .init(name: "跟随 Mac", note: app.launches.macEngine(kind)),
-                             issue: !app.launches.mac.accepts ? "连上 Mac 后才能选" : models == nil && engines.failed.contains(kind) ? "没有收到 Mac 的回音" : nil,
+                             issue: app.launches.mac.isSilent ? "连上 Mac 后才能选" : models == nil && engines.failed.contains(kind) ? "没有收到 Mac 的回音" : nil,
                              retry: app.launches.mac.accepts ? { Task { await engines.load(kind) } } : nil) { engines.choose($0, for: kind) }
             }
             .scrollIndicators(.hidden)
@@ -402,6 +427,9 @@ private struct FolderFinder: View {
     let sessions: [SessionCard]
     let chosen: Launches.Folder?
     let title: (SessionCard) -> String
+    /// Ways on when it is not there. Nil: this Mac cannot do that now.
+    let search: ((String) -> Void)?
+    let terminal: (() -> Void)?
     let choose: (Launches.Folder?) -> Void
     @State private var text = ""
     @FocusState private var focused: Bool
@@ -428,6 +456,9 @@ private struct FolderFinder: View {
             }
         }
     }
+
+    /// Of a whole path only the end, as in the list above.
+    private var name: String { text.split(separator: "/").last.map { $0.trimmingCharacters(in: .whitespaces) } ?? text }
 
     var body: some View {
         let lines = lines
@@ -466,8 +497,17 @@ private struct FolderFinder: View {
                         .accessibilityIdentifier(line.name)
                     }
                     if lines.isEmpty {
-                        Text("没有打开的会话在这样的目录里。先在 Mac 上到那里开一个会话。").role(.live).foregroundStyle(Tone.dim)
-                            .fixedSize(horizontal: false, vertical: true).frame(maxWidth: .infinity, alignment: .leading).padding(.vertical, Space.m)
+                        VStack(spacing: Space.s) {
+                            Text("现在没有会话开在这样的目录里。").role(.live).foregroundStyle(Tone.dim)
+                                .fixedSize(horizontal: false, vertical: true).frame(maxWidth: .infinity, alignment: .leading)
+                            if let search {
+                                Button("找那里以前的对话") { search(name) }.accessibilityIdentifier("folderHistory")
+                            }
+                            if let terminal {
+                                Button("开个终端，自己过去") { terminal() }.accessibilityIdentifier("folderTerminal")
+                            }
+                        }
+                        .buttonStyle(.pill(.raised)).padding(.vertical, Space.m)
                     }
                 }
             }

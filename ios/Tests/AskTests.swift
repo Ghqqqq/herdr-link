@@ -76,6 +76,32 @@ final class AskTests: XCTestCase {
         XCTAssertFalse(gate.isOpen(inbox, now: 1))
     }
 
+    /// The last points of a page that runs out count as standing, but only so far as no other answer
+    /// can have been under the finger. Measured: about seven points in 0.43 seconds.
+    func testAPageThatRunsOutCountsAsStanding() {
+        let one = prompt("p1")
+        func at(_ y: CGFloat, _ prompt: Prompt) -> AnswerGate.Picture { picture(prompt, at: place.offsetBy(dx: 0, dy: y)) }
+        var gate = AnswerGate()
+        for step in 0...26 { gate.glided(at(-7 * (1 - pow(1 - CGFloat(step) / 26, 2)), one), at: inbox, now: Double(step) / 60) }
+        gate.painted(at(-7, one), at: inbox, now: 0.45)
+        XCTAssertTrue(gate.isOpen(inbox, now: 0.46))
+        XCTAssertNotNil(gate.pass(.option("1"), at(-7, one), at: inbox, touch: .init(down: 0.46, point: CGPoint(x: middle.x, y: middle.y - 7)), now: 0.5))
+        // Further than that it begins again, however slowly it goes.
+        gate = AnswerGate()
+        for step in 0...40 { gate.glided(at(CGFloat(step), one), at: inbox, now: Double(step) * 0.04) }
+        XCTAssertFalse(gate.isOpen(inbox, now: 1.6))
+        // And another request in the same place always does.
+        gate = AnswerGate()
+        gate.glided(at(0, one), at: inbox, now: 0)
+        gate.glided(at(1, prompt("p2")), at: inbox, now: 1)
+        XCTAssertFalse(gate.isOpen(inbox, now: 1.1))
+        // What moves without a finger is not a page that runs out.
+        gate = AnswerGate()
+        gate.painted(at(0, one), at: inbox, now: 0)
+        gate.painted(at(4, one), at: inbox, now: 1)
+        XCTAssertFalse(gate.isOpen(inbox, now: 1.1))
+    }
+
     func testEachColumnStandsForItself() {
         let shown = picture(prompt("p1"))
         var gate = AnswerGate()
@@ -133,6 +159,12 @@ final class AskTests: XCTestCase {
         XCTAssertFalse(AnswerGate.fits(.options(["continue"]), multi))
         XCTAssertTrue(AnswerGate.fits(.text("both"), multi))
         XCTAssertFalse(AnswerGate.fits(.text(""), multi))
+        XCTAssertFalse(AnswerGate.fits(.both(["1"], "x"), multi), "Only where the assistant takes both")
+        var all = multi
+        all.takesEveryTick = true
+        XCTAssertTrue(AnswerGate.fits(.options([]), all))
+        XCTAssertTrue(AnswerGate.fits(.both([], "x"), all))
+        XCTAssertFalse(AnswerGate.fits(.both(["9"], "x"), all) || AnswerGate.fits(.both(["1"], ""), all))
     }
 
     /// Cards come, go, change, fold, move and scroll while fingers come down and go

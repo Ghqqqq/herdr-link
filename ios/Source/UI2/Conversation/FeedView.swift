@@ -9,83 +9,51 @@ struct FeedView: View {
     let memory: FeedMemory
     @Environment(AppModel.self) private var app
     @Environment(Pane.self) private var pane
+    @Environment(\.isCovered) private var isCovered
     /// First item that is laid out. nil: only the last few rows, for the first picture.
     @State private var start: String?
+    /// How many rows from there. Only while the first picture of an older place is new, nil: all of them.
+    @State private var limit: Int?
+    /// The Mac did not bring the older messages.
+    @State private var missesOlder = false
+    @State private var isHere = false
     @State private var isFilling = false
+    @State private var isFinishing = false
+    @State private var pages: [String: Ready] = [:]
     @State private var loadsOlder = false
     /// The last message by the user is above the page.
     @State private var askIsAbove = false
-    /// The first messages are simply there. Only what comes later moves in.
-    @State private var hadRows = false
+    /// The first messages are simply there, and so is what has come while nobody looked.
+    /// Only what comes later moves in.
+    @State private var isFollowing = false
+    /// The row that the inbox has sent somebody to, for a moment, or until a finger comes.
+    @State private var wanted: (row: String, since: TimeInterval)?
     /// Lower edge of the visible part. Buttons of a long request stay above it.
     @State private var floor: CGFloat = .infinity
     @State private var phraseHeight: CGFloat = Size.touch
     /// Height of the visible part.
     @State private var room: CGFloat = 400
 
-    private static let few = 8, step = 6, many = 160
+    private static let few = 8, step = 6, many = 160, page = 16
+
+    init(chat: Conversation, card: SessionCard?, memory: FeedMemory) {
+        self.chat = chat
+        self.card = card
+        self.memory = memory
+        _start = State(initialValue: memory.place?.item)
+        _limit = State(initialValue: memory.place == nil ? nil : Self.page)
+    }
 
     var body: some View {
-        // The number belongs to the text. A task below begins later than this.
-        let deck = memory.dealer.deck(chat.items), epoch = Purge.epoch
-        let first = first(deck)
-        // The open request shows this plan or question itself.
-        let end = isInRequest(deck.rows.last) ? deck.rows.count - 1 : deck.rows.count
-        let ask = deck.lastAsk
-        ScrollView {
-            VStack(alignment: .leading, spacing: 0) {
-                FeedProbe(keeper: memory.keeper).frame(width: 0, height: 0)
-                if let reason = chat.unavailable { NoRecord(isFresh: FeedWords.isFresh(card, reason), reason: reason) }
-                if first > 0 || chat.hasMore, !deck.rows.isEmpty {
-                    Text(loadsOlder ? "正在取更早的内容" : "更早的内容").role(.note).foregroundStyle(Tone.quiet)
-                        .frame(maxWidth: .infinity, minHeight: Size.touch)
-                }
-                ForEach(Array(zip(deck.rows.indices, deck.rows))[min(first, end)..<end], id: \.1.id) { index, row in
-                    FeedRowView(row: row, time: deck.times[row.id], chat: chat, memory: memory).equatable()
-                        .background(alignment: .top) {
-                            if index == ask {
-                                FeedProbe(keeper: memory.keeper, name: "ask").frame(height: 0).accessibilityHidden(true)
-                                    .onGeometryChange(for: Bool.self) { $0.frame(in: .scrollView).minY < -8 } action: { askIsAbove = $0 }
-                            }
-                        }
-                        .padding(.top, FeedRowView.gap(row, after: index > first ? deck.rows[index - 1] : nil))
-                        .transition(.offset(y: 44).combined(with: .opacity))
-                }
-                FeedTail(chat: chat, card: card, keeper: memory.keeper, last: deck.rows.last, plan: end < deck.rows.count ? Self.plan(deck.rows.last) : nil,
-                         toStart: ask != nil && (askIsAbove || first > (ask ?? 0)) ? { toAsk() } : nil)
-            }
-            .padding(.horizontal, Margin.text).padding(.top, Space.m).padding(.bottom, Space.l + (offersPhrases ? phraseHeight : 0))
-            .readingWidth()
-            // Whatever a row wants, the page is as wide as its column. A lower
-            // limit is what keeps a frame from growing with its content.
-            .frame(minWidth: 0, maxWidth: .infinity)
-            .transaction(value: deck.rows.last?.id) { if !hadRows { $0.animation = nil } }
-            .motion(.move, value: deck.rows.last?.id)
-            .coordinateSpace(.named("feed"))
-        }
-        .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { floor = $0.maxY; room = $0.height }
-        .onGeometryChange(for: CGFloat.self) { $0.frame(in: .named("session")).minY } action: { memory.keeper.top = $0 }
-        .environment(\.promptFloor, floor)
-        .onChange(of: deck.rows.isEmpty, initial: true) { _, isEmpty in hadRows = !isEmpty }
-        .scrollDismissesKeyboard(.interactively)
-        // Only what is laid out. `fill` prepares the rest before it is.
-        .task(id: chat.items.count) { await prepare(deck.rows[min(first, end)..<end].flatMap(\.items), since: epoch) }
-        .onChange(of: chat.request.gen, initial: true) { _, gen in memory.follow(gen) }
-        .task {
-            // The rest follows once the column has arrived.
-            try? await Task.sleep(for: .milliseconds(520))
-            fill()
-        }
-        .onChange(of: memory.keeper.isNearTop) { _, near in if near { fill() } }
-        .onChange(of: memory.keeper.isReading) { _, reading in
-            memory.mark = reading ? chat.items.last?.id : nil
-            if reading { fill() }
-        }
-        .onChange(of: deck.rows.count) { trim(deck) }
-        .onChange(of: memory.jump) { toAsk() }
+        let deck = memory.dealer.deck(chat)
+        let new = deck.place(of: memory.mark).map { deck.rows.count - 1 - $0 } ?? 0
+        messages(deck)
         // Whoever comes back for a request finds it, not the place where he read before.
-        .onChange(of: [card?.prompt?.id ?? "", pane.isShown ? "shown" : ""]) {
-            if !pane.isShown, card?.prompt != nil { memory.keeper.toEnd(animated: false) }
+        .onChange(of: [card?.prompt?.id ?? "", pane.isShown ? "shown" : ""]) { old, new in
+            guard !pane.isShown, card?.prompt != nil else { return }
+            // A page that a link has opened gives the place back, when nothing new was asked.
+            if old[0] == new[0], app.router.route.session == chat.id, app.router.route.page != nil { return }
+            memory.keeper.toEnd(animated: false)
         }
         // The options of a new question would stand behind the keyboard. Who is writing goes on.
         .onChange(of: card?.prompt?.title) { _, title in
@@ -102,32 +70,252 @@ struct FeedView: View {
                 .padding(.bottom, pane.isTypedOver ? -memory.barHeight : 0).offset(y: pane.isTypedOver ? Space.s : 0)
                 .overlay(alignment: .top) {
                     if memory.keeper.isReading, !memory.focus.listsCommands {
-                        let new = deck.place(of: memory.mark).map { deck.rows.count - 1 - $0 } ?? 0
                         latest(new: new, waits: waits).offset(y: -Size.touch - Space.xs)
                     }
                 }
                 .motion(.strip, value: memory.keeper.isReading)
-                .overlay(alignment: .top) { phrases }
+                .overlay(alignment: .top) { PhrasePlace(chat: chat, card: card, column: pane.column, memory: memory, fits: offersPhrases, height: $phraseHeight) }
                 // VoiceOver reads the messages before the place to answer.
                 .accessibilityElement(children: .contain).accessibilitySortPriority(-1)
         }
     }
 
+    private func messages(_ deck: FeedDeck) -> some View {
+        // The number belongs to the text. A task below begins later than this.
+        let epoch = Purge.epoch
+        let first = first(deck)
+        // The open request shows this plan or question itself.
+        let all = isInRequest(deck.rows.last) ? deck.rows.count - 1 : deck.rows.count
+        let end = min(all, first + (limit ?? Self.many))
+        let ask = deck.lastAsk
+        return page(deck, first: first, all: all, end: end, ask: ask, epoch: epoch)
+        // What has come into sight is read. The router knows who looks.
+        .onChange(of: [showsEnd ? "end" : "", chat.isStale ? "" : "live", chat.items.last?.id ?? ""], initial: true) { app.router.shows(end: showsEnd, of: chat.id) }
+        // Comes back to what the connection has interrupted.
+        .onChange(of: app.canAct && !chat.isStale) { _, isLive in if isLive, memory.keeper.isNearTop { missesOlder = false; fill() } }
+        .task {
+            // The rest follows once the column has arrived.
+            try? await Task.sleep(for: .milliseconds(520))
+            guard !Task.isCancelled else { return }
+            finish()
+            fill()
+        }
+        .onChange(of: memory.keeper.returns) { latestWindow() }
+        .onChange(of: memory.keeper.isNearBottom) { _, near in if near, limit == nil { finish() } }
+        .onChange(of: memory.keeper.isNearTop) { _, near in if near { fill() } }
+        .onChange(of: memory.keeper.isReading) { _, reading in
+            memory.mark = reading ? chat.items.last?.id : nil
+            if reading {
+                if start == nil {
+                    let current = memory.dealer.deck(chat)
+                    start = current.rows.dropFirst(self.first(current)).first?.items.first?.id
+                }
+                fill()
+            } else { trim() }
+        }
+        .onChange(of: deck.rows.count) { trim() }
+        .onChange(of: memory.jump) { toAsk() }
+        .onChange(of: app.router.wantsMessage, initial: true) { _, nonce in want(nonce, in: memory.dealer.deck(chat)) }
+        // The Mac's own list can give it another place.
+        .onChange(of: placeOfWanted(deck)) { toWanted() }
+    }
+
+    private struct Source: Equatable {
+        let id: String
+        let text: String
+        let epoch: Int
+        let gen: String?
+    }
+    private struct Ready {
+        let source: Source
+        let page: MarkdownPages.Page
+    }
+    private struct Line: Identifiable {
+        let index: Int
+        let row: FeedRow
+        let time: Int64?
+        let gap: CGFloat
+        var page: MarkdownPages.Page?
+        var id: String { row.id }
+    }
+
+    /// Only this small slice may be captured by SwiftUI. Keeping the whole
+    /// deck in a closure would copy the row array and both indices on write.
+    private func lines(_ deck: FeedDeck, _ range: Range<Int>, epoch: Int) -> ([Line], [Source]) {
+        var missing: [Source] = []
+        let gen = chat.request.gen
+        let lines = range.map { index in
+            let row = deck.rows[index]
+            let gap = FeedRowView.gap(row, after: index > range.lowerBound ? deck.rows[index - 1] : nil)
+            var line = Line(index: index, row: row, time: deck.times[row.id], gap: gap)
+            let text: String
+            switch row {
+            case .assistant(let item): text = item.text ?? ""
+            case .plan(let item): text = FeedWords.plan(item.text ?? "").body
+            default: return line
+            }
+            let source = Source(id: row.id, text: text, epoch: epoch, gen: gen)
+            if let ready = pages[row.id], ready.source == source { line.page = ready.page }
+            else if let cached = MarkdownPages.cached(text) { line.page = cached }
+            else { missing.append(source) }
+            return line
+        }
+        return (lines, missing)
+    }
+
+    private func render(_ sources: [Source]) async {
+        guard !sources.isEmpty else { return }
+        var next: [String: Ready] = [:]
+        for source in sources.reversed() {
+            guard let page = await MarkdownPages.prepared(source.text, since: source.epoch),
+                  source.gen == chat.request.gen else { return }
+            next[source.id] = Ready(source: source, page: page)
+        }
+        guard !Task.isCancelled, sources.first?.epoch == Purge.epoch else { return }
+        memory.keeper.willMoveRows()
+        pages = next
+    }
+
+    /// The messages and what follows them. In two pieces, one is too much for the compiler.
+    private func page(_ deck: FeedDeck, first: Int, all: Int, end: Int, ask: Int?, epoch: Int) -> some View {
+        let last = deck.rows.last, plan = all < deck.rows.count ? Self.plan(last) : nil
+        let (lines, missing) = lines(deck, min(first, end)..<end, epoch: epoch)
+        // New answers enter already dressed, together on the first screen.
+        // A replacement keeps its row and its room until the page is ready.
+        let shown = missing.isEmpty ? lines : lines.filter { line in
+            if case .user(let item, _) = line.row, item.isLocal { return true }
+            guard memory.keeper.hasRows else { return false }
+            switch line.row {
+            case .assistant, .plan: return line.page != nil || memory.keeper.height(of: line.id) > 0
+            default: return true
+            }
+        }
+        let moving = end == all && !missing.isEmpty ? shown.last?.row : last
+        let hasPlace = deck.place(of: memory.place?.item) != nil
+        return ScrollView {
+            VStack(alignment: .leading, spacing: 0) {
+                FeedProbe(keeper: memory.keeper).frame(width: 0, height: 0)
+                if let reason = chat.unavailable { NoRecord(isFresh: FeedWords.isFresh(card, reason), reason: reason) }
+                if first > 0 || chat.hasMore, last != nil {
+                    OlderLine(loads: loadsOlder, retry: missesOlder && app.canAct ? { missesOlder = false; fill() } : nil)
+                }
+                ForEach(shown) { line in
+                    let row = line.row
+                    FeedRowView(row: row, time: line.time, page: line.page, chat: chat, memory: memory).equatable()
+                        .background(alignment: .top) {
+                            if line.index == ask {
+                                FeedProbe(keeper: memory.keeper, name: "ask").frame(height: 0).accessibilityHidden(true)
+                                    .onGeometryChange(for: Bool.self) { $0.frame(in: .scrollView).minY < -8 } action: { askIsAbove = $0 }
+                            }
+                            if row.id == wanted?.row { FeedProbe(keeper: memory.keeper, name: "wanted").frame(height: 0).accessibilityHidden(true) }
+                        }
+                        .onGeometryChange(for: CGRect.self) { $0.frame(in: .named("feed")) } action: { memory.keeper.place(row.id, at: $0) }
+                        .onDisappear { memory.keeper.forget(row.id) }
+                        .padding(.top, line.gap)
+                        .transition(.offset(y: 44).combined(with: .opacity))
+                }
+                if end == all {
+                    FeedTail(chat: chat, card: card, keeper: memory.keeper, last: last, plan: plan,
+                             toStart: ask != nil && (askIsAbove || first > (ask ?? 0)) ? { toAsk() } : nil)
+                        // The page goes to its new end at once, and the tail with it. On its own way
+                        // it would run through the words that have just come.
+                        .transaction(value: moving?.id) { $0.animation = nil }
+                }
+            }
+            .padding(.horizontal, Margin.text).padding(.top, Space.m).padding(.bottom, Space.l + (offersPhrases ? phraseHeight : 0))
+            .readingWidth()
+            // Whatever a row wants, the page is as wide as its column. A lower
+            // limit is what keeps a frame from growing with its content.
+            .frame(minWidth: 0, maxWidth: .infinity)
+            .transaction(value: moving?.id) { if !Self.moves(moving, isFollowing: isFollowing) { $0.animation = nil } }
+            .motion(.move, value: moving?.id)
+            .coordinateSpace(.named("feed"))
+        }
+        .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { floor = $0.maxY; room = $0.height }
+        .onGeometryChange(for: CGFloat.self) { $0.frame(in: .named("session")).minY } action: { memory.keeper.top = $0 }
+        .environment(\.promptFloor, floor)
+        .environment(\.feedKeeper, memory.keeper)
+        .onChange(of: moving != nil && !chat.isStale, initial: true) { isFollowing = $1 }
+        .onChange(of: end < all, initial: true) { memory.keeper.isPart = $1 }
+        .scrollDismissesKeyboard(.interactively)
+        // Only what is laid out. `fill` prepares the rest before it is.
+        .task(id: missing) { await render(missing) }
+        .onChange(of: chat.request.gen, initial: true) { old, gen in
+            memory.follow(gen)
+            // The same words may be somewhere else in another record, or nowhere.
+            guard old != nil, old != gen else { return }
+            pages = [:]
+            latestWindow()
+            missesOlder = false
+            if memory.keeper.isReading { memory.keeper.toEnd(animated: false) }
+        }
+        .onAppear {
+            isHere = true
+            if memory.place != nil, !hasPlace { memory.keeper.toEnd(animated: false) }
+        }
+        .onDisappear {
+            isHere = false
+            let deck = memory.dealer.deck(chat), spot = memory.keeper.spot
+            let item = spot.flatMap { spot in deck.rows.last { $0.id == spot.row }?.items.first?.id }
+            app.router.keep(spot.flatMap { spot in item.map { ReadingPlace(gen: chat.request.gen, item: $0, spot: spot, mark: memory.mark) } }, of: chat.id)
+        }
+    }
+
+    /// What the user has just sent always moves in, also without a connection.
+    static func moves(_ last: FeedRow?, isFollowing: Bool) -> Bool { isFollowing || last?.items.last?.isLocal == true }
+
+    /// The newest row is on the screen, and nothing lies over it.
+    private var showsEnd: Bool { pane.isShown && !isCovered && !memory.keeper.isReading }
+
     // MARK: The laid out piece
 
-    private func first(_ deck: FeedDeck) -> Int { deck.place(of: start) ?? max(0, deck.rows.count - Self.few) }
+    private func first(_ deck: FeedDeck) -> Int {
+        let index = deck.place(of: start) ?? max(0, deck.rows.count - Self.few)
+        if !memory.keeper.isReading, limit == nil { return max(index, deck.rows.count - Self.many) }
+        return index
+    }
+
+    /// Grow below a restored place. Once full, move the window along with
+    /// the reader, in the same small steps in either direction.
+    private func finish() {
+        guard !isFinishing else { return }
+        isFinishing = true
+        Task {
+            defer { isFinishing = false; fill() }
+            while isHere, limit != nil || memory.keeper.isNearBottom {
+                let deck = memory.dealer.deck(chat), first = first(deck), size = limit ?? Self.many
+                let end = min(deck.rows.count, first + size)
+                guard end < deck.rows.count else { limit = nil; return }
+                let next = min(deck.rows.count, end + Self.step)
+                let version = chat.revision, old = start
+                await prepare(deck.rows[end..<next].flatMap(\.items), since: Purge.epoch)
+                guard isHere, !Task.isCancelled else { return }
+                guard start == old, chat.revision == version else { continue }
+                if size < Self.many {
+                    limit = next < deck.rows.count && next - first < Self.many ? next - first : nil
+                } else {
+                    guard memory.keeper.isNearBottom, !memory.keeper.isNearTop, memory.keeper.isReading else { return }
+                    grow(to: next - Self.many, of: deck)
+                }
+                try? await Task.sleep(for: .milliseconds(20))
+            }
+        }
+    }
 
     /// Adds rows above until there are some screens in reserve, then asks the Mac.
     private func fill() {
-        guard !isFilling else { return }
+        guard !isFilling, limit == nil else { return }
         isFilling = true
         Task {
             defer { isFilling = false }
-            while memory.keeper.isNearTop {
-                let deck = memory.dealer.deck(chat.items), first = first(deck)
+            while isHere, memory.keeper.isNearTop {
+                let deck = memory.dealer.deck(chat), first = first(deck)
                 if first > 0 {
                     let next = max(0, first - Self.step)
+                    let version = chat.revision, old = start
                     await prepare(deck.rows[next..<first].flatMap(\.items), since: Purge.epoch)
+                    guard isHere, !Task.isCancelled else { return }
+                    guard start == old, chat.revision == version, memory.keeper.isNearTop else { continue }
                     grow(to: next, of: deck)
                     try? await Task.sleep(for: .milliseconds(20))
                 } else {
@@ -135,8 +323,9 @@ struct FeedView: View {
                     start = deck.rows.first?.items.first?.id
                     let count = chat.items.count
                     loadsOlder = true
-                    await chat.loadOlder()
+                    let hasCome = await chat.loadOlder()
                     loadsOlder = false
+                    missesOlder = !hasCome
                     guard chat.items.count > count else { return }
                 }
             }
@@ -145,14 +334,34 @@ struct FeedView: View {
 
     private func grow(to index: Int, of deck: FeedDeck) {
         guard deck.rows.indices.contains(index) else { return }
-        memory.keeper.willAddAbove()
+        memory.keeper.willMoveRows()
         start = deck.rows[index].items.first?.id
     }
 
-    /// A session that works all day does not keep everything on the screen.
-    private func trim(_ deck: FeedDeck) {
-        guard !memory.keeper.isReading, deck.rows.count - first(deck) > Self.many else { return }
+    private func latestWindow() {
+        start = nil
+        limit = nil
+        memory.keeper.forgetRows()
+    }
+
+    private func trim() {
+        guard !memory.keeper.isReading, limit == nil else { return }
+        let deck = memory.dealer.deck(chat)
+        guard let first = deck.place(of: start), deck.rows.count - first > Self.many else { return }
         start = deck.rows[deck.rows.count - Self.many / 3].items.first?.id
+    }
+
+    private func jump(to place: Int, of deck: FeedDeck) {
+        let index = max(0, place - 2)
+        if deck.rows.count - index > Self.many {
+            limit = Self.page
+            start = deck.rows[index].items.first?.id
+            memory.keeper.forgetRows()
+            finish()
+        } else {
+            limit = nil
+            grow(to: index, of: deck)
+        }
     }
 
     private func prepare(_ items: [FeedItem], since epoch: Int) async {
@@ -169,11 +378,11 @@ struct FeedView: View {
 
     /// Brings the last message of the user to the top. The answer begins there.
     private func toAsk() {
-        let deck = memory.dealer.deck(chat.items)
+        let deck = memory.dealer.deck(chat)
         guard let ask = deck.lastAsk else { return }
-        guard first(deck) > ask else { memory.keeper.show("ask"); return }
+        if memory.keeper.show("ask") { return }
         memory.keeper.hold()
-        grow(to: max(0, ask - 2), of: deck)
+        jump(to: ask, of: deck)
         Task {
             for _ in 0..<10 {
                 try? await Task.sleep(for: .milliseconds(30))
@@ -182,32 +391,46 @@ struct FeedView: View {
         }
     }
 
+    private func want(_ nonce: String?, in deck: FeedDeck) {
+        guard let nonce, app.router.route.session == chat.id else { return }
+        app.router.wantsMessage = nil
+        let row = deck.rows.first { $0.items.first?.nonce == nonce }
+        wanted = row.map { ($0.id, CACurrentMediaTime()) }
+        toWanted()
+    }
+
+    private func placeOfWanted(_ deck: FeedDeck) -> Int? {
+        guard let wanted, CACurrentMediaTime() - wanted.since < 3 else { return nil }
+        return deck.rows.firstIndex { $0.id == wanted.row }
+    }
+
+    /// A message that did not go out, from its line in the inbox. As the last one it is in sight already.
+    private func toWanted() {
+        guard let wanted else { return }
+        let deck = memory.dealer.deck(chat)
+        func here() -> Int? {
+            let age = CACurrentMediaTime() - wanted.since
+            // Later than this somebody is reading, also without having touched it.
+            return age < 3 && FingerWatch.rest > age ? memory.dealer.deck(chat).rows.firstIndex { $0.id == wanted.row } : nil
+        }
+        guard let place = here() else { self.wanted = nil; return }
+        guard place < deck.rows.count - 1 else { memory.keeper.toEnd(animated: false); return }
+        memory.keeper.hold()
+        if first(deck) > place || place >= first(deck) + (limit ?? Self.many) { jump(to: place, of: deck) }
+        Task {
+            // It can still be on its way to its place.
+            for _ in 0..<14 {
+                try? await Task.sleep(for: .milliseconds(30))
+                guard here() == place else { return }
+                memory.keeper.show("wanted", animated: false)
+            }
+        }
+    }
+
     // MARK: 常用语
 
     /// Decides about the free place. The first letter only takes the row away, so nothing moves for it.
     private var offersPhrases: Bool { !app.phone.phrases.isEmpty && !chat.isGone && Phrases.fit(card, isWriting: memory.focus.isActive) }
-
-    private var phrases: some View {
-        let isShown = offersPhrases && chat.draft.isEmpty && chat.draftTarget == .same && !memory.keeper.isReading
-        return Color.clear.frame(height: 0).overlay(alignment: .bottom) {
-            if isShown {
-                PhraseRow(say: say) { memory.focus.dismiss(); memory.editsPhrases = true }
-                    .fixedSize(horizontal: false, vertical: true)
-                    .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { phraseHeight = $0 }
-                    .transition(.opacity)
-            }
-        }
-        .motion(.strip, value: isShown)
-    }
-
-    private func say(_ text: String) {
-        guard chat.draft.isEmpty, app.decisions.isMessage(in: chat.id) else { return }
-        chat.draft = text
-        // One that throws something away is asked about by the send key.
-        guard CommandSearch.called(text, in: app.store.commands(in: chat.id) ?? [])?.careful != true, chat.send(.submit) else { return }
-        Haptic.send.play()
-        memory.keeper.toEnd()
-    }
 
     // MARK: Requests
 
@@ -245,6 +468,58 @@ struct FeedView: View {
         .accessibilityLabel(new > 0 || waits ? "\(FeedWords.latest(new: new, waits: waits))，回到最新" : "回到最新")
         .accessibilityIdentifier("latest")
     }
+}
+
+/// 常用语 above the empty editor. A view of its own, because it follows every letter.
+private struct PhrasePlace: View {
+    let chat: Conversation
+    let card: SessionCard?
+    let column: Column
+    let memory: FeedMemory
+    let fits: Bool
+    @Binding var height: CGFloat
+    @Environment(AppModel.self) private var app
+
+    var body: some View {
+        let isShown = fits && chat.draft.isEmpty && chat.draftTarget == .same && !memory.keeper.isReading
+        Color.clear.frame(height: 0).overlay(alignment: .bottom) {
+            if isShown {
+                PhraseRow(say: say) { memory.focus.dismiss(); memory.editsPhrases = true }
+                    .fixedSize(horizontal: false, vertical: true)
+                    .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { height = $0 }
+                    .transition(.opacity)
+            }
+        }
+        .motion(.strip, value: isShown)
+        .onChange(of: chat.draft.isEmpty, initial: true) { _, isEmpty in memory.hasDraft = !isEmpty }
+    }
+
+    private func say(_ text: String) {
+        guard chat.draft.isEmpty, !app.history.opens(for: text, from: card, in: column), app.decisions.isMessage(in: chat.id) else { return }
+        chat.draft = text
+        // One that throws something away is asked about by the send key.
+        guard CommandSearch.called(text, in: app.store.commands(in: chat.id) ?? [])?.careful != true, chat.send(.submit) else { return }
+        Haptic.send.play()
+        memory.keeper.toEnd()
+    }
+}
+
+/// Stands above the first message that is laid out.
+private struct OlderLine: View {
+    let loads: Bool
+    /// The Mac did not answer.
+    let retry: (() -> Void)?
+
+    var body: some View {
+        Group {
+            if let retry, !loads {
+                Button(action: retry) { words("没能取到更早的内容，点一下重试").foregroundStyle(Tone.dim) }.buttonStyle(.fade).accessibilityIdentifier("olderRetry")
+            } else { words(loads ? "正在取更早的内容" : "更早的内容").foregroundStyle(Tone.quiet) }
+        }
+        .role(.note)
+    }
+
+    private func words(_ text: String) -> some View { Text(text).multilineTextAlignment(.center).frame(maxWidth: .infinity, minHeight: Size.touch) }
 }
 
 /// What comes after the last message. A view of its own, because it changes with
@@ -311,6 +586,8 @@ private struct NoRecord: View {
 private struct WrittenPlan: EnvironmentKey { static let defaultValue: String? = nil }
 
 extension EnvironmentValues {
+    @Entry var feedKeeper: FeedKeeper? = nil
+
     /// The plan of an open request as the assistant wrote it. The request itself
     /// was read from a screen, with lines cut to its width.
     var writtenPlan: String? {

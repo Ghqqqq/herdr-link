@@ -1,8 +1,22 @@
 import Foundation
 
+#if DEBUG
+final class ThreadCounts: @unchecked Sendable {
+    private let lock = NSLock()
+    private var main = 0, background = 0
+    var counts: (main: Int, background: Int) { lock.withLock { (main, background) } }
+    func record() {
+        lock.withLock { if Thread.isMainThread { main += 1 } else { background += 1 } }
+    }
+}
+#endif
+
 /// An append-only response keeps the same IDs even when its final block grows
 /// or changes kind. IDs are byte offsets, never String.Index values.
 enum Markdown {
+    #if DEBUG
+    static let parses = ThreadCounts()
+    #endif
     struct Block: Identifiable, Equatable, Sendable {
         let id: Int
         let kind: Kind
@@ -26,15 +40,21 @@ enum Markdown {
         let text: AttributedString
     }
 
-    static func parse(_ source: String) -> [Block] {
+    static func parse(_ source: String, limit: Int = .max) -> [Block] {
+        #if DEBUG
+        parses.record()
+        #endif
         let bytes = Array(source.utf8)
         let lines = bytes.split(separator: 10, omittingEmptySubsequences: false).map(Line.init)
         var blocks: [Block] = []
+        // One unit past the screen budget tells the reader that more follows.
+        var left = limit
         var i = 0
-        while i < lines.count {
+        while i < lines.count, left >= 0 {
             let line = lines[i]
             i += 1
             if line.content.isEmpty { continue }
+            left -= 1
             let kind: Kind
             switch line.prefix {
             case let .fence(mark, width, language):
@@ -61,7 +81,8 @@ enum Markdown {
                 var items: [ListItem] = []
                 var indents: [Int] = []
                 i -= 1
-                while i < lines.count, case let .item(number, checked, text) = lines[i].prefix {
+                while i < lines.count, left >= 0, case let .item(number, checked, text) = lines[i].prefix {
+                    left -= 1
                     let indent = lines[i].indent
                     while let last = indents.last, last > indent { indents.removeLast() }
                     if indents.last != indent { indents.append(indent) }

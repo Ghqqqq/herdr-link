@@ -409,6 +409,38 @@ final class UI2Tests: XCTestCase {
         XCTAssertEqual(LinkNotice(link: .refused("no"), inboxAt: nil)?.isPassing, false)
     }
 
+    func testUsageRows() {
+        func one(_ label: String, _ active: Bool, _ kind: String?) -> Usage { Usage(label: label, active: active, week: 50, stale: false, kind: kind) }
+        XCTAssertEqual(UsageLevel.rows([one("账号 1", true, "codex")]).map(\.name), ["Codex"], "One account needs no number")
+        let rows = UsageLevel.rows([one("账号 1", false, "codex"), one("账号 2", true, "codex"), one("Antigravity · Gemini", true, "agy")])
+        XCTAssertEqual(rows.map(\.name), ["Codex · 账号 2", "Codex · 账号 1", "Antigravity · Gemini"])
+        XCTAssertEqual(rows.map(\.note), ["正在用", "备用", nil])
+        XCTAssertEqual(UsageLevel.rows([one("账号 1", true, nil)]).map(\.name), ["账号 1"], "As an older Mac says it")
+    }
+
+    func testWhenALimitStartsAnew() {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = TimeZone(identifier: "Asia/Shanghai")!
+        // Tuesday, 29 December 2026, 12:00.
+        let now = calendar.date(from: DateComponents(year: 2026, month: 12, day: 29, hour: 12))!
+        func back(_ day: Int, _ hour: Int, month: Int = 12, year: Int = 2026, left: Double? = 40) -> String? {
+            let date = calendar.date(from: DateComponents(year: year, month: month, day: day, hour: hour, minute: 5))!
+            return UsageLevel.back(Int64(date.timeIntervalSince1970 * 1000), left: left, now: now, calendar: calendar)
+        }
+        XCTAssertEqual(back(29, 16), "今天 16:05 恢复")
+        XCTAssertEqual(back(30, 0), "明天 0:05 恢复")
+        XCTAssertEqual(back(3, 10, month: 1, year: 2027), "周日 10:05 恢复")
+        XCTAssertEqual(back(20, 10, month: 1, year: 2027), "1月20日 恢复")
+        XCTAssertNil(back(29, 11), "That is over, the value is old")
+        XCTAssertNil(back(30, 10, left: 100), "Nothing is used")
+        XCTAssertNil(back(30, 10, left: nil))
+        XCTAssertNil(UsageLevel.back(nil, left: 40))
+        XCTAssertEqual(UsageLevel.age([Usage(label: "a", active: true, stale: false, at: 1_000_000)], now: 1_030_000), "刚刚更新")
+        XCTAssertEqual(UsageLevel.age([Usage(label: "a", active: true, stale: false, at: 0), Usage(label: "b", active: false, stale: true, at: -9_000_000)], now: 180_000), "3 分钟前更新")
+        XCTAssertNil(UsageLevel.age([Usage(label: "a", active: true, stale: false)], now: 0))
+        XCTAssertTrue(UsageLevel.needsReading([Usage(label: "a", active: true, stale: false)], now: 0))
+    }
+
     func testUsageShowsOnlyWhatIsTight() {
         let usage = [Usage(label: "a", active: true, week: 72, fiveHour: 11.6, stale: false), Usage(label: "b", active: false, week: 3, stale: false)]
         XCTAssertEqual(UsageLevel.low(usage), 12)

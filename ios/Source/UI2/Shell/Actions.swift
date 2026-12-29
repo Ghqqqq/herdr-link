@@ -78,7 +78,7 @@ extension Pending {
     func canInterrupt(_ card: SessionCard?, with chat: Conversation) -> Bool {
         guard let card, store.of(card.id).accepts, card.state != .needsYou, !stopping.contains(card.id), chat.draftTarget == .same,
               FeedWords.turn(chat.turn, card, hasRecord: chat.unavailable == nil) == .working,
-              !chat.draft.allSatisfy(\.isWhitespace), InputRule.issue(chat.draft, submit: true) == nil else { return false }
+              !chat.draft.allSatisfy(\.isWhitespace), !History.isAsked(chat.draft), InputRule.issue(chat.draft, submit: true) == nil else { return false }
         return CommandSearch.called(chat.draft, in: store.commands(in: card.id) ?? [])?.careful != true
     }
 

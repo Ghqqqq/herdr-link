@@ -455,7 +455,7 @@ extension WebPage: WKNavigationDelegate {
             }
         case .file(let file):
             decisionHandler(.cancel, preferences)
-            if isMain { open(.file(file)) }
+            if isMain, Self.isOfTheMac(action) { open(.file(file)) }
         case .web:
             // A tap would otherwise leave for the app of that website.
             if isMain, action.navigationType == .linkActivated, action.request.httpMethod == "GET", url.host != webView.url?.host {
@@ -471,6 +471,9 @@ extension WebPage: WKNavigationDelegate {
             if action.navigationType == .linkActivated { UIApplication.shared.open(url) }
         }
     }
+
+    /// Files of the Mac open from pages of the Mac, never because a page from the internet says so.
+    private static func isOfTheMac(_ action: WKNavigationAction) -> Bool { PageAddress.isLoopback(action.sourceFrame.securityOrigin.host) }
 
     func webView(_ webView: WKWebView, decidePolicyFor response: WKNavigationResponse, decisionHandler: @escaping @MainActor (WKNavigationResponsePolicy) -> Void) {
         let disposition = (response.response as? HTTPURLResponse)?.value(forHTTPHeaderField: "Content-Disposition")?.lowercased() ?? ""
@@ -505,13 +508,19 @@ extension WebPage: WKNavigationDelegate {
         }
     }
 
+    /// A prepared view may still be on its way to its own empty page. That is no news of
+    /// this one: it took away what had just gone wrong, and left a white page.
+    private func isEmpty(_ webView: WKWebView) -> Bool { webView.url.map { $0.scheme == "about" } ?? true }
+
     func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
+        guard !isEmpty(webView) else { return }
         news = pages.news(of: self)
         isLoading = true
         problem = nil
     }
 
     func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
+        guard !isEmpty(webView) else { return }
         goal = nil
         note = nil
         mix()
@@ -524,6 +533,7 @@ extension WebPage: WKNavigationDelegate {
     }
 
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        guard !isEmpty(webView) else { return }
         isLoading = false
         painted()
     }
@@ -580,6 +590,7 @@ extension WebPage: WKUIDelegate {
     func webView(_ webView: WKWebView, createWebViewWith configuration: WKWebViewConfiguration, for action: WKNavigationAction, windowFeatures: WKWindowFeatures) -> WKWebView? {
         // A new window opens in place.
         guard let url = action.request.url, let address = PageAddress(url, hosts: pages.store.webHosts) else { return nil }
+        if case .file = address, !Self.isOfTheMac(action) { return nil }
         if action.request.httpMethod == "GET" || action.request.httpMethod == nil { open(address) } else { webView.load(action.request) }
         return nil
     }

@@ -374,6 +374,83 @@ final class TerminalRulesTests: XCTestCase {
         XCTAssertEqual(top, "line 20")
     }
 
+    func testInstallingDeepHistory() {
+        let lines = (0..<2048).map { String(10_000 + $0) + String(repeating: "x", count: 115) }
+        var times: [Double] = []
+        for _ in 0..<3 {
+            let view = TerminalCanvas(size: 13)
+            view.frame = canvas.frame
+            view.layoutIfNeeded()
+            view.show(.init(bytes: Data("live".utf8), cols: 120, rows: 20, full: true))
+            let before = view.historyCells
+            let start = CACurrentMediaTime()
+            view.showHistory(lines, hasMore: false, limit: 2048)
+            view.layoutIfNeeded()
+            times.append((CACurrentMediaTime() - start) * 1000)
+            XCTAssertEqual(view.historyCells, before, "Only the live screen is visible")
+            view.close()
+        }
+        print("TERMINAL history 2048x120 first_ms=\(times) median_ms=\(times.sorted()[1])")
+        XCTAssertLessThan(times.sorted()[1], 19, "The eager installation took 38.42 ms")
+
+        show(page(2048))
+        canvas.showHistory(lines, hasMore: false, limit: 2048)
+        canvas.scrollViewWillBeginDragging(canvas)
+        canvas.contentOffset.y = canvas.ink.cell.height * 1000
+        canvas.layoutIfNeeded()
+        canvas.scrollViewDidEndDragging(canvas, willDecelerate: false)
+        XCTAssertEqual(top, lines[1000])
+        canvas.choose(TerminalSelection(from: TerminalPoint(row: -1048, col: 0), to: TerminalPoint(row: -1048, col: 5)))
+        let before = canvas.historyCells, offset = canvas.contentOffset
+        let start = CACurrentMediaTime()
+        canvas.showHistory(lines, hasMore: false, limit: 2048)
+        canvas.layoutIfNeeded()
+        print("TERMINAL history repeat_ms=\((CACurrentMediaTime() - start) * 1000) extra_cells=\(canvas.historyCells - before)")
+        XCTAssertEqual(canvas.historyCells, before)
+        XCTAssertEqual(canvas.contentOffset, offset)
+        XCTAssertEqual(canvas.selectedText, "11000")
+        XCTAssertEqual(top, lines[1000])
+        canvas.showHistory(["earlier"] + lines, hasMore: false, limit: 2048)
+        canvas.layoutIfNeeded()
+        XCTAssertEqual(canvas.selectedText, "11000")
+        XCTAssertEqual(top, lines[1000])
+        XCTAssertEqual(canvas.historyCells, before)
+    }
+
+    func testHistoryKeepsMatchingColouredRows() {
+        var grid = TerminalGrid(cols: 46, rows: 20)
+        grid.apply(Data("\u{1B}[31m中👩‍💻".utf8), cols: 46, rows: 20, full: true)
+        canvas.recall(grid, history: [TerminalCanvas.HistoryLine(grid.lines[0])])
+        let lines = ["first", "a\tb", "中👩‍💻   "]
+        canvas.showHistory(lines, hasMore: false, limit: 384)
+        XCTAssertEqual(canvas.rowAbove, grid.lines[0])
+        XCTAssertEqual(canvas.keepsake.history.map { $0.cells.text }, ["first", "a       b", "中👩‍💻"])
+        let before = canvas.historyCells
+        canvas.showHistory(lines, hasMore: false, limit: 384)
+        XCTAssertEqual(canvas.rowAbove, grid.lines[0])
+        XCTAssertEqual(canvas.keepsake.history.map(\.text), ["first", "a       b", "中👩‍💻"])
+        XCTAssertEqual(canvas.historyCells, before)
+    }
+
+    func testOlderOutputArrivingUnderAPageKeepsTheReadingPosition() {
+        show(page(500))
+        canvas.showHistory((300..<500).map { "line \($0)" }, hasMore: true, limit: 384)
+        canvas.scrollViewWillBeginDragging(canvas)
+        canvas.contentOffset.y = canvas.ink.cell.height * 100
+        canvas.scrollViewDidEndDragging(canvas, willDecelerate: false)
+        XCTAssertEqual(top, "line 400")
+        let offset = canvas.contentOffset, places = canvas.placements
+        canvas.isSuspended = true
+        canvas.showHistory((0..<500).map { "line \($0)" }, hasMore: false, limit: 1152)
+        show(page(501), full: false)
+        XCTAssertEqual(canvas.contentOffset, offset)
+        XCTAssertEqual(canvas.placements, places)
+        canvas.isSuspended = false
+        XCTAssertEqual(top, "line 400")
+        canvas.toEnd(animated: false)
+        XCTAssertEqual(top, "line 501")
+    }
+
     func testScrollingIsLocalAndCheap() {
         show(page(2000))
         canvas.showHistory((0..<2000).map { "line \($0) with some more text 中文" }, hasMore: false, limit: 2048)

@@ -20,6 +20,8 @@ import WebKit
     @ObservationIgnored private var spare: WKWebView?
     @ObservationIgnored private var isAway = false
     @ObservationIgnored private var usesMac = false
+    @ObservationIgnored private var visit = 0
+    @ObservationIgnored private var portList = 0
     @ObservationIgnored private var closing: Task<Void, Never>?
     @ObservationIgnored private var fading: Task<Void, Never>?
     @ObservationIgnored private var warming: Task<Void, Never>?
@@ -56,10 +58,13 @@ import WebKit
 
     /// `session`: where the link was. Its news decide whether a kept page is still right.
     func open(_ link: PageLink, from session: SessionID? = nil) {
+        visit += 1
         tapped = .now
         closing?.cancel()
         fading?.cancel()
         isOpen = true
+        // A quick return can interrupt the slide before the watch ends.
+        defer { if usesMac { macChanged() } }
         if let current, current.link == link { return comeBack(current) }
         if let old = current { keep(old) }
         if let index = kept.firstIndex(where: { $0.link == link }) {
@@ -75,19 +80,26 @@ import WebKit
     /// It is on the screen at once, where it was left. When the session went on
     /// since it was loaded, the page may have changed, so it is loaded again behind that.
     private func comeBack(_ page: WebPage) {
+        let turn = visit
         let doors = page.doors, isOld = !doors.isEmpty && page.news != news(of: page)
         if !doors.isEmpty { beginMac() }
         Task {
             for (port, goal) in doors {
                 // It may have left for another one, or for another Mac, before its ports were open.
-                guard current === page, !page.isOver else { return }
+                guard turn == visit, shows(page), !page.isOver else { return }
                 _ = await tunnel.open(port, to: goal)
             }
-            guard current === page, !page.isOver else { return }
+            guard turn == visit, shows(page), !page.isOver else { return }
             page.nameFiles()
-            if page.problem != nil { page.returned() } else if isOld { page.reload() } else { page.returned() }
+            returned(page, isOld: isOld)
         }
         if page.hasPainted { painted(page) }
+    }
+
+    private func returned(_ page: WebPage, isOld: Bool = false) {
+        // A close or a pause can interrupt the first tap before the port opens.
+        let interrupted = page.isLoading && page.web.url == nil && !page.web.isLoading
+        if page.problem == nil, isOld || interrupted { page.reload() } else { page.returned() }
     }
 
     /// The newest thing that the session has said.
@@ -97,6 +109,7 @@ import WebKit
 
     func close() {
         guard isOpen else { return }
+        visit += 1
         isOpen = false
         current?.web.endEditing(true)
         current?.isEditing = false
@@ -131,6 +144,7 @@ import WebKit
 
     /// Another Mac, or none.
     func forget() {
+        visit += 1
         closing?.cancel()
         fading?.cancel()
         isOpen = false
@@ -211,6 +225,8 @@ import WebKit
 
     /// Waits until the Mac can be reached, or says on the page why it cannot.
     func reachMac(for page: WebPage?) async -> Bool {
+        guard isOpen, page == nil || current === page else { return false }
+        let turn = visit
         if store.isDemo { page?.fail(.demo); return false }
         // The way back tries it again.
         if isAway { page?.fail(.offline); return false }
@@ -218,13 +234,14 @@ import WebKit
         store.openWeb()
         // Connecting takes a moment. After that the page says what is missing.
         for _ in 0..<60 {
-            if Task.isCancelled { return false }
+            if Task.isCancelled || turn != visit { return false }
             if isAway { break }
             if store.webLease != nil { return true }
             if store.hasWeb == false { page?.fail(.old); return false }
             if case .connecting = store.link {} else if case .online = store.link {} else { break }
             try? await Task.sleep(for: .milliseconds(50))
         }
+        guard turn == visit else { return false }
         if store.webLease != nil, !isAway { return true }
         if case .online = store.link, !isAway { page?.fail(.unreachable) } else { page?.fail(.offline) }
         return false
@@ -242,26 +259,34 @@ import WebKit
 
     /// The port is open on the phone and the Mac is there.
     func reach(_ port: UInt16, for page: WebPage?) async -> Bool {
+        guard isOpen, page == nil || current === page else { return false }
+        let turn = visit
         if store.isDemo { page?.fail(.demo); return false }
         if isAway { page?.fail(.offline); return false }
         beginMac()
         // First the port, so that it is there while the Mac is still on its way.
-        async let isFree = tunnel.open(port)
-        let isThere = page == nil ? true : await reachMac(for: page)
-        guard await isFree else { if isThere { page?.fail(.taken(port)) }; return false }
+        async let connected = page == nil ? true : await reachMac(for: page)
+        let isFree = await tunnel.open(port)
+        let isThere = await connected
+        guard turn == visit, !isAway, !Task.isCancelled else { return false }
+        guard isFree else { if isThere { page?.fail(.taken(port)) }; return false }
         return isThere
     }
 
     /// A port for files. The same file gets the same one, so what its page has
     /// stored is there again.
     func door(for file: MacFile, _ session: SessionID, token: String) async -> UInt16? {
+        guard isOpen, usesMac, !isAway else { return nil }
+        let turn = visit
         let key = file.path.hasPrefix("/") || file.path.hasPrefix("~") ? file.path : session + "/" + file.path
         let first = key.utf8.reduce(UInt64(14_695_981_039_346_656_037)) { ($0 ^ UInt64($1)) &* 1_099_511_628_211 }
         for step in 0..<20 {
             let port = UInt16(20_000 + (first &+ UInt64(step * 37)) % 9_000)
             if Task.isCancelled { return nil }
             if store.webPorts.contains(Int(LocalTunnel.remote(port))) { continue }
-            if await tunnel.open(port, to: .file(token)) { return port }
+            let opened = await tunnel.open(port, to: .file(token))
+            guard turn == visit, !isAway else { return nil }
+            if opened { return port }
         }
         return nil
     }
@@ -347,6 +372,8 @@ import WebKit
         // Nothing is opened behind other apps. The way back looks at it again.
         guard !isAway else { return }
         guard usesMac else { return getReady() }
+        guard isOpen else { return }
+        portList += 1
         if lease != store.webLease {
             lease = store.webLease
             tunnel.use(lease.map(Self.tunnelLease))
@@ -358,11 +385,9 @@ import WebKit
         }
         guard store.knowsWebPorts else { return }
         let ports = Set(store.webPorts.compactMap(LocalTunnel.local))
-        Task {
-            guard usesMac else { return }
-            await withTaskGroup(of: Void.self) { group in
-                for port in ports { group.addTask { [tunnel] in _ = await tunnel.open(port) } }
-            }
+        let needed = Set(current?.doors.map { $0.0 } ?? [])
+        tunnel.follow(ports, keeping: needed) { [weak self, visit, portList] in
+            guard let self, self.visit == visit, self.portList == portList, self.usesMac, self.isOpen, !self.isAway else { return }
             tunnel.release()
             current?.portsChanged(ports)
         }
@@ -384,7 +409,7 @@ import WebKit
             if usesMac { store.watchWeb(true) }
             macChanged()
             getReady()
-            if isOpen { current?.returned() }
+            if isOpen, let current { returned(current) }
         default: break
         }
     }

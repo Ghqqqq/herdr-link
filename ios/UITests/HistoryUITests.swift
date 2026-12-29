@@ -27,16 +27,22 @@ final class HistoryUITests: WalkCase {
         host.stop()
     }
 
-    private func start(_ more: String...) {
+    private func start(_ more: String..., offline: Bool = false) {
+        let before = host.visits
         app.launchArguments = ["--fixture-port", String(host.port), "--appearance", look] + more
         app.launch()
-        wait("session-\(a)")
+        if !offline {
+            XCTAssertTrue(eventually(6) {
+                let progress = host.startup
+                return progress.hello > before && progress.welcome > before && progress.inbox > before
+            }, "No new inbox after connection \(before): \(host.startup)")
+        }
+        XCTAssertTrue(item("session-\(a)").appears(within: 6), "No \(offline ? "saved" : "online") row: \(host.startup)")
     }
 
     private func openList() {
         tap("history")
-        wait("historySearch")
-        settle()
+        reachable("historySearch")
     }
 
     private func search(_ text: String) {
@@ -56,7 +62,10 @@ final class HistoryUITests: WalkCase {
         XCTAssertFalse(item("chat-Lost place").exists)
         capture("history-\(look)")
         // The next page is there before its place comes into sight.
-        for _ in 0..<14 where !item("chat-Older 59").exists { app.scrollViews.firstMatch.swipeUp(velocity: .fast) }
+        for _ in 0..<14 {
+            if item("chat-Older 59").exists { break }
+            app.scrollViews.firstMatch.swipeUp(velocity: .fast)
+        }
         wait("chat-Older 59")
         XCTAssertEqual(host.asked.map { $0["after"] as? String ?? "" }, ["", "40"])
         tap("only-agy")
@@ -81,7 +90,7 @@ final class HistoryUITests: WalkCase {
         start()
         openList()
         tap("chat-Atlas site")
-        XCTAssertTrue(labelled("Done with the site.").waitForExistence(timeout: 5))
+        XCTAssertTrue(labelled("Done with the site.").appears(within: 5))
         gone("historySearch")
         XCTAssertTrue(host.launches.isEmpty, "Nothing starts for it")
     }
@@ -89,14 +98,15 @@ final class HistoryUITests: WalkCase {
     func testOldOneStarts() {
         start()
         openList()
-        host.roundTrip = 4
+        // Slow, but not so slow that the line counts as lost.
+        host.roundTrip = 2.5
         tap("chat-Sort the invoices")
-        XCTAssertTrue(labelled("正在打开").waitForExistence(timeout: 3))
+        XCTAssertTrue(labelled("正在打开").appears(within: 3))
         capture("history-opening-\(look)")
         gone("historySearch", 10)
         host.roundTrip = 0
         wait("draft")
-        XCTAssertTrue(labelled("All done.").waitForExistence(timeout: 8))
+        XCTAssertTrue(labelled("All done.").appears(within: 8))
         XCTAssertEqual(host.launches.count, 1)
         XCTAssertEqual(host.launches[0]["resume"] as? String, "h_1")
         XCTAssertEqual(host.launches[0]["kind"] as? String, "codex")
@@ -113,12 +123,12 @@ final class HistoryUITests: WalkCase {
         tap("chat-Sort the invoices")
         gone("historySearch", 10)
         wait("draft")
-        XCTAssertTrue(labelled("All done.").waitForExistence(timeout: 8))
+        XCTAssertTrue(labelled("All done.").appears(within: 8))
         XCTAssertFalse(item("terminalReady").exists)
         tap("back")
         reachable("newTask")
         hold(0.9)
-        XCTAssertTrue(app.keyboards.firstMatch.waitForExistence(timeout: 8), "The first words follow in the session")
+        XCTAssertTrue(app.keyboards.firstMatch.appears(within: 8), "The first words follow in the session")
         wait("draft")
         XCTAssertFalse(item("terminalReady").exists)
     }
@@ -132,7 +142,7 @@ final class HistoryUITests: WalkCase {
         settle()
         capture("history-refused-\(look)")
         tap("historyWay")
-        XCTAssertTrue(labelled("All done.").waitForExistence(timeout: 6), "The second try works")
+        XCTAssertTrue(labelled("All done.").appears(within: 6), "The second try works")
         XCTAssertFalse(item("launchProblem").exists)
         app.terminate()
         start()
@@ -158,28 +168,32 @@ final class HistoryUITests: WalkCase {
         host.past?[1]["ref"] = "h_new"
         host.refuse("rejected", "gone", "会话或操作记录已不存在，请返回列表查看。")
         tap("chat-Sort the invoices")
-        XCTAssertTrue(labelled("All done.").waitForExistence(timeout: 6))
+        // The list says “All done.” as well, so what counts is what has reached the Mac.
+        XCTAssertTrue(eventually(6) { host.launches.count == 2 }, "\(host.launches.count) launches")
         XCTAssertEqual(host.launches.map { $0["resume"] as? String }, ["h_1", "h_new"])
+        gone("historySearch")
+        XCTAssertTrue(labelled("All done.").appears(within: 6))
     }
 
     func testKeptWithoutTheMac() {
         start()
         openList()
         wait("chat-Sort the invoices")
-        settle()
+        // The cache batches writes while the app is in front and flushes when it leaves.
+        backgroundApp()
         app.terminate()
         host.close(true)
-        start()
+        start(offline: true)
         openList()
-        XCTAssertTrue(item("chat-Sort the invoices").isHittable)
         wait("historyOffline", 8)
+        XCTAssertTrue(item("chat-Sort the invoices").isHittable)
         capture("history-offline-\(look)")
         tap("chat-Sort the invoices")
         says("连上 Mac 后才能接着聊")
         host.close(false)
         gone("historyOffline", 20)
         tap("historyWay")
-        XCTAssertTrue(labelled("All done.").waitForExistence(timeout: 6))
+        XCTAssertTrue(labelled("All done.").appears(within: 6))
     }
 
     func testFromTheNewTask() {
@@ -203,11 +217,11 @@ final class HistoryUITests: WalkCase {
         find("session-\(a)")
         tap("session-\(a)")
         tap("sessionMore")
-        app.buttons["在这里开新任务"].firstMatch.tap()
+        app.buttons["在这里开新任务"].firstMatch.tapAtRest()
         tap("taskHistory")
         tap("chat-Sort the invoices")
         gone("historySearch")
-        XCTAssertTrue(labelled("All done.").waitForExistence(timeout: 6))
+        XCTAssertTrue(labelled("All done.").appears(within: 6))
         XCTAssertEqual(host.launches.count, 1)
     }
 
@@ -232,7 +246,7 @@ final class HistoryUITests: WalkCase {
         start()
         reachable("newTask")
         hold(0.9)
-        XCTAssertTrue(app.keyboards.firstMatch.waitForExistence(timeout: 8), "The first words follow in the session")
+        XCTAssertTrue(app.keyboards.firstMatch.appears(within: 8), "The first words follow in the session")
         XCTAssertFalse(item("taskDraft").exists)
         XCTAssertEqual(host.launches.count, 1)
         XCTAssertNil(host.launches[0]["text"])

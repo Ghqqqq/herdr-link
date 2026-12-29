@@ -62,7 +62,86 @@ final class ShellTests: XCTestCase {
         app.router.markVisible()
         XCTAssertTrue(app.store.isUnread("term_done"), "It is not on the screen")
         app.router.open("term_done")
+        for _ in 0..<100 where chat.isStale { try await Task.sleep(for: .milliseconds(20)) }
+        app.router.markVisible()
         XCTAssertFalse(app.store.isUnread("term_done"))
+    }
+
+    // MARK: UX01
+
+    /// Scrolled back or below a page: whoever goes away then has not seen the result.
+    @MainActor func testAResultIsReadOnlyWhenItsEndWasInSight() throws {
+        let rig = Rig(), store = try rig.online(), app = AppModel(store: store)
+        app.router.open(rig.id)
+        rig.current.snapshot(rig.id, items: [FeedItem(id: "i1", kind: .assistant)])
+        app.router.shows(end: false, of: rig.id)
+        var news = rig.card()
+        news.state = .done
+        news.lastItem = "i2"
+        rig.current.inbox([news])
+        app.router.markVisible()
+        XCTAssertTrue(store.isUnread(rig.id))
+        app.router.back()
+        XCTAssertTrue(store.isUnread(rig.id))
+        app.router.open(rig.id)
+        rig.current.snapshot(rig.id, items: [FeedItem(id: "i1", kind: .assistant), FeedItem(id: "i2", kind: .assistant)])
+        app.router.markVisible()
+        XCTAssertTrue(store.isUnread(rig.id), "It is as far up as it was left")
+        app.router.shows(end: true, of: rig.id)
+        XCTAssertFalse(store.isUnread(rig.id))
+    }
+
+    /// What the phone has kept can be older than the list. Nobody has read what is not there.
+    @MainActor func testAResultThatHasNotComeIsNotRead() throws {
+        let rig = Rig(), store = try rig.online(), app = AppModel(store: store)
+        var news = rig.card()
+        news.state = .done
+        news.lastItem = "i2"
+        rig.current.inbox([news])
+        app.router.open(rig.id)
+        XCTAssertTrue(store.isUnread(rig.id))
+        app.router.back()
+        XCTAssertTrue(store.isUnread(rig.id))
+        app.router.open(rig.id)
+        rig.current.snapshot(rig.id, items: [FeedItem(id: "i2", kind: .assistant)])
+        app.router.shows(end: true, of: rig.id)
+        XCTAssertFalse(store.isUnread(rig.id))
+        // On a live line it follows, without a flash of “新结果” beside the open conversation.
+        news.lastItem = "i3"
+        rig.current.inbox([news])
+        app.router.markVisible()
+        XCTAssertFalse(store.isUnread(rig.id))
+    }
+
+    @MainActor func testAPlaceToReadIsForItsRecordOnly() throws {
+        func place(_ change: (Rig, AppModel) -> Void) throws -> ReadingPlace? {
+            let rig = Rig(), store = try rig.online(), app = AppModel(store: store)
+            rig.current.inbox([rig.card(), rig.card("term_b")])
+            app.router.open(rig.id)
+            rig.current.snapshot(rig.id, items: (1...9).map { FeedItem(id: "i\($0)", kind: .assistant) })
+            let place = ReadingPlace(gen: store.conversation(rig.id).request.gen, item: "i3", spot: .init(row: "i3", depth: 12, height: 80), mark: "i9")
+            app.router.open("term_b")
+            app.router.keep(place, of: rig.id)
+            change(rig, app)
+            app.router.open(rig.id)
+            return app.router.places[rig.id]
+        }
+        XCTAssertEqual(try place { _, _ in }?.item, "i3")
+        XCTAssertNil(try place { rig, app in app.store.conversation(rig.id).receive(HostMessage(type: "feed.snapshot", id: rig.id, gen: "another", cursor: "1", items: [FeedItem(id: "i3", kind: .assistant)], hasMore: false, turn: .idle)) })
+        XCTAssertNil(try place { rig, app in
+            var asks = rig.card()
+            asks.state = .needsYou
+            app.router.follow([asks])
+        }, "A request comes first, also when it was answered in the list")
+        XCTAssertNil(try place { rig, app in app.router.shows(end: true, of: rig.id) }, "Somebody went to the newest message")
+    }
+
+    func testTheSameWordsInAHigherRow() {
+        let spot = FeedKeeper.Spot(row: "a", depth: 100, height: 200)
+        XCTAssertEqual(spot.depth(in: 200), 100)
+        XCTAssertEqual(spot.depth(in: 400), 200, "Narrower, so the words are further down")
+        XCTAssertEqual(FeedKeeper.Spot(row: "a", depth: 208, height: 200).depth(in: 50), 58, "In the space below the row")
+        XCTAssertEqual(FeedKeeper.Spot(row: "a", depth: -30, height: 200).depth(in: 50), -30, "Above the first row")
     }
 
     @MainActor func testRestoreOpensTheSessionAndTheTerminal() async throws {

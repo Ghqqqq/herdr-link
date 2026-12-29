@@ -17,6 +17,14 @@ struct Leftover: Identifiable, Equatable {
     var files = 0
 }
 
+/// Messages of a session that is still open: refused, or nobody knows whether they arrived.
+struct Stuck: Equatable {
+    /// The nonce of the oldest one.
+    var first: String
+    var failed = 0
+    var uncertain = 0
+}
+
 // Keep protocol timestamps as integer milliseconds, including across a disk round trip.
 extension Date {
     var linkMilliseconds: Int64 { Int64((timeIntervalSince1970 * 1000).rounded()) }
@@ -66,7 +74,19 @@ enum Unavailable: String, WireValue {
 enum LaunchAccess: String, Codable, CaseIterable { case full, ask }
 
 enum SendMode: String, Codable { case submit, fill }
-enum Answer: Equatable { case option(String), options([String]), text(String) }
+enum Answer: Equatable {
+    case option(String), options([String]), text(String)
+    /// Exactly these ticks, and words of one's own. Only Antigravity takes both together.
+    case both([String], String)
+
+    /// What was written.
+    var words: String? {
+        switch self {
+        case .text(let text), .both(_, let text): return text
+        case .option, .options: return nil
+        }
+    }
+}
 enum Delivery: Equatable, Codable {
     case queued, sending, delivered, failed(String), unknown
 }
@@ -125,12 +145,19 @@ struct SessionCard: Codable, Equatable, Identifiable {
     /// Something would be cut off when it ended now. A terminal cannot tell.
     var isBusy: Bool { agent == .shell || state == .working || state == .needsYou }
 
+    /// Antigravity takes an answer in which nothing is ticked, and ticks together with words.
+    var takesEveryTick: Bool { agent == .agy }
+
     var canReceiveDraft: Bool { agent != .shell && state != .shell && unsupportedAgent != true }
 
     // Called only for the same terminal ID. A missing key is not evidence
     // that a newly reported conversation owns the previous draft.
     func replaces(_ oldKey: String?, for owner: AgentKind?) -> Bool {
         canReceiveDraft && agent == owner && key != nil && oldKey != nil && was == oldKey && key != oldKey
+    }
+
+    func owns(_ recipient: DraftRecipient) -> Bool {
+        agent == recipient.agent && (key == recipient.key || replaces(recipient.key, for: recipient.agent))
     }
 }
 
@@ -188,6 +215,12 @@ struct Usage: Codable, Equatable {
     var week: Double?
     var fiveHour: Double?
     var stale: Bool
+    /// “codex” or “agy”. An older Mac only knows Codex and does not say it.
+    var kind: String?
+    /// When it was read, and when the two limits start anew.
+    var at: Int64?
+    var weekAt: Int64?
+    var fiveHourAt: Int64?
 }
 
 extension Usage {
@@ -198,6 +231,10 @@ extension Usage {
         stale = try c.decode(Bool.self, forKey: .stale)
         if let value = try? c.decode(Double.self, forKey: .week), (0...100).contains(value) { week = value }
         if let value = try? c.decode(Double.self, forKey: .fiveHour), (0...100).contains(value) { fiveHour = value }
+        kind = try? c.decode(String.self, forKey: .kind)
+        at = try? c.decode(Int64.self, forKey: .at)
+        weekAt = try? c.decode(Int64.self, forKey: .weekAt)
+        fiveHourAt = try? c.decode(Int64.self, forKey: .fiveHourAt)
     }
 }
 
@@ -243,6 +280,10 @@ struct Prompt: Codable, Equatable, Identifiable {
     /// Only for a list: what else its screen offers, and whether it has rows that are not here.
     var keys: [String]?
     var more: Bool?
+    /// The list comes in pages: which way there is another one, “prev” and “next”, and where this one
+    /// stands, “11-20 / 1658”. Each way is an answer like a row.
+    var flip: [String]?
+    var range: String?
 }
 
 /// Something the assistant does when its name is sent, such as “/compact”.

@@ -1,5 +1,21 @@
 import SwiftUI
 
+/// What a key says in its own place when it was touched and the answer did not count. Nothing is
+/// sent later by itself. `short` is for a narrow key.
+struct Nudge: Equatable {
+    var text: String
+    var short: String
+    static let moving = Nudge(text: "停稳后再点一下", short: "再点一下")
+    static let renewed = Nudge(text: "刚换了内容，看过再点", short: "看过再点")
+    static let checking = Nudge(text: "正在连 Mac，稍后再点", short: "稍后再点")
+    static let answered = Nudge(text: "已经回答过了", short: "答过了")
+}
+
+extension AppStore {
+    /// It cannot be asked, for longer than the moment that a check of the link takes.
+    var isSilent: Bool { isAway || waitingReason != nil }
+}
+
 /// Answers to requests, shared by inbox and session. The screen changes with the
 /// tap. If the Mac refuses, the light goes on again and the reason is shown.
 /// Nothing is queued, nothing is sent twice, and nothing passes without the gate.
@@ -14,6 +30,7 @@ import SwiftUI
             case .reject: return "已拒绝"
             case .option(let label): return "已选「\(Self.short(label))」"
             case .options(let labels):
+                if labels.isEmpty { return "一项都没选" }
                 return labels.count == 1 ? "已选「\(Self.short(labels[0]))」" : "已选 \(labels.count) 项：" + Self.short(labels.joined(separator: "、"), 60)
             case .text: return "已回答"
             }
@@ -130,14 +147,17 @@ import SwiftUI
         }
     }
 
-    @ObservationIgnored private var ready: Set<ObjectIdentifier> = []
+    /// Macs whose line is gone. Before the first one there is none.
+    @ObservationIgnored private var lost: Set<ObjectIdentifier> = []
 
     /// The list from the last start is there before any screen is.
     private func observe() {
-        // The buttons come back in the place of “连上后才能批准”.
-        for mac in store.all where mac.accepts != ready.contains(ObjectIdentifier(mac)) {
-            if mac.accepts { ready.insert(ObjectIdentifier(mac)) } else { ready.remove(ObjectIdentifier(mac)) }
-            closeAll(of: mac)
+        // The buttons come back in the place of “连上后才能批准”, and have to stand again. While a line
+        // that is there was only checked, for one round trip, they stood all the time.
+        for mac in store.all {
+            let id = ObjectIdentifier(mac)
+            if mac.accepts { if lost.remove(id) != nil { closeAll(of: mac) } }
+            else if !isLive(mac), lost.insert(id).inserted { closeAll(of: mac) }
         }
         follow(store.sessions)
         withObservationTracking {
@@ -183,7 +203,8 @@ import SwiftUI
         return card
     }
 
-    private func isLive(_ id: SessionID) -> Bool { if case .online = store.of(id).link { return true } else { return false } }
+    private func isLive(_ id: SessionID) -> Bool { isLive(store.of(id)) }
+    private func isLive(_ mac: AppStore) -> Bool { if case .online = mac.link { return true } else { return false } }
 
     /// Holds between the change of the inbox and `follow`, so that the card never leaves in between.
     private func settledElsewhere(_ id: SessionID) -> Bool {
@@ -224,10 +245,10 @@ import SwiftUI
     /// The only way to answer. Returns false when the tap did not count.
     @discardableResult
     func answer(_ prompt: Prompt, on card: SessionCard, with answer: Answer, asking: Prompt.Option? = nil, at place: AnswerGate.Spot.Place) -> Bool {
-        let spot = AnswerGate.Spot(session: card.id, place: place)
+        let spot = AnswerGate.Spot(session: card.id, place: place), answer = withTicks(answer, prompt, card)
         guard store.of(card.id).accepts, isIdle(card.id), let watch = watches[spot]?.watch else { return false }
         var touch = FingerWatch.current
-        if case .text = answer {
+        if answer.words != nil {
             touch?.point = nil
             guard isWritten(for: prompt, in: card.id) else { return false }
             guard watch.hasSeen(prompt) else {
@@ -244,6 +265,21 @@ import SwiftUI
         }
         send(pass.prompt, on: card, with: pass.answer, pass: pass)
         return true
+    }
+
+    /// What was ticked here goes along with words of one's own. As long as the ticks are those
+    /// of the Mac, the words alone say everything.
+    private func withTicks(_ answer: Answer, _ prompt: Prompt, _ card: SessionCard) -> Answer {
+        guard case .text(let text) = answer, card.takesEveryTick, prompt.multi == true else { return answer }
+        let ticks = ticked(prompt, in: card.id)
+        return ticks == Ticks(prompt) ? answer : .both(ticks.ids(prompt), text)
+    }
+
+    /// Why the tap did not count, for the key that took it.
+    func nudge(_ prompt: Prompt, at spot: AnswerGate.Spot) -> Nudge {
+        if !store.of(spot.session).accepts { return .checking }
+        if gate.wasAnswered(prompt.id, in: spot.session) { return .answered }
+        return watches[spot]?.watch?.isRenewed == true ? .renewed : .moving
     }
 
     // MARK: Words that belong to one question
@@ -332,7 +368,7 @@ import SwiftUI
         shown.prompt = prompt
         let entry = Entry(card: shown, phase: .sending(choice), pass: pass)
         entries[card.id] = entry
-        if case .text = answer { answering[card.id] = prompt.id }
+        if answer.words != nil { answering[card.id] = prompt.id }
         let pending = store.answer(prompt, in: card.id, with: answer)
         Task { await settle(pending, entry: entry, prompt: prompt, choice: choice, answer: answer) }
     }
@@ -340,7 +376,7 @@ import SwiftUI
     nonisolated static func choice(_ prompt: Prompt, _ answer: Answer) -> Choice {
         func words(_ option: Prompt.Option) -> String { OptionWords.recommended(OptionWords.label(option)).text }
         switch answer {
-        case .text: return .text
+        case .text, .both: return .text
         case .options(let ids): return .options(prompt.options.filter { ids.contains($0.id) }.map(words))
         case .option(let id):
             let choices = PromptChoices(prompt)
@@ -378,12 +414,12 @@ import SwiftUI
             Haptic.failure.play()
             // Written words are never lost. They still belong to the question that they
             // were written for. For another one they are asked about again.
-            if case .text = answer { bind(id, to: prompt.id) }
+            if answer.words != nil { bind(id, to: prompt.id) }
         case .unknown:
             entries[id]?.phase = .uncertain(choice)
             Haptic.failure.play()
             // The text itself comes back through the store.
-            if case .text = answer { bind(id, to: prompt.id) }
+            if answer.words != nil { bind(id, to: prompt.id) }
             follow(store.sessions)
         }
     }
@@ -392,7 +428,7 @@ import SwiftUI
         switch (choice, answer) {
         case (.option(let label), _): return Choice.short(label)
         case (.options(let labels), _): return Choice.short(labels.joined(separator: "、"), 60)
-        case (_, .text(let text)): return Choice.short(text)
+        case (_, .both(_, let text)), (_, .text(let text)): return Choice.short(text)
         default: return ""
         }
     }

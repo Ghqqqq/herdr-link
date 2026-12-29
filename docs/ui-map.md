@@ -60,12 +60,13 @@ Shared, change only after asking the coordinator:
 4. **One editor per session, one terminal.** Text views are created in `makeUIView` only. Never write into one while `markedTextRange` is set.
 5. **Safe area is already applied.** Clock, hinge, side strip, home indicator and keyboard are safe area inside of a column. Read `Pane` only for drawing behind them. Never ask for the device model.
 6. **Navigation** goes through `app.router`: `open`, `openTerminal`, `back`. It opens and closes feeds and terminals. Screens never call `conversation.open()` or `close()`.
-7. **Answers and stop** go through `app.decisions` and `app.actions`. While offline they are disabled and say so. They are never queued. An answer only goes out through `decisions.answer(_:on:with:asking:at:)`, which asks `AnswerGate`: this request, all of it read, at this place, for 0.35 seconds before the finger came down, at most once. The version without `at:` exists in Debug builds for tests only.
+7. **Answers and stop** go through `app.decisions` and `app.actions`. While offline they are disabled and say so. They are never queued. An answer only goes out through `decisions.answer(_:on:with:asking:at:)`, which asks `AnswerGate`: this request, all of it read, at this place, for 0.35 seconds before the finger came down, at most once. The last seven points of a page that runs out after a push count as standing (`AnswerGate.glided`): that is less than two answers are apart. A key whose tap did not count says so in its own place for two seconds (`Nudge`), without a line of its own, because a card that moves closes the gate again. Nothing is sent later by itself. The version without `at:` exists in Debug builds for tests only, `-stand 4` makes the gate slow enough for a screen test to tap too early.
+7c. **A check of the link is no outage.** Each time the app comes to the front the Mac is asked first, for one round trip, and `canAct` is false meanwhile. What is on the screen stays as it is then: only `AppStore.isSilent` disables keys, changes their words or adds a line. A tap in that moment is answered (`Nudge.checking`).
 7b. **Closing a session** goes through `ClosePanel` and `app.actions.close(_:stopsWork:from:)`, never directly. The Mac is told exactly what `CloseNote` said when the finger came down, and refuses when work began meanwhile. Until the list without the session arrives, its row is dimmed and its queued messages wait: then they are leftovers, or they go on when the Mac refused. It is sent once. `wasClosedHere` keeps the message about a session that ended on the Mac for those that really did.
 7a. **One change of height.** A row of the inbox may change its height once in a pass. Two steps in one pass make the list forget all heights, and it jumps. And it changes without animation, because a list slides the text of a growing row in from its middle.
 8. **Haptics** are fired from actions, never from `body`, `onAppear` or a changed value. Table below.
 9. **Warm means “waits for you”.** A worker never waits for the user, so nothing about workers is warm and nothing can be answered.
-10. **Reading and remembering.** A session that opened by itself is neither read nor remembered until the user touches it. Only `Router` marks sessions as read. The app comes back to the same session within four hours, later to the inbox.
+10. **Reading and remembering.** A session that opened by itself is neither read nor remembered until the user touches it. Only `Router` marks sessions as read, and only when the newest row was on the screen: `FeedView` tells it with `shows(end:of:)`, which is false while somebody reads further up or a page or panel lies over the conversation. A terminal always shows its end. The app comes back to the same session within four hours, later to the inbox.
 11. **Decoration has no accessibility.** Rows without content are silent stops for VoiceOver: give them a label or leave them out. Hiding with opacity is not enough, take the view away.
 12. **Identifiers for tests** belong on the control itself, before `.background`. On a container they are inherited by everything inside.
 13. **Names.** Files need unique names in the whole target. What is left of 1.x is `Core/` (addresses, rules for input).
@@ -116,17 +117,25 @@ iOS reports the division region as inactive while the Duo is flat. The shell the
 
 **Refused messages.** What the Mac showed is kept with the message in the outbox (`Refusal`), so the card is there again after a new start. `Refusal.ways` is the only place that says how it may go on. With “先放一边” the text of the Mac is in the draft, on disk, before the message leaves.
 
-**Stop first, then send.** Holding the send key while the main turn runs offers “打断并发送”. The message goes into the outbox at once with `afterStop` and is held there, with everything written after it. `Actions.interrupt` stops the turn on the screen, once, and tells `store.stopped` how it ended: the turn has ended, also by itself, and the message goes, or it stays with a reason and its usual buttons. After a new start nobody waits for that stop any more, so it stays as well. Claude puts the text of a turn that was stopped early back into its editor: the next message, whichever way it was sent, then goes past it once by itself (`goPast`, `SaidText`), and that text is no draft on the phone. A text there that goes on differently still brings up the card.
+**Messages that did not arrive.** `AppStore.stuck` names the open sessions with a refused or uncertain message, beside `leftovers`, which are those without a session. The row says it in place of its state and stands in front of “最近”, the title never says “都忙完了” above it, and `router.wantsMessage` lets the feed open at that message. It goes when the message is recorded, sent again or taken back.
+
+**/resume.** Alone it never reaches the assistant: `History.opens(for:from:in:)` shows our own list, only that assistant. With a name behind it it goes to the Mac. A list of the Mac that comes in pages has `prompt.flip` and `prompt.range`, and `PageBody` turns them through `Decisions.choose` like a row.
+
+**Stop first, then send.** Holding the send key while the main turn runs offers “打断并发送”. Once any selected files have been read, the message goes into the outbox with them. It waits there with `afterStop` until the stop result arrives, holding back later messages. `Actions.interrupt` stops the turn on the screen, once, and tells `store.stopped` how it ended: the turn has ended, also by itself, and the message goes, or it stays with a reason and its usual buttons. After a new start nobody waits for that stop any more, so it stays as well. Claude can put an interrupted prompt back into its editor. After the Mac confirms the stop, the next message in that conversation goes past the complete prompt once by itself (`goPast`, `SaidText`). Partial or changed text still brings up the card.
 
 **常用语.** `PhraseRow` hangs above the editor in `FeedView`, not in `Composer`. Whether there is a free place for it at the end of the feed depends on the session and the keyboard alone (`Phrases.fit`), so the first letter takes the row away and nothing moves. The sentences belong to the phone (`PhoneSettings.phrases`). `PhrasesEditor` is the same in the session and in the settings. A test sets them with `-phrases '("继续")'`.
 
-**Older messages.** `FeedView` lays out the last eight rows and adds six at a time, 160 at most. `feed.before` brings older ones from the Mac. The cache keeps twelve sessions with 80 items each.
+**Older messages.** `FeedView` lays out the last eight rows and adds six at a time, 160 at most. `feed.before` brings older ones from the Mac. When they do not come the line above the first message says so, and a tap asks once more. The cache keeps twelve sessions with 80 items each.
+
+**Where somebody was reading.** `FeedKeeper` knows the frame of every row in the current window. When another conversation takes the place of this one, `Router.places` keeps the row at the upper edge (`ReadingPlace`), and the way back opens there: sixteen rows for the first picture, more below them once the column has arrived. The window moves in either direction with the reader. A new record, a request and the way to the newest message end it. A fold uses the same, so the words at the top stay there.
 
 **Camera.** Both purpose texts are in the plists already, because pages may ask for them. They speak of pages only. Another use needs other words.
 
 **A session that has just been started** is a plain terminal in the inbox for a moment, on a real Mac longer than in any demo. Whoever starts it says what it is (`router.open(id, isShell:)`), and that counts more than the card. `TalkHost.birth` makes the test Mac do the same. The first sentence of a launch that had to wait (`not_sent`) belongs to the session as it is when the refusal arrives, not to the row without a key from before.
 
 **Tests.**
+- With no names, `release/uitests.py` selects every screen test on each requested kind of simulator. XCTest reports a skip when a test needs another device or a lab script. A missing result, a lost lane or an unexplained exit from Xcode fails the run. A test that passes only on its second run still fails it.
+- `appears`, `disappears` and `eventually` look at once, then poll. Use `disappears` for something that was there. To check that something never comes up, keep the whole observation time.
 - Nothing that a test opens may lie in `~/Documents`: not the build, not the source (`#filePath`), not a folder for pictures. The runner is a process of the simulator. macOS asks on the screen whether it may read there and holds it inside `open` until somebody answers, at night for good. It looks like a deadlock of a queue or like a test that hangs after a failure. `release/uitests.py --build` therefore copies the source to `~/Library/Caches/herdr-link/tree-…` and builds there.
 - `RealDayUITests` with `.lab/realday.zsh <claude|codex|agy> <simulator> <port> [test]` is a day against a real assistant in the lab. `testADay`: messages, effort, long questions, a page, 打断并发送, the terminal. `testACrew`: workers of the two others. `testANewTask`: a new Codex that first asks about a hook. `testAnOldChat`: resume, go on, close. `FileUITests/testARealAssistant`: a picture. `.lab/daybuild.zsh` builds for it. Every one of them found something that the test Mac had not shown. `HERDR_QA_FUGATO` gives the test host Fugato's real files.
 - `TalkHost` is a Mac inside of a screen test, `WebLab` its pages, files and tunnel. Both can take a round trip (`roundTrip`). Extend them, the demo cannot refuse or lose anything.
@@ -141,7 +150,7 @@ iOS reports the division region as inactive while the Duo is flat. The shell the
 - `.lab/webui.zsh build`, then `HL_CLASS=<class> .lab/webui.zsh duo|17|pad <log> <test>…`. `.lab/realhost.zsh <rtt> 17` runs the pages against the real Go host in the lab. `.lab/final.zsh` runs everything, about an hour and a half.
 - `DailyUITests` has commands, lists and refusals against `TalkHost` (`commands`, `pages`, `refuse(…showing:)`). `.lab/daily.zsh <17|duo> <dark|light|large>` takes its pictures, `.lab/realdaily.zsh <claude|codex>` runs it with a real assistant in the lab.
 - `ViewThatFits` around a `ScrollView` above the editor left an animation behind with the largest text: the app never came to rest again and every step of a test waited for a minute. One scroll view with a measured height does not.
-- A time is only worth something with its delay measured at the same place, see `testHowLongItTakes`.
+- `WebUITests/testHowLongItTakes` runs on a quiet Mac after the parallel lanes. It measures the delay at the same place and time as each tap.
 
 ## Try it
 
@@ -173,7 +182,7 @@ xcrun simctl launch <id> local.herdr.handheld --demo --latency 600 --screen inbo
 **Old conversations.** They live one tap away beside “新任务”: a round key right of the bar, on the outer screen of the Duo a third circle above the other two, because both start work and the thumb is there already. In the panel of a new task they stand in the free corner of the empty field, so the panel does not grow, and they leave when a text is begun.
 - `app.history.show(in: column)` opens the list in that column. The panel is attached by `.showsHistory()`, in `InboxScreen` and around the conversation in `SessionColumn`.
 - A list that is there never gets shorter while the Mac is still looking: the kept one stays until the new one is as long or complete.
-- A `ref` dies with the worker on the Mac. An order with an old one comes back as `gone` with nothing done. The list is then loaded again, the same conversation is looked for (assistant, title, path), and ordered once more under its new name, once.
+- A `ref` dies with the worker on the Mac. An order with an old one comes back as `gone` with nothing done. The phone tries once more under a new name only if the refreshed list is complete and exactly one conversation matches the assistant, title, path, time and preview. Only a pane confirmed by a live list can be opened directly.
 - The reason of a refusal stands above the search bar, not in the row: the row may be gone from the newer list. With the list closed the inbox says it, as for a task (`LaunchIssue.title`).
 
 **Several Macs.** `app.store` is `Macs` (`Core2/Macs`), all of them as one list. Each Mac is an `AppStore` with its own connection and its own folder, and knows nothing of the others.
@@ -183,7 +192,7 @@ xcrun simctl launch <id> local.herdr.handheld --demo --latency 600 --screen inbo
 - With one Mac nothing says where it is: `card.mac` is nil and `store.several` false.
 - A new task goes to `app.launches.mac`, old conversations are those of `app.history.store`, the wallpaper comes from the first one.
 
-**Pictures of a conversation.** `FeedItem.pictures` says how many there are and how large, the bytes are asked for (`feed.picture`). `PictureStrip` stands below a message or a line of steps: one shows its own shape, more stand in a row that begins at the newest. The place is there before the picture, so nothing moves. `ShotLine` fetches three at a time, what is in sight first, and keeps them in memory until the Mac is forgotten. `PictureViewer` shows the small one at once and then the large one; it is the same viewer as for files that the phone has sent.
+**Pictures of a conversation.** `FeedItem.pictures` says how many there are and how large, the bytes are asked for (`feed.picture`). `PictureStrip` stands below a message or a line of steps: one shows its own shape, more stand in a row that begins at the newest. The place is there before the picture, so nothing moves. `ShotLine` fetches only pictures near the screen, three at a time, when the Mac offers `feed.picture`. Decoded thumbnails leave with the visible area and their cache holds at most 24 MiB. Up to 12 MiB of small JPEGs stay for the way back. Both caches empty when the Mac is forgotten. `PictureViewer` shows the small one at once and then the large one; it is the same viewer as for files that the phone has sent.
 
 **Behind other apps.** `Core2/Awake` keeps the app running while a session works or waits, and ten minutes longer. It plays silence, which is the only thing that iOS lets go on for hours without a push service. It lets go when nothing runs, when no Mac can be reached, in low power mode and below 15 percent, and when the user has switched it off (`phone.staysAwake`).
 - The connection stays (`Connection.lingers` is nil then), knocks every 30 seconds instead of every 10, and comes back by itself with longer and longer pauses. After two hours without any news it lets go.
@@ -209,13 +218,13 @@ xcrun simctl launch <id> local.herdr.handheld --demo --latency 600 --screen inbo
 <!-- "Haptics" table: changed rows -->
 | `decide` | also `QuickStart`, when the finger has stayed long enough |
 | `send` | also `Launches.resume` |
-| `failure` | also `History`, when an old conversation did not open, and `MacSettings`, when the Mac refused |
-| `tick` | also the filter of the old conversations, `EnginePicker`, choices in 设置 |
+| `failure` | also `History`, when an old conversation did not open, `MacSettings`, when the Mac refused, and `PromptAnswers`, when a tap did not count |
+| `tick` | also the filter of the old conversations, `EnginePicker`, choices in 设置, turning a page of a list |
 
 All of them are silent when 触感 is off (`Haptic.isOn`).
 
 <!-- "Tests" -->
-- `AccessUITests/testTheQuestionAboutTheFolder` failed two times out of five here and one out of five in the version before: “批准已送达” stays for one second, and XCTest looks for the first time after one. It now also takes “正在处理你的回答”. When it fails it leaves “每次询问” on the simulator, and the tests of a new task after it fail with it.
+- `AccessUITests/testTheQuestionAboutTheFolder` looks at once for “批准已送达”, which stays for one second. It also takes “正在处理你的回答”. When it fails it leaves “每次询问” on the simulator, and the tests of a new task after it fail with it.
 - `TalkHost.models` and `TalkHost.look` turn on `engine` and `look`, `changes` are the settings that the phone changed, `reload` says that Ghostty has to be told by hand.
 - `TalkHost.past` are the old conversations of the invented Mac, `asked` and `launches` what the phone wanted. `mac/qa/simhost.zsh` reads the real records of the user: never open the list with it.
 
@@ -235,7 +244,7 @@ All of them are silent when 触感 is off (`Haptic.isOn`).
 ## For whoever goes on
 
 **Files.** They belong to the draft (`PhoneRecord.attached`), then to the message (`OutgoingItem.files`), and by nonce to the conversation (`PhoneRecord.sent`). The bytes lie in `HerdrLink2/files/<id>/<name>`. `AppStore.cleanFiles` runs at every start and takes away what nobody knows and what is older than 14 days. Files alone make a draft too: ask `PhoneRecord.hasFiles`, not only whether there is text.
-- A message with files keeps its place in the queue until the Mac has all of them (`pump`). `FileDesk.advance` may be called at any time. A lost connection ends every upload, and the next one begins them again. Three failures on a standing connection are said.
+- A message with files keeps its place in the queue until the Mac has all of them (`pump`) or an upload fails for good. `FileDesk.advance` may be called at any time. A lost connection ends every upload, and the next one begins them again. Three failures on a standing connection, including missing replies to `web.open`, are said.
 - The Mac's word for a file (`token`) is good for one message. `OutgoingItem.filesAgain` says when it can be used again, otherwise the file is brought once more.
 - The record of the Mac does not mark a message with files with its nonce. `AppStore.echo` finds it by its words (`FileMarks.words`), and `sentNonce` keeps that for later.
 - With files a “/” is ordinary text. An answer to a request takes no files, they wait for the next message.

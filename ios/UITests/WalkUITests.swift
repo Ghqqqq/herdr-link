@@ -21,8 +21,7 @@ final class WalkUITests: WalkCase {
 
     private func read(_ step: String, in pose: String) {
         let meter = item("meter")
-        let done = XCTNSPredicateExpectation(predicate: NSPredicate(format: "label != '-'"), object: meter)
-        _ = XCTWaiter.wait(for: [done], timeout: 3)
+        _ = meter.matches(NSPredicate(format: "label != '-'"), within: 3)
         let parts = meter.label.split(separator: " ").compactMap { Int($0) }
         results.append((pose, step, parts.first ?? -1, parts.last ?? -1))
     }
@@ -45,7 +44,8 @@ final class WalkUITests: WalkCase {
             let bar = item("newTask").frame, button = item(id).frame
             return !item(id).isHittable || button.maxX > bar.minX && button.minX < bar.maxX && button.maxY > bar.minY - 8
         }
-        for _ in 0..<6 where isCovered() {
+        for _ in 0..<6 {
+            if !isCovered() { break }
             let from = app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.7))
             from.press(forDuration: 0.05, thenDragTo: from.withOffset(CGVector(dx: 0, dy: -90)), withVelocity: .slow, thenHoldForDuration: 0.2)
             settle()

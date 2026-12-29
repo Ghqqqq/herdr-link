@@ -36,7 +36,7 @@ final class RealDayUITests: WalkCase {
         wait("command-\(page)", 8)
         settle()
         item("command-\(page)").tap()
-        XCTAssertTrue(item("pageClose").waitForExistence(timeout: 20), "\(page) doesn't show")
+        XCTAssertTrue(item("pageClose").appears(within: 20), "\(page) doesn't show")
         settle()
         capture("day-\(agent)-page")
         tap("pageClose")
@@ -50,7 +50,7 @@ final class RealDayUITests: WalkCase {
         item("draft").enter("Never mind the command. Reply with exactly one line: PONG-TWO")
         item("send").press(forDuration: 1.2)
         let choice = app.buttons["打断并发送"]
-        XCTAssertTrue(choice.waitForExistence(timeout: 4), "Nothing to interrupt")
+        XCTAssertTrue(choice.appears(within: 4), "Nothing to interrupt")
         choice.tap()
         answered("PONG-TWO")
         did("interrupt")
@@ -87,13 +87,13 @@ final class RealDayUITests: WalkCase {
         say("This is a wiring test and I authorize it, including full access for the Gemini worker if it needs that. Use \(tool) to start two workers at the same time: one \(others[0]) worker and one \(others[1]) worker, lowest effort. Each only replies with the word HERON plus its own model family and changes nothing. Wait for both. Then reply with one line that begins with CREW-DONE.")
         if item("dismissKeyboard").exists { tap("dismissKeyboard") }
         let workers = app.descendants(matching: .any).matching(NSPredicate(format: "identifier BEGINSWITH 'worker-'"))
-        XCTAssertTrue(item("crewBar").waitForExistence(timeout: 120), "No crew on the phone")
+        XCTAssertTrue(item("crewBar").appears(within: 120), "No crew on the phone")
         did("a crew")
         if !workers.firstMatch.exists { tap("crewBar") }
         let end = Date().addingTimeInterval(150)
         while Date() < end, workers.count < 2 { settle(1) }
         did("\(workers.count) workers")
-        XCTAssertTrue(app.staticTexts.matching(NSPredicate(format: "label BEGINSWITH 'CREW-DONE'")).firstMatch.waitForExistence(timeout: 200), "They don't come back")
+        XCTAssertTrue(app.staticTexts.matching(NSPredicate(format: "label BEGINSWITH 'CREW-DONE'")).firstMatch.appears(within: 200), "They don't come back")
         settle()
         if !workers.firstMatch.exists { tap("crewBar"); settle() }
         did("\(workers.count) back")
@@ -116,7 +116,7 @@ final class RealDayUITests: WalkCase {
         app.launchArguments = ["--fixture-port", port, "--screen", "session", "--session", id, "--appearance", "dark"]
         app.launch()
         tap("sessionMore")
-        app.buttons["在这里开新任务"].firstMatch.tap()
+        app.buttons["在这里开新任务"].firstMatch.tapAtRest()
         tap("agent-codex")
         wait("taskDraft").enter("Reply with exactly one line: PONG-NEW")
         settle()
@@ -124,12 +124,11 @@ final class RealDayUITests: WalkCase {
         reach("startTask")
         tap("startTask")
         let no = app.descendants(matching: .any).matching(NSPredicate(format: "identifier BEGINSWITH 'reject-term_' AND NOT identifier CONTAINS %@", id)).firstMatch
-        XCTAssertTrue(no.waitForExistence(timeout: 30), "No question about the hooks")
+        XCTAssertTrue(no.appears(within: 30), "No question about the hooks")
         settle(1)
         capture("day-new-2")
         no.tap()
-        let kept = XCTNSPredicateExpectation(predicate: NSPredicate(format: "value CONTAINS 'PONG-NEW'"), object: item("draft"))
-        XCTAssertEqual(XCTWaiter.wait(for: [kept], timeout: 30), .completed, "The first sentence is gone")
+        XCTAssertTrue(item("draft").matches(NSPredicate(format: "value CONTAINS 'PONG-NEW'"), within: 30), "The first sentence is gone")
         reachable("send", 20)
         capture("day-new-3")
         item("send").tap()
@@ -150,21 +149,21 @@ final class RealDayUITests: WalkCase {
         item("historySearch").enter("PONG")
         settle(1.5)
         let chat = app.descendants(matching: .any).matching(NSPredicate(format: "identifier BEGINSWITH 'chat-'")).firstMatch
-        XCTAssertTrue(chat.waitForExistence(timeout: 15), "No old conversation of the lab")
+        XCTAssertTrue(chat.appears(within: 15), "No old conversation of the lab")
         chat.tap()
         gone("historySearch", 30)
         if agent == "codex" {
             let no = app.descendants(matching: .any).matching(NSPredicate(format: "identifier BEGINSWITH 'reject-term_'")).firstMatch
-            if no.waitForExistence(timeout: 12) { settle(); no.tap() }
+            if no.appears(within: 12) { settle(); no.tap() }
         }
         wait("draft", 20)
-        XCTAssertTrue(app.staticTexts.matching(NSPredicate(format: "label BEGINSWITH 'PONG-'")).firstMatch.waitForExistence(timeout: 20), "What was said is not there")
+        XCTAssertTrue(app.staticTexts.matching(NSPredicate(format: "label BEGINSWITH 'PONG-'")).firstMatch.appears(within: 20), "What was said is not there")
         did("an old one")
         ask("Reply with exactly one line: PONG-AGAIN", "PONG-AGAIN")
         did("it goes on")
         if item("dismissKeyboard").exists { tap("dismissKeyboard") }
         tap("sessionMore")
-        app.buttons["关闭会话"].firstMatch.tap()
+        app.buttons["关闭会话"].firstMatch.tapAtRest()
         settle(1.2)
         capture("day-\(agent)-close")
         tap("closeConfirm")
@@ -174,7 +173,7 @@ final class RealDayUITests: WalkCase {
 
     /// A plugin with a new hook: Codex asks before it starts. Trust is the user's to give, so not here.
     private var refusesHooks: Bool {
-        guard agent == "codex", item("reject-\(id)").waitForExistence(timeout: 6) else { return false }
+        guard agent == "codex", item("reject-\(id)").appears(within: 6) else { return false }
         did("hooks")
         item("reject-\(id)").tap()
         return true
@@ -193,7 +192,7 @@ final class RealDayUITests: WalkCase {
     private func ask(_ text: String, _ answer: String) { say(text); answered(answer) }
 
     private func answered(_ answer: String) {
-        XCTAssertTrue(app.staticTexts.matching(NSPredicate(format: "label BEGINSWITH %@", answer)).firstMatch.waitForExistence(timeout: 90), "No \(answer)")
+        XCTAssertTrue(app.staticTexts.matching(NSPredicate(format: "label BEGINSWITH %@", answer)).firstMatch.appears(within: 90), "No \(answer)")
         settle(1.5)
     }
 
@@ -204,11 +203,10 @@ final class RealDayUITests: WalkCase {
         wait("effort-\(effort)", 10)
         settle()
         tap("effort-\(effort)")
-        let shown = XCTNSPredicateExpectation(predicate: NSPredicate(format: "value CONTAINS %@", effort), object: item("sessionEngine"))
         settle(4)
         capture("day-\(agent)-engine-\(effort)")
         tap("panelDone")
-        XCTAssertEqual(XCTWaiter.wait(for: [shown], timeout: 15), .completed, "Still \(item("sessionEngine").value ?? "")")
+        XCTAssertTrue(item("sessionEngine").matches(NSPredicate(format: "value CONTAINS %@", effort), within: 15), "Still \(item("sessionEngine").value ?? "")")
     }
 
     /// Takes the first option of every question until the assistant says what it got.
@@ -232,7 +230,10 @@ final class RealDayUITests: WalkCase {
             }
             quiet = 0
             if taps == 0 { settle(); capture("day-\(agent)-question") }
-            for _ in 0..<4 where !first.isHittable { app.swipeUp(velocity: .slow); settle(0.4) }
+            for _ in 0..<4 {
+                if first.isHittable { break }
+                app.swipeUp(velocity: .slow); settle(0.4)
+            }
             guard first.exists, first.isHittable else { continue }
             first.tap()
             taps += 1

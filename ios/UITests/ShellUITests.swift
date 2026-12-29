@@ -9,7 +9,7 @@ final class ShellUITests: WalkCase {
         launch()
         tap("newTask")
         let draft = wait("taskDraft")
-        XCTAssertTrue(app.keyboards.firstMatch.waitForExistence(timeout: 3))
+        XCTAssertTrue(app.keyboards.firstMatch.appears(within: 3))
         draft.enter("one")
         for (pose, word) in [(Pose.wide, " two"), (.tall, " three"), (.wide, " four"), (.outer, " five")] {
             self.pose(pose)
@@ -41,7 +41,7 @@ final class ShellUITests: WalkCase {
         app.keyboards.keys["a"].firstMatch.tap()
         app.keyboards.keys["o"].firstMatch.tap()
         let word = app.descendants(matching: .any).matching(NSPredicate(format: "label == '你好'")).firstMatch
-        XCTAssertTrue(word.waitForExistence(timeout: 3), "No candidates")
+        XCTAssertTrue(word.appears(within: 3), "No candidates")
         word.tap()
         settle(0.4)
         XCTAssertEqual(draft.value as? String, "你好")
@@ -49,7 +49,7 @@ final class ShellUITests: WalkCase {
     }
 
     private func switchToPinyin() throws {
-        XCTAssertTrue(app.keyboards.firstMatch.waitForExistence(timeout: 4))
+        XCTAssertTrue(app.keyboards.firstMatch.appears(within: 4))
         for _ in 0..<4 {
             app.keyboards.keys["n"].firstMatch.tap()
             settle(0.3)
@@ -68,7 +68,7 @@ final class ShellUITests: WalkCase {
         launch("--screen", "terminal", latency: 100)
         wait("terminalReady", 12)
         tap("terminalKeyboard")
-        XCTAssertTrue(app.keyboards.firstMatch.waitForExistence(timeout: 3))
+        XCTAssertTrue(app.keyboards.firstMatch.appears(within: 3))
         app.enter("l")
         for pose in [Pose.wide, .tall, .outer] {
             self.pose(pose)
@@ -78,7 +78,7 @@ final class ShellUITests: WalkCase {
             capture("fold-terminal-\(pose)")
         }
         tap("key-enter")
-        XCTAssertTrue(labelled("lsss").waitForExistence(timeout: 3), "Something typed was lost")
+        XCTAssertTrue(labelled("lsss").appears(within: 3), "Something typed was lost")
         tap("cancelExecution")
     }
 
@@ -86,7 +86,7 @@ final class ShellUITests: WalkCase {
         try needsHinge()
         launch("--screen", "session", "--session", "term_crew", latency: 100)
         tap("sessionMore")
-        XCTAssertTrue(app.buttons["重命名"].firstMatch.waitForExistence(timeout: 3))
+        XCTAssertTrue(app.buttons["重命名"].firstMatch.appears(within: 3))
         pose(.wide)
         capture("fold-menu-wide")
         // The system may close the menu. The app must react either way.
@@ -117,7 +117,7 @@ final class ShellUITests: WalkCase {
         settle()
         pose(.outer)
         reachable("newTask")
-        XCTAssertFalse(item("back").exists, "Folding must show the inbox again")
+        XCTAssertTrue(item("back").disappears(within: 2), "Folding must show the inbox again")
         pose(.wide)
         wait("approve-term_p1")
         item("sessionTitle").tap()
@@ -169,7 +169,7 @@ final class ShellUITests: WalkCase {
         app.launch()
         let row = app.descendants(matching: .any).matching(NSPredicate(format: "identifier BEGINSWITH 'session-' AND label CONTAINS 'Claude'")).firstMatch
         let any = app.descendants(matching: .any).matching(NSPredicate(format: "identifier BEGINSWITH 'session-term_'")).firstMatch
-        XCTAssertTrue(any.waitForExistence(timeout: 15))
+        XCTAssertTrue(any.appears(within: 15))
         (row.exists ? row : any).tap()
         reachable("back")
         let title = item("sessionTitle").label
@@ -178,7 +178,7 @@ final class ShellUITests: WalkCase {
         settle(2)
         app.terminate()
         app.launch()
-        XCTAssertTrue(item("sessionTitle").waitForExistence(timeout: 2))
+        XCTAssertTrue(item("sessionTitle").appears(within: 2))
         XCTAssertTrue(item("back").isHittable, "The inbox came first")
         XCTAssertEqual(item("sessionTitle").label.prefix(6), title.prefix(6))
         capture("restored")

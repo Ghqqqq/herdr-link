@@ -152,6 +152,92 @@ import XCTest
         XCTAssertTrue(app.launches.running.isEmpty)
     }
 
+    func testWorkerRestartWithTwoSameTitleAndFolderDoesNotResumeFirstMatch() async throws {
+        let (rig, app) = try rig()
+        let old = chat(1, "Harbor", ref: "old")
+        app.store.front.keepHistory([old])
+        app.history.show(in: .inbox)
+        await turn()
+        app.history.open(old, app: app)
+        await turn()
+        rig.current.emit(HostMessage(type: "result", nonce: rig.current.sent("launch").first?.nonce, status: "rejected", code: "gone"))
+        await turn()
+        await answer(rig, [chat(2, "Harbor", ref: "other"), chat(1, "Harbor", ref: "chosen")])
+        XCTAssertEqual(rig.current.sent("launch").map(\.resume), ["old", "chosen"])
+    }
+
+    /// Longer lists come in pages. The same conversation on the first one is enough.
+    func testRenewalInALongHistory() async throws {
+        let (rig, app) = try rig()
+        let old = chat(1, "Harbor", ref: "old")
+        app.history.show(in: .inbox)
+        await turn()
+        await answer(rig, [old])
+        app.history.open(old, app: app)
+        await turn()
+        rig.current.emit(HostMessage(type: "result", nonce: rig.current.sent("launch").first?.nonce, status: "rejected", code: "gone"))
+        await turn()
+        await answer(rig, [chat(1, "Harbor", ref: "new")] + (10...48).map { chat($0) }, after: "page")
+        XCTAssertEqual(rig.current.sent("launch").map(\.resume), ["old", "new"])
+    }
+
+    func testRenewalWithAmbiguousHistoryRequiresAnotherChoice() async throws {
+        for kind in ["ambiguous", "renamed", "changed", "no preview"] {
+            let (rig, app) = try rig()
+            var old = chat(1, "Harbor", ref: "old")
+            if kind == "no preview" { old.last = nil }
+            app.history.show(in: .inbox)
+            await turn()
+            await answer(rig, [old])
+            app.history.open(old, app: app)
+            await turn()
+            rig.current.emit(HostMessage(type: "result", nonce: rig.current.sent("launch").first?.nonce, status: "rejected", code: "gone"))
+            await turn()
+            var next = old
+            next.ref = "new"
+            if kind == "renamed" { next.title = "Elsewhere" }
+            if kind == "changed" { next.last = "changed" }
+            var rows = [next]
+            if kind == "ambiguous" { rows.append(chat(1, "Harbor", ref: "other")) }
+            await answer(rig, rows)
+            XCTAssertNil(app.history.opening, kind)
+            XCTAssertEqual(rig.current.sent("launch").map(\.resume), ["old"], kind)
+        }
+    }
+
+    func testKeptOpenPaneCannotOpenAReplacementByID() async throws {
+        let (rig, app) = try rig()
+        var old = chat(1, "Harbor", .codex)
+        old.open = rig.id
+        app.store.front.keepHistory([old])
+        app.history.show(in: .inbox)
+        await turn()
+        app.history.open(old, app: app)
+        await turn()
+        XCTAssertNotEqual(app.router.route.session, rig.id)
+        XCTAssertNotNil(app.history.column)
+    }
+
+    func testFreshOpenPaneShortcutBelongsToTheCurrentKey() async throws {
+        for changed in [false, true] {
+            let (rig, app) = try rig()
+            var chat = chat(1, "Harbor", .codex)
+            chat.open = rig.id
+            app.history.show(in: .inbox)
+            await turn()
+            await answer(rig, [chat])
+            if changed {
+                var card = rig.card()
+                card.key = "new"
+                rig.current.inbox([card])
+            }
+            app.history.open(chat, app: app)
+            await turn()
+            XCTAssertEqual(app.router.route.session == rig.id, !changed)
+            XCTAssertEqual(rig.current.sent("launch").count, changed ? 1 : 0)
+        }
+    }
+
     func testTheMacHasNewNames() async throws {
         let (rig, app) = try rig()
         app.store.front.keepHistory([chat(1, "Harbor", ref: "h_old")])
@@ -202,6 +288,24 @@ import XCTest
 
     // MARK: One touch
 
+    /// “/resume” alone asks for our own list. With a name, with files or on an older Mac it goes to the assistant.
+    @MainActor func testResumeIsAskedOfThePhone() throws {
+        for text in ["/resume", " /Resume\n", "／resume"] { XCTAssertTrue(History.isAsked(text), text) }
+        for text in ["/resume abc", "resume", "/resumes", "please /resume", ""] { XCTAssertFalse(History.isAsked(text), text) }
+        let rig = Rig(), app = AppModel(store: try rig.online())
+        var card = rig.card()
+        card.agent = .agy
+        XCTAssertFalse(app.history.opens(for: "/resume", from: card, in: .session), "This Mac has no list")
+        rig.current.emit(HostMessage(type: "welcome", features: ["history"]))
+        rig.current.inbox([card])
+        XCTAssertFalse(app.history.opens(for: "/resume abc", from: card, in: .session))
+        XCTAssertTrue(app.history.opens(for: "/resume", from: card, in: .session))
+        XCTAssertEqual(app.history.column, .session)
+        XCTAssertEqual(app.history.agent, .agy)
+        card.agent = .shell
+        XCTAssertFalse(app.history.opens(for: "/resume", from: card, in: .session))
+    }
+
     func testWhatHoldingStarts() throws {
         let (rig, app) = try rig()
         app.launches.agent = .agy
@@ -216,6 +320,76 @@ import XCTest
         XCTAssertEqual(app.launches.draft, "not yet", "What was written stays")
         rig.current.closed?(nil)
         XCTAssertNil(app.launches.quick, "Not while the Mac is away")
+    }
+
+    /// Without looking, somebody means the folder of the last time. When it is not there any more the
+    /// panel asks, instead of something starting elsewhere.
+    func testHoldingNeverStartsInAnotherFolder() throws {
+        let before = UserDefaults.standard.data(forKey: Launches.placeKey), kind = UserDefaults.standard.string(forKey: "lastAssistant")
+        defer {
+            UserDefaults.standard.set(before, forKey: Launches.placeKey)
+            UserDefaults.standard.set(kind, forKey: "lastAssistant")
+        }
+        UserDefaults.standard.removeObject(forKey: Launches.placeKey)
+        UserDefaults.standard.removeObject(forKey: "lastAssistant")
+        let (rig, app) = try rig()
+        func at(_ path: String, _ id: String, last: Int64 = 1) -> SessionCard {
+            var card = rig.card(id)
+            (card.folder, card.path, card.lastAt) = (String(path.split(separator: "/").last!), path, last)
+            return card
+        }
+        let shop = at("~/shop/api", "s"), blog = at("~/blog/api", "b", last: 9), web = at("~/web", "w", last: 5)
+        rig.current.inbox([shop, blog, web])
+        XCTAssertEqual(app.launches.quick?.folder.like, "b", "Nothing has ever started: the latest one")
+        XCTAssertNil(app.launches.start(.claude, in: Launches.Folder(shop), app: app))
+        let plan = try XCTUnwrap(app.launches.quick)
+        XCTAssertEqual(plan.folder.like, "s")
+        XCTAssertTrue(plan.words.hasPrefix("Claude Code 在 shop/api，"), plan.words)
+        // Another session in the same folder is as good.
+        rig.current.inbox([at("~/shop/api", "s2"), blog, web])
+        XCTAssertEqual(app.launches.quick?.folder.like, "s2")
+        rig.current.inbox([blog, web])
+        XCTAssertNil(app.launches.quick)
+        XCTAssertTrue(Launches.isLost(app.launches.lastFolder, Launches.folders(app.store.sessions)))
+        // Before the list is there it is not home either.
+        rig.current.inbox([])
+        XCTAssertNil(app.launches.quick)
+        // An older Mac does not say which of two it is.
+        var one = shop, two = blog
+        (one.path, two.path) = (nil, nil)
+        rig.current.inbox([one, two])
+        XCTAssertNil(app.launches.quick)
+    }
+
+    /// Coming back from a conversation that was found, the search is still there. Closing the list ends it.
+    func testTheSearchIsThereAfterAResult() async throws {
+        let (rig, app) = try rig()
+        var card = rig.card("term_a")
+        card.agent = .codex
+        rig.current.inbox([card])
+        app.history.show(in: .inbox)
+        await turn()
+        var open = chat(1, "Harbor", .codex)
+        open.open = "term_a"
+        await answer(rig, [open, chat(2, "Invoices")])
+        app.history.query = "harbor"
+        app.history.agent = .codex
+        app.history.open(app.history.chats[0], app: app)
+        XCTAssertEqual(app.router.route.session, "term_a")
+        XCTAssertNil(app.history.column)
+        app.history.show(in: .inbox)
+        XCTAssertEqual(app.history.query, "harbor")
+        XCTAssertEqual(app.history.agent, .codex)
+        XCTAssertEqual(app.history.chats.map(\.title), ["Harbor"], "What the phone knows stands there at once")
+        await turn()
+        XCTAssertEqual(rig.current.sent("history.list").last?.query, "harbor", "Without the pause for more letters")
+        app.history.close()
+        app.history.show(in: .inbox)
+        XCTAssertEqual(app.history.query, "")
+        XCTAssertNil(app.history.agent)
+        // From the search for a folder.
+        app.history.show(in: .inbox, looking: "lumen")
+        XCTAssertEqual(app.history.query, "lumen")
     }
 
     func testATapIsNoHold() async {

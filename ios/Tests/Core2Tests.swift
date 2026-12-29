@@ -36,6 +36,7 @@ import SwiftUI
 @MainActor final class TestDisk: CoreDisk {
     var record: PhoneRecord?
     var snapshot: InboxCache?
+    var cached: ((InboxCache) -> Void)?
     var holdLoad = false
     var finishLoad: (() -> Void)?
     var holdWrites = false
@@ -65,7 +66,7 @@ import SwiftUI
         return true
     }
 
-    func cache(_ snapshot: InboxCache) { self.snapshot = snapshot }
+    func cache(_ snapshot: InboxCache) { self.snapshot = snapshot; cached?(snapshot) }
     func flush() { flushes += 1 }
     func erase() throws { record = nil; snapshot = nil }
 }
@@ -375,15 +376,132 @@ extension Core2Tests {
         rig.current.closed?(nil)
         XCTAssertEqual(rig.sockets.count, count + 2)
         rig.current.closed?(403)
-        guard case .refused(let message) = store.link else { return XCTFail("403 must stop reconnecting") }
-        XCTAssertFalse(message.isEmpty)
-        rig.path.changed?()
-        store.scene(.background)
-        store.scene(.active)
-        rig.clock.advance(60_000)
+        XCTAssertEqual(store.link, .connecting)
+        rig.clock.advance(1499)
         XCTAssertEqual(rig.sockets.count, count + 2)
-        try store.pair(rig.address)
+        rig.clock.advance(1)
         XCTAssertEqual(rig.sockets.count, count + 3)
+        rig.current.closed?(403)
+        guard case .refused(let message) = store.link else { return XCTFail("Expected two refusals") }
+        XCTAssertFalse(message.isEmpty)
+        let refused = store.link
+        rig.clock.advance(59_999)
+        XCTAssertEqual(rig.sockets.count, count + 3)
+        rig.clock.advance(1)
+        XCTAssertEqual(rig.sockets.count, count + 4)
+        XCTAssertEqual(store.link, refused)
+        rig.current.closed?(403)
+        rig.clock.advance(1500)
+        XCTAssertEqual(rig.sockets.count, count + 4)
+        rig.path.changed?()
+        XCTAssertEqual(rig.sockets.count, count + 5)
+        rig.current.closed?(nil)
+        XCTAssertEqual(store.link, refused)
+        store.refresh()
+        XCTAssertEqual(rig.sockets.count, count + 6)
+        rig.current.closed?(503)
+        XCTAssertEqual(store.link, refused)
+        store.lingers = { nil }
+        store.scene(.background)
+        rig.clock.advance(90_000)
+        XCTAssertEqual(rig.sockets.count, count + 6)
+        store.scene(.inactive)
+        store.scene(.active)
+        XCTAssertEqual(rig.sockets.count, count + 7)
+        XCTAssertEqual(store.link, refused)
+        rig.current.welcome()
+        XCTAssertTrue(store.isOnline)
+        rig.current.closed?(403)
+        XCTAssertEqual(store.link, .connecting)
+        rig.clock.advance(1500)
+        XCTAssertEqual(rig.sockets.count, count + 8)
+        rig.current.welcome()
+        XCTAssertTrue(store.isOnline)
+        try store.pair(rig.address)
+        XCTAssertEqual(rig.sockets.count, count + 9)
+    }
+
+    @MainActor func testPictureCanHoldPongForTenSecondsAlsoOnReturn() async throws {
+        for returning in [false, true] {
+            let rig = Rig(), store = try rig.online()
+            let chat = store.conversation(rig.id), socket = rig.current
+            chat.open()
+            socket.snapshot(rig.id)
+            socket.onWrite = { [weak socket] command in
+                guard command.type == "feed.picture", let socket else { return }
+                if returning {
+                    store.scene(.background)
+                    store.scene(.active)
+                    XCTAssertFalse(store.accepts)
+                } else { rig.clock.advance(10_000) }
+                let ping = socket.sent("ping").last?.t
+                XCTAssertNotNil(ping)
+                rig.clock.advance(10_000)
+                XCTAssertFalse(socket.ended)
+                socket.emit(HostMessage(type: "feed.picture", id: rig.id, nonce: command.nonce, jpeg: "YQ=="))
+                if returning { XCTAssertFalse(store.accepts) }
+                socket.emit(HostMessage(type: "pong", t: ping))
+            }
+            let data = try await chat.picture(at: "picture.jpg", .full)
+            socket.onWrite = nil
+            XCTAssertEqual(data, Data([97]))
+            XCTAssertTrue(store.accepts)
+            XCTAssertEqual(rig.sockets.count, 1)
+            chat.draft = "还在吗"
+            XCTAssertTrue(chat.send(.submit))
+            rig.clock.advance(2999)
+            XCTAssertFalse(socket.ended)
+            rig.clock.advance(1)
+            XCTAssertTrue(socket.ended)
+        }
+    }
+
+    @MainActor func testWallpaperCanHoldPongWithoutAnOpenConversation() async throws {
+        let rig = Rig(), store = try rig.online(), socket = rig.current
+        socket.emit(HostMessage(type: "welcome", features: ["look.picture"]))
+        rig.clock.advance(9000)
+        socket.onWrite = { [weak socket] command in
+            guard command.type == "look.picture", let socket else { return }
+            rig.clock.advance(1000)
+            let ping = socket.sent("ping").last?.t
+            rig.clock.advance(10_000)
+            socket.emit(HostMessage(type: "look.picture", nonce: command.nonce, jpeg: "YQ=="))
+            socket.emit(HostMessage(type: "pong", t: ping))
+        }
+        let answer = await store.picture("wallpaper", stamp: nil)
+        socket.onWrite = nil
+        XCTAssertEqual(answer?.jpeg, "YQ==")
+        XCTAssertFalse(socket.ended)
+    }
+
+    @MainActor func testTrafficRenewsDeadlineButWritingMoreDoesNot() throws {
+        let rig = Rig(), store = try rig.online()
+        let socket = rig.current, chat = store.conversation(rig.id)
+        chat.draft = "先发"
+        XCTAssertTrue(chat.send(.submit))
+        rig.clock.advance(2000)
+        socket.inbox([rig.card()])
+        rig.clock.advance(2000)
+        _ = store.rename(rig.id, to: "新的名字")
+        XCTAssertEqual(socket.sent("ping").count, 2)
+        rig.clock.advance(999)
+        XCTAssertFalse(socket.ended)
+        rig.clock.advance(1)
+        XCTAssertTrue(socket.ended)
+    }
+
+    @MainActor func testSnapshotRequestedDuringProbeGetsFifteenSecondsOfSilence() throws {
+        let rig = Rig(), store = try rig.online()
+        let socket = rig.current
+        rig.clock.advance(10_000)
+        XCTAssertEqual(socket.sent("ping").count, 1)
+        store.conversation(rig.id).open()
+        rig.clock.advance(9000)
+        socket.inbox([rig.card()])
+        rig.clock.advance(14_999)
+        XCTAssertFalse(socket.ended)
+        rig.clock.advance(1)
+        XCTAssertTrue(socket.ended)
     }
 
     @MainActor func testBackgroundGraceForegroundProbeAndDeadlines() throws {
@@ -438,6 +556,32 @@ extension Core2Tests {
         XCTAssertFalse(fourth.ended)
         rig.clock.advance(1)
         XCTAssertTrue(fourth.ended)
+    }
+
+    @MainActor func testPagingSurvivesFeedNoneAndSameGenerationDelta() async throws {
+        let rig = Rig(), store = try rig.online(), socket = rig.current
+        let chat = store.conversation(rig.id)
+        chat.open()
+        socket.snapshot(rig.id, items: [.init(id: "anchor", kind: .assistant)], more: true)
+        socket.emit(HostMessage(type: "feed.none", id: rig.id, reason: .noRecord))
+        chat.close()
+        chat.open()
+        XCTAssertEqual(socket.sent("feed.open").last?.cursor, "c1")
+        socket.emit(HostMessage(type: "feed.delta", id: rig.id, gen: "g1", cursor: "c2", items: [], turn: .idle))
+        XCTAssertNil(chat.unavailable)
+        socket.onWrite = { [weak socket] request in
+            if request.type == "feed.before" {
+                socket?.emit(HostMessage(type: "feed.page", id: request.id, gen: request.gen, items: [.init(id: "earlier", kind: .user)],
+                                         hasMore: true, nonce: request.nonce))
+            }
+        }
+        await chat.loadOlder()
+        XCTAssertEqual(socket.sent("feed.before").map(\.before), ["anchor"])
+        XCTAssertEqual(chat.items.map(\.id), ["earlier", "anchor"])
+        socket.snapshot(rig.id, items: [.init(id: "new", kind: .user)], gen: "new")
+        await chat.loadOlder()
+        XCTAssertFalse(chat.hasMore)
+        XCTAssertEqual(socket.sent("feed.before").count, 1)
     }
 
     @MainActor func testGenerationChangePagingDetailsAndLocalTextMatching() async throws {
@@ -525,6 +669,7 @@ extension Core2Tests {
         chat.draft = "草稿"
         first.scene(.background)
         rig.clock.advance(3000)
+        await drain()
         for entry in ["phone", "inbox"] {
             let url = directory.appending(path: entry)
             let values = try url.resourceValues(forKeys: [.isExcludedFromBackupKey])
@@ -2233,6 +2378,56 @@ extension Core2Tests {
         XCTAssertTrue(store.drafts.isEmpty)
     }
 
+    /// UX07: whoever scrolls up is told when the older messages did not come.
+    @MainActor func testOlderMessagesSayWhetherTheyCame() async throws {
+        let rig = Rig()
+        let store = try rig.online()
+        let chat = store.conversation(rig.id)
+        chat.open()
+        rig.current.emit(HostMessage(type: "feed.snapshot", id: rig.id, gen: "g1", cursor: "1", items: [FeedItem(id: "i9", kind: .assistant)], hasMore: true, turn: .idle))
+        Task { @MainActor in rig.clock.advance(12_000) }
+        let late = await chat.loadOlder()
+        XCTAssertFalse(late, "No answer in twelve seconds")
+        XCTAssertEqual(rig.current.sent("feed.before").count, 1)
+        let socket = rig.current
+        socket.onWrite = { [weak socket] message in
+            guard message.type == "feed.before" else { return }
+            socket?.emit(HostMessage(type: "error", id: message.id, nonce: message.nonce, code: "gone"))
+        }
+        let refused = await chat.loadOlder()
+        XCTAssertFalse(refused)
+        socket.onWrite = { [weak socket] message in
+            guard message.type == "feed.before" else { return }
+            socket?.emit(HostMessage(type: "feed.page", id: message.id, gen: "g1", items: [FeedItem(id: "i1", kind: .assistant)], hasMore: false, nonce: message.nonce))
+        }
+        let came = await chat.loadOlder()
+        XCTAssertTrue(came)
+        XCTAssertEqual(chat.items.map(\.id), ["i1", "i9"])
+        let nothing = await chat.loadOlder()
+        XCTAssertTrue(nothing, "There is no more, and that is no failure")
+    }
+
+    /// In the morning: one has finished in the night, one was only taken up again. Both are new here.
+    @MainActor func testAResultOfTheNightIsNewWhenItIsFirstSeen() throws {
+        let rig = Rig()
+        let store = try rig.online()
+        let before = rig.clock.now.linkMilliseconds
+        store.scene(.background)
+        rig.clock.advance(8 * 3_600_000)
+        store.scene(.active)
+        var night = rig.card("term_b"), old = rig.card("term_c")
+        night.state = .done
+        night.lastAt = before + 3_600_000
+        old.state = .done
+        old.lastAt = before - 3_600_000
+        rig.current.welcome()
+        rig.current.inbox([rig.card(), night, old])
+        XCTAssertEqual(store.sessions.count, 3)
+        XCTAssertTrue(store.isUnread(night.id))
+        XCTAssertFalse(store.isUnread(old.id))
+        XCTAssertFalse(store.isUnread(rig.id))
+    }
+
     @MainActor func testOpeningAndReceivingFeedDoesNotMarkRead() throws {
         let rig = Rig()
         let store = try rig.online()
@@ -2414,5 +2609,63 @@ extension Core2Tests {
             XCTAssertEqual(newest(), stopped)
             XCTAssertTrue(chat.live.isEmpty)
         }
+    }
+}
+
+extension Core2Tests {
+    @MainActor func testPageCursorBelongsToThePageThatWasApplied() async throws {
+        let rig = Rig(), store = try rig.online(), chat = store.conversation(rig.id), socket = rig.current
+        chat.open()
+        socket.snapshot(rig.id, items: [.init(id: "anchor", kind: .user)], more: true)
+        let newer = FeedItem(id: "already", kind: .assistant, text: "new")
+        socket.emit(HostMessage(type: "feed.delta", id: rig.id, gen: "g1", cursor: "delta", items: [newer], turn: .working))
+        socket.onWrite = { [weak socket, weak chat] request in
+            guard request.type == "feed.before" else { return }
+            var page = HostMessage(type: "feed.page", id: request.id, gen: request.gen, cursor: "page",
+                                   items: [.init(id: "first", kind: .assistant), .init(id: "already", kind: .assistant, text: "old"),
+                                           .init(id: "third", kind: .user)], hasMore: true, nonce: "wrong")
+            socket?.emit(page)
+            page.nonce = request.nonce
+            page.gen = "old"
+            socket?.emit(page)
+            XCTAssertEqual(chat?.request.cursor, "delta")
+            page.gen = request.gen
+            socket?.emit(page)
+        }
+        await chat.loadOlder()
+        XCTAssertEqual(chat.saved?.cursor, "page")
+        XCTAssertEqual(chat.saved?.items.map(\.id), ["first", "already", "third", "anchor"])
+        XCTAssertEqual(chat.items[1], newer)
+        socket.onWrite = { [weak socket] request in
+            guard request.type == "feed.before" else { return }
+            socket?.emit(HostMessage(type: "feed.page", id: request.id, gen: request.gen, items: [], hasMore: true, nonce: request.nonce))
+        }
+        await chat.loadOlder()
+        XCTAssertEqual(chat.request.cursor, "page")
+        socket.onWrite = { [weak chat] request in if request.type == "feed.before" { chat?.close() } }
+        await chat.loadOlder()
+        let nonce = try XCTUnwrap(socket.sent("feed.before").last?.nonce)
+        chat.open()
+        socket.emit(HostMessage(type: "feed.page", id: rig.id, gen: "g1", cursor: "late", items: [], hasMore: false, nonce: nonce))
+        XCTAssertEqual(chat.request.cursor, "page")
+    }
+
+    @MainActor func testAnOlderPhonesFeedIsShownButAsksForPicturesOnce() throws {
+        let rig = Rig()
+        let feed = try JSONDecoder().decode(SavedFeed.self, from: Data(#"{"gen":"g","cursor":"c","items":[{"id":"x","kind":"user","text":""}],"turn":"idle","hasMore":false}"#.utf8))
+        rig.disk.snapshot = InboxCache(address: rig.address, sessions: [rig.card()], feeds: [rig.id: feed])
+        rig.disk.record = PhoneRecord(address: rig.address, focus: rig.id)
+        let store = rig.make(), chat = store.conversation(rig.id)
+        XCTAssertEqual(chat.items, feed.items)
+        XCTAssertEqual(rig.current.sent("hello").first?.open, FeedRequest(id: rig.id))
+        let cached = try JSONDecoder().decode(SavedFeed.self, from: JSONEncoder().encode(chat.saved))
+        XCTAssertNil(Conversation(id: rig.id, store: store, draft: "", feed: cached, locals: []).request.cursor)
+        rig.current.welcome()
+        rig.current.snapshot(rig.id, items: [.init(id: "x", kind: .user, pictures: [.init(w: 3, h: 2)])])
+        let snapshot = InboxCache(address: rig.address, sessions: [rig.card()], feeds: [rig.id: try XCTUnwrap(chat.saved)])
+        let fresh = try XCTUnwrap(JSONDecoder().decode(InboxCache.self, from: snapshot.encoded()).feeds[rig.id])
+        let restored = Conversation(id: rig.id, store: store, draft: "", feed: fresh, locals: [])
+        XCTAssertEqual(restored.items.first?.pictures, [.init(w: 3, h: 2)])
+        XCTAssertEqual(restored.request, FeedRequest(id: rig.id, gen: "g1", cursor: "c1"))
     }
 }

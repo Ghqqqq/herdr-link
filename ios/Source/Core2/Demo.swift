@@ -152,12 +152,17 @@ enum DemoState: String, CaseIterable { case normal, calm, empty, full }
         current?.deliver([inbox])
     }
 
+    /// When the demo “read” it last.
+    private lazy var usageAt = clock.now.linkMilliseconds - 180_000
+
     private var inbox: HostMessage {
         if stale { return HostMessage(type: "inbox", sessions: [], usage: [], stale: true) }
         settleEngines()
         return HostMessage(type: "inbox", sessions: sessions, usage: [
-            Usage(label: "工作账号", active: true, week: 72, fiveHour: 48, stale: false),
-            Usage(label: "个人账号", active: false, week: 13, stale: false)
+            Usage(label: "工作账号", active: true, week: 72, fiveHour: 48, stale: false, kind: "codex", at: usageAt, weekAt: usageAt + 5 * 86_400_000, fiveHourAt: usageAt + 7_200_000),
+            Usage(label: "个人账号", active: false, week: 13, stale: true, kind: "codex", at: usageAt - 2 * 86_400_000, weekAt: usageAt + 3 * 86_400_000),
+            Usage(label: "Antigravity · Gemini", active: true, week: 91, fiveHour: 100, stale: false, kind: "agy", at: usageAt, weekAt: usageAt + 4 * 86_400_000),
+            Usage(label: "Antigravity · Claude 和 GPT", active: true, week: 100, fiveHour: 100, stale: false, kind: "agy", at: usageAt)
         ], route: delay > 0.25 ? "relay" : "direct", rtt: Int((delay * 1000).rounded()))
     }
 
@@ -223,9 +228,12 @@ enum DemoState: String, CaseIterable { case normal, calm, empty, full }
         case "hello":
             var batch = [HostMessage(type: "welcome", features: ["commands", "files"]), inbox]
             if let open = message.open { batch += snapshot(open.id, socket: socket) }
-            batch[0].features = (batch[0].features ?? []) + ["history", "engine", "look"]
+            batch[0].features = (batch[0].features ?? []) + ["history", "engine", "look", "usage.refresh"]
             return batch
         case "history.list": return [pastChats(message)]
+        case "usage.refresh":
+            usageAt = clock.now.linkMilliseconds
+            return [HostMessage(type: "usage", usage: inbox.usage, nonce: message.nonce)]
         case "engine.list":
             let card = sessions.first { $0.id == message.id }
             return [HostMessage(type: "engine", models: (message.kind ?? card?.agent).flatMap { Self.models[$0] } ?? [], current: card?.engine,
@@ -445,6 +453,13 @@ extension DemoHost {
         guard let nonce = request.nonce, ledger[nonce] == nil,
               let index = sessions.firstIndex(where: { $0.id == request.id }), sessions[index].agent != .shell else { return nil }
         var card = sessions[index]
+        if request.type == "answer", let list = card.list, list.id == request.prompt, let way = request.option, list.flip?.contains(way) == true {
+            card.prompt = DemoPages.skills(way == "next" ? 1 : -1, from: list, id: "page-" + nonce)
+            sessions[index] = card
+            let result = HostMessage(type: "result", id: request.id, nonce: nonce, status: "delivered")
+            ledger[nonce] = result
+            return [result, inbox]
+        }
         if request.type == "answer" {
             guard card.isPage, card.list?.id == request.prompt else { return nil }
         } else {
@@ -466,6 +481,7 @@ private enum DemoPages {
         Command(name: "/model", about: "换一个模型", asks: true),
         Command(name: "/compact", hint: "[要点]", about: "把前面的对话压缩成摘要"),
         Command(name: "/permissions", about: "查看和调整助手能做的事", asks: true),
+        Command(name: "/skills", about: "看看有哪些技能", asks: true),
         Command(name: "/status", about: "查看版本、账号和连接状态", asks: true),
         Command(name: "/clear", about: "清空当前对话，重新开始", careful: true),
         Command(name: "/release-notes", hint: "<版本>", about: "按团队的格式写发布说明"),
@@ -476,8 +492,19 @@ private enum DemoPages {
         Command(name: "/rename", hint: "[新名字]", about: "给这段会话换个名字")
     ]
 
+    /// A list that is longer than its page.
+    static func skills(_ step: Int = 0, from old: Prompt? = nil, id: String) -> Prompt {
+        let names = ["发布说明", "离线测试", "图标", "翻译", "整理导入", "性能", "截图", "数据表", "依赖", "文案", "迁移", "日志", "接口文档"], all = 37
+        let first = max(0, (old?.range?.split(separator: "-").first.flatMap { Int($0) } ?? 1) - 1 + step * 10), last = min(all, first + 10)
+        return Prompt(id: id, fp: id, kind: .menu, title: "Skills", options: (first..<last).map {
+            .init(id: "\($0 - first + 1)", label: "\(names[$0 % names.count]) \($0 + 1)", role: .neutral, note: "项目里的技能", current: false)
+        }, freeText: false, assurance: .checked, keys: [], more: true, flip: [first > 0 ? "prev" : nil, last < all ? "next" : nil].compactMap { $0 },
+                      range: "\(first + 1)-\(last) / \(all)")
+    }
+
     static func open(_ text: String?, _ id: String, on card: inout SessionCard) -> Bool {
         switch text {
+        case "/skills": card.prompt = skills(id: id)
         case "/model":
             card.prompt = Prompt(id: id, fp: id, kind: .menu, title: "Select model", note: "Switch between models. Applies to this session.", options: [
                 .init(id: "1", label: "Default (recommended)", role: .neutral, note: "Opus, most capable for complex work", current: true),

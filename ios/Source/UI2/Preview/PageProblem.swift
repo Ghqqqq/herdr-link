@@ -34,7 +34,7 @@ struct PageProblem: Equatable {
         case .missing: return PageProblem(kind: .file(problem), text: "Mac 上找不到 \(name)，它可能被移走或改名了。", remedy: .retry)
         case .kind: return PageProblem(kind: .file(problem), text: "\(name) 不能在手机上显示，请在 Mac 上打开。", remedy: .copy)
         case .outside: return PageProblem(kind: .file(problem), text: "\(name) 不在这个会话的文件夹里，手机打不开。", remedy: .copy)
-        case .access: return PageProblem(kind: .file(problem), text: "Mac 还没允许 Herdr Link 读取这个文件夹。在 Mac 上点“允许”。没有弹窗时，到 Mac 的系统设置 → 隐私与安全性 → 文件和文件夹，打开 Herdr Link，再试一次。", remedy: .retry)
+        case .access: return PageProblem(kind: .file(problem), text: "在 Mac 上点“允许”，或到系统设置的“文件和文件夹”里打开 Herdr Link，再试一次。", remedy: .retry)
         case .failed: return PageProblem(kind: .file(problem), text: "Mac 没能打开 \(name)。", remedy: .retry)
         case .lost: return offline
         }

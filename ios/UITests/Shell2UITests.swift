@@ -43,38 +43,42 @@ final class Shell2UITests: XCTestCase {
     @discardableResult
     private func wait(_ id: String, _ seconds: TimeInterval = 6, file: StaticString = #filePath, line: UInt = #line) -> XCUIElement {
         let element = item(id)
-        XCTAssertTrue(element.waitForExistence(timeout: seconds), "\(id) is missing", file: file, line: line)
+        XCTAssertTrue(element.appears(within: seconds), "\(id) is missing", file: file, line: line)
         return element
     }
 
     private func tap(_ id: String, file: StaticString = #filePath, line: UInt = #line) {
         let element = wait(id, file: file, line: line)
-        XCTAssertTrue(element.isEnabled, "\(id) is disabled", file: file, line: line)
-        element.tap()
+        // Some keys wait for a moment, against a tap that was meant for something else.
+        XCTAssertTrue(eventually(2) { element.isEnabled }, "\(id) is disabled", file: file, line: line)
+        element.tapAtRest()
     }
 
     /// Waits until a finger could reach it, for example after a column has moved.
     private func reachable(_ id: String, _ seconds: TimeInterval = 4, file: StaticString = #filePath, line: UInt = #line) {
-        let hit = XCTNSPredicateExpectation(predicate: NSPredicate(format: "isHittable == true"), object: item(id))
-        let result = XCTWaiter.wait(for: [hit], timeout: seconds)
-        if result != .completed { capture("unreachable-\(id)"); print(app.debugDescription) }
-        XCTAssertEqual(result, .completed, "\(id) cannot be reached", file: file, line: line)
+        let element = item(id)
+        let hit = eventually(seconds) { element.exists && element.isHittable }
+        if !hit { capture("unreachable-\(id)"); print(app.debugDescription) }
+        XCTAssertTrue(hit, "\(id) cannot be reached", file: file, line: line)
     }
 
     /// Scrolls the inbox until a row is there.
     private func find(_ id: String, file: StaticString = #filePath, line: UInt = #line) {
         wait("inboxTitle", file: file, line: line)
-        for _ in 0..<6 where !(item(id).exists && item(id).isHittable) { app.swipeUp() }
+        for _ in 0..<6 {
+            if item(id).exists && item(id).isHittable { break }
+            app.swipeUp()
+        }
         tap(id, file: file, line: line)
     }
 
     private func gone(_ id: String, _ seconds: TimeInterval = 6, file: StaticString = #filePath, line: UInt = #line) {
-        XCTAssertTrue(item(id).waitForNonExistence(timeout: seconds), "\(id) is still there", file: file, line: line)
+        XCTAssertTrue(item(id).disappears(within: seconds), "\(id) is still there", file: file, line: line)
     }
 
     private func text(_ part: String, _ seconds: TimeInterval = 4, file: StaticString = #filePath, line: UInt = #line) {
         let match = app.descendants(matching: .any).matching(NSPredicate(format: "label CONTAINS %@", part)).firstMatch
-        XCTAssertTrue(match.waitForExistence(timeout: seconds), "No text “\(part)”", file: file, line: line)
+        XCTAssertTrue(match.appears(within: seconds), "No text “\(part)”", file: file, line: line)
     }
 
     private func capture(_ name: String) {
@@ -93,14 +97,18 @@ final class Shell2UITests: XCTestCase {
     func testApproveFromInbox() {
         // Slow enough for the test runner to see each step.
         launch(latency: 1500)
+        XCTAssertTrue(wait("approve-term_p1").stands())
         XCTAssertEqual(wait("inboxTitle").label, "4 件事等你")
         tap("approve-term_p1")
         // Long before the Mac can have answered.
-        XCTAssertTrue(item("answered-term_p1").waitForExistence(timeout: 1))
+        XCTAssertTrue(item("answered-term_p1").appears(within: 1))
         XCTAssertTrue(item("answered-term_p1").label.hasPrefix("已批准"), item("answered-term_p1").label)
         text("3 件事等你")
         gone("card-term_p1")
-        for _ in 0..<4 where !item("session-term_p1").exists { app.swipeUp() }
+        for _ in 0..<4 {
+            if item("session-term_p1").exists { break }
+            app.swipeUp()
+        }
         wait("session-term_p1", 1)
     }
 
@@ -111,6 +119,7 @@ final class Shell2UITests: XCTestCase {
         tap("widerBack")
         wait("approve-term_p1")
         tap("wider-term_p1-always")
+        XCTAssertTrue(item("widerConfirm").stands())
         tap("widerConfirm")
         wait("answered-term_p1", 1)
         gone("card-term_p1")
@@ -152,7 +161,7 @@ final class Shell2UITests: XCTestCase {
         tap("stop")
         gone("stop")
         tap("dismissKeyboard")
-        XCTAssertTrue(app.keyboards.firstMatch.waitForNonExistence(timeout: 3))
+        XCTAssertTrue(app.keyboards.firstMatch.disappears(within: 3))
         tap("back")
         reachable("newTask")
     }
@@ -161,7 +170,7 @@ final class Shell2UITests: XCTestCase {
         launch("--screen", "session", "--session", "term_done")
         let draft = wait("draft")
         tap("sessionMore")
-        app.buttons["模拟断线"].firstMatch.tap()
+        app.buttons["模拟断线"].firstMatch.tapAtRest()
         draft.tap()
         draft.enter("later")
         tap("send")
@@ -175,14 +184,20 @@ final class Shell2UITests: XCTestCase {
         launch("--screen", "session", "--session", "term_done", latency: 300)
         wait("draft")
         let old = app.staticTexts["第 40 条历史记录"]
-        for _ in 0..<8 where !(old.exists && old.isHittable) { app.swipeDown(velocity: .slow) }
+        for _ in 0..<8 {
+            if old.exists && old.isHittable { break }
+            app.swipeDown(velocity: .slow)
+        }
         XCTAssertTrue(old.isHittable)
         let place = old.frame
         // More rows are added above now. The page must stand still.
         Thread.sleep(forTimeInterval: 1.5)
         XCTAssertEqual(old.frame.minY, place.minY, accuracy: 1)
         let first = app.staticTexts["第 2 条历史记录"]
-        for _ in 0..<14 where !(first.exists && first.isHittable) { app.swipeDown(velocity: .fast) }
+        for _ in 0..<14 {
+            if first.exists && first.isHittable { break }
+            app.swipeDown(velocity: .fast)
+        }
         XCTAssertTrue(first.isHittable, "The beginning cannot be reached")
         tap("latest")
         gone("latest")
@@ -192,11 +207,14 @@ final class Shell2UITests: XCTestCase {
     func testRenameFromTheInbox() {
         launch(latency: 300)
         wait("inboxTitle")
-        for _ in 0..<6 where !(item("session-term_done").exists && item("session-term_done").isHittable) { app.swipeUp() }
+        for _ in 0..<6 {
+            if item("session-term_done").exists && item("session-term_done").isHittable { break }
+            app.swipeUp()
+        }
         // Half of the row can still lie under the bar.
         if item("session-term_done").frame.maxY > app.frame.maxY - 110 { app.swipeUp() }
         item("session-term_done").swipeLeft()
-        app.buttons["重命名"].firstMatch.tap()
+        app.buttons["重命名"].firstMatch.tapAtRest()
         let field = wait("renameField")
         field.tap()
         field.enter(" 2")
@@ -235,7 +253,7 @@ final class Shell2UITests: XCTestCase {
         launch()
         tap("newTask")
         let draft = wait("taskDraft")
-        XCTAssertTrue(app.keyboards.firstMatch.waitForExistence(timeout: 3))
+        XCTAssertTrue(app.keyboards.firstMatch.appears(within: 3))
         draft.enter("tidy up")
         tap("agent-codex")
         tap("startTask")
@@ -257,7 +275,7 @@ final class Shell2UITests: XCTestCase {
         launch("--screen", "terminal")
         wait("terminalReady", 12)
         tap("terminalKeyboard")
-        XCTAssertTrue(app.keyboards.firstMatch.waitForExistence(timeout: 3))
+        XCTAssertTrue(app.keyboards.firstMatch.appears(within: 3))
         app.enter("ls")
         tap("key-enter")
         wait("approveExecution")
@@ -280,7 +298,10 @@ final class Shell2UITests: XCTestCase {
         func tap(_ id: String) { NSLog("METER tap %@", id); self.tap(id); Thread.sleep(forTimeInterval: 0.6) }
         tap("approve-term_p1")
         tap("option-term_p2-dark")
-        for _ in 0..<4 where !item("session-term_done").exists { app.swipeUp() }
+        for _ in 0..<4 {
+            if item("session-term_done").exists { break }
+            app.swipeUp()
+        }
         tap("session-term_done")
         let draft = wait("draft")
         draft.tap()
@@ -290,7 +311,10 @@ final class Shell2UITests: XCTestCase {
         tap("openTerminal")
         tap("terminalBack")
         tap("back")
-        for _ in 0..<4 where !item("session-term_crew").exists { app.swipeDown() }
+        for _ in 0..<4 {
+            if item("session-term_crew").exists { break }
+            app.swipeDown()
+        }
         tap("session-term_crew")
         tap("openTerminal")
         tap("terminalBack")
@@ -323,17 +347,17 @@ final class Shell2UITests: XCTestCase {
         app.launch()
         if values["HL_APPROVE"] != nil {
             let card = app.descendants(matching: .any).matching(NSPredicate(format: "identifier BEGINSWITH 'card-' AND label BEGINSWITH %@", title)).firstMatch
-            XCTAssertTrue(card.waitForExistence(timeout: 15))
+            XCTAssertTrue(card.appears(within: 15))
             let id = card.identifier.dropFirst("card-".count)
             tap("approve-\(id)")
-            XCTAssertTrue(item("answered-\(id)").waitForExistence(timeout: 1))
+            XCTAssertTrue(item("answered-\(id)").appears(within: 1))
             capture("real-approving")
             gone("card-\(id)", 15)
             capture("real-approved")
             return
         }
         let row = app.descendants(matching: .any).matching(NSPredicate(format: "identifier BEGINSWITH 'session-' AND label BEGINSWITH %@", title)).firstMatch
-        XCTAssertTrue(row.waitForExistence(timeout: 15))
+        XCTAssertTrue(row.appears(within: 15))
         row.tap()
         let draft = wait("draft")
         capture("real-session")
@@ -344,11 +368,11 @@ final class Shell2UITests: XCTestCase {
         text("已送达", 20)
         capture("real-sent")
         let approve = app.descendants(matching: .any).matching(NSPredicate(format: "identifier BEGINSWITH 'approve-'")).firstMatch
-        let asked = approve.waitForExistence(timeout: 70)
+        let asked = approve.appears(within: 70)
         capture("real-asked")
         XCTAssertTrue(asked, "No request arrived")
         approve.tap()
-        XCTAssertTrue(approve.waitForNonExistence(timeout: 20))
+        XCTAssertTrue(approve.disappears(within: 20))
         Thread.sleep(forTimeInterval: 8)
         capture("real-approved")
     }
@@ -362,7 +386,7 @@ final class Shell2UITests: XCTestCase {
         draft.tap()
         draft.enter("outer")
         fold(open: true)
-        XCTAssertTrue(app.keyboards.firstMatch.waitForExistence(timeout: 5))
+        XCTAssertTrue(app.keyboards.firstMatch.appears(within: 5))
         XCTAssertTrue(wait("dismissKeyboard").exists, "Focus was lost")
         draft.enter(" wide")
         XCTAssertEqual(draft.value as? String, "outer wide")

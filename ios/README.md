@@ -54,13 +54,25 @@
 
 打开 `HerdrLink.xcodeproj`，选择 `HerdrLink` scheme。最低支持 iOS 17。工程附带本地依赖，正常构建不需要 XcodeGen，也不用安装 Node.js。
 
-- 模拟器可直接运行，推荐先点「体验离线演示」。模拟器并不等价于已授权的真机，真实连接需使用已授权 iPhone。
+- 选 iOS 17 或更新的模拟器，运行后点「先看演示」。演示用的是示例数据，打开 Mac 上的网页要先连上 Mac。
 - 装入真机需要开发者在 Xcode 的 Signing & Capabilities 选择自己的开发团队，必要时改为自己的唯一 Bundle Identifier，并按 iOS 提示完成设备信任与开发者模式设置。工程不带个人证书、团队或签名资料。未签名的设备构建产物无法直接安装。
 - 仅在确实需要重新生成工程时，才在此目录运行 `xcodegen generate`。使用的工程定义是 `project.yml`。
 
+更新时沿用同一团队和应用标识。首次在手机的 Tailscale App 和 Mac 菜单栏登录同一个账号。到 Herdr 首页的「手机」里允许这台手机，把显示的 Mac 地址填进 Herdr Link。
+
+要用内置连接，先按[项目首页](../README.zh-CN.md#试一试)放好 Go。在仓库根目录填好本地模块缓存，再构建内置连接和 App。
+
+```sh
+GOWORK=off GOTOOLCHAIN=local GOPATH="$PWD/.toolchain/gopath" GOMODCACHE="$PWD/.toolchain/gopath/pkg/mod" \
+  "$PWD/.toolchain/go/bin/go" -C ios/NodeBridge mod download
+ios/NodeBridge/build.sh
+```
+
+第一次连上后，保持连接，点「设置 → 连接 → 内置连接 → 开始设置」。
+
 ## 本地验证
 
-在项目根目录运行，需先安装对应的 Xcode iOS 平台及模拟器运行时。
+在 `ios/` 目录运行，需先安装对应的 Xcode iOS 平台及模拟器运行时。
 
 ```sh
 /bin/zsh QA/typecheck.zsh

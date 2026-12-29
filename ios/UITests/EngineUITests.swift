@@ -30,7 +30,7 @@ final class EngineUITests: WalkCase {
 
     private func says(_ id: String, _ text: String, file: StaticString = #filePath, line: UInt = #line) {
         let match = app.descendants(matching: .any).matching(NSPredicate(format: "identifier == %@ AND (label CONTAINS %@ OR value CONTAINS %@)", id, text, text)).firstMatch
-        XCTAssertTrue(match.waitForExistence(timeout: 6), "\(id) does not say “\(text)”, but “\(item(id).label) \(item(id).value ?? "")”", file: file, line: line)
+        XCTAssertTrue(match.appears(within: 6), "\(id) does not say “\(text)”, but “\(item(id).label) \(item(id).value ?? "")”", file: file, line: line)
     }
 
     func testAChoiceAtTheEditor() {
@@ -69,8 +69,9 @@ final class EngineUITests: WalkCase {
         start()
         tap("sessionEngine")
         tap("effort-max")
-        says("engineNote", "这一轮结束后生效，以后的新会话也会用它")
-        says("sessionEngine", "Comet 3 · max，这一轮结束后生效")
+        // In the words of this Mac: Claude does not wait for the end of the turn.
+        says("engineNote", "等 Mac 上空出来就立即生效，以后的新会话也会用它")
+        says("sessionEngine", "Comet 3 · max，等 Mac 上空出来就立即生效")
         settle()
         capture("bar-waits-panel-\(look)")
         tap("panelDone")
@@ -88,6 +89,26 @@ final class EngineUITests: WalkCase {
         XCTAssertFalse((item("sessionEngine").value as? String ?? "").contains("生效"))
     }
 
+    /// The key makes room for what is being written. The way to the models stays, and so does the text.
+    func testTheModelCanBeChangedWhileWriting() {
+        start()
+        item("draft").tap()
+        item("draft").enter("half a thought")
+        XCTAssertFalse(item("sessionEngine").exists)
+        // On the Duo the keys beside the text make room for the keyboard.
+        if item("dismissKeyboard").exists { tap("dismissKeyboard") }
+        tap("sessionMore")
+        app.buttons["换模型"].firstMatch.tapAtRest()
+        tap("model-pebble")
+        settle()
+        capture("engine-while-writing-\(look)")
+        tap("panelDone")
+        gone("model-comet")
+        XCTAssertEqual(item("draft").value as? String, "half a thought")
+        XCTAssertEqual(host.engines.count, 1)
+        XCTAssertEqual(host.sent, [])
+    }
+
     func testARefusalSaysWhyAndGoesOn() {
         start()
         host.refuse("rejected", "draft", "输入框里已有文字，请在终端中查看，未发送。")
@@ -96,7 +117,7 @@ final class EngineUITests: WalkCase {
         says("engineNote", "Mac 的输入框里有没发的文字，先处理它")
         settle()
         capture("bar-refused-\(look)")
-        app.buttons["再试一次"].firstMatch.tap()
+        app.buttons["再试一次"].firstMatch.tapAtRest()
         says("sessionEngine", "Comet 3 · max")
         XCTAssertEqual(host.engines.count, 2)
         // Nobody knows: the assistant is asked, and it still uses the old one.
@@ -151,7 +172,7 @@ final class EngineUITests: WalkCase {
                     for file in 1...2 where !item("file-\(file)").exists {
                         tap("addFiles")
                         let entry = app.buttons["照片"].firstMatch
-                        XCTAssertTrue(entry.waitForExistence(timeout: 4), "The menu is dead in \(name)")
+                        XCTAssertTrue(entry.appears(within: 4), "The menu is dead in \(name)")
                         settle(0.6)
                         entry.tap()
                         wait("file-\(file)")

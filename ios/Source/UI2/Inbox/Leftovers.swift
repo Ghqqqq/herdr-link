@@ -16,6 +16,9 @@ enum LeftoverWords {
         leftover.isUncertain ? "有段文字可能已经送到了" : leftover.texts.isEmpty ? "有没发出去的文件" : "有没发出去的文字"
     }
 
+    /// The same for a task that did not become a session.
+    static func open(_ problem: Launches.Problem) -> String { problem.isUnclear ? "有任务待核对" : "有任务没开始" }
+
     /// Files that go along with the text. nil: there are none.
     static func files(_ leftover: Leftover) -> String? {
         guard leftover.files > 0 else { return nil }

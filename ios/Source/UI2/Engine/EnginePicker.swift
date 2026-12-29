@@ -16,6 +16,8 @@ struct EnginePicker: View {
     var follow: Follow?
     /// Chosen while the assistant works: in force when the turn has ended.
     var waiting: EngineChoice?
+    /// When that will be, as its Mac has said it.
+    var when = EngineWords.later
     /// The waiting one is only on its way to the Mac.
     var isSending = false
     /// The assistant can only keep it for all of its new sessions as well.
@@ -34,7 +36,7 @@ struct EnginePicker: View {
                 }
                 ForEach(models ?? []) { model in
                     let isPresent = waiting != nil && model.model == current.model
-                    row(model.label, isPresent ? ["现在用的", current.effort].compactMap { $0 }.joined(separator: " · ") : model.note, isOn: shown.model == model.model, id: "model-\(model.model)") {
+                    row(model.label, isPresent ? ["现在用的", current.effort.map(EngineWords.both)].compactMap { $0 }.joined(separator: " · ") : model.note, isOn: shown.model == model.model, id: "model-\(model.model)") {
                         // The present one takes the waiting change back.
                         choose(isPresent ? current : shown.picking(model))
                     }
@@ -66,7 +68,7 @@ struct EnginePicker: View {
     }
 
     private var note: String? {
-        let parts = [isSending ? "正在换" : waiting == nil ? nil : "这一轮结束后生效", isShared ? "以后的新会话也会用它" : nil].compactMap { $0 }
+        let parts = [isSending ? "正在换" : waiting == nil ? nil : when, isShared ? "以后的新会话也会用它" : nil].compactMap { $0 }
         return parts.isEmpty ? nil : parts.joined(separator: "，")
     }
 
@@ -92,31 +94,60 @@ private struct EffortSteps: View {
     let efforts: [String]
     let chosen: String?
     let choose: (String) -> Void
+    @Environment(\.dynamicTypeSize) private var type
 
     var body: some View {
+        // Large text needs more than one line for all of them.
+        let few = type.isAccessibilitySize ? 3 : max(1, efforts.count)
         VStack(alignment: .leading, spacing: Space.s) {
             HStack(alignment: .firstTextBaseline) {
                 Text("思考深度").role(.live).foregroundStyle(Tone.dim)
                 Spacer(minLength: Space.m)
-                Text(chosen ?? "跟随").role(.liveStrong).foregroundStyle(Tone.ink).accessibilityHidden(true)
+                // The assistant's own word stands beside ours: elsewhere it is the only one.
+                Text(chosen.map(EngineWords.both) ?? "跟随").role(.liveStrong).foregroundStyle(Tone.ink).accessibilityHidden(true)
             }
-            HStack(spacing: 0) {
-                ForEach(efforts, id: \.self) { effort in
-                    let isOn = effort == chosen
-                    Button { choose(effort); Haptic.tick.play() } label: {
-                        // The line above says it in the size of the user.
-                        Text(effort).font(.footnote).fontWeight(isOn ? .semibold : .regular).dynamicTypeSize(...DynamicTypeSize.large)
-                            .foregroundStyle(isOn ? Tone.ground : Tone.dim).lineLimit(1).minimumScaleFactor(0.6).padding(.horizontal, 3)
-                            .frame(maxWidth: .infinity, minHeight: Size.button)
-                            .background(isOn ? Tone.ink : .clear, in: Capsule()).contentShape(Rectangle())
-                    }
-                    .buttonStyle(.fade)
-                    .accessibilityLabel("思考深度 \(effort)").accessibilityAddTraits(isOn ? .isSelected : []).accessibilityIdentifier("effort-\(effort)")
+            VStack(spacing: 0) {
+                ForEach(Array(stride(from: 0, to: efforts.count, by: few)), id: \.self) { start in
+                    HStack(spacing: 0) { ForEach(efforts[start..<min(start + few, efforts.count)], id: \.self, content: step) }
                 }
             }
-            .background(Tone.raised, in: Capsule())
+            .background(Tone.raised, in: RoundedRectangle.soft(Size.button / 2))
         }
     }
+
+    private func step(_ effort: String) -> some View {
+        let isOn = effort == chosen
+        return Button { choose(effort); Haptic.tick.play() } label: {
+            Text(EngineWords.effort(effort)).role(.live).fontWeight(isOn ? .semibold : .regular)
+                .foregroundStyle(isOn ? Tone.ground : Tone.dim).lineLimit(1).minimumScaleFactor(0.6).padding(.horizontal, 3)
+                .frame(maxWidth: .infinity, minHeight: Size.button)
+                .background(isOn ? Tone.ink : .clear, in: Capsule()).contentShape(Rectangle())
+        }
+        .buttonStyle(.fade)
+        .accessibilityLabel("思考深度 \(EngineWords.effort(effort))").accessibilityAddTraits(isOn ? .isSelected : []).accessibilityIdentifier("effort-\(effort)")
+    }
+}
+
+enum EngineWords {
+    /// When a change counts that has to wait, as long as nobody has said more.
+    static let later = "等一下就换"
+
+    /// Levels of thinking in rising order. One that nobody here knows keeps its name. Pure, tested.
+    static func effort(_ effort: String) -> String {
+        switch effort {
+        case "none": return "不想"
+        case "minimal": return "极浅"
+        case "low": return "浅"
+        case "medium": return "中"
+        case "high": return "深"
+        case "xhigh": return "更深"
+        case "max": return "最深"
+        case "ultra": return "极限"
+        default: return effort
+        }
+    }
+
+    static func both(_ level: String) -> String { effort(level) == level ? level : "\(effort(level)) \(level)" }
 }
 
 /// One line of how a start goes: what it is, what it means, and a sign for the tap.

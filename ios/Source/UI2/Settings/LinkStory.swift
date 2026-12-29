@@ -84,10 +84,7 @@ struct LinkStory: Equatable {
 }
 
 extension AppModel {
-    /// Tries again at once. A refusal ends all attempts, so it needs a new start.
-    func reconnect(_ mac: AppStore) {
-        if case .refused = mac.link, let address = mac.pairedAddress { try? mac.pair(address) } else { mac.refresh() }
-    }
+    func reconnect(_ mac: AppStore) { mac.refresh() }
 
     func reconnect() { for mac in store.all { reconnect(mac) } }
 }

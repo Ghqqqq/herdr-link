@@ -2,13 +2,52 @@ import Foundation
 import Observation
 
 @MainActor @Observable final class Conversation {
+    #if DEBUG
+    nonisolated static let decodes = ThreadCounts()
+    @ObservationIgnored var visits = 0
+    @ObservationIgnored var rebuildDeltas = false
+    #endif
     let id: SessionID
-    private(set) var items: [FeedItem] = []
+    /// Only the version is observed. Keeping a second copy of the array in
+    /// the screen would make every append copy the whole conversation.
+    @ObservationIgnored private var content: [FeedItem] = []
+    @ObservationIgnored private var positions: [String: Int] = [:]
+    @ObservationIgnored private var users = 0
+    @ObservationIgnored private var recordedEnd = 0
+    @ObservationIgnored private var delivered: [FeedItem] = []
+    @ObservationIgnored private var stamps: [(newest: Int64?, asked: Int64?)] = []
+    @ObservationIgnored private var settled: (ids: Set<String>, through: Int64)?
+    @ObservationIgnored private(set) var changedFrom: Int?
+    private(set) var revision = 0
+    var hasUser: Bool { _ = revision; return users > 0 }
+
+    private(set) var items: [FeedItem] {
+        get { _ = revision; return content }
+        set {
+            content = newValue
+            positions.removeAll(keepingCapacity: true)
+            positions.reserveCapacity(content.count)
+            users = 0
+            recordedEnd = 0
+            delivered.removeAll(keepingCapacity: true)
+            for (index, row) in content.enumerated() {
+                if !row.isLocal { positions[row.id] = index; recordedEnd = index + 1 }
+                if row.kind == .user { users += 1 }
+                if row.isLocal, row.delivery == .delivered, !row.isCommand { delivered.append(row) }
+            }
+            settled = nil
+            stamps.removeAll(keepingCapacity: true)
+            noteTimes(from: 0)
+            changedFrom = nil
+            revision += 1
+        }
+    }
     private(set) var turn: Turn = .idle
     private(set) var live: [String] = []
     private(set) var isStale = true
     private(set) var isGone = false
-    private(set) var hasMore = false
+    private var moreAvailable = false
+    var hasMore: Bool { unavailable == nil && moreAvailable }
     private(set) var unavailable: Unavailable?
     private(set) var crew: CrewState?
     private(set) var draftTarget: DraftTarget = .shell
@@ -26,10 +65,14 @@ import Observation
     }
 
     @ObservationIgnored private var clearingDraft = false
+    @ObservationIgnored private var waiting: (item: OutgoingItem, selection: Set<String>)?
     @ObservationIgnored private weak var store: AppStore?
-    @ObservationIgnored private var gen: String?
+    private var gen: String?
+    @ObservationIgnored private var needsPictures = false
     @ObservationIgnored private var cursor: String?
-    @ObservationIgnored private var page: (nonce: String, resume: CheckedContinuation<Void, Never>, timer: LinkTimer)?
+    @ObservationIgnored private var recipient: DraftRecipient?
+    @ObservationIgnored private var newGeneration = false
+    @ObservationIgnored private var page: (nonce: String, resume: CheckedContinuation<Bool, Never>, timer: LinkTimer)?
     @ObservationIgnored private var details: [String: (item: String, resume: CheckedContinuation<ItemDetail, Error>, timer: LinkTimer)] = [:]
     @ObservationIgnored private var pictures: [String: (resume: CheckedContinuation<Data, Error>, timer: LinkTimer)] = [:]
     @ObservationIgnored private var workerDetails: [String: (worker: String, resume: CheckedContinuation<WorkerDetail, Error>, timer: LinkTimer)] = [:]
@@ -49,39 +92,77 @@ import Observation
         self.draft = draft
         clearingDraft = false
         refreshTarget()
-        items = []
+        var rows: [FeedItem] = []
+        needsPictures = feed != nil && feed?.hasPictureData != true
+        recipient = feed?.recipient ?? store?.feedRecipient(in: id)
         crew = feed?.crew
         receivedCrew = false
         isStale = true
         if let feed {
             gen = feed.gen
             cursor = feed.cursor
-            items = feed.items
-            hasMore = feed.hasMore
+            rows = feed.items
+            moreAvailable = feed.hasMore
             turn = feed.turn
         }
-        for item in locals {
-            if item.echoID != nil, let index = items.firstIndex(where: item.matches) {
-                items[index] = item.joined(to: items[index])
+        for item in locals where store?.shows(item) != false {
+            if item.echoID != nil, store?.matchesFeed(item) != false, let index = rows.firstIndex(where: item.matches) {
+                rows[index] = item.joined(to: rows[index])
             }
-            else { items.insert(item.local, at: (items.lastIndex { !$0.follows(item.local) } ?? -1) + 1) }
+            else { rows.insert(item.local, at: (rows.lastIndex { !$0.follows(item.local) } ?? -1) + 1) }
         }
+        items = rows
         settle()
     }
 
-    var request: FeedRequest { FeedRequest(id: id, gen: gen, cursor: cursor) }
+    var request: FeedRequest { needsPictures ? FeedRequest(id: id) : FeedRequest(id: id, gen: gen, cursor: cursor) }
+    var canAskPictures: Bool { store?.abilities.contains("feed.picture") == true || store?.isDemo == true }
     var loading: Bool { isStale || page != nil || !details.isEmpty || !workerDetails.isEmpty }
+    var expectsLargeReply: Bool { loading || !pictures.isEmpty }
 
     var saved: SavedFeed? {
         guard let gen, let cursor else { return nil }
         let recent = items.lazy.filter { !$0.isLocal }.suffix(InboxCache.maxItems + 1)
         return SavedFeed(gen: gen, cursor: cursor, items: recent.suffix(InboxCache.maxItems).map(\.withoutOutcome),
-                         hasMore: hasMore || recent.count > InboxCache.maxItems, turn: turn, crew: crew)
+                         hasMore: moreAvailable || recent.count > InboxCache.maxItems, turn: turn, crew: crew, recipient: recipient,
+                         hasPictureData: needsPictures ? nil : true)
     }
 
     func open() { store?.open(self) }
     func close() { store?.close(self) }
     func confirmPresence(_ present: Bool) { isGone = !present }
+
+    /// A pane can get another conversation without going away. Return true when it needs a new subscription.
+    func bindFeed(to card: SessionCard, previous: @autoclosure () -> SessionCard?, locals: @autoclosure () -> [OutgoingItem]) -> Bool {
+        defer {
+            recipient = DraftRecipient(card)
+            newGeneration = false
+        }
+        guard let recipient else {
+            if reconcileLaunch() { store?.didEcho(in: id) }
+            return false
+        }
+        guard !card.owns(recipient) else { return false }
+        finishRequests(.outdated)
+        crew = nil
+        receivedCrew = false
+        live = []
+        // The bridge can send the new snapshot before its updated inbox.
+        let ahead = newGeneration && !isStale && card.feed == .ready && card.lastItem != previous()?.lastItem &&
+            items.last(where: { !$0.isLocal }).map { $0.id == card.lastItem && (card.lastAt == nil || $0.at == card.lastAt) } == true
+        items = ahead ? items.filter { !$0.isLocal } : []
+        for item in locals() { update(item) }
+        guard !ahead else { return false }
+        gen = nil
+        needsPictures = false
+        cursor = nil
+        moreAvailable = false
+        turn = .idle
+        unavailable = nil
+        isStale = true
+        trimmed = false
+        return true
+    }
 
     func refreshTarget() {
         let agent = draft.isEmpty && store?.files(in: id).isEmpty != false ? nil : store?.draftAgent(in: id)
@@ -96,24 +177,49 @@ import Observation
     }
 
     @discardableResult func send(_ mode: SendMode) -> Bool {
-        let files = store?.files(in: id) ?? []
-        guard let store, !isComposing, !draft.isEmpty || !files.isEmpty, store.draftTarget(in: id) == .same else { return false }
-        var item = OutgoingItem(id: id, text: draft, mode: mode, madeAt: store.clock.now.linkMilliseconds)
-        if !files.isEmpty {
-            item.files = files
-            if draft.allSatisfy(\.isWhitespace) { item.text = "" }
-        }
-        store.enqueue(item)
-        return true
+        send(mode, afterStop: false) != nil
     }
 
     /// The same, but it stays on the phone until `store.stopped` says that the turn has ended. Returns its nonce.
     func sendAfterStop() -> String? {
-        guard let store, !isComposing, !draft.isEmpty, store.draftTarget(in: id) == .same else { return nil }
-        var item = OutgoingItem(id: id, text: draft, mode: .submit, madeAt: store.clock.now.linkMilliseconds)
-        item.afterStop = true
-        store.enqueue(item)
+        send(.submit, afterStop: true)
+    }
+
+    private func send(_ mode: SendMode, afterStop: Bool) -> String? {
+        guard let store, waiting == nil, !isComposing, store.draftTarget(in: id) == .same else { return nil }
+        let files = store.files(in: id), reading = store.desk.reading[id] ?? []
+        guard !draft.isEmpty || !files.isEmpty || !reading.isEmpty else { return nil }
+        var item = OutgoingItem(id: id, text: draft, mode: mode, madeAt: store.clock.now.linkMilliseconds)
+        if afterStop { item.afterStop = true }
+        if reading.isEmpty { enqueue(item, files, store) }
+        else { waiting = (item, Set(files.map(\.id) + reading.map(\.id))) }
         return item.nonce
+    }
+
+    private func enqueue(_ value: OutgoingItem, _ files: [Attachment], _ store: AppStore) {
+        var item = value
+        if !files.isEmpty {
+            item.files = files
+            if item.text.allSatisfy(\.isWhitespace) { item.text = "" }
+        }
+        store.enqueue(item)
+    }
+
+    func finishedReading() {
+        guard let waiting, let store else { return }
+        self.waiting = nil
+        let files = store.files(in: id)
+        // A failed or cancelled read leaves the words and any other pictures in the editor.
+        guard Set(files.map(\.id)) == waiting.selection, draft == waiting.item.text, !isComposing,
+              store.draftTarget(in: id) == .same else { return }
+        enqueue(waiting.item, files, store)
+    }
+
+    func stoppedWhileReading(_ nonce: String, problem: String?) -> Bool {
+        guard waiting?.item.nonce == nonce, waiting?.item.afterStop == true else { return false }
+        waiting?.item.afterStop = nil
+        if let problem { waiting?.item.delivery = .failed(problem) }
+        return true
     }
 
     func setStoredDraft(_ value: String) {
@@ -166,8 +272,9 @@ import Observation
     }
 
     func update(_ item: OutgoingItem) {
+        guard store?.shows(item) != false else { return removeLocal(item.nonce) }
         defer { if retired { trimHistory() } }
-        if item.echoID != nil, let index = items.firstIndex(where: item.matches) {
+        if item.echoID != nil, store?.matchesFeed(item) != false, let index = items.firstIndex(where: item.matches) {
             items[index] = item.joined(to: items[index])
             return
         }
@@ -187,23 +294,45 @@ import Observation
         }
     }
 
+    /// Only needed while a delivered message has no echo. A replacement
+    /// can move either clock backwards, so keep the times of the prefix.
+    private func noteTimes(from first: Int) {
+        guard !delivered.isEmpty else { return }
+        stamps.removeLast(stamps.count - first)
+        var time = stamps.last ?? (newest: nil, asked: nil)
+        for row in content[first...] {
+            if !row.isLocal, let at = row.at {
+                time.newest = max(time.newest ?? at, at)
+                if row.kind == .user { time.asked = max(time.asked ?? at, at) }
+                if let settled, at <= settled.through { self.settled = nil }
+            } else if row.isLocal, settled?.ids.contains(row.id) == true {
+                // After a page moved a record, an already settled message
+                // can be in the tail that the new item just went before.
+                settled = nil
+            }
+            stamps.append(time)
+        }
+    }
+
     /// Not every message has a record that the phone can recognise. Once the
     /// conversation has gone on without one, it stands where it was sent and
     /// no longer below everything that came after it.
     private func settle() {
-        guard items.contains(where: { $0.isLocal && $0.delivery == .delivered && !$0.isCommand }) else { return }
-        var rows = items
-        let recorded = rows.filter { !$0.isLocal }
-        guard let newest = recorded.compactMap(\.at).max() else { return }
-        let asked = recorded.lazy.filter { $0.kind == .user }.compactMap(\.at).max() ?? 0
-        let late = rows.filter { row in
-            guard row.isLocal, row.delivery == .delivered, !row.isCommand, let at = row.sentAt ?? row.at else { return false }
+        guard let time = stamps.last, let newest = time.newest else { return }
+        let asked = time.asked ?? 0
+        let late = delivered.filter { row in
+            guard let at = row.sentAt ?? row.at else { return false }
             // While Claude works a message can wait to be read. A later one that was read ends that,
             // and so does time: a turn can go on for hours without a word of the user in sight.
             return (turn == .idle ? newest : asked) >= at + Self.patience || newest >= at + Self.longest
         }
         guard !late.isEmpty else { return }
         let names = Set(late.map(\.id))
+        if settled?.ids == names { return }
+        #if DEBUG
+        visits += items.count
+        #endif
+        var rows = items
         rows.removeAll { names.contains($0.id) }
         for row in late {
             let place = rows.lastIndex { other in
@@ -212,6 +341,7 @@ import Observation
             rows.insert(row, at: (place ?? -1) + 1)
         }
         if rows != items { items = rows }
+        if let through = late.compactMap({ $0.sentAt ?? $0.at }).max() { settled = (names, through) }
     }
 
     // The clocks of the phone and the Mac need not agree to the second.
@@ -230,11 +360,12 @@ import Observation
         }
     }
 
-    func loadOlder() async {
-        guard let store, store.canRequest(id), let gen, hasMore, page == nil,
-              let first = items.first(where: { !$0.isLocal }) else { return }
+    /// False: the Mac has more, and it did not come.
+    @discardableResult func loadOlder() async -> Bool {
+        guard let store, let gen, hasMore, page == nil, let first = items.first(where: { !$0.isLocal }) else { return true }
+        guard store.canRequest(id) else { return false }
         let nonce = UUID().uuidString
-        await withCheckedContinuation { resume in
+        return await withCheckedContinuation { resume in
             let timer = store.clock.after(12) { [weak self] in self?.reject(nonce, issue: .timeout) }
             page = (nonce, resume, timer)
             store.write(PhoneMessage(type: "feed.before", id: id, gen: gen, limit: 60, before: first.id, nonce: nonce))
@@ -256,7 +387,8 @@ import Observation
     /// One picture of an item, as a JPEG.
     func picture(_ item: FeedItem.ID, _ number: Int, _ size: PictureSize) async throws -> Data {
         guard let store, store.canRequest(id) else { throw LinkIssue.disconnected }
-        guard let gen, items.first(where: { $0.id == item })?.pictures?.indices.contains(number) == true else { throw LinkIssue.unavailable }
+        guard canAskPictures, let gen, let index = positions[item],
+              content[index].pictures?.indices.contains(number) == true else { throw LinkIssue.unavailable }
         var message = PhoneMessage(type: "feed.picture", id: id, gen: gen, item: item, size: size)
         message.n = number
         return try await picture(message, store)
@@ -294,8 +426,8 @@ import Observation
         }
     }
 
-    private func finishPage() {
-        page?.resume.resume()
+    private func finishPage(_ hasCome: Bool = false) {
+        page?.resume.resume(returning: hasCome)
         page = nil
     }
 
@@ -337,7 +469,7 @@ import Observation
         if tail.allSatisfy(\.isLocal), let anchor = items.last(where: { !$0.isLocal }) {
             tail[0] = anchor
         }
-        if items.lazy.filter({ !$0.isLocal }).count > tail.lazy.filter({ !$0.isLocal }).count { hasMore = true }
+        if items.lazy.filter({ !$0.isLocal }).count > tail.lazy.filter({ !$0.isLocal }).count { moreAvailable = true }
         items = tail
         trimmed = true
     }
@@ -347,7 +479,7 @@ import Observation
         guard trimmed else { return }
         trimmed = false
         let visible = Set(items.compactMap { $0.delivery == nil ? nil : $0.nonce })
-        for item in locals() where !visible.contains(item.nonce) && !items.contains(where: item.matches) {
+        for item in locals() where !visible.contains(item.nonce) && (store?.matchesFeed(item) == false || !items.contains(where: item.matches)) {
             update(item)
         }
         settle()
@@ -356,6 +488,7 @@ import Observation
     func invalidate() {
         suspend()
         store = nil
+        waiting = nil
         isComposing = false
         draftTarget = .shell
         draftAgent = nil
@@ -363,9 +496,10 @@ import Observation
         items = []
         draft = ""
         gen = nil
+        needsPictures = false
         cursor = nil
         turn = .idle
-        hasMore = false
+        moreAvailable = false
         unavailable = nil
     }
 
@@ -378,10 +512,12 @@ import Observation
             let snapshot = event.type != "feed.delta"
             if snapshot {
                 guard let more = event.hasMore else { return }
+                needsPictures = false
+                newGeneration = event.type == "feed.snapshot" && gen != nil && nextGen != gen
                 finishRequests(.outdated)
-                hasMore = more
+                moreAvailable = more
                 live = []
-            } else if nextGen != gen { return }
+            } else if needsPictures || nextGen != gen { return }
             // Crew may precede the first snapshot. A peek cannot confirm
             // cached workers, and a live response from an older Mac must
             // not make last connection's crew look current.
@@ -400,14 +536,15 @@ import Observation
             isStale = event.type == "feed.peek"
             store?.cache(self)
         case "feed.page":
-            guard let page, event.nonce == page.nonce, event.gen == gen,
+            guard let page, event.nonce == page.nonce, event.gen == gen, store?.canRequest(id) == true,
                   let batch = event.items, let more = event.hasMore else { return }
-            var seen = Set(items.map(\.id))
+            var seen: Set<String> = []
             let older = batch.filter { seen.insert($0.id).inserted }
+            if let cursor = event.cursor { self.cursor = cursor }
+            moreAvailable = more
             merge(older, snapshot: false, sameGeneration: true, prepend: true)
             settle()
-            hasMore = more
-            finishPage()
+            finishPage(true)
             store?.cache(self)
         case "feed.detail":
             guard let nonce = event.nonce, let request = details[nonce],
@@ -422,19 +559,28 @@ import Observation
                 pictures[nonce] = nil
                 return request.resume.resume(throwing: WebFileProblem(rawValue: reason) ?? .failed)
             }
-            guard let text = event.jpeg, text.utf8.count <= 1600 * 1024, let data = Data(base64Encoded: text), !data.isEmpty else {
+            guard let text = event.jpeg, text.utf8.count <= 1600 * 1024 else {
                 return reject(nonce, issue: .unavailable)
             }
-            pictures[nonce] = nil
-            request.resume.resume(returning: data)
+            Task { [weak self] in
+                let data = await Task.detached(priority: .userInitiated) {
+                    #if DEBUG
+                    Conversation.decodes.record()
+                    #endif
+                    return Data(base64Encoded: text)
+                }.value
+                guard let request = self?.pictures.removeValue(forKey: nonce) else { return }
+                if let data, !data.isEmpty { request.resume.resume(returning: data) }
+                else { request.resume.resume(throwing: LinkIssue.unavailable) }
+            }
         case "feed.none":
             guard let reason = event.reason else { return }
+            newGeneration = false
             finishRequests(.unavailable)
             unavailable = reason
             isStale = false
             turn = .idle
             live = []
-            hasMore = false
             crew = nil
             receivedCrew = false
             store?.cache(self)
@@ -475,19 +621,89 @@ import Observation
         receivedCrew = true
     }
 
+    @discardableResult func reconcileLaunch() -> Bool {
+        guard !moreAvailable, let first = items.first(where: { !$0.isLocal && $0.kind == .user }),
+              let nonce = store?.launchEcho(first, in: id) else { return false }
+        removeLocal(nonce)
+        return true
+    }
+
+    // Ordinary upserts do not change the order of the record. Echoes,
+    // snapshots and older pages still go through the complete reconciliation.
+    private func upsert(_ batch: [FeedItem]) -> Bool {
+        #if DEBUG
+        if rebuildDeltas { return false }
+        #endif
+        guard !retired else { return false }
+        let locals = content.count - positions.count
+        if batch.contains(where: { $0.kind == .user || positions[$0.id].map { content[$0].kind == .user } == true }),
+           locals > 0 || store?.matchedItems(in: id).isEmpty == false { return false }
+        var insertion = recordedEnd
+        var first = content.count
+        for var row in batch {
+            #if DEBUG
+            visits += 1
+            #endif
+            if row.kind == .user {
+                if row.nonce == nil { row.nonce = store?.sentNonce(row, in: id) }
+                users += 1
+            }
+            if let index = positions[row.id] {
+                if content[index].kind == .user { users -= 1 }
+                if let settled, let at = content[index].at, at <= settled.through { self.settled = nil }
+                content[index] = row
+                first = min(first, index)
+            } else {
+                while insertion < content.count, row.follows(content[insertion]) { insertion += 1 }
+                positions[row.id] = insertion
+                first = min(first, insertion)
+                content.insert(row, at: insertion)
+                insertion += 1
+            }
+        }
+        if !batch.isEmpty {
+            recordedEnd = insertion
+            noteTimes(from: first)
+            changedFrom = first
+            revision += 1
+        }
+        return true
+    }
+
     // Apply a whole batch before publishing it. A repeated upsert of an old
     // user item must never consume a second, identical local message.
     private func merge(_ batch: [FeedItem], snapshot: Bool, sameGeneration: Bool, prepend: Bool = false) {
+        if !snapshot, !prepend, upsert(batch) { return }
+        #if DEBUG
+        visits += items.count
+        #endif
         let known = sameGeneration ? Set(items.filter { !$0.isLocal }.map(\.id)) : []
         var merged = snapshot ? items.filter(\.isLocal) : items
+        if prepend {
+            // A delta may have brought a newer value at the end before
+            // the page brings its place. Move it without echoing it twice.
+            let moves = Set(batch.map(\.id))
+            merged.removeAll { !$0.isLocal && moves.contains($0.id) }
+        }
         var indices: [String: Int] = [:]
         for (index, row) in merged.enumerated() where !row.isLocal { indices[row.id] = index }
         var insertion = (merged.lastIndex { !$0.isLocal } ?? -1) + 1
         var older: [FeedItem] = []
         var echoed = false
+        var firstUser = !moreAvailable && (snapshot || prepend || !items.contains { !$0.isLocal && $0.kind == .user })
         for var row in batch {
-            let match = row.kind == .user && (row.nonce != nil || !known.contains(row.id)) ?
-                store?.echo(row, in: id, older: prepend) : nil
+            if prepend, let index = positions[row.id] {
+                older.append(items[index])
+                if items[index].kind == .user { firstUser = false }
+                continue
+            }
+            var match: String?
+            if row.kind == .user {
+                if firstUser { match = store?.launchEcho(row, in: id); firstUser = false }
+                if match == nil, row.nonce != nil || !known.contains(row.id) {
+                    match = store?.echo(row, in: id, older: prepend)
+                }
+            }
             if match != nil { echoed = true }
             // The record of the Mac does not name a message with files. The phone knows it by its words.
             if row.kind == .user, row.nonce == nil { row.nonce = store?.sentNonce(row, in: id) }
@@ -531,12 +747,13 @@ import Observation
             }
         }
         items = merged
+        if prepend && firstUser && reconcileLaunch() { echoed = true }
         if retired { trimHistory() }
         if echoed { store?.didEcho(in: id) }
     }
 
     deinit {
-        page?.resume.resume()
+        page?.resume.resume(returning: false)
         for request in details.values { request.resume.resume(throwing: LinkIssue.disconnected) }
         for request in workerDetails.values { request.resume.resume(throwing: LinkIssue.disconnected) }
     }

@@ -28,8 +28,9 @@ struct InboxDigest: Equatable {
 
     /// `held` are cards that were just answered and keep their place for a moment.
     /// `known`: the Mac has said at least once what there is.
+    /// `stuck`: messages that did not arrive. `open`: what else on the list did not work out, in words.
     init(_ sessions: [SessionCard], unread: Set<SessionID> = [], held: [SessionID: SessionCard] = [:], known: Bool = true,
-         now: Date = Date(), calendar: Calendar = .current) {
+         stuck: [SessionID: Stuck] = [:], open: String? = nil, now: Date = Date(), calendar: Calendar = .current) {
         // The longest wait comes first and new requests join at the end, so that
         // no button moves away under a finger.
         waiting = sessions.filter { $0.state == .needsYou || held[$0.id] != nil }.map { held[$0.id] ?? $0 }
@@ -38,13 +39,14 @@ struct InboxDigest: Equatable {
         let working = rest.filter { $0.state == .working }.sorted { ($0.stateAt, $0.id) < ($1.stateAt, $1.id) }
         let recent = rest.filter { $0.state != .working }.sorted { ($0.lastAt ?? $0.stateAt, $0.id) > ($1.lastAt ?? $1.stateAt, $1.id) }
         groups = (working.isEmpty ? [] : [Group(title: "进行中", count: working.count, day: .now, cards: working)])
-            + Self.days(recent, now: now, calendar: calendar)
+            + Self.days(recent, first: Set(stuck.keys), now: now, calendar: calendar)
         self.unread = unread
 
         // The sentence follows the Mac, like the sun does.
         let asks = sessions.filter { $0.state == .needsYou }.count
         let runs = sessions.filter { $0.state == .working }.count
         let news = sessions.filter { $0.state != .needsYou && $0.state != .working && unread.contains($0.id) }.count
+        let trouble = stuck.isEmpty ? nil : Words.stuck(sessions.compactMap { stuck[$0.id] })
         isKnown = known || !sessions.isEmpty
         if !isKnown {
             title = "正在连接 Mac"
@@ -54,13 +56,18 @@ struct InboxDigest: Equatable {
             subtitle = "写下第一个任务就开始"
         } else if asks > 0 {
             title = "\(asks) 件事等你"
-            let others = [runs > 0 ? "\(runs) 个进行中" : nil, news > 0 ? "\(news) 个新结果" : nil].compactMap { $0 }
+            // Two of them fit on one line. A second line would push the whole list down.
+            let others = [runs > 0 ? "\(runs) 个进行中" : nil, trouble ?? (news > 0 ? "\(news) 个新结果" : nil)].compactMap { $0 }
             subtitle = others.isEmpty ? "没有别的任务在跑" : "另有 " + others.joined(separator: "，")
         } else if runs > 0 {
             title = "\(runs) 个进行中"
-            subtitle = news > 0 ? "另有 \(news) 个新结果" : "没有事等你"
+            let others = [news > 0 ? "\(news) 个新结果" : nil, trouble].compactMap { $0 }
+            subtitle = others.isEmpty ? "没有事等你" : "另有 " + others.joined(separator: "，")
         } else if news > 0 {
             title = "\(news) 个新结果"
+            subtitle = trouble.map { "另有 " + $0 } ?? "没有任务在跑"
+        } else if let trouble = trouble ?? open {
+            title = trouble
             subtitle = "没有任务在跑"
         } else {
             title = "都忙完了"
@@ -68,12 +75,15 @@ struct InboxDigest: Equatable {
         }
     }
 
-    /// The last twelve hours count as recent, also after midnight.
-    private static func days(_ cards: [SessionCard], now: Date, calendar: Calendar) -> [Group] {
+    /// The last twelve hours count as recent, also after midnight. A session with a message that
+    /// did not arrive stands in front of them, however long ago it said something itself.
+    private static func days(_ cards: [SessionCard], first: Set<SessionID>, now: Date, calendar: Calendar) -> [Group] {
         guard !cards.isEmpty else { return [] }
+        let cards = first.isEmpty ? cards : cards.filter { first.contains($0.id) } + cards.filter { !first.contains($0.id) }
         guard cards.count >= long else { return [Group(title: "最近", day: .recent, cards: cards)] }
         let days = Dictionary(grouping: cards) { card -> Group.Day in
             let at = card.lastAt ?? card.stateAt
+            if first.contains(card.id) { return .recent }
             if Words.isRecent(at, now: now, calendar: calendar) { return .recent }
             let yesterday = calendar.date(byAdding: .day, value: -1, to: now) ?? now
             return calendar.isDate(Date(timeIntervalSince1970: Double(at) / 1000), inSameDayAs: yesterday) ? .yesterday : .older
@@ -130,9 +140,11 @@ struct RowText: Equatable {
     var footer: String
     /// “新结果” stands in front of the footer.
     var isNew = false
+    /// The same for a message that did not arrive.
+    var alert: String?
     var time: String?
 
-    init(_ card: SessionCard, title: String, unread: Bool, draft: String? = nil, day: InboxDigest.Group.Day = .recent,
+    init(_ card: SessionCard, title: String, unread: Bool, draft: String? = nil, stuck: Stuck? = nil, day: InboxDigest.Group.Day = .recent,
          now: Date = Date(), calendar: Calendar = .current) {
         let bare = Self.saysNothing(title, card.agent)
         self.title = bare ? Words.agent(card.agent) : title
@@ -141,13 +153,14 @@ struct RowText: Equatable {
 
         // The agent is not written twice.
         let place = bare && card.unsupportedAgent != true ? (card.folder.isEmpty ? "" : "在 \(card.folder)") : Words.place(card)
+        alert = stuck.map(Words.stuck)
         if live {
             line = Words.activity(card)
-            footer = [draft == nil ? nil : "有草稿", place].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: "，")
+            footer = [alert ?? (draft == nil ? nil : "有草稿"), place].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: "，")
         } else {
-            isNew = unread
+            isNew = unread && alert == nil
             // “终端” is name and state of a shell without a name.
-            let state = unread ? "新结果" : bare && card.agent == .shell && !place.isEmpty ? "" : Words.state(card)
+            let state = alert ?? (unread ? "新结果" : bare && card.agent == .shell && !place.isEmpty ? "" : Words.state(card))
             footer = [state, place == state ? "" : place].filter { !$0.isEmpty }.joined(separator: "，")
             if let draft {
                 line = draft

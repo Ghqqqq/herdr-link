@@ -338,6 +338,45 @@ final class TalkTests: XCTestCase {
         XCTAssertEqual(many.added, 3)
     }
 
+    /// UX06. A line opens only when there is something behind it, and two files with one name are told apart.
+    func testChangesSayWhatTheyAre() {
+        func edit(_ paths: [String], more: Bool?) -> FeedItem {
+            FeedItem(id: paths.joined(), kind: .edit, files: paths.map { .init(path: $0, add: 0, del: 0, op: .update) }, more: more)
+        }
+        XCTAssertFalse(FeedWords.canOpen([edit(["/Users/anna/work/a.swift"], more: false)]))
+        XCTAssertFalse(FeedWords.canOpen([edit(["/Users/anna/work/a.swift"], more: nil)]))
+        XCTAssertTrue(FeedWords.canOpen([edit(["/Users/anna/work/a.swift"], more: true)]))
+        XCTAssertTrue(FeedWords.canOpen([edit(["/Users/anna/work/a.swift", "/Users/anna/work/b.swift"], more: false)]))
+        let one = FeedWords.spoken(FeedWords.change([edit(["/Users/anna/work/one/index.ts"], more: true)]))
+        let two = FeedWords.spoken(FeedWords.change([edit(["/Users/anna/work/two/index.ts"], more: true)]))
+        XCTAssertNotEqual(one, two)
+        XCTAssertTrue(one.hasPrefix("index.ts，在 "), one)
+    }
+
+    func testLongChangesBreakIntoPieces() {
+        let line = String(repeating: "长", count: 1_500) + "end", raw = "--- a/x\n+++ b/x\n@@ -1,2 +1,2 @@\n short\n+\(line)\n"
+        let diff = DiffRows(raw), pieces = diff.pieces
+        XCTAssertEqual(diff.source, raw)
+        XCTAssertEqual(pieces.map(\.text), ["short"] + [600, 600, 303].reduce(into: [String]()) { parts, count in
+            parts.append(String(line.dropFirst(parts.reduce(0) { $0 + $1.count }).prefix(count)))
+        })
+        XCTAssertEqual(pieces.map(\.isMore), [false, false, true, true])
+        XCTAssertEqual(pieces.map(\.number), [1, 2, nil, nil])
+        XCTAssertEqual(Set(pieces.map(\.id)).count, pieces.count)
+        XCTAssertEqual(DiffRows("@@ -1 +1 @@\n-a\n+b\n").pieces.count, 2)
+    }
+
+    /// Each kind for itself: whoever wants broken code does not want broken tables.
+    func testTheReaderRemembersHowLinesBreak() {
+        let kinds: [Reading.Kind] = [.output("a"), .code("a", language: nil), .table("a"), .diff(DiffRows("a"))]
+        defer { for kind in kinds { UserDefaults.standard.removeObject(forKey: "readerWraps." + (kind.name ?? "")) } }
+        XCTAssertEqual(kinds.map(\.wraps), [true, false, false, false])
+        kinds[1].wraps = true
+        kinds[0].wraps = false
+        XCTAssertEqual(kinds.map(\.wraps), [false, true, false, false])
+        XCTAssertTrue(Reading.Kind.words("a").wraps)
+    }
+
     func testRowsOfChangesAndWorkers() {
         let same = FeedRow.build([edit("1", "a.swift"), edit("2", "a.swift")])
         XCTAssertEqual(same.map(\.id), ["1"])
@@ -618,6 +657,84 @@ final class TalkTests: XCTestCase {
         XCTAssertEqual(box.draft, "first task\n你好!\n> quote")
     }
 
+    /// What has come while another conversation was open is there at once. It faded in over an empty page.
+    func testOnlyNewsMovesIn() {
+        let answer = FeedRow.assistant(FeedItem(id: "a", kind: .assistant, text: "x"))
+        let mine = FeedRow.user(FeedItem(id: "l", kind: .user, text: "x", nonce: "n", delivery: .queued), last: true)
+        XCTAssertFalse(FeedView.moves(answer, isFollowing: false))
+        XCTAssertTrue(FeedView.moves(answer, isFollowing: true))
+        XCTAssertTrue(FeedView.moves(mine, isFollowing: false))
+        XCTAssertFalse(FeedView.moves(nil, isFollowing: false))
+    }
+
+    /// UX01. The page stands at its place before anything is drawn. Otherwise it jumps while the column still slides.
+    @MainActor func testAPlaceIsThereInTheFirstPicture() throws {
+        struct Page: View {
+            let keeper: FeedKeeper
+            var body: some View {
+                ScrollView {
+                    VStack(spacing: 0) {
+                        FeedProbe(keeper: keeper).frame(width: 0, height: 0)
+                        ForEach(0..<30, id: \.self) { row in
+                            Color.gray.frame(height: 100).onGeometryChange(for: CGRect.self) { $0.frame(in: .named("feed")) } action: { keeper.place("r\(row)", at: $0) }
+                        }
+                    }
+                    .coordinateSpace(.named("feed"))
+                }
+            }
+        }
+        func offset(_ keeper: FeedKeeper, after change: () -> Void = {}) throws -> CGFloat {
+            let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.first as? UIWindowScene), window = UIWindow(windowScene: scene)
+            window.frame = CGRect(x: 0, y: 0, width: 300, height: 500)
+            window.rootViewController = UIHostingController(rootView: Page(keeper: keeper).ignoresSafeArea())
+            window.isHidden = false
+            window.layoutIfNeeded()
+            CATransaction.flush()
+            change()
+            defer { window.isHidden = true }
+            var views: [UIView] = [window]
+            while let view = views.popLast() {
+                if let scroll = view as? UIScrollView { return scroll.contentOffset.y + scroll.adjustedContentInset.top }
+                views += view.subviews
+            }
+            return try XCTUnwrap(nil)
+        }
+        let keeper = FeedKeeper()
+        keeper.restore(.init(row: "r7", depth: 30, height: 100))
+        XCTAssertEqual(try offset(keeper), 730, accuracy: 1)
+        XCTAssertTrue(keeper.isReading)
+        let reader = FeedKeeper()
+        reader.restore(.init(row: "r7", depth: 30, height: 100))
+        XCTAssertEqual(try offset(reader) { reader.request = CGRect(x: 0, y: 2_900, width: 300, height: 100); reader.request = nil }, 730, accuracy: 1,
+                       "A request that is settled elsewhere takes nobody away from what he reads")
+        XCTAssertEqual(try offset(FeedKeeper()), 2_500, accuracy: 1, "Without a place at the newest message")
+    }
+
+    /// UX08. What was sent stays sent, and its pictures do not come along.
+    func testAMessageThatIsUsedAgain() {
+        XCTAssertEqual(FeedWords.again(hasDraft: false, hasFiles: false), ["修改后重新发送", "原来那条不变"])
+        XCTAssertEqual(FeedWords.again(hasDraft: true, hasFiles: true), ["追加到草稿", "原来那条不变，附件要重新选"])
+    }
+
+    /// UX08. The limit counts bytes, so the number has to come from the text itself.
+    func testComposerCountsWhatStillFits() {
+        func rules(_ draft: String) -> ComposerRules { ComposerRules(card: nil, turn: .idle, draft: draft, online: true, marked: false) }
+        func han(_ count: Int) -> String { String(repeating: "字", count: count) }
+        XCTAssertNil(rules(han(4_900)).rest)
+        XCTAssertEqual(rules(han(5_000)).rest, "还能写约 461 字")
+        XCTAssertEqual(rules(han(5_460)).rest, "还能写约 1 字")
+        XCTAssertEqual(rules(han(5_461)).rest, "已经写满")
+        XCTAssertNotNil(rules(han(5_461)).send)
+        XCTAssertEqual(rules(han(5_462)).issue, "超出约 1 字，请分段发送")
+        XCTAssertNil(rules(han(5_462)).send)
+        XCTAssertNil(rules(han(5_462)).rest)
+        XCTAssertEqual(rules(String(repeating: "a", count: 16_000)).rest, "还能写约 384 字")
+        XCTAssertNil(rules(String(repeating: "a", count: 5_462)).rest, "Letters take less")
+        // A family is one character of 25 bytes.
+        XCTAssertEqual(rules(String(repeating: "👨‍👩‍👧‍👦", count: 640)).rest, "还能写约 15 字")
+        XCTAssertEqual(rules(String(repeating: "👨‍👩‍👧‍👦", count: 660)).issue, "超出约 5 字，请分段发送")
+    }
+
     func testComposerSaysWhereItStands() {
         let card = SessionCard(id: "a", agent: .claude, title: "t", folder: "f", state: .idle, stateAt: 0, feed: .ready)
         func rules(online: Bool = true, gone: Bool = false, turn: Turn = .idle) -> ComposerRules {
@@ -655,5 +772,269 @@ final class TalkTests: XCTestCase {
         XCTAssertEqual(CrewWords.event(worker("1", .started, sub: "Fermi")), "派出 Fermi")
         XCTAssertEqual(CrewWords.firstLine("- `a` in /Users/anna/x\nb"), "a in ~/x")
         XCTAssertNil(CrewWords.firstLine("---\n\n"))
+    }
+}
+
+extension TalkTests {
+    @MainActor func testTheCostOfOneMoreItem() throws {
+        for length in [1_000, 10_000] {
+            let rig = Rig(), store = try rig.online(), chat = store.conversation(rig.id), dealer = FeedDealer()
+            chat.open()
+            rig.current.snapshot(rig.id, items: (0..<length).map { FeedItem(id: "a\($0)", kind: .assistant, text: "One line") })
+            _ = dealer.deck(chat)
+            var costs: [Int] = []
+            for replacement in [false, true] {
+                chat.visits = 0
+                dealer.visits = 0
+                let start = CACurrentMediaTime()
+                for i in 0..<10 {
+                    let row = FeedItem(id: replacement ? "b9" : "b\(i)", kind: .assistant, text: "Answer \(i)")
+                    chat.receive(HostMessage(type: "feed.delta", id: rig.id, gen: "g1", cursor: "d", items: [row], turn: .working))
+                    _ = dealer.deck(chat)
+                }
+                let ms = (CACurrentMediaTime() - start) * 100
+                costs.append((chat.visits + dealer.visits) / 10)
+                print("FEED cost \(length) replacement \(replacement) visits \(costs.last!) ms \(ms)")
+            }
+            XCTAssertLessThanOrEqual(costs.max()!, 12)
+            XCTAssertEqual(dealer.deck(chat), FeedDeck(chat.items))
+
+            // One that is delivered, but still waits to be read, stays last.
+            chat.draft = "Waiting"
+            XCTAssertTrue(chat.send(.submit))
+            rig.current.result(try XCTUnwrap(rig.current.sent("send").last))
+            _ = dealer.deck(chat)
+            let now = rig.clock.now.linkMilliseconds
+            for i in 0...1 {
+                chat.visits = 0
+                dealer.visits = 0
+                let row = FeedItem(id: "next", kind: .assistant, at: now + 5_000, text: "Working \(i)")
+                chat.receive(HostMessage(type: "feed.delta", id: rig.id, gen: "g1", cursor: "e", items: [row], turn: .working))
+                XCTAssertEqual(dealer.deck(chat), FeedDeck(chat.items))
+                XCTAssertEqual(chat.items.last?.text, "Waiting")
+                XCTAssertLessThanOrEqual(chat.visits + dealer.visits, 12)
+            }
+        }
+    }
+
+    @MainActor func testTheFirstEightAndAReplacementArePreparedAwayFromTheScreen() async throws {
+        Purge.run()
+        defer { Purge.run() }
+        let rig = Rig(), app = AppModel(store: try rig.online()), pane = app.pane(.session)
+        pane.isShown = true
+        app.router.open(rig.id)
+        let chat = app.store.conversation(rig.id), memory = FeedMemory()
+        rig.current.emit(HostMessage(type: "welcome", features: ["feed.picture"]))
+        rig.current.onWrite = { [weak socket = rig.current] request in
+            guard request.type == "feed.picture" else { return }
+            socket?.emit(HostMessage(type: "error", nonce: request.nonce, code: "gone"))
+        }
+        let before = Markdown.parses.counts
+        let first = (0..<8).map { FeedItem(id: "a\($0)", kind: .assistant, text: "First **\($0)**") }
+        rig.current.snapshot(rig.id, items: first)
+        let window = try feedWindow(FeedView(chat: chat, card: rig.card(), memory: memory).environment(app).environment(pane))
+        defer { window.isHidden = true }
+        let long = String(repeating: "text ", count: 12_990)
+        let old = "[see](~/old.png)\n\n" + long, new = "[now](~/new.jpg)\n\n" + long
+        for text in ["First **0**", old, new] {
+            let start = CACurrentMediaTime()
+            if text != "First **0**" {
+                chat.receive(HostMessage(type: "feed.delta", id: rig.id, gen: "g1", cursor: "more",
+                                         items: [.init(id: "long", kind: .assistant, text: text)], turn: .idle))
+            }
+            window.layoutIfNeeded()
+            CATransaction.flush()
+            for _ in 0..<300 where !MarkdownPages.isKept(text) { try await Task.sleep(for: .milliseconds(10)) }
+            XCTAssertTrue(MarkdownPages.isKept(text))
+            print("FEED Markdown ready ms \((CACurrentMediaTime() - start) * 1000)")
+            if text == old || text == new {
+                let expected = text == old ? "~/old.png" : "~/new.jpg"
+                for _ in 0..<150 where rig.current.sent("feed.picture").last?.path != expected {
+                    try await Task.sleep(for: .milliseconds(10))
+                }
+                XCTAssertEqual(rig.current.sent("feed.picture").last?.path, expected)
+            }
+        }
+        let after = Markdown.parses.counts
+        print("FEED Markdown main \(after.main - before.main) background \(after.background - before.background)")
+        XCTAssertEqual(after.main - before.main, 0)
+        XCTAssertEqual(after.background - before.background, 10)
+        XCTAssertEqual(rig.current.sent("feed.picture").compactMap(\.path), ["~/old.png", "~/new.jpg"])
+        XCTAssertEqual(MarkdownPages.cached(new)?.pictures, ["~/new.jpg"])
+    }
+}
+
+@MainActor func feedWindow(_ root: some View) throws -> UIWindow {
+    let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.first as? UIWindowScene)
+    let window = UIWindow(windowScene: scene)
+    window.frame = CGRect(x: 0, y: 0, width: 370, height: 540)
+    window.rootViewController = UIHostingController(rootView: root.ignoresSafeArea())
+    window.isHidden = false
+    window.layoutIfNeeded()
+    CATransaction.flush()
+    return window
+}
+
+extension TalkTests {
+    @MainActor func testTheQuestionStaysAtTheTopWhileMoreAnswersArriveAboveIt() async throws {
+        let rig = Rig(), app = AppModel(store: try rig.online()), pane = app.pane(.session)
+        pane.isShown = true
+        app.router.open(rig.id)
+        let chat = app.store.conversation(rig.id), memory = FeedMemory(), keeper = memory.keeper
+        var items = (0..<45).map { FeedItem(id: "old\($0)", kind: .assistant, text: "Answer \($0)\n\n" + String(repeating: "An earlier part ", count: 10)) }
+        items.append(FeedItem(id: "ask", kind: .user, text: "The last question"))
+        items += (1...14).map { FeedItem(id: "p\($0)", kind: .assistant, text: "Part \($0) " + String(repeating: "of a long answer ", count: 12)) }
+        rig.current.snapshot(rig.id, items: items)
+        let window = try feedWindow(FeedView(chat: chat, card: rig.card(), memory: memory).environment(app).environment(pane))
+        defer { window.isHidden = true }
+        try await Task.sleep(for: .milliseconds(750))
+        memory.jump += 1
+        try await Task.sleep(for: .milliseconds(1200))
+        let scroll = try XCTUnwrap(keeper.viewport)
+        let y = try XCTUnwrap(keeper.measured["ask"]).minY - scroll.contentOffset.y - scroll.adjustedContentInset.top
+        XCTAssertTrue(keeper.isReading)
+        XCTAssertEqual(y, Space.s, accuracy: 1)
+    }
+
+    @MainActor func testTenPagesAndTheWayBack() async throws {
+        let rig = Rig(), app = AppModel(store: try rig.online()), pane = app.pane(.session)
+        pane.isShown = true
+        app.router.open(rig.id)
+        let chat = app.store.conversation(rig.id), memory = FeedMemory(), keeper = memory.keeper
+        func batch(_ page: Int) -> [FeedItem] {
+            (page * 60..<(page + 1) * 60).map { FeedItem(id: "a\($0)", kind: $0 == 0 ? .user : .notice, text: "Line \($0)", notice: .interrupted) }
+        }
+        rig.current.snapshot(rig.id, items: batch(10), more: true)
+        let window = try feedWindow(FeedView(chat: chat, card: rig.card(), memory: memory).environment(app).environment(pane))
+        defer { window.isHidden = true }
+        var page = 10
+        rig.current.onWrite = { [weak socket = rig.current] request in
+            guard request.type == "feed.before" else { return }
+            page -= 1
+            socket?.emit(HostMessage(type: "feed.page", id: request.id, gen: request.gen, items: batch(page), hasMore: page > 0, nonce: request.nonce))
+        }
+        for _ in 0..<10 { await chat.loadOlder() }
+        XCTAssertEqual(chat.items.count, 660)
+        try await Task.sleep(for: .milliseconds(600))
+        let start = CACurrentMediaTime()
+        memory.jump += 1
+        for _ in 0..<200 where !keeper.isReading || keeper.measured["a0"] == nil { try await Task.sleep(for: .milliseconds(20)) }
+        try await Task.sleep(for: .milliseconds(500))
+        let scroll = try XCTUnwrap(keeper.viewport)
+        func y(_ row: String) throws -> CGFloat { try XCTUnwrap(keeper.measured[row]).minY - scroll.contentOffset.y - scroll.adjustedContentInset.top }
+        let here = try y("a0")
+        print("FEED jump \(keeper.measured.count) ms \((CACurrentMediaTime() - start) * 1000) top \(here)")
+        XCTAssertLessThanOrEqual(keeper.measured.count, 160)
+        XCTAssertTrue((-1...50).contains(here))
+        try await Task.sleep(for: .milliseconds(400))
+        XCTAssertEqual(try y("a0"), here, accuracy: 1)
+        // Slide in both directions with a row crossing the top of the screen.
+        for _ in 0..<150 where keeper.measured["a159"] == nil { try await Task.sleep(for: .milliseconds(20)) }
+        scroll.contentOffset.y += try y("a140") + 7
+        for _ in 0..<150 where keeper.measured["a160"] == nil { try await Task.sleep(for: .milliseconds(20)) }
+        try await Task.sleep(for: .milliseconds(250))
+        XCTAssertNotNil(keeper.measured["a160"])
+        XCTAssertEqual(try y("a140"), -7, accuracy: 1)
+        XCTAssertLessThanOrEqual(keeper.measured.count, 160)
+        let previous = try XCTUnwrap(keeper.measured.min { $0.value.minY < $1.value.minY }?.key)
+        let above = try XCTUnwrap(Int(previous.dropFirst()))
+        XCTAssertGreaterThan(above, 0)
+        let anchor = "a\(above + 5)"
+        scroll.contentOffset.y += try y(anchor) + 11
+        for _ in 0..<150 where keeper.measured["a\(above - 1)"] == nil { try await Task.sleep(for: .milliseconds(20)) }
+        try await Task.sleep(for: .milliseconds(250))
+        XCTAssertEqual(try y(anchor), -11, accuracy: 1)
+        XCTAssertLessThanOrEqual(keeper.measured.count, 160)
+        keeper.toEnd(animated: false)
+        try await Task.sleep(for: .milliseconds(600))
+        print("FEED end \(keeper.measured.count)")
+        XCTAssertLessThanOrEqual(keeper.measured.count, 160)
+        XCTAssertFalse(keeper.isReading)
+        XCTAssertLessThan(try y("a659"), scroll.bounds.height)
+        XCTAssertGreaterThan(try y("a659"), 0)
+    }
+}
+
+extension TalkTests {
+    @MainActor func testTheChangingFeedAgreesWithTheWholeRecord() async throws {
+        let a = Rig(), b = Rig(), store = try a.online(), reference = try b.online()
+        let chat = store.conversation(a.id), slow = reference.conversation(b.id), dealer = FeedDealer()
+        chat.open()
+        slow.open()
+        slow.rebuildDeltas = true
+        var seed: UInt64 = 0xC0FFEE
+        func pick(_ bound: Int) -> Int {
+            seed = seed &* 6_364_136_223_846_793_005 &+ 1
+            return Int((seed >> 32) % UInt64(bound))
+        }
+        var gen = "first"
+        func item(_ name: String) -> FeedItem {
+            let at = pick(4) == 0 ? nil : a.clock.now.linkMilliseconds + Int64(pick(15) * 60_000)
+            var row = FeedItem(id: name, kind: FeedItem.Kind.allCases[pick(8)], at: at, text: pick(5) == 0 ? "" : "Answer \(pick(10))")
+            if row.kind == .edit { row.files = edit(name, "path\(pick(2))").files }
+            if row.kind == .worker { row.worker = worker(name, pick(2) == 0 ? .started : .finished).worker }
+            return row
+        }
+        let initial = (0..<20).map { item("first\($0)") }
+        for rig in [a, b] { rig.current.snapshot(rig.id, items: initial, gen: gen, more: true) }
+        var sends: [OutgoingItem] = []
+        for step in 0..<800 {
+            let name = "id\(step)"
+            let turn: Turn = pick(3) == 0 ? .idle : .working
+            func delta(_ rows: [FeedItem]) {
+                for rig in [a, b] {
+                    rig.current.emit(HostMessage(type: "feed.delta", id: rig.id, gen: gen, cursor: name, items: rows, turn: turn))
+                }
+            }
+            let event = pick(20)
+            switch event {
+            case 0:
+                gen = name
+                let fresh = (0..<5).map { item("fresh\(step)-\($0)") }
+                for rig in [a, b] { rig.current.snapshot(rig.id, items: fresh, gen: gen, more: true) }
+            case 1:
+                var older = [item(name), item(name + "a")]
+                if let last = chat.items.last(where: { !$0.isLocal }) { older.insert(item(last.id), at: 1) }
+                for (rig, conversation) in [(a, chat), (b, slow)] {
+                    rig.current.onWrite = { [weak socket = rig.current] request in
+                        if request.type == "feed.before" {
+                            socket?.emit(HostMessage(type: "feed.page", id: request.id, gen: request.gen, cursor: name,
+                                                     items: older, hasMore: true, nonce: request.nonce))
+                        }
+                    }
+                    await conversation.loadOlder()
+                    rig.current.onWrite = nil
+                }
+            case 2:
+                let send = OutgoingItem(id: a.id, nonce: name, text: "Prompt \(step)", mode: .submit, madeAt: a.clock.now.linkMilliseconds)
+                sends.append(send)
+                store.enqueue(send)
+                reference.enqueue(send)
+            case 3, 4:
+                if !sends.isEmpty {
+                    let send = sends.removeFirst()
+                    let echo = FeedItem(id: name, kind: .user, at: send.madeAt + 1, text: send.text, nonce: pick(2) == 0 ? send.nonce : nil)
+                    let early = pick(2) == 1
+                    if early { delta([echo]) }
+                    for rig in [a, b] {
+                        rig.current.emit(HostMessage(type: "result", id: rig.id, nonce: send.nonce, status: "delivered"))
+                    }
+                    if !early, pick(3) != 0 { delta([echo]) }
+                }
+            case 5...9:
+                let recorded = chat.items.filter { !$0.isLocal }
+                let index = pick(3) == 0 ? pick(recorded.count) : recorded.count - 1
+                delta([item(recorded[index].id)])
+            case 10: delta([item(name), item(name), item(name + "x")])
+            case 11: delta((0..<6).map { tool(.read, id: name + "-\($0)") })
+            case 12: delta((0..<4).map { edit(name + "-\($0)", "file\(pick(2))") })
+            case 13: delta((0..<4).map { worker(name + "-\($0)", .finished) })
+            default: delta([item(name)])
+            }
+            guard chat.items == slow.items, chat.saved?.items == slow.saved?.items,
+                  dealer.deck(chat) == FeedDeck(slow.items), chat.hasUser == slow.items.contains(where: { $0.kind == .user }) else {
+                return XCTFail("The record or its rows differ at step \(step), seed \(seed)")
+            }
+        }
     }
 }

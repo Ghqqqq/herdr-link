@@ -20,6 +20,171 @@ private func encodedFields<T: Encodable>(_ value: T) throws -> [String: Any] {
 }
 
 extension Core2Tests {
+    @MainActor func testReplacementWithoutRecordDropsOldFeedAndCursorAcrossRelaunch() throws {
+        let rig = Rig(), store = try rig.online()
+        var original = rig.card()
+        original.key = "old"
+        rig.current.inbox([original])
+        let chat = store.conversation(rig.id)
+        chat.open()
+        let row = FeedItem(id: "old", kind: .user, text: "old record")
+        rig.current.snapshot(rig.id, items: [row], more: true)
+        rig.current.emit(HostMessage(type: "crew", id: rig.id, workers: []))
+        XCTAssertNotNil(chat.crew)
+        chat.draft = "keep"
+        rig.clock.advance(500)
+        XCTAssertEqual(rig.disk.snapshot?.feeds[rig.id]?.items, [row])
+        var next = original
+        next.key = "new"
+        next.feed = .none
+        rig.current.emit(HostMessage(type: "inbox", sessions: [next], usage: [], stale: true))
+        XCTAssertEqual(chat.items, [row])
+        let before = rig.current.sent("feed.open").count
+        rig.current.inbox([next])
+        XCTAssertTrue(chat.items.isEmpty)
+        XCTAssertNil(chat.crew)
+        XCTAssertFalse(chat.hasMore)
+        XCTAssertEqual(rig.current.sent("feed.open").count, before + 1)
+        XCTAssertNil(rig.current.sent("feed.open").last?.cursor)
+        rig.current.emit(HostMessage(type: "feed.none", id: rig.id, reason: .noRecord))
+        XCTAssertEqual(chat.unavailable, .noRecord)
+        XCTAssertNil(chat.request.gen)
+        XCTAssertNil(chat.request.cursor)
+        XCTAssertTrue(chat.items.isEmpty)
+        XCTAssertEqual(chat.draftTarget, .newConversation)
+        store.scene(.background)
+        XCTAssertNil(rig.disk.snapshot?.feeds[rig.id])
+        let again = rig.make(), restored = again.conversation(rig.id)
+        XCTAssertTrue(restored.items.isEmpty)
+        XCTAssertNil(restored.request.cursor)
+        XCTAssertEqual(restored.draft, "keep")
+        XCTAssertEqual(restored.draftTarget, .newConversation)
+    }
+
+    @MainActor func testProvisionalFeedAndSnapshotAheadOfInboxKeepTheirRows() throws {
+        let rig = Rig(), store = try rig.online()
+        var card = rig.card()
+        card.key = "temporary"
+        rig.current.inbox([card])
+        let chat = store.conversation(rig.id)
+        chat.open()
+        let row = FeedItem(id: "i1", kind: .assistant)
+        rig.current.snapshot(rig.id, items: [row], more: true)
+        card.was = card.key
+        card.key = "permanent"
+        let before = rig.current.sent("feed.open").count
+        rig.current.inbox([card])
+        card.was = nil
+        rig.current.inbox([card])
+        XCTAssertEqual(chat.items, [row])
+        XCTAssertEqual(chat.request.gen, "g1")
+        XCTAssertTrue(chat.hasMore)
+        XCTAssertEqual(rig.current.sent("feed.open").count, before)
+        let fresh = FeedItem(id: "newest", kind: .assistant, at: 123)
+        rig.current.snapshot(rig.id, items: [fresh], gen: "fresh")
+        card.key = "another"
+        card.lastItem = fresh.id
+        card.lastAt = fresh.at
+        rig.current.inbox([card])
+        XCTAssertEqual(chat.items, [fresh])
+        XCTAssertEqual(chat.request.gen, "fresh")
+        card.agent = .claude
+        rig.current.inbox([card])
+        XCTAssertTrue(chat.items.isEmpty)
+        XCTAssertNil(chat.request.gen)
+    }
+
+    @MainActor func testLatePeekAndUnopenedCacheCannotCrossAReplacement() throws {
+        let rig = Rig(), store = rig.make()
+        try store.pair(rig.address)
+        rig.current.welcome()
+        var a = rig.card(), b = rig.card("b")
+        a.key = "a"
+        b.key = "b"
+        rig.current.inbox([a, b])
+        let nonce = try XCTUnwrap(rig.current.sent("feed.peek").first?.nonce)
+        func peek(_ id: String) {
+            rig.current.emit(HostMessage(type: "feed.peek", id: id, gen: "g", cursor: "c", items: [.init(id: "i1", kind: .user)],
+                                         hasMore: false, turn: .idle, nonce: nonce))
+        }
+        peek(a.id)
+        rig.clock.advance(300)
+        XCTAssertNotNil(rig.disk.snapshot?.feeds[a.id])
+        a.key = "changed"
+        b.agent = .claude
+        rig.current.inbox([a, b])
+        peek(b.id)
+        for id in [a.id, b.id] { XCTAssertNil(store.conversation(id).request.cursor) }
+    }
+
+    @MainActor func testReplacementEndsOldRequestsAndKeepsRecoverableLocalWork() async throws {
+        let rig = Rig(), store = try rig.online(), chat = store.conversation(rig.id)
+        chat.open()
+        let tool = FeedItem(id: "tool", kind: .tool, more: true)
+        rig.current.snapshot(rig.id, items: [tool], more: true)
+        chat.draft = "sent"
+        XCTAssertTrue(chat.send(.submit))
+        rig.current.result(try XCTUnwrap(rig.current.sent("send").last))
+        chat.draft = "recover"
+        XCTAssertTrue(chat.send(.submit))
+        let pending = try XCTUnwrap(rig.current.sent("send").last)
+        rig.current.snapshot(rig.id, items: [tool, .init(id: "same", kind: .user, text: pending.text, nonce: pending.nonce)], more: true)
+        let request = Task { try await chat.detail(tool) }
+        for _ in 0..<100 where rig.current.sent("feed.detail").isEmpty { await Task.yield() }
+        let detail = try XCTUnwrap(rig.current.sent("feed.detail").last)
+        var next = rig.card()
+        next.key = "changed"
+        rig.current.inbox([next])
+        rig.current.emit(HostMessage(type: "feed.detail", id: rig.id, gen: "g1", nonce: detail.nonce, item: tool.id,
+                                     body: "old", diff: false, truncated: false))
+        rig.clock.advance(12_000)
+        do { _ = try await request.value; XCTFail("Outdated detail") }
+        catch LinkIssue.outdated {}
+        catch { XCTFail("Wrong error \(error)") }
+        XCTAssertEqual(chat.items.map(\.text), ["recover"])
+        XCTAssertTrue(chat.items.first?.isLocal == true)
+    }
+
+    @MainActor func testOldFeedCacheLoadsAndBoundCacheRejectsAnUnrelatedCard() throws {
+        let rig = Rig()
+        rig.disk.record = PhoneRecord(address: rig.address, focus: rig.id)
+        let row = FeedItem(id: "r", kind: .user, text: "record")
+        let feed = SavedFeed(gen: "g", cursor: "c", items: [row], hasMore: true, turn: .idle)
+        let old = InboxCache(address: rig.address, sessions: [rig.card()], feeds: [rig.id: feed])
+        let previous = try JSONEncoder().encode(old)
+        XCTAssertFalse(String(decoding: previous, as: UTF8.self).contains("recipient"))
+        rig.disk.snapshot = try JSONDecoder().decode(InboxCache.self, from: previous)
+        let store = rig.make()
+        XCTAssertEqual(store.conversation(rig.id).items, [row])
+        rig.current.inbox([rig.card()])
+        rig.clock.advance(300)
+        var bound = try XCTUnwrap(rig.disk.snapshot)
+        XCTAssertNotNil(bound.feeds[rig.id]?.recipient)
+        bound.sessions[0].key = "new"
+        rig.disk.snapshot = try JSONDecoder().decode(InboxCache.self, from: JSONEncoder().encode(bound))
+        let restored = rig.make()
+        XCTAssertTrue(restored.conversation(rig.id).items.isEmpty)
+        XCTAssertNil(rig.current.sent("hello").first?.open?.cursor)
+    }
+
+    @MainActor func testReusedRowIDDoesNotHideAnEarlierUnresolvedSendOnRestore() throws {
+        let rig = Rig(), store = try rig.online(), chat = store.conversation(rig.id)
+        chat.open()
+        chat.draft = "keep"
+        XCTAssertTrue(chat.send(.submit))
+        let row = FeedItem(id: "same", kind: .user, at: rig.clock.now.linkMilliseconds, text: "keep")
+        rig.current.snapshot(rig.id, items: [row])
+        XCTAssertEqual(chat.items, [row])
+        var card = rig.card()
+        card.key = "replacement"
+        rig.current.inbox([card])
+        rig.current.snapshot(rig.id, items: [.init(id: row.id, kind: .user, at: row.at, text: "new")], gen: "g2")
+        XCTAssertEqual(chat.items.map(\.text), ["new", "keep"])
+        store.scene(.background)
+        let restored = rig.make()
+        XCTAssertEqual(restored.conversation(rig.id).items.map(\.text), ["new", "keep"])
+    }
+
     @MainActor func testSafetyRecipientSurvivesChangeAndRetryIsExplicit() throws {
         let rig = Rig()
         let store = try rig.online()
@@ -817,6 +982,89 @@ extension Core2Tests {
         }
     }
 
+    @MainActor func testDeliveredLaunchAfterWorkerRestartJoinsNonceLessFirstUserInEitherOrder() throws {
+        for feedFirst in [true, false] {
+            let rig = Rig(), store = try rig.online(), id = "new"
+            _ = store.launch(.codex, like: nil, text: "first")
+            let nonce = try XCTUnwrap(rig.current.sent("launch").first?.nonce)
+            rig.current.emit(HostMessage(type: "result", id: id, nonce: nonce, status: "pending", created: true))
+            var card = rig.card(id)
+            card.key = "launched"
+            rig.current.inbox([card])
+            store.conversation(id).open()
+            rig.current.closed?(nil)
+            rig.current.welcome()
+            rig.current.inbox([card])
+            XCTAssertEqual(rig.current.sent("outcome").first?.nonces, [nonce])
+            let row = FeedItem(id: "first-row", kind: .user, at: rig.clock.now.linkMilliseconds, text: "first \n")
+            let chat = store.conversation(id)
+            if feedFirst {
+                rig.current.snapshot(id, items: [row])
+                XCTAssertNotNil(rig.disk.record?.launches?[nonce])
+                XCTAssertEqual(rig.disk.record?.outbox.first?.delivery, .sending)
+            }
+            rig.current.emit(HostMessage(type: "result", id: id, nonce: nonce, status: "delivered"))
+            if !feedFirst { rig.current.snapshot(id, items: [row]) }
+            XCTAssertEqual(chat.items, [row])
+            XCTAssertTrue(rig.disk.record?.outbox.isEmpty == true)
+            XCTAssertNil(rig.disk.record?.launches?[nonce])
+            XCTAssertEqual(rig.sockets.flatMap { $0.sent("launch") }.count, 1)
+            XCTAssertTrue(rig.sockets.flatMap { $0.sent("send") }.isEmpty)
+            store.scene(.background)
+            let restored = rig.make()
+            XCTAssertEqual(restored.conversation(id).items, [row])
+        }
+    }
+
+    @MainActor func testLaunchTextCannotClaimAnotherPromptOrANotSentResult() throws {
+        for condition in ["other first", "old", "other nonce", "replacement", "not_sent", "unknown", "paged"] {
+            let rig = Rig(), store = try rig.online(), id = "new"
+            var card = rig.card(id)
+            card.key = "launched"
+            rig.current.inbox([card])
+            _ = store.launch(.codex, like: nil, text: "first")
+            let nonce = try XCTUnwrap(rig.current.sent("launch").first?.nonce)
+            rig.current.emit(HostMessage(type: "result", id: id, nonce: nonce, status: "pending", created: true))
+            let chat = store.conversation(id)
+            chat.open()
+            if condition == "replacement" { card.key = "different"; rig.current.inbox([card]) }
+            let now = rig.clock.now.linkMilliseconds
+            var rows = [FeedItem(id: "second", kind: .user, at: condition == "old" ? now - 1 : now,
+                                 text: "first", nonce: condition == "other nonce" ? "other" : nil)]
+            if condition == "other first" { rows.insert(.init(id: "one", kind: .user, at: now, text: "different"), at: 0) }
+            rig.current.snapshot(id, items: rows, more: condition == "paged")
+            rig.current.emit(HostMessage(type: "result", id: id, nonce: nonce, status: condition == "unknown" ? "unknown" : "delivered",
+                                         code: condition == "not_sent" ? condition : nil))
+            XCTAssertEqual(chat.items.filter { !$0.isLocal }, rows)
+            XCTAssertEqual(chat.items.filter(\.isLocal).count, ["not_sent", "replacement"].contains(condition) ? 0 : 1, condition)
+            XCTAssertEqual(rig.disk.record?.outbox.count, condition == "not_sent" ? 0 : 1, condition)
+            XCTAssertEqual(chat.draft, condition == "not_sent" ? "first" : "")
+            XCTAssertTrue(rig.current.sent("send").isEmpty)
+        }
+    }
+
+    @MainActor func testRepeatedFirstPromptKeepsBothRecordedRows() throws {
+        let rig = Rig(), store = try rig.online(), id = "new"
+        _ = store.launch(.codex, like: nil, text: "same")
+        let nonce = try XCTUnwrap(rig.current.sent("launch").first?.nonce)
+        rig.current.emit(HostMessage(type: "result", id: id, nonce: nonce, status: "pending", created: true))
+        rig.current.inbox([rig.card(id)])
+        let chat = store.conversation(id)
+        chat.open()
+        rig.current.emit(HostMessage(type: "result", id: id, nonce: nonce, status: "delivered"))
+        chat.draft = "same"
+        XCTAssertTrue(chat.send(.submit))
+        let second = try XCTUnwrap(rig.current.sent("send").first)
+        let rows = ["one", "two"].map { FeedItem(id: $0, kind: .user, at: rig.clock.now.linkMilliseconds, text: "same") }
+        rig.current.snapshot(id, items: rows)
+        XCTAssertEqual(chat.items, rows)
+        XCTAssertEqual(rig.disk.record?.outbox.first?.echoID, "two")
+        XCTAssertEqual(rig.disk.record?.outbox.first?.nonce, second.nonce)
+        rig.current.result(second)
+        XCTAssertEqual(chat.items, rows)
+        XCTAssertTrue(rig.disk.record?.outbox.isEmpty == true)
+    }
+
     @MainActor func testCreatedLaunchRestoresAndNeverTreatsFeedAsConfirmation() throws {
         let rig = Rig()
         let store = try rig.online()
@@ -895,6 +1143,54 @@ extension Core2Tests {
                 XCTAssertTrue(rig.current.sent("send").isEmpty)
             }
         }
+    }
+
+    @MainActor func testLostSendBeforeFirstAckStillReplaysSameNonceAfterProbeTimeout() throws {
+        for cold in [false, true] {
+            let rig = Rig()
+            var store = try rig.online()
+            let mac = ModelMac(seed: 1, card: rig.card())
+            mac.stable = true
+            let lost = rig.current
+            lost.inbox([mac.card])
+            let chat = store.conversation(rig.id)
+            chat.draft = "再看一次"
+            XCTAssertTrue(chat.send(.submit))
+            let send = try XCTUnwrap(lost.sent("send").first)
+            let nonce = try XCTUnwrap(send.nonce)
+            mac.intended[try XCTUnwrap(send.text)] = (nonce, mac.card.agent, mac.card.key)
+            rig.clock.advance(1000)
+            XCTAssertEqual(lost.sent("outcome").map(\.nonces), [[nonce]])
+            rig.clock.advance(2000)
+            XCTAssertTrue(lost.ended)
+            if cold {
+                rig.disk.record = try JSONDecoder().decode(PhoneRecord.self, from: JSONEncoder().encode(rig.disk.record))
+                store = rig.make()
+            }
+            mac.attach(rig.current)
+            XCTAssertEqual(rig.current.sent("send"), [send])
+            XCTAssertTrue(rig.current.sent("outcome").isEmpty)
+            XCTAssertEqual(mac.effects, 1)
+            XCTAssertEqual(store.conversation(rig.id).items.first?.delivery, .delivered)
+            rig.current.closed?(nil)
+            mac.attach(rig.current)
+            XCTAssertTrue(rig.current.sent("send").isEmpty)
+            XCTAssertEqual(mac.effects, 1)
+        }
+    }
+
+    @MainActor func testBusyOutcomeSurvivesReconnectBeforeExpiry() throws {
+        let rig = Rig(), store = try rig.online()
+        let chat = store.conversation(rig.id)
+        chat.draft = "检查"
+        XCTAssertTrue(chat.send(.submit))
+        let nonce = try XCTUnwrap(rig.current.sent("send").first?.nonce)
+        rig.clock.advance(1000)
+        rig.current.emit(HostMessage(type: "error", nonce: nonce, code: "busy"))
+        rig.current.closed?(nil)
+        rig.current.welcome()
+        XCTAssertEqual(rig.current.sent("outcome").first?.nonces, [nonce])
+        XCTAssertTrue(rig.current.sent("send").isEmpty)
     }
 
     @MainActor func testBusyOutcomeNeverTurnsIntoASendEvenAcrossExpiry() throws {
@@ -1338,6 +1634,8 @@ extension Core2Tests {
         let pending = store.launch(.claude, like: rig.id, text: store.taskDraft)
         let nonce = try XCTUnwrap(socket.sent("launch").first?.nonce)
         socket.closed?(403)
+        rig.clock.advance(1500)
+        rig.current.closed?(403)
         chat.draft = "排队"
         XCTAssertTrue(chat.send(.submit))
         chat.draft = "旧 Mac 草稿"
@@ -1349,6 +1647,8 @@ extension Core2Tests {
             guard case .refused = store.link else { return XCTFail("Expected 403") }
             rig.clock.advance(4000)
             try store.pair(rig.address)
+            rig.current.closed?(403)
+            rig.clock.advance(1500)
             rig.current.closed?(403)
             XCTAssertEqual(store.pairing, original)
             XCTAssertEqual(store.taskDraft, "下一个任务")
@@ -1648,6 +1948,111 @@ extension Core2Tests {
         guard case .failed = chat.items.first?.delivery else { return XCTFail("Missing failure") }
         XCTAssertTrue(rig.current.sent("send").isEmpty)
         XCTAssertNotNil(store.storageIssue)
+    }
+
+    @MainActor func testCacheWritesInABusyMinute() throws {
+        let rig = Rig(), store = try rig.online()
+        var cards = (0..<12).map { rig.card("term_\($0)", at: Int64($0)) }
+        rig.current.inbox(cards)
+        rig.current.answerPings()
+        let text = String(repeating: "x", count: 5_120)
+        let rows = (0..<80).map { FeedItem(id: "i\($0)", kind: .assistant, text: text) }
+        for card in cards {
+            store.conversation(card.id).open()
+            rig.current.snapshot(card.id, items: rows)
+        }
+        var writes = 0, bytes = 0
+        var encoder = InboxEncoder()
+        rig.disk.cached = { snapshot in
+            writes += 1
+            do { bytes += try encoder.encode(snapshot).count } catch { XCTFail("\(error)") }
+        }
+        let saves = rig.disk.saves
+        for time in stride(from: 0, to: 60_000, by: 260) {
+            cards[0].activity = "task \(time)"
+            rig.current.inbox(cards)
+            rig.clock.advance(min(260, 60_000 - time))
+        }
+        store.scene(.background)
+        print("Cache minute: \(writes) writes, \(bytes) bytes")
+        XCTAssertLessThanOrEqual(writes, 13)
+        XCTAssertGreaterThan(bytes, 4_900_000)
+        XCTAssertLessThan(bytes, 66_000_000)
+        XCTAssertEqual(encoder.encodedTails, 12)
+        XCTAssertEqual(rig.disk.saves, saves)
+        XCTAssertEqual(rig.disk.snapshot?.sessions, cards)
+        XCTAssertEqual(rig.disk.snapshot?.feeds.count, 12)
+        XCTAssertTrue(rig.disk.snapshot?.feeds.values.allSatisfy { $0.items == rows } == true)
+    }
+
+    @MainActor func testStalledCacheKeepsOnlyTheLatestWithoutHoldingUpBackground() async throws {
+        let rig = Rig(), directory = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        let writing = expectation(description: "Writing the first snapshot")
+        let resume = DispatchSemaphore(value: 0)
+        var writes = 0
+        let disk = ProtectedDisk(directory: directory, writingCache: { _ in
+            XCTAssertFalse(Thread.isMainThread)
+            writes += 1
+            if writes == 1 {
+                writing.fulfill()
+                XCTAssertEqual(resume.wait(timeout: .now() + 3), .success, "Leaving the app waited for the cache")
+            }
+        })
+        let store = rig.make(disk: disk)
+        try store.pair(rig.address)
+        for _ in 0..<100 where store.isRestoring { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertFalse(store.isRestoring)
+        let socket = try XCTUnwrap(rig.sockets.last)
+        socket.answerPings()
+        socket.inbox([rig.card()])
+        rig.clock.advance(260)
+        await fulfillment(of: [writing], timeout: 2)
+        var card = rig.card()
+        for n in 1...120 {
+            card.activity = "task \(n)"
+            socket.inbox([card])
+            rig.clock.advance(260)
+        }
+        store.conversation(rig.id).draft = "save this too"
+        store.scene(.background)
+        resume.signal()
+        disk.flush()
+        XCTAssertEqual(writes, 2)
+        let latest = try JSONDecoder().decode(InboxCache.self, from: Data(contentsOf: directory.appending(path: "inbox")))
+        XCTAssertEqual(latest.sessions, [card])
+        let journal = try JSONDecoder().decode(PhoneRecord.self, from: Data(contentsOf: directory.appending(path: "phone")))
+        XCTAssertEqual(journal.drafts[rig.id], "save this too")
+        disk.cache(latest)
+        disk.cache(latest)
+        store.forget()
+        disk.flush()
+        XCTAssertFalse(FileManager.default.fileExists(atPath: directory.path))
+    }
+
+    @MainActor func testCacheReusesOnlyUnchangedTails() throws {
+        let rig = Rig(), id = "term_\"a\\b"
+        let row = FeedItem(id: "i1", kind: .assistant, text: "original")
+        let feed = SavedFeed(gen: "g", cursor: "c", items: [row], hasMore: false, turn: .idle)
+        var cache = InboxCache(address: rig.address, sessions: [rig.card(id), rig.card("b")], feeds: [id: feed, "b": feed])
+        var encoder = InboxEncoder()
+        func check(_ count: Int) throws {
+            cache.trim()
+            let bytes = try encoder.encode(cache)
+            XCTAssertEqual(encoder.encodedTails, count)
+            XCTAssertEqual(try JSONSerialization.jsonObject(with: bytes) as? NSDictionary,
+                           try JSONSerialization.jsonObject(with: JSONEncoder().encode(cache)) as? NSDictionary)
+            XCTAssertEqual(try JSONDecoder().decode(InboxCache.self, from: bytes).feeds[id]?.items, cache.feeds[id]?.items)
+        }
+        try check(2)
+        cache.sessions[0].title = "changed"
+        cache.feeds[id]?.cursor = "next"
+        cache.feeds[id]?.turn = .working
+        try check(2)
+        cache.feeds[id]?.items[0].text = "replacement"
+        try check(3)
+        cache.sessions[0].key = "another"
+        try check(3)
+        XCTAssertNil(cache.feeds[id])
     }
 
     @MainActor func testReadAndTypingWriteBoundsAndClosedConversationLimit() throws {

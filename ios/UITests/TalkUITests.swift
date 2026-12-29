@@ -48,19 +48,18 @@ final class TalkUITests: XCTestCase {
     @discardableResult
     private func wait(_ id: String, _ seconds: TimeInterval = 5, file: StaticString = #filePath, line: UInt = #line) -> XCUIElement {
         let element = item(id)
-        XCTAssertTrue(element.waitForExistence(timeout: seconds), "\(id) is missing", file: file, line: line)
+        XCTAssertTrue(element.appears(within: seconds), "\(id) is missing", file: file, line: line)
         return element
     }
 
     private func see(_ part: String, _ seconds: TimeInterval = 5, file: StaticString = #filePath, line: UInt = #line) {
-        XCTAssertTrue(saying(part).waitForExistence(timeout: seconds), "No “\(part)”", file: file, line: line)
+        XCTAssertTrue(saying(part).appears(within: seconds), "No “\(part)”", file: file, line: line)
     }
 
     /// The value of the editor arrives a moment after the keys.
     private func draft(_ text: String, _ seconds: TimeInterval = 3, file: StaticString = #filePath, line: UInt = #line) {
         let rule = text.isEmpty ? NSPredicate(format: "value == nil OR value == ''") : NSPredicate(format: "value == %@", text)
-        let result = XCTWaiter.wait(for: [XCTNSPredicateExpectation(predicate: rule, object: item("draft"))], timeout: seconds)
-        XCTAssertEqual(result, .completed, "The draft is “\(item("draft").value ?? "")”", file: file, line: line)
+        XCTAssertTrue(item("draft").matches(rule, within: seconds), "The draft is “\(item("draft").value ?? "")”", file: file, line: line)
     }
 
     private func write(_ text: String) {
@@ -88,23 +87,176 @@ final class TalkUITests: XCTestCase {
         host.add(session, title: "Reading", state: "working", items: long())
         open(session)
         see("Answer 30")
-        for _ in 0..<5 where !(saying("Answer 27").exists && saying("Answer 27").isHittable) { app.swipeDown(velocity: .slow) }
+        for _ in 0..<5 {
+            if saying("Answer 27").exists && saying("Answer 27").isHittable { break }
+            app.swipeDown(velocity: .slow)
+        }
         let mark = saying("Answer 27")
         XCTAssertTrue(mark.isHittable)
         Thread.sleep(forTimeInterval: 1)
         let place = mark.frame.minY
         for n in 1...3 { host.push(session, [TalkHost.item("n\(n)", "assistant", ["text": "News \(n)"])], turn: "working") }
         let latest = wait("latest")
-        XCTAssertTrue(saying("3 条新内容").waitForExistence(timeout: 4), latest.label)
+        XCTAssertTrue(saying("3 条新内容").appears(within: 4), latest.label)
         XCTAssertEqual(mark.frame.minY, place, accuracy: 1)
         latest.tap()
-        XCTAssertTrue(latest.waitForNonExistence(timeout: 4))
+        XCTAssertTrue(latest.disappears(within: 4))
         XCTAssertTrue(saying("News 3").isHittable)
         // At the end the page follows.
         host.push(session, [TalkHost.item("n4", "assistant", ["text": "News 4 " + String(repeating: "and more ", count: 60)])], turn: "working")
         see("News 4")
         Thread.sleep(forTimeInterval: 0.8)
         XCTAssertFalse(item("latest").exists)
+    }
+
+    /// Slowly up to this text, and its place there.
+    private func read(_ text: String) -> CGFloat {
+        for _ in 0..<9 {
+            if saying(text).exists && saying(text).isHittable { break }
+            app.swipeDown(velocity: .slow)
+        }
+        XCTAssertTrue(saying(text).isHittable)
+        Thread.sleep(forTimeInterval: 1)
+        return saying(text).frame.minY
+    }
+
+    private func row(_ id: String) -> XCUIElement { wait("session-" + id, 6) }
+
+    private func row(_ id: String, says part: String, file: StaticString = #filePath, line: UInt = #line) {
+        let rule = NSPredicate(format: "label CONTAINS %@", part)
+        XCTAssertTrue(row(id).matches(rule, within: 4), "“\(row(id).label)” without “\(part)”", file: file, line: line)
+    }
+
+    /// UX01. Another conversation, and back: the same words. A result further down stays new until somebody has seen it.
+    func testThePlaceToReadIsKept() {
+        let other = session + "-b"
+        host.resumes = true
+        host.add(session, title: "Reading", state: "working", items: long())
+        host.add(other, title: "Other", state: "working", items: [TalkHost.item("1", "user", ["text": "Hello"]), TalkHost.item("2", "assistant", ["text": "The second conversation."])])
+        open(session)
+        see("Answer 30")
+        let place = read("Answer 27")
+        item("back").tap()
+        row(other).tap()
+        see("The second conversation.")
+        item("back").tap()
+        row(session).tap()
+        XCTAssertTrue(saying("Answer 27").appears(within: 4))
+        XCTAssertEqual(saying("Answer 27").frame.minY, place, accuracy: 2)
+        Thread.sleep(forTimeInterval: 1.5)
+        XCTAssertEqual(saying("Answer 27").frame.minY, place, accuracy: 2, "Also after more was laid out above")
+        host.finish(session, TalkHost.item("n1", "assistant", ["text": "The result"]))
+        XCTAssertTrue(saying("1 条新内容").appears(within: 4))
+        host.change(other, ["lastItem": "3"])
+        item("back").tap()
+        row(session, says: "新结果")
+        row(other, says: "进行中")
+        row(session).tap()
+        XCTAssertTrue(saying("1 条新内容").appears(within: 4), "It says how much has come since")
+        XCTAssertEqual(saying("Answer 27").frame.minY, place, accuracy: 2)
+        item("latest").tap()
+        XCTAssertTrue(item("latest").disappears(within: 4))
+        XCTAssertTrue(saying("The result").isHittable)
+        item("back").tap()
+        row(session, says: "已完成")
+        row(other).tap()
+        see("The second conversation.")
+        item("back").tap()
+        row(session).tap()
+        XCTAssertTrue(saying("The result").appears(within: 4))
+        XCTAssertFalse(item("latest").waitForExistence(timeout: 1), "It was left at the newest message")
+    }
+
+    /// UX01. A page that a link opens lies over the words, and gives them back.
+    func testAPageGivesThePlaceBack() {
+        var items = long()
+        items[26 * 5 + 4]["text"] = "Answer 27 stands at [the page](http://127.0.0.1:9/a)."
+        host.add(session, title: "Reading", state: "working", items: items)
+        open(session)
+        see("Answer 30")
+        let place = read("Answer 27")
+        let link = app.links["the page"].firstMatch
+        if link.exists { link.tap() } else { saying("Answer 27").coordinate(withNormalizedOffset: CGVector(dx: 0.55, dy: 0.5)).tap() }
+        wait("pageClose", 8)
+        host.finish(session, TalkHost.item("n1", "assistant", ["text": "The result"]))
+        Thread.sleep(forTimeInterval: 1)
+        item("pageClose").tap()
+        XCTAssertTrue(saying("1 条新内容").appears(within: 4))
+        XCTAssertEqual(saying("Answer 27").frame.minY, place, accuracy: 2)
+        item("back").tap()
+        row(session, says: "新结果")
+    }
+
+    /// UX01. Beside the list: what comes below a panel is new until the panel has gone.
+    func testAResultBelowAPanelStaysNew() throws {
+        guard hasHinge else { throw XCTSkip("Needs the Duo simulator") }
+        fold(open: true)
+        host.add(session, title: "Reading", state: "working", items: [TalkHost.item("1", "user", ["text": "Hello"]), TalkHost.item("2", "assistant", ["text": "A sentence."])])
+        open(session)
+        saying("A sentence").press(forDuration: 1.1)
+        app.buttons["选择文字"].firstMatch.tapAtRest()
+        wait("readerText")
+        host.finish(session, TalkHost.item("n1", "assistant", ["text": "The result"]))
+        row(session, says: "新结果")
+        item("panelDone").tapAtRest()
+        row(session, says: "已完成")
+        XCTAssertTrue(saying("The result").isHittable)
+    }
+
+    /// Unfolding makes every line shorter or longer. What was at the top stays there.
+    func testAFoldKeepsTheWords() throws {
+        guard hasHinge else { throw XCTSkip("Needs the Duo simulator") }
+        host.add(session, title: "Reading", items: (1...30).flatMap { n in
+            [TalkHost.item("u\(n)", "user", ["text": "Question \(n)"]),
+             TalkHost.item("a\(n)", "assistant", ["text": "Answer \(n). " + String(repeating: "The cache was read twice, and every search went through the whole index first. ", count: 6)])]
+        })
+        open(session)
+        let place = read("Answer 22.")
+        let start = app.coordinate(withNormalizedOffset: CGVector(dx: 0.4, dy: 0.5))
+        start.press(forDuration: 0.05, thenDragTo: start.withOffset(CGVector(dx: 0, dy: 150 - place)), withVelocity: .slow, thenHoldForDuration: 0.3)
+        Thread.sleep(forTimeInterval: 0.6)
+        let before = saying("Answer 22.").frame.minY
+        XCTAssertLessThan(before, 260)
+        fold(open: true)
+        XCUIDevice.shared.orientation = .landscapeRight
+        Thread.sleep(forTimeInterval: 2)
+        XCTAssertTrue(saying("Answer 22.").isHittable)
+        // The header is higher there.
+        XCTAssertEqual(saying("Answer 22.").frame.minY, before, accuracy: 120)
+        fold(open: false)
+        XCUIDevice.shared.orientation = .portrait
+        Thread.sleep(forTimeInterval: 2)
+        XCTAssertEqual(saying("Answer 22.").frame.minY, before, accuracy: 30)
+    }
+
+    /// UX07. It says so, and one tap asks once more.
+    func testOlderMessagesThatDoNotCome() {
+        host.add(session, title: "Reading", items: long())
+        host.losesPages = true
+        open(session)
+        see("Answer 30")
+        for _ in 0..<30 {
+            if item("olderRetry").exists { break }
+            app.swipeDown(velocity: .fast)
+        }
+        let retry = wait("olderRetry", 16)
+        XCTAssertEqual(retry.label, "没能取到更早的内容，点一下重试")
+        for _ in 0..<4 {
+            if retry.isHittable { break }
+            app.swipeDown(velocity: .fast)
+        }
+        XCTAssertGreaterThan(retry.frame.height, 43.9)
+        let asked = host.pageAsks
+        host.losesPages = false
+        retry.tap()
+        XCTAssertTrue(retry.disappears(within: 4))
+        XCTAssertEqual(host.pageAsks, asked + 1)
+        let older = saying("Question 17")
+        for _ in 0..<6 {
+            if older.exists && older.isHittable { break }
+            app.swipeDown(velocity: .slow)
+        }
+        XCTAssertTrue(older.isHittable)
     }
 
     /// A message that has gone behind the header must not lie in front of its keys. And
@@ -148,7 +300,10 @@ final class TalkUITests: XCTestCase {
         host.add(session, title: "Reading", items: long(15))
         open(session)
         let first = app.staticTexts["Question 1"]
-        for _ in 0..<40 where !(first.exists && first.isHittable) { app.swipeDown(velocity: .fast) }
+        for _ in 0..<40 {
+            if first.exists && first.isHittable { break }
+            app.swipeDown(velocity: .fast)
+        }
         XCTAssertTrue(first.isHittable)
     }
 
@@ -172,21 +327,105 @@ final class TalkUITests: XCTestCase {
         let text = wait("readerText")
         XCTAssertTrue((text.value as? String ?? "").hasPrefix("start\nline 1\n"), "\(text.value ?? "")")
         item("readerWrap").tap()
-        item("panelDone").tap()
-        XCTAssertTrue(text.waitForNonExistence(timeout: 4))
+        item("panelDone").tapAtRest()
+        XCTAssertTrue(text.disappears(within: 4))
         XCTAssertTrue(output.exists, "The line stays open")
+    }
+
+    private func edit(_ id: String, _ path: String, add: Int = 2, more: Bool = true) -> TalkHost.Message {
+        TalkHost.item(id, "edit", ["label": path.components(separatedBy: "/").last ?? "", "files": [["path": path, "add": add, "del": 0, "op": "update"]], "state": "ok", "more": more])
+    }
+
+    /// UX06. A line that opens has something behind it, a part says that it is one, and equal names are told apart.
+    func testChangesSayWhatTheyAre() {
+        func say(_ id: String) -> TalkHost.Message { TalkHost.item(id, "assistant", ["text": "Next."]) }
+        host.add(session, title: "Changes", items: [
+            TalkHost.item("u", "user", ["text": "Go"]), edit("none", "/Users/anna/work/Empty.swift", add: 0, more: false), say("s1"),
+            edit("e1", "/Users/anna/work/one/index.ts"), edit("e2", "/Users/anna/work/two/index.ts"), edit("e3", "/Users/anna/work/three/index.ts", more: false), say("s2"),
+            edit("part", "/Users/anna/work/Part.swift", add: 20)
+        ])
+        host.body("part", "--- a/Part.swift\n+++ b/Part.swift\n@@ -0,0 +1,20 @@\n" + (1...20).map { "+line \($0)\n" }.joined(), diff: true, isPart: true)
+        open(session)
+        XCTAssertFalse(app.buttons["edit-none"].exists, "There is nothing to open")
+        XCTAssertTrue(app.buttons["edit-e1"].exists)
+        app.buttons["edit-e1"].tap()
+        wait("step-e1")
+        for id in ["step-e1", "step-e2", "step-e3"] {
+            XCTAssertGreaterThan(item(id).frame.height, 43.9, id)
+            XCTAssertTrue(item(id).label.contains("在 "), item(id).label)
+        }
+        XCTAssertNotEqual(item("step-e1").label, item("step-e2").label)
+        app.buttons["edit-e1"].tap()
+        wait("edit-part").tap()
+        see("新增：line 20")
+        see("这里只收到部分改动")
+    }
+
+    /// UX06. What is wider than the column opens with a tap, breaks there, and does so the next time.
+    func testWideLinesCanBeRead() {
+        let command = "docker run --rm --volume /Users/anna/work/atlas:/work --workdir /work atlas-index --verify --all --report last"
+        host.add(session, title: "Wide", items: [
+            TalkHost.item("u", "user", ["text": "Go"]), edit("wide", "/Users/anna/work/data.json", add: 1),
+            TalkHost.item("a", "assistant", ["text": "```sh\n\(command)\n```\n\nShort:\n\n```sh\nmake\n```\n\n| a | b | c | d | e |\n|---|---|---|---|---|\n| `atlas-index --verify` | 1,840 ms | a rather long explanation | 410 ms | another long explanation |"])
+        ])
+        host.body("wide", "--- a/data.json\n+++ b/data.json\n@@ -0,0 +1 @@\n+" + String(repeating: "word ", count: 400) + "THE-END\n", diff: true)
+        open(session)
+        saying("docker run").tap()
+        XCTAssertEqual(wait("readerText").value as? String, command)
+        // The phone may remember an earlier run.
+        let before = item("readerWrap").label
+        item("readerWrap").tapAtRest()
+        _ = eventually(2) { item("readerWrap").label != before }
+        let after = item("readerWrap").label
+        XCTAssertEqual(Set([before, after]), ["换行", "不换行"])
+        item("panelDone").tapAtRest()
+        XCTAssertTrue(item("readerText").disappears(within: 4))
+        saying("docker run").tap()
+        wait("readerText")
+        XCTAssertEqual(item("readerWrap").label, after, "As it was left")
+        item("panelDone").tapAtRest()
+        XCTAssertTrue(item("readerText").disappears(within: 4))
+        app.staticTexts["make"].firstMatch.tapAtRest()
+        XCTAssertFalse(item("readerText").waitForExistence(timeout: 1), "All of it is there already")
+        saying("a rather long explanation").tap()
+        XCTAssertTrue((wait("readerText").value as? String ?? "").contains("another long explanation"))
+        XCTAssertEqual(item("readerWrap").label, "换行", "A table has columns")
+        item("panelDone").tapAtRest()
+        XCTAssertTrue(item("readerText").disappears(within: 4))
+        app.swipeDown(velocity: .slow)
+        wait("edit-wide").tap()
+        let line = saying("新增：word")
+        XCTAssertTrue(line.appears(within: 4))
+        line.coordinate(withNormalizedOffset: .zero).withOffset(CGVector(dx: 120, dy: 8)).tap()
+        wait("diffPage")
+        if item("readerWrap").label == "换行" { item("readerWrap").tapAtRest() }
+        let ends = item("diffPage").descendants(matching: .any).matching(NSPredicate(format: "label ENDSWITH 'THE-END' AND label BEGINSWITH '新增：'"))
+        XCTAssertTrue(eventually(4) { (ends.allElementsBoundByIndex.last?.label.count ?? .max) < 700 }, "The last piece of the line")
+        XCTAssertLessThan(ends.allElementsBoundByIndex.last?.frame.maxX ?? .infinity, app.frame.width + 1)
+    }
+
+    /// A tap on a link in a wide table is for the link.
+    func testALinkInAWideTableOpens() {
+        host.add(session, title: "Wide", items: [TalkHost.item("u", "user", ["text": "Go"]), TalkHost.item("a", "assistant", ["text":
+            "| a | b | c | d | e |\n|---|---|---|---|---|\n| [the site](http://127.0.0.1:9/a) | 1,840 ms | a rather long explanation | 410 ms | another long explanation |"])])
+        open(session)
+        let link = saying("the site")
+        XCTAssertTrue(link.appears(within: 4))
+        link.coordinate(withNormalizedOffset: CGVector(dx: 0.3, dy: 0.5)).tap()
+        wait("pageClose", 8)
+        XCTAssertFalse(item("readerText").exists)
     }
 
     func testQuoteAndSelect() {
         host.add(session, title: "Words", items: [TalkHost.item("1", "user", ["text": "Hello"]), TalkHost.item("2", "assistant", ["text": "A sentence worth quoting."])])
         open(session)
         saying("A sentence").press(forDuration: 1.1)
-        app.buttons["引用"].firstMatch.tap()
-        XCTAssertTrue(item("dismissKeyboard").waitForExistence(timeout: 4), "The keyboard is ready for the reply")
+        app.buttons["引用"].firstMatch.tapAtRest()
+        XCTAssertTrue(item("dismissKeyboard").appears(within: 4), "The keyboard is ready for the reply")
         draft("> A sentence worth quoting.\n")
         item("dismissKeyboard").tap()
         saying("A sentence").press(forDuration: 1.1)
-        app.buttons["选择文字"].firstMatch.tap()
+        app.buttons["选择文字"].firstMatch.tapAtRest()
         XCTAssertEqual(wait("readerText").value as? String, "A sentence worth quoting.")
     }
 
@@ -235,6 +474,18 @@ final class TalkUITests: XCTestCase {
         wait("send").tap()
         draft("")
         XCTAssertLessThan(item("draft").frame.height, small)
+    }
+
+    /// Many lines of very large text do not push the keys behind the keyboard.
+    func testVeryLargeTextKeepsTheKeys() {
+        host.add(session, title: "Draft", items: long(3))
+        host.change(session, ["state": "needs_you", "prompt": ["id": "p", "fp": "f", "kind": "text", "title": "Which one?", "freeText": true, "assurance": "checked", "options": [[String: Any]]()]])
+        open(session, "-UIPreferredContentSizeCategoryName", "UICTContentSizeCategoryAccessibilityXL")
+        write((1...7).map { "line \($0)" }.joined(separator: "\n"))
+        // With a line above it that says why this cannot be sent. The words for the next key
+        // lie on the keyboard and do not count as a part of it here.
+        wait("draftIssue")
+        XCTAssertLessThanOrEqual(wait("send").frame.maxY, app.keyboards.firstMatch.frame.minY - 40)
     }
 
     func testReturnOnTheScreenBeginsALine() {
@@ -305,7 +556,7 @@ final class TalkUITests: XCTestCase {
         XCTAssertTrue(host.sent.isEmpty)
         // Claude is back in the same conversation: an ordinary draft again.
         host.change(session, ["agent": "claude", "state": "idle", "feed": "ready", "key": "k-" + session, "title": "Files"])
-        XCTAssertTrue(item("draftLeft").waitForNonExistence(timeout: 4))
+        XCTAssertTrue(item("draftLeft").disappears(within: 4))
         wait("send").tap()
         see("已送达")
         XCTAssertEqual(host.sent, ["delete the old files"])
@@ -369,6 +620,47 @@ final class TalkUITests: XCTestCase {
         XCTAssertTrue(host.sent.isEmpty)
     }
 
+    /// UX08. Taken back to be corrected, so the keyboard comes along.
+    func testAWithdrawnMessageIsReadyToCorrect() {
+        host.add(session, title: "Queue", items: [TalkHost.item("1", "user", ["text": "Hello"])])
+        open(session)
+        host.close(true)
+        see("连上后送出", 8)
+        send("first")
+        see("等待发送")
+        item("dismissKeyboard").tap()
+        XCTAssertTrue(item("dismissKeyboard").disappears(within: 4))
+        XCTAssertGreaterThan(wait("withdraw").frame.height, 43.9)
+        // At its edge, where a thumb lands as well.
+        item("withdraw").coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.12)).tap()
+        wait("dismissKeyboard")
+        draft("first")
+        app.typeText(" again")
+        draft("first again")
+        host.close(false)
+    }
+
+    /// Its second line says what happens to the message.
+    private func entry(_ title: String) -> XCUIElement { app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", title)).firstMatch }
+
+    /// UX08. The menu says what becomes of the message, and the limit is counted in characters.
+    func testAMessageIsUsedAgain() {
+        let long = String(repeating: "字", count: 5_000)
+        host.add(session, title: "Again", items: [TalkHost.item("1", "user", ["text": "Look at the cache"]), TalkHost.item("2", "assistant", ["text": "Done."]),
+                                                  TalkHost.item("3", "user", ["text": long]), TalkHost.item("4", "assistant", ["text": "Done as well."])])
+        open(session)
+        saying("Look at the cache").press(forDuration: 1.1)
+        entry("修改后重新发送").tap()
+        draft("Look at the cache")
+        wait("dismissKeyboard").tap()
+        app.swipeUp()
+        saying("字字字字字字").press(forDuration: 1.1)
+        entry("追加到草稿").tap()
+        XCTAssertEqual(wait("draftIssue").label.prefix(4), "还能写约")
+        XCTAssertTrue(host.sent.isEmpty)
+        XCTAssertTrue(wait("send").isEnabled)
+    }
+
     /// Review 17: the same id, another tool.
     func testDetailsBelongToTheirRecord() {
         func run(_ label: String) -> [TalkHost.Message] {
@@ -410,7 +702,7 @@ final class TalkUITests: XCTestCase {
         XCTAssertTrue(item("discard").exists)
         item("putBack").tap()
         draft("delete it")
-        XCTAssertTrue(saying("没有发送").waitForNonExistence(timeout: 3))
+        XCTAssertTrue(saying("没有发送").disappears(within: 3))
         XCTAssertEqual(host.sent.count, 1)
     }
 
@@ -467,14 +759,15 @@ final class TalkUITests: XCTestCase {
         wait("crewBar").tap()
         see("在跑")
         wait("worker-w0")
-        for _ in 0..<6 where !(item("crewAll").exists && item("crewAll").isHittable) {
+        for _ in 0..<6 {
+            if item("crewAll").exists && item("crewAll").isHittable { break }
             app.coordinate(withNormalizedOffset: CGVector(dx: 0.4, dy: 0.7)).press(forDuration: 0.05, thenDragTo: app.coordinate(withNormalizedOffset: CGVector(dx: 0.4, dy: 0.4)))
         }
         XCTAssertTrue(item("crewAll").label.contains("47"), item("crewAll").label)
         item("worker-w7").tap()
         see("4 项通过")
         see("One.swift")
-        item("panelDone").tap()
+        item("panelDone").tapAtRest()
     }
 
     // MARK: Measuring

@@ -17,11 +17,11 @@ struct RootView: View {
                 #endif
             } else if app.options.screen == .pairing, !app.store.isDemo {
                 PairingScreen()
-            } else if app.store.isLoading {
-                // A moment. Nobody may write into something that is still being read.
+            } else if app.store.isLoading && app.store.sessions.isEmpty {
                 EmptyView()
             } else if app.store.isPaired || app.store.isDemo, !app.isFirstContact {
-                workspace.transition(.opacity)
+                // The first inbox can be read while the other folders are still coming.
+                workspace.allowsHitTesting(!app.store.isLoading).disabled(app.store.isLoading).transition(.opacity)
             } else if !app.store.isRestoring, app.earlierMac == nil {
                 PairingScreen().transition(.opacity)
             }
@@ -42,6 +42,11 @@ struct RootView: View {
         }
         .onChange(of: phase) { _, value in app.sceneChanged(value) }
         .onChange(of: app.store.ending) { app.pairingChanged() }
+        .onChange(of: app.store.isLoading ? app.store.focus : nil, initial: true) { _, id in
+            guard let id, let point = ReturnPoint.load(), point.session == id, point.isFresh(Date()),
+                  app.store.card(id) != nil else { return }
+            app.restored(point)
+        }
         .onChange(of: app.store.isRestoring, initial: true) { _, restoring in 
             guard !restoring else { return }
             app.takeOverEarlierMac()
@@ -102,6 +107,7 @@ struct RootView: View {
     private func sessionsChanged(_ old: [SessionCard], _ new: [SessionCard]) {
         app.decisions.follow(new)
         app.actions.follow(new)
+        app.router.follow(new)
         app.openTarget()
         if old.isEmpty, !new.isEmpty {
             Task { try? await Task.sleep(for: .milliseconds(900)); app.router.prepare() }
@@ -123,7 +129,7 @@ struct SessionColumn: View {
     @Environment(Pane.self) private var pane
     var body: some View {
         if let id = app.router.shownSession, pane.isSingle || app.router.route.session != nil {
-            ConversationScreen(id: id).id(id).showsHistory().showsEngine(of: id)
+            ConversationScreen(id: id, at: app.router.places[id]).id(id).showsHistory().showsEngine(of: id)
         } else {
             VStack(spacing: Space.m) {
                 AnimalView(kind: .claude, pose: .rest)

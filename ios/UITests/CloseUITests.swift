@@ -25,15 +25,14 @@ final class CloseUITests: WalkCase {
     }
 
     private func says(_ text: String, file: StaticString = #filePath, line: UInt = #line) {
-        let found = XCTNSPredicateExpectation(predicate: NSPredicate(format: "label CONTAINS %@", text), object: item("closeNote"))
-        XCTAssertEqual(XCTWaiter.wait(for: [found], timeout: 5), .completed, "“\(text)” is not said, but “\(item("closeNote").exists ? item("closeNote").label : "nothing")”", file: file, line: line)
+        XCTAssertTrue(item("closeNote").matches(NSPredicate(format: "label CONTAINS %@", text), within: 5), "“\(text)” is not said, but “\(item("closeNote").exists ? item("closeNote").label : "nothing")”", file: file, line: line)
     }
 
     private func menu(_ id: String) {
         find("session-\(id)")
         item("session-\(id)").press(forDuration: 1.1)
         let entry = app.buttons["关闭会话"].firstMatch
-        XCTAssertTrue(entry.waitForExistence(timeout: 4))
+        XCTAssertTrue(entry.appears(within: 4))
         capture("close-menu-\(look)")
         entry.tap()
     }
@@ -68,10 +67,10 @@ final class CloseUITests: WalkCase {
         host.murmur(400)
         item("session-\(a)").press(forDuration: 1)
         let choice = app.buttons["关闭会话"]
-        XCTAssertTrue(choice.waitForExistence(timeout: 3))
+        XCTAssertTrue(choice.appears(within: 3))
         settle()
         choice.tap()
-        XCTAssertTrue(labelled("Atlas site").waitForExistence(timeout: 3))
+        XCTAssertTrue(labelled("Atlas site").appears(within: 3))
         wait("closeConfirm", 4)
     }
 
@@ -87,8 +86,11 @@ final class CloseUITests: WalkCase {
         let button = app.buttons["关闭"].firstMatch
         // The row may still be springing back.
         settle()
-        for _ in 0..<3 where !(button.exists && button.isHittable) { row.swipeLeft(); settle() }
-        XCTAssertTrue(button.waitForExistence(timeout: 4))
+        for _ in 0..<3 {
+            if button.exists && button.isHittable { break }
+            row.swipeLeft(); settle()
+        }
+        XCTAssertTrue(button.appears(within: 4))
         capture("close-swipe-\(look)")
         button.tap()
         says("对话记录会留在 Mac 上")
@@ -115,12 +117,12 @@ final class CloseUITests: WalkCase {
         wait("draft", 12)
         tap("sessionMore")
         let entry = app.buttons["关闭会话"].firstMatch
-        XCTAssertTrue(entry.waitForExistence(timeout: 4))
+        XCTAssertTrue(entry.appears(within: 4))
         entry.tap()
         says("对话记录会留在 Mac 上")
         tap("closeConfirm")
         let toast = item("toast")
-        XCTAssertTrue(toast.waitForExistence(timeout: 4))
+        XCTAssertTrue(toast.appears(within: 4))
         XCTAssertTrue(toast.label.contains("已关闭") || labelled("已关闭").exists)
         XCTAssertFalse(labelled("在 Mac 上关闭").exists)
         gone("session-\(a)")
@@ -133,14 +135,14 @@ final class CloseUITests: WalkCase {
         host.refuse("rejected", "busy", "它刚刚又开始工作了，没有关闭。")
         menu(a)
         tap("closeConfirm")
-        XCTAssertTrue(labelled("没有关闭。").waitForExistence(timeout: 4))
+        XCTAssertTrue(labelled("没有关闭。").appears(within: 4))
         capture("close-refused-\(look)")
         reachable("session-\(a)")
         tap("session-\(a)")
         wait("draft")
         // Now somebody closes it on the Mac.
         host.remove(a)
-        XCTAssertTrue(labelled("这个会话已经在 Mac 上关闭").waitForExistence(timeout: 4))
+        XCTAssertTrue(labelled("这个会话已经在 Mac 上关闭").appears(within: 4))
         XCTAssertFalse(labelled("已关闭").exists)
     }
 
@@ -151,7 +153,7 @@ final class CloseUITests: WalkCase {
         start("--screen", "terminal", "--session", String(shell))
         wait("terminalReady", 15)
         tap("terminalMore")
-        app.buttons["关闭会话"].firstMatch.tap()
+        app.buttons["关闭会话"].firstMatch.tapAtRest()
         says("这个终端里还在运行的东西会一起停下。")
         XCTAssertFalse(item("closeNote").label.contains("恢复"))
         settle()
@@ -230,16 +232,16 @@ final class AccessUITests: WalkCase {
         if item("access").label.contains("完全放行") { tap("access") }
         wait("taskDraft").enter("tidy up")
         tap("startTask")
-        XCTAssertTrue(labelled("信任这个文件夹吗？").waitForExistence(timeout: 8))
+        XCTAssertTrue(labelled("信任这个文件夹吗？").appears(within: 8))
         XCTAssertTrue(labelled("web-frontend").exists)
         XCTAssertTrue(labelled("这里的文件可以直接运行代码").exists)
         settle(1.2)
         capture("access-question-\(look)")
         let accept = app.descendants(matching: .any).matching(NSPredicate(format: "identifier BEGINSWITH 'approve-term_'")).firstMatch
-        XCTAssertTrue(accept.waitForExistence(timeout: 4))
+        XCTAssertTrue(accept.appears(within: 4))
         accept.tap()
-        // “批准已送达” stays for a second, and that is when XCTest looks for the first time.
-        XCTAssertTrue(app.staticTexts.matching(NSPredicate(format: "label CONTAINS '批准' OR label CONTAINS '信任' OR label CONTAINS '正在处理你的回答'")).firstMatch.waitForExistence(timeout: 4))
+        // “批准已送达” stays for only a second.
+        XCTAssertTrue(app.staticTexts.matching(NSPredicate(format: "label CONTAINS '批准' OR label CONTAINS '信任' OR label CONTAINS '正在处理你的回答'")).firstMatch.appears(within: 4))
         app.terminate()
         launch("--appearance", look, latency: 200)
         tap("newTask")
@@ -309,13 +311,16 @@ final class ClearCrewUITests: WalkCase {
         settle()
         capture("crew-before-\(look)")
         // In groups the key stands in the line of the finished ones.
-        for _ in 0..<4 where !(item("crewClear").exists && item("crewClear").isHittable) { item("worker-ito").swipeUp() }
+        for _ in 0..<4 {
+            if item("crewClear").exists && item("crewClear").isHittable { break }
+            item("worker-ito").swipeUp()
+        }
         reachable("crewClear")
         capture("crew-key-\(look)")
         // One by itself first.
         item("worker-ada").press(forDuration: 1.1)
         let remove = app.buttons["从列表移除"].firstMatch
-        XCTAssertTrue(remove.waitForExistence(timeout: 4))
+        XCTAssertTrue(remove.appears(within: 4))
         remove.tap()
         gone("worker-ada")
         XCTAssertTrue(item("worker-bohr").exists)
@@ -333,7 +338,7 @@ final class ClearCrewUITests: WalkCase {
         settle()
         // Its message still leads to its page.
         labelled("Ada 交回").tap()
-        XCTAssertTrue(labelled("Part ada").waitForExistence(timeout: 5))
+        XCTAssertTrue(labelled("Part ada").appears(within: 5))
         tap("panelDone")
         // One works again and is back. Then everybody is done, and the strip goes with them.
         host.crew(session, done + [worker("hertz", "running", round: 2), worker("ito", "done"), worker("joule", "done")])

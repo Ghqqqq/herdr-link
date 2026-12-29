@@ -69,6 +69,7 @@ final class LinkTimer {
     // The worker can keep the socket healthy while it cannot reach Herdr.
     // Neither welcome nor pong confirms the contents of the inbox.
     private var herdrStaleSince: Date?
+    private var firstRefusal: ConnectionWay?
     private var refused = false
     private var retry = 0
     private var since: Date?
@@ -78,6 +79,7 @@ final class LinkTimer {
     private var handshake: LinkTimer?
     private var heartbeat: LinkTimer?
     private var deadline: LinkTimer?
+    private var longProbe = false
     private var probes: [Int64: Date] = [:]
     private var sequence: Int64 = 0
     private var foregroundProbe: Int64?
@@ -85,6 +87,7 @@ final class LinkTimer {
     /// Files are on their way. They make every answer late, and a message that
     /// waits for them still goes out when the phone was locked right after it.
     var carries: () -> Bool = { false }
+    var expectsLargeReply: () -> Bool = { false }
     /// For how long it may stay behind other apps. Nil: the app goes on there, and so does this.
     var lingers: () -> TimeInterval? = { 3 }
     var isKept: Bool { !foreground && lingers() == nil }
@@ -137,6 +140,7 @@ final class LinkTimer {
     func stop() {
         path.stop()
         create = nil
+        firstRefusal = nil
         refused = false
         herdrStaleSince = nil
         route = .init(kind: .unknown, rtt: 0)
@@ -154,7 +158,7 @@ final class LinkTimer {
     }
 
     func restart() {
-        guard !refused, create != nil else { return }
+        guard create != nil else { return }
         resetRetry()
         detach()
         connect()
@@ -167,12 +171,13 @@ final class LinkTimer {
             resetRetry()
             clearProbes()
             cameAt = nil
+            if refused { detach(); return }
             stay()
             settle()
         case .inactive:
             // Between the last look and this one nobody knows what has become of the line. The Mac is
             // asked while the app still flies in, so that hardly anybody has to wait for it.
-            guard !foreground, !isComing, !refused, create != nil else { return }
+            guard !foreground, !isComing, create != nil else { return }
             cameAt = clock.now
             grace = nil
             resetRetry()
@@ -229,12 +234,12 @@ final class LinkTimer {
         sequence += 1
         probes[sequence] = clock.now
         foregroundProbe = sequence
-        deadline = clock.after(2.5) { [weak self] in self?.failed(nil) }
+        watchProbe()
         socket?.write(PhoneMessage(type: "ping", t: sequence))
     }
 
     private func showConnecting() {
-        guard since == nil else { return }
+        guard !refused, since == nil else { return }
         let start = clock.now
         since = start
         changed?(.connecting)
@@ -245,7 +250,7 @@ final class LinkTimer {
     }
 
     private func connect() {
-        guard foreground || isKept || isComing, !refused, let create, socket == nil else { return }
+        guard foreground || isComing || (isKept && !refused), let create, socket == nil else { return }
         showConnecting()
         let candidate = create()
         handshake = clock.after(handshakeLimit()) { [weak self] in self?.failed(nil) }
@@ -269,6 +274,9 @@ final class LinkTimer {
     }
 
     private func accept(_ event: HostMessage) {
+        // A pong cannot overtake a message already on the wire. The fast check on return
+        // still needs its own pong on time unless a transfer was already in progress.
+        if deadline != nil, event.type != "pong", foregroundProbe == nil || longProbe { watchProbe() }
         switch event.type {
         case "welcome", "inbox":
             if event.type == "inbox" {
@@ -282,6 +290,8 @@ final class LinkTimer {
                 if let rtt = event.rtt, rtt > 0 { route.rtt = min(rtt, 60_000) }
             }
             let first = !online
+            firstRefusal = nil
+            refused = false
             online = true
             if first { established?() }
             handshake = nil
@@ -299,7 +309,8 @@ final class LinkTimer {
                 guard t == expected else { probes[t] = nil; return }
                 foregroundProbe = nil
             }
-            route.rtt = Int(max(1, min(rtt.rounded(), 60_000)))
+            // The time spent behind a picture is no measure of the next round trip.
+            if !longProbe { route.rtt = Int(max(1, min(rtt.rounded(), 60_000))) }
             probes.removeAll()
             deadline = nil
             if !waitingForHerdr { changed?(.online(route)) }
@@ -314,6 +325,7 @@ final class LinkTimer {
             || (command.type.hasPrefix("web.") && foreground)
             || (command.type == "node.allow" && foreground && foregroundProbe == nil)
         guard writable || (online && isFree) || delivers && Self.quiet.contains(command.type), socket?.offer(command) == true else { return false }
+        if deadline != nil, !longProbe, foregroundProbe == nil, carries() || expectsLargeReply() { watchProbe() }
         if ping { probe() }
         return true
     }
@@ -331,11 +343,14 @@ final class LinkTimer {
         sequence += 1
         probes[sequence] = clock.now
         // More typing must never postpone the oldest unanswered ping.
-        if deadline == nil {
-            let timeout = max(carries() ? 15 : 3, Double(route.rtt) * 0.004)
-            deadline = clock.after(timeout) { [weak self] in self?.failed(nil) }
-        }
+        if deadline == nil { watchProbe() }
         socket?.write(PhoneMessage(type: "ping", t: sequence))
+    }
+
+    private func watchProbe() {
+        longProbe = carries() || expectsLargeReply()
+        let timeout = foregroundProbe != nil ? (longProbe ? 15.0 : 2.5) : max(longProbe ? 15 : 3, Double(route.rtt) * 0.004)
+        deadline = clock.after(timeout) { [weak self] in self?.failed(nil) }
     }
 
     private func clearProbes() {
@@ -365,15 +380,29 @@ final class LinkTimer {
     }
 
     private func failed(_ status: Int?) {
+        let way: ConnectionWay = tunnelRoute == .external ? .external : .builtIn
         detach()
-        let switched = lost?(status) == true
-        if status == 403 && !switched {
-            resetRetry()
-            refused = true
-            changed?(.refused("这部设备未获授权，请在 Mac 上重新允许连接"))
+        // Older Macs also say 403 while the network is coming up. Try the same way once more.
+        if !refused, status == 403, firstRefusal != way {
+            firstRefusal = way
+            guard foreground || isKept || isComing else { return }
+            showConnecting()
+            reconnect = clock.after(1.5) { [weak self] in self?.connect() }
             return
         }
-        guard foreground || isKept || isComing, !refused else { return }
+        firstRefusal = nil
+        // A quiet retry can change the way for next time, without forgetting the grant again.
+        let switched = lost?(refused ? nil : status) == true
+        if !refused, status == 403, !switched {
+            refused = true
+            changed?(.refused("这部设备未获授权，请在 Mac 上重新允许连接"))
+        }
+        if refused {
+            resetRetry()
+            if foreground || isComing { reconnect = clock.after(60) { [weak self] in self?.connect() } }
+            return
+        }
+        guard foreground || isKept || isComing else { return }
         showConnecting()
         let delays = [0.0, 0.5, 1, 2, 4, 8]
         var delay = retry < delays.count ? delays[retry] : 15 + jitter()

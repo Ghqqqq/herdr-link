@@ -72,6 +72,23 @@ private final class SteppedNode: NodeDriver {
         XCTAssertEqual(driver.actions.last, .stop)
     }
 
+    func testOnlyExplicitSignOutAfterSleepReopensForLogout() {
+        let driver = SteppedNode(), hub = NodeHub(driver), clock = ManualClock()
+        let node = NodeOwner(clock: clock, driver: hub.seat())
+        node.start(grant: "phone")
+        driver.respond(.start)
+        node.idle(true)
+        clock.advance(60_000)
+        XCTAssertEqual(driver.actions, [.start, .stop])
+        driver.respond(.stop, "signedOut", owner: nil)
+        XCTAssertEqual(node.state, .ready)
+        node.stop(signOut: true)
+        driver.respond(.start, owner: 82)
+        XCTAssertEqual(driver.actions, [.start, .stop, .start, .signOut])
+        driver.respond(.signOut, "signedOut", owner: nil)
+        XCTAssertNil(node.identity)
+    }
+
     func testSignOutBlocksPollsAndStartsUntilLogin() {
         let driver = SteppedNode(), hub = NodeHub(driver), clock = ManualClock()
         let a = NodeOwner(clock: clock, driver: hub.seat())
@@ -139,6 +156,33 @@ private final class SteppedNode: NodeDriver {
         driver.respond(.stop, "signedOut", owner: nil)
         b.request(.start) { XCTAssertNil($0.owner) }
         XCTAssertEqual(driver.actions, [.signOut, .login, .stop])
+    }
+
+    func testBothSeatsResumeAfterFailedPollWithoutChangingPath() {
+        let driver = SteppedNode(), hub = NodeHub(driver), clock = ManualClock()
+        let a = NodeOwner(clock: clock, driver: hub.seat())
+        let b = NodeOwner(clock: clock, driver: hub.seat())
+        a.start(grant: "phone")
+        b.start(grant: "phone")
+        driver.respond(.start)
+        driver.respond(.start)
+        clock.advance(30_000)
+        driver.respond(.status, "failed", owner: nil)
+        driver.respond(.start, owner: 82)
+        XCTAssertFalse(a.usable)
+        XCTAssertTrue(b.usable)
+        clock.advance(1500)
+        driver.respond(.start, owner: 82)
+        XCTAssertTrue(a.usable)
+        XCTAssertEqual(a.owner, 82)
+        clock.advance(28_500)
+        driver.respond(.status, "failed", owner: nil)
+        clock.advance(1500)
+        driver.respond(.start, owner: 93)
+        driver.respond(.start, owner: 93)
+        XCTAssertTrue(a.usable && b.usable)
+        XCTAssertEqual(a.owner, 93)
+        XCTAssertEqual(b.owner, 93)
     }
 
     func testQueuedPollAndPathRecoverAfterAnotherOwnerFails() {

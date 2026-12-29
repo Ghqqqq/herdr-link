@@ -20,14 +20,18 @@ import SwiftUI
 
     init(_ shelf: MacShelf) {
         self.shelf = shelf
-        var names = shelf.folders()
+        var names = shelf.discover == nil ? shelf.folders() : []
         if names.isEmpty { names = [MacShelf.first] }
         let made = names.map { ($0, shelf.make($0)) }
         stores = made.map(\.1)
         front = made[0].1
         for (name, store) in made { places[ObjectIdentifier(store)] = name; take(store) }
         isStarting = true
-        tidy()
+        // The original folder has a fixed name. Read it while looking for the others.
+        if let discover = shelf.discover {
+            finding = true
+            discover { [weak self] folders in self?.found(folders) }
+        } else { tidy() }
     }
 
     /// One Mac and no place for others.
@@ -58,11 +62,25 @@ import SwiftUI
     }
 
     private var isStarting = false
+    private var finding = false
+    @ObservationIgnored private var away = false
     /// The start is over when every folder was read. Before that nobody can write into one that is still coming.
-    var isLoading: Bool { isStarting && stores.contains(where: \.isRestoring) }
+    var isLoading: Bool { isStarting && (finding || stores.contains(where: \.isRestoring)) }
+
+    private func found(_ folders: [String]) {
+        guard finding, let shelf else { return }
+        for name in folders where name != MacShelf.first {
+            let store = make(name, in: shelf)
+            stores.append(store)
+            if away { store.scene(.background) }
+        }
+        finding = false
+        tidy()
+    }
 
     /// After a folder was read. One without a Mac in it is no Mac.
     private func tidy() {
+        guard !finding else { return }
         closed += stores.filter(\.isUnread)
         let back = closed.filter { !$0.isUnread && $0.pairedAddress != nil && !$0.isResting }
         closed.removeAll { one in back.contains { $0 === one } }
@@ -104,7 +122,7 @@ import SwiftUI
     var all: [AppStore] { stores.first(where: \.isDemo).map { [$0] } ?? stores }
     var several: Bool { all.count > 1 }
     var isPaired: Bool { all.contains { $0.pairedAddress != nil } }
-    var isRestoring: Bool { all.contains(where: \.isRestoring) }
+    var isRestoring: Bool { finding && !front.isDemo || all.contains(where: \.isRestoring) }
     /// Changes when a pairing or the demo has ended, of whichever Mac. One more Mac ends nothing.
     private(set) var ending = UUID()
 
@@ -143,6 +161,7 @@ import SwiftUI
     /// One more. The others go on as they are. An address that is known already only connects again.
     @discardableResult func add(_ address: String) throws -> AppStore {
         guard PrivateMac(address) != nil else { throw LinkIssue.address }
+        guard !finding else { throw LinkIssue.timeout }
         if let known = stores.first(where: { $0.goal == address }) {
             try known.pair(address)
             return known
@@ -162,7 +181,13 @@ import SwiftUI
         return store
     }
 
-    func pair(_ address: String) throws { try front.pair(address) }
+    func pair(_ address: String) throws {
+        guard !isLoading || front.isRestoring else { throw LinkIssue.timeout }
+        // A rehearsal can supply both addresses synchronously at launch.
+        if finding, let shelf { found(shelf.folders()) }
+        guard !isLoading || !several else { throw LinkIssue.timeout }
+        try front.pair(address)
+    }
 
     /// Everything of this one goes, here and on the phone. The others stay.
     func forget(_ store: AppStore) {
@@ -194,6 +219,7 @@ import SwiftUI
     var isBusy: Bool { !front.isDemo && all.contains { $0.isConnected && $0.isBusy } }
 
     func scene(_ phase: ScenePhase) {
+        if phase != .inactive { away = phase == .background }
         // It decides first whether the connections may stay.
         if phase == .background, !front.isDemo, all.contains(where: \.isWithinReach) { awake?.leave(isWanted: isBusy) }
         for store in stores + closed { store.scene(phase) }
@@ -232,6 +258,7 @@ import SwiftUI
 
     var drafts: Set<SessionID> { all.count == 1 ? all[0].drafts : all.reduce(into: []) { $0.formUnion($1.drafts) } }
     var leftovers: [Leftover] { all.flatMap(\.leftovers) }
+    var stuck: [SessionID: Stuck] { all.count == 1 ? all[0].stuck : all.reduce(into: [:]) { $0.merge($1.stuck) { first, _ in first } } }
     var launchIssues: [LaunchIssue] { all.flatMap(\.launchIssues) }
     var usage: [Usage] { all.flatMap(\.usage) }
     var hasHistory: Bool { all.contains(where: \.hasHistory) }

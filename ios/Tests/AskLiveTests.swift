@@ -283,6 +283,101 @@ import XCTest
         XCTAssertTrue(stage.app.decisions.answer(next, on: other, with: .text("Lark"), at: .session))
     }
 
+    // MARK: A tap that does not count
+
+    func testATapThatDidNotCountSaysWhy() async throws {
+        let stage = try Stage()
+        defer { stage.close() }
+        let a = again(Samples.short, "A"), card = stage.card(prompt: a), spot = AnswerGate.Spot(session: card.id, place: .inbox)
+        stage.show([card])
+        try await stage.wait(0.15)
+        XCTAssertFalse(stage.app.decisions.answer(a, on: card, with: .option("1"), at: .inbox))
+        XCTAssertEqual(stage.app.decisions.nudge(a, at: spot), .moving)
+        _ = try await stage.opens(.inbox)
+        let b = again(Samples.short, "B", detail: "rm -rf x1"), other = stage.card(prompt: b)
+        stage.show([other])
+        try await stage.wait(0.1)
+        XCTAssertFalse(stage.app.decisions.answer(b, on: other, with: .option("1"), at: .inbox))
+        XCTAssertEqual(stage.app.decisions.nudge(b, at: spot), .renewed)
+        // It is never sent later by itself.
+        try await stage.wait(1)
+        XCTAssertTrue(answers(stage).isEmpty)
+        XCTAssertTrue(stage.app.decisions.answer(b, on: other, with: .option("1"), at: .inbox))
+    }
+
+    /// Back in front the link is checked for one round trip. The card stood there meanwhile, so it does
+    /// not have to stand again after the answer of the Mac, and it does not flash.
+    func testACheckOfTheLinkClosesNothing() async throws {
+        let stage = try Stage()
+        defer { stage.close() }
+        let a = again(Samples.short, "A"), card = stage.card(prompt: a), spot = AnswerGate.Spot(session: card.id, place: .inbox)
+        stage.show([card])
+        let opens = try await stage.opens(.inbox)
+        XCTAssertTrue(opens)
+        let mac = stage.app.store.front
+        mac.scene(.background)
+        mac.scene(.active)
+        XCTAssertFalse(mac.accepts, "It asks first")
+        XCTAssertFalse(mac.isSilent)
+        XCTAssertFalse(stage.app.decisions.answer(a, on: card, with: .option("1"), at: .inbox))
+        XCTAssertEqual(stage.app.decisions.nudge(a, at: spot), .checking)
+        for _ in 0..<40 where !mac.accepts { try await stage.wait(0.01) }
+        XCTAssertTrue(mac.accepts)
+        try await stage.wait(0.05)
+        XCTAssertTrue(stage.isOpen(.inbox), "Nothing has changed on the card")
+        XCTAssertTrue(stage.app.decisions.answer(a, on: card, with: .option("1"), at: .inbox))
+    }
+
+    // MARK: Ticks of Antigravity
+
+    private func ticks(_ id: String) -> Prompt {
+        let options = ["Tests", "Docs", "Icons"].enumerated().map { Prompt.Option(id: "\($0.offset + 1)", label: $0.element, role: .neutral, checked: $0.offset == 0) }
+        return Prompt(id: id, fp: id, kind: .choice, title: "What belongs to it?", options: options + [.init(id: "continue", label: "Submit", role: .neutral)],
+                      freeText: true, assurance: .checked, multi: true)
+    }
+
+    /// Ticks that were changed on the phone go out together with the words, in one answer.
+    func testWordsTakeTheChangedTicksAlong() async throws {
+        for (agent, toggled, wanted) in [(AgentKind.agy, ["1", "3"], ["3"] as [String]?), (.agy, ["1"], []), (.agy, [], nil), (.claude, ["3"], nil)] {
+            let stage = try Stage()
+            defer { stage.close() }
+            let prompt = ticks("T"), card = stage.card(agent: agent, prompt: prompt)
+            stage.show([card])
+            stage.openSession()
+            let opens = try await stage.opens(.session)
+            XCTAssertTrue(opens)
+            for id in toggled { stage.app.decisions.toggle(try XCTUnwrap(prompt.options.first { $0.id == id }), of: prompt, in: card.id) }
+            stage.type("and the changelog", under: prompt)
+            try await stage.wait(0.1)
+            XCTAssertTrue(stage.app.decisions.answer(prompt, on: card, with: .text("and the changelog"), at: .session), "\(agent) \(toggled)")
+            try await stage.wait(0.1)
+            XCTAssertEqual(answers(stage).count, 1)
+            XCTAssertEqual(answers(stage).first?.text, "and the changelog")
+            XCTAssertEqual(answers(stage).first?.options, wanted, "\(agent) \(toggled)")
+            XCTAssertNil(answers(stage).first?.option)
+            // The words come back when the Mac refuses, and the ticks are still as they were.
+            stage.channel.result(try XCTUnwrap(answers(stage).first), "rejected")
+            try await stage.wait(0.1)
+            XCTAssertEqual(stage.app.store.conversation(card.id).draft, "and the changelog")
+            XCTAssertEqual(stage.app.decisions.ticked(prompt, in: card.id).ids(prompt).contains("1"), !toggled.contains("1"))
+        }
+    }
+
+    func testNothingTickedIsAnAnswerOnlyForAntigravity() async throws {
+        for agent in [AgentKind.agy, .claude] {
+            let stage = try Stage()
+            defer { stage.close() }
+            let prompt = ticks("T"), card = stage.card(agent: agent, prompt: prompt)
+            stage.show([card])
+            let opens = try await stage.opens(.inbox)
+            XCTAssertTrue(opens)
+            XCTAssertEqual(stage.app.decisions.answer(prompt, on: card, with: .options([]), at: .inbox), agent == .agy)
+            try await stage.wait(0.1)
+            XCTAssertEqual(answers(stage).map(\.options), agent == .agy ? [[]] : [])
+        }
+        XCTAssertEqual(Decisions.choice(ticks("T"), .options([])).said, "一项都没选")
+    }
+
     // MARK: Review 4
 
     /// What stands below a panel was not seen.

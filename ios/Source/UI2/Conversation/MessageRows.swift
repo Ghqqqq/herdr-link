@@ -44,8 +44,15 @@ struct UserRow: View {
         .padding(.horizontal, 15).padding(.vertical, 9)
         .background(Tone.raised, in: RoundedRectangle.soft(20))
         .contentShape(.contextMenuPreview, RoundedRectangle.soft(20))
-        // Without the marks of files, which mean nothing in another message.
-        .contextMenu { MessageMenu(text: ask.pictures > 0 || item.text?.contains("/link-files/") == true ? ask.text : item.text ?? "", chat: chat, memory: memory, isOwn: true) }
+        .contextMenu { menu(ask) }
+        // A long press is hard to find with VoiceOver.
+        .accessibilityActions { menu(ask, isSpoken: true) }
+    }
+
+    /// Without the marks of files, which mean nothing in another message.
+    private func menu(_ ask: FeedWords.Ask, isSpoken: Bool = false) -> some View {
+        let hasFiles = ask.pictures > 0 || item.text?.contains("/link-files/") == true || item.nonce.flatMap { app.store.of(chat.id).sentFiles[$0] } != nil
+        return MessageMenu(text: hasFiles ? ask.text : item.text ?? "", chat: chat, memory: memory, isOwn: true, hasFiles: hasFiles, isSpoken: isSpoken)
     }
 
     @ViewBuilder private var status: some View {
@@ -121,8 +128,9 @@ struct UserRow: View {
     }
 
     private func action(_ title: String, id: String, _ run: @escaping () -> Void) -> some View {
-        Button(title, action: run).fontWeight(.semibold).foregroundStyle(Tone.ink)
-            .padding(.horizontal, 6).frame(minHeight: Size.touch).padding(.vertical, -13).buttonStyle(.link)
+        // The place for the finger is a part of the key. Outside of it nothing would be touched.
+        Button(action: run) { Text(title).fontWeight(.semibold).foregroundStyle(Tone.ink).padding(.horizontal, 6).frame(minWidth: Size.touch, minHeight: Size.touch) }
+            .buttonStyle(.link).padding(.vertical, -13)
             .accessibilityIdentifier(id)
     }
 
@@ -138,6 +146,7 @@ struct UserRow: View {
             app.toaster.show("已经发出，撤不回来了", in: .session)
             return
         }
+        memory.focus.focus()
     }
 
     private func resend(_ step: SendTrouble.Step) {
@@ -167,7 +176,8 @@ private struct RefusalCard: View {
                     Text(draft).role(.asked).foregroundStyle(Tone.dim).lineLimit(isLong && !isWhole ? 4 : nil).fixedSize(horizontal: false, vertical: true)
                         .textSelection(.enabled).accessibilityIdentifier("macDraft")
                     if isLong {
-                        Button(isWhole ? "收起" : "全部显示") { isWhole.toggle() }.buttonStyle(.link).role(.liveStrong).foregroundStyle(Tone.ink).frame(minHeight: Size.touch).padding(.bottom, -Space.m)
+                        Button { isWhole.toggle() } label: { Text(isWhole ? "收起" : "全部显示").role(.liveStrong).foregroundStyle(Tone.ink).frame(minWidth: Size.touch, minHeight: Size.touch, alignment: .leading) }
+                            .buttonStyle(.link).padding(.bottom, -Space.m)
                     }
                 }
                 .padding(Space.m).frame(maxWidth: .infinity, alignment: .leading)
@@ -214,18 +224,19 @@ struct ScreenLines: View {
 
 struct AssistantRow: View {
     let item: FeedItem
+    let page: MarkdownPages.Page
     let chat: Conversation
     let memory: FeedMemory
     @Environment(AppModel.self) private var app
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            MarkdownView(text: item.text ?? "") { memory.reading = $0 }
+            MarkdownView(text: item.text ?? "", prepared: page) { memory.reading = $0 }
             // An older Mac cannot give them. There they stay links.
-            let paths = app.store.of(chat.id).abilities.contains("feed.picture") ? MarkdownPages.page(item.text ?? "").pictures : []
+            let paths = app.store.of(chat.id).abilities.contains("feed.picture") ? page.pictures : []
             if !paths.isEmpty { PictureStrip(shots: paths.map { Shot(item: item.id, path: $0) }, chat: chat) }
         }
             .frame(maxWidth: .infinity, alignment: .leading)
-            .watchesLinks(MarkdownPages.page(item.text ?? ""), row: item.id, in: chat.id, app.router.pages)
+            .watchesLinks(page, row: item.id, in: chat.id, app.router.pages)
             .contentShape(Rectangle())
             .contextMenu { MessageMenu(text: item.text ?? "", chat: chat, memory: memory) }
             // A long press is hard to find with VoiceOver.
@@ -239,6 +250,10 @@ struct MessageMenu: View {
     let chat: Conversation?
     let memory: FeedMemory
     var isOwn = false
+    /// Pictures and files stay with the message that brought them.
+    var hasFiles = false
+    /// VoiceOver takes the last line of an entry for its name.
+    var isSpoken = false
 
     var body: some View {
         Button("复制", systemImage: "doc.on.doc") {
@@ -247,10 +262,17 @@ struct MessageMenu: View {
         }
         if let chat {
             if isOwn {
-                Button("放进输入框", systemImage: "square.and.pencil") {
+                Button {
                     memory.focus.commit()
                     chat.draft = chat.draft.isEmpty ? text : chat.draft + "\n" + text
                     Task { try? await Task.sleep(for: .milliseconds(350)); memory.focus.focus() }
+                } label: {
+                    let words = FeedWords.again(hasDraft: memory.hasDraft, hasFiles: hasFiles)
+                    if isSpoken { Text(words.joined(separator: "，")) } else {
+                        Text(words[0])
+                        Text(words[1])
+                        Image(systemName: "square.and.pencil")
+                    }
                 }
             } else { Button("引用", systemImage: "text.quote") { memory.quote(text, into: chat) } }
         }

@@ -5,8 +5,7 @@ struct ConversationScreen: View {
     let id: SessionID
     @Environment(AppModel.self) private var app
     @Environment(Pane.self) private var pane
-    @Environment(\.isCovered) private var isCovered
-    @State private var memory = FeedMemory()
+    @State private var memory: FeedMemory
     @State private var renaming = false
     @State private var startsTask = false
     /// Set when the panel comes back for another reason than this session.
@@ -15,6 +14,11 @@ struct ConversationScreen: View {
     /// Where the crew strip stands. Measured, because large text and the
     /// connection strip push it down.
     @State private var crewTop = Size.touch
+
+    init(id: SessionID, at place: ReadingPlace? = nil) {
+        self.id = id
+        _memory = State(initialValue: FeedMemory(place))
+    }
 
     var body: some View {
         let chat = app.store.conversation(id)
@@ -26,7 +30,8 @@ struct ConversationScreen: View {
         VStack(spacing: 0) {
             top(chat, card, crew).zIndex(1)
             FeedView(chat: chat, card: card, memory: memory)
-                .environment(\.isCovered, isCovered || memory.crewOpen && crew?.workers.isEmpty == false)
+                // The panels of this screen have said it already.
+                .transformEnvironment(\.isCovered) { $0 = $0 || memory.crewOpen && crew?.workers.isEmpty == false }
         }
             .overlay(alignment: .top) { openCrew(chat, crew) }
             .coordinateSpace(.named("session"))
@@ -138,15 +143,19 @@ struct ConversationScreen: View {
 
     /// Everything that decides about the entries below, and who is meant by them.
     private func state(of chat: Conversation, _ card: SessionCard?) -> [AnyHashable] {
-        [chat.items.contains { $0.kind == .user }, !memory.focus.isMarked && app.actions.canInterrupt(card, with: chat), canFill(chat, card), app.store.isDemo,
-         card.map(app.actions.canClose), card?.agent, card?.key, card?.stateAt]
+        [chat.hasUser, !memory.focus.isMarked && app.actions.canInterrupt(card, with: chat), canFill(chat, card), app.store.isDemo,
+         card.map(app.actions.canClose), card?.agent, card?.key, card?.stateAt, app.tuning.isOffered(card)]
     }
 
     @ViewBuilder private func more(_ chat: Conversation, _ card: SessionCard?) -> some View {
             Button("跳到我上一句", systemImage: "arrow.up.message") { memory.jump += 1 }
-                .disabled(!chat.items.contains { $0.kind == .user })
+                .disabled(!chat.hasUser)
             Button("在这里开新任务", systemImage: "square.and.pencil") { startsOn = nil; startsTask = true }
             Button("重命名", systemImage: "pencil") { renaming = true }
+            // Its key at the editor makes room for what is being written.
+            if app.tuning.isOffered(card) {
+                Button("换模型", systemImage: "cpu") { memory.focus.commit(); memory.focus.dismiss(); app.tuning.show(id) }
+            }
             // With very large text a held key shows its symbol instead of its menu.
             if let card, !memory.focus.isMarked, app.actions.canInterrupt(card, with: chat) {
                 Button("打断并发送", systemImage: "stop.circle") {

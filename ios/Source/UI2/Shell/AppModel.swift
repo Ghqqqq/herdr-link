@@ -246,8 +246,6 @@ import SwiftUI
         // What was only on its way out of sight has not been read.
         openCalled(now)
         router.markVisible()
-        // The user may come back from allowing this phone on the Mac.
-        for mac in store.all { if case .refused = mac.steadyLink { reconnect(mac) } }
     }
 
     /// Somebody who comes from 1.2 does not type the address again. Called once

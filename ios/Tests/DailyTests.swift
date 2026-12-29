@@ -457,11 +457,12 @@ final class DailyTests: XCTestCase {
 
     func testWhatClaudeGivesBack() {
         let long = "Look at the cache of the search, find out why every page is read twice, and write a test for it"
-        XCTAssertTrue(SaidText.isBack("fix the  search\n", of: "fix the search"))
+        XCTAssertFalse(SaidText.isBack("fix the  search\n", of: "fix the search"))
         XCTAssertTrue(SaidText.isBack("修一下\n搜索", of: "修一下搜索"))
-        // Wrapped, and cut at the end.
-        XCTAssertTrue(SaidText.isBack("Look at the cache of the search, find\nout why every page is read twi", of: long))
-        XCTAssertTrue(SaidText.isBack("Look at the cache of the search, find\nout why every page is read twi…", of: long))
+        // Wrapped, but cut at the end. It might be a different draft.
+        XCTAssertFalse(SaidText.isBack("Look at the cache of the search, find\nout why every page is read twi", of: long))
+        XCTAssertFalse(SaidText.isBack("Look at the cache of the search, find\nout why every page is read twi…", of: long))
+        XCTAssertFalse(SaidText.isBack("a bc", of: "ab c"))
         // Too short to be sure, another text, or one that goes on.
         for draft in ["Look at the", "fix the cache", "", " \n", "…", long + " and also this", "Look at the cache of the search, find out why every page is slow"] {
             XCTAssertFalse(SaidText.isBack(draft, of: long), draft)
@@ -488,6 +489,63 @@ final class DailyTests: XCTestCase {
         var result = HostMessage(type: "result", id: rig.id, nonce: rig.current.sent("send").last?.nonce, status: "rejected", code: "draft", message: "x")
         result.draft = draft
         rig.current.emit(result)
+    }
+
+    @MainActor func testRejectedStopCannotAutoClearLaterMacDraft() throws {
+        for result in ["rejected", "unknown", "pending"] {
+            let (rig, store, chat, card) = try working()
+            rig.current.snapshot(rig.id, items: [FeedItem(id: "u", kind: .user, text: "original")])
+            _ = store.stop(card)
+            rig.current.result(try XCTUnwrap(rig.current.sent("stop").first), result)
+            chat.draft = "next"
+            XCTAssertTrue(chat.send(.submit))
+            refuse(rig, "original")
+            XCTAssertEqual(rig.current.sent("send").count, 1, result)
+            XCTAssertEqual(chat.items.last?.refusal?.draft, "original")
+        }
+    }
+
+    @MainActor func testConfirmedStopOnlyCoversThatPromptAndTurn() throws {
+        for change in ["key", "agent", "turn", "prompt", "prefix", "older stop"] {
+            let (rig, store, chat, card) = try working()
+            let original = String(repeating: "a", count: 50) + " more"
+            rig.current.snapshot(rig.id, items: [FeedItem(id: "u", kind: .user, text: original)])
+            _ = store.stop(card)
+            let stop = try XCTUnwrap(rig.current.sent("stop").first)
+            if change == "older stop" { _ = store.stop(card) }
+            rig.current.result(stop)
+            var next = card
+            if change == "key" { next.key = "new" }
+            if change == "agent" { next.agent = .claude }
+            if change == "turn" { next.stateAt += 1 }
+            rig.current.inbox([next])
+            if change == "prompt" { rig.current.snapshot(rig.id, items: [FeedItem(id: "v", kind: .user, text: original)]) }
+            chat.draft = "next"
+            XCTAssertTrue(chat.send(.submit))
+            refuse(rig, change == "prefix" ? String(original.prefix(45)) : original)
+            XCTAssertEqual(rig.current.sent("send").count, 1, change)
+        }
+    }
+
+    @MainActor func testConfirmedStopFollowsTheTurnToItsPermanentKey() throws {
+        let (rig, store, chat, card) = try working()
+        var current = card
+        current.key = "temporary"
+        rig.current.inbox([current])
+        rig.current.snapshot(rig.id, items: [FeedItem(id: "u", kind: .user, text: "original")])
+        _ = store.stop(current)
+        current.was = current.key
+        current.key = "permanent"
+        current.state = .idle
+        current.turn = .idle
+        current.stateAt += 1
+        rig.current.inbox([current])
+        rig.current.result(try XCTUnwrap(rig.current.sent("stop").first))
+        chat.draft = "next"
+        XCTAssertTrue(chat.send(.submit))
+        refuse(rig, "original")
+        XCTAssertEqual(rig.current.sent("send").map(\.key), ["permanent", "permanent"])
+        XCTAssertEqual(rig.current.sent("send").last?.mac?.do, .aside)
     }
 
     @MainActor func testTheStoppedTextIsPassedOnce() async throws {
@@ -592,6 +650,28 @@ final class DailyTests: XCTestCase {
         chat.draft = "and on"
         chat.send(.submit)
         XCTAssertNil(rig.current.sent("send").last?.close)
+    }
+
+    /// Turning goes the way of a row, and only where the Mac has said that there is a page.
+    @MainActor func testTurningThePagesOfAList() async throws {
+        let list = try card(#""state":"done","menu":true,"# + menu.replacingOccurrences(of: #""more":true"#, with: #""more":true,"flip":["next"],"range":"1-10 / 1658""#))
+        XCTAssertEqual(list.prompt?.range, "1-10 / 1658")
+        XCTAssertTrue(PageWords.flips(list.list))
+        XCTAssertEqual(PageWords.beyond(list.list), "还能用按键 ←/→，在终端里", "Not that some are missing")
+        XCTAssertFalse(PageWords.flips(try card(#""state":"done","menu":true,"# + menu).list))
+        let (rig, store, _) = try online()
+        let decisions = Decisions(store: store)
+        var shown = rig.card()
+        (shown.menu, shown.prompt) = (true, list.prompt)
+        rig.current.inbox([shown])
+        decisions.choose("next", on: shown)
+        let turn = try XCTUnwrap(rig.current.sent("answer").last)
+        XCTAssertEqual([turn.prompt, turn.option], ["m1", "next"])
+        XCTAssertEqual(decisions.choice(in: shown)?.isFlip, true)
+        decisions.choices = [:]
+        decisions.choose("prev", on: shown)
+        for _ in 0..<50 where decisions.choice(in: shown)?.phase == .sending { try await Task.sleep(for: .milliseconds(20)) }
+        XCTAssertEqual(rig.current.sent("answer").count, 1, "There is none before it")
     }
 
     @MainActor func testClosingAPageAndChoosingARow() async throws {

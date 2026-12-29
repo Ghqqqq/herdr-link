@@ -8,9 +8,16 @@ import Foundation
 /// it went up. Each request is answered at most once.
 struct AnswerGate {
     /// Seconds that a picture has to stand before it can be answered.
+    #if DEBUG
+    /// `-stand 4` gives a screen test the time to tap too early.
+    static let stand: TimeInterval = max(0.35, UserDefaults.standard.double(forKey: "stand"))
+    #else
     static let stand: TimeInterval = 0.35
+    #endif
     /// Movement that nobody can feel, in points. Measured from where it first stood.
     static let drift: CGFloat = 1
+    /// Less than two answers are apart. A finger that is on one of them now was never on another.
+    static let glide: CGFloat = 7
 
     /// A card on the screen. The same request can stand in the inbox and in its session.
     struct Spot: Hashable {
@@ -26,11 +33,15 @@ struct AnswerGate {
         var asking: Prompt.Option?
         /// The area of its buttons in the window.
         var place: CGRect
+        /// See `SessionCard.takesEveryTick`.
+        var takesEveryTick = false
 
-        fileprivate func stands(with other: Self) -> Bool {
-            prompt == other.prompt && asking == other.asking
-                && abs(place.minX - other.place.minX) <= AnswerGate.drift && abs(place.minY - other.place.minY) <= AnswerGate.drift
-                && abs(place.maxX - other.place.maxX) <= AnswerGate.drift && abs(place.maxY - other.place.maxY) <= AnswerGate.drift
+        fileprivate func stands(with other: Self, within drift: CGFloat = AnswerGate.drift) -> Bool {
+            prompt == other.prompt && asking == other.asking && isNear(other.place, drift)
+        }
+
+        fileprivate func isNear(_ other: CGRect, _ drift: CGFloat) -> Bool {
+            abs(place.minX - other.minX) <= drift && abs(place.minY - other.minY) <= drift && abs(place.maxX - other.maxX) <= drift && abs(place.maxY - other.maxY) <= drift
         }
     }
 
@@ -59,14 +70,25 @@ struct AnswerGate {
         var prompt: Prompt.ID
     }
 
-    private var standing: [Spot: (picture: Picture, since: TimeInterval)] = [:]
+    private var standing: [Spot: (picture: Picture, since: TimeInterval, start: CGRect)] = [:]
     private var answered: Set<Entry> = []
 
     /// A picture has reached the screen. `nil`: the request is not there, or not all of it was in view.
     mutating func painted(_ picture: Picture?, at spot: Spot, now: TimeInterval) {
         guard let picture else { standing[spot] = nil; return }
         if let old = standing[spot], old.picture.stands(with: picture) { return }
-        standing[spot] = (picture, now)
+        standing[spot] = (picture, now, picture.place)
+    }
+
+    /// The page runs out after a push of the finger. Its last points take almost half a second in which
+    /// the eye sees nothing move any more. They count as standing: the place goes along, but never
+    /// further from where it began than `glide`.
+    mutating func glided(_ picture: Picture, at spot: Spot, now: TimeInterval) {
+        guard let old = standing[spot], old.picture.stands(with: picture, within: Self.glide), picture.isNear(old.start, Self.glide) else {
+            standing[spot] = (picture, now, picture.place)
+            return
+        }
+        standing[spot] = (picture, old.since, old.start)
     }
 
     /// Something moved or changed. Only the next picture opens the gate again.
@@ -98,11 +120,14 @@ struct AnswerGate {
     /// can only be given while exactly this option is asking.
     static func fits(_ answer: Answer, _ picture: Picture) -> Bool {
         let prompt = picture.prompt
+        func ticks(_ ids: [String]) -> Bool {
+            prompt.multi == true && picture.asking == nil && Set(ids).count == ids.count
+                && ids.allSatisfy { id in prompt.options.contains { $0.id == id && $0.checked != nil } }
+        }
         switch answer {
         case .text(let text): return prompt.freeText && picture.asking == nil && !text.isEmpty
-        case .options(let ids):
-            return prompt.multi == true && picture.asking == nil && !ids.isEmpty && Set(ids).count == ids.count
-                && ids.allSatisfy { id in prompt.options.contains { $0.id == id && $0.checked != nil } }
+        case .options(let ids): return ticks(ids) && (!ids.isEmpty || picture.takesEveryTick)
+        case .both(let ids, let text): return ticks(ids) && picture.takesEveryTick && prompt.freeText && !text.isEmpty
         case .option(let id):
             guard let option = prompt.options.first(where: { $0.id == id }) else { return false }
             let again = PromptChoices(prompt).wider.contains(option)

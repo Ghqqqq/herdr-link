@@ -18,7 +18,7 @@ import SwiftUI
         var choice = EngineChoice()
 
         /// “Claude Code 在 lumen，Opus 5.6 · high，完全放行”
-        var words: String { ["\(Words.agent(kind)) 在 \(mac.map { $0 + " 的 " } ?? "")\(folder.title)", engine, Launches.name(access)].filter { !$0.isEmpty }.joined(separator: "，") }
+        var words: String { ["\(Words.agent(kind)) 在 \(mac.map { $0 + " 的 " } ?? "")\(folder.told)", engine, Launches.name(access)].filter { !$0.isEmpty }.joined(separator: "，") }
     }
 
     private(set) var plan: Plan?

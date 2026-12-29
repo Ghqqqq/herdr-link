@@ -168,14 +168,14 @@ private struct DetailView: View {
         switch memory.detail(item, in: chat) {
         case .diff(let diff, let isPart):
             if diff.rows.isEmpty { note("没有可以显示的改动") }
-            else { DiffView(diff: diff) { memory.reading = Reading(title: item.label ?? "改动", kind: .diff(diff), isPart: isPart) } }
+            else { DiffView(diff: diff, isPart: isPart) { memory.reading = Reading(title: item.label ?? "改动", kind: .diff(diff), isPart: isPart) } }
         case .output(let text, let preview, let isPart):
             if text.isEmpty { note("没有输出") } else { output(text, preview, isPart) }
         case .failed(let reason):
             HStack(spacing: Space.s) {
                 Text(reason).foregroundStyle(Tone.dim)
-                Button("再试一次") { memory.load(item, from: chat) }.fontWeight(.semibold).foregroundStyle(Tone.ink)
-                    .frame(minHeight: Size.touch).buttonStyle(.fade)
+                Button { memory.load(item, from: chat) } label: { Text("再试一次").fontWeight(.semibold).foregroundStyle(Tone.ink).frame(minHeight: Size.touch) }
+                    .buttonStyle(.fade)
             }.role(.note)
         case .loading, nil:
             note("正在取内容").opacity(waits ? 1 : 0)
@@ -202,7 +202,7 @@ private struct DetailView: View {
                     .role(.diff).foregroundStyle(Tone.dim).padding(.horizontal, Space.m).padding(.vertical, 10)
                 }
                 if preview.isCut || isPart {
-                    Text(preview.hidden > 0 ? "看全部 \(preview.lines) 行" : "看全部").role(.liveStrong).foregroundStyle(Tone.ink)
+                    Text((isPart ? "看收到的" : "看全部") + (preview.hidden > 0 ? " \(preview.lines) 行" : isPart ? "部分" : "")).role(.liveStrong).foregroundStyle(Tone.ink)
                         .frame(maxWidth: .infinity, minHeight: Size.touch).hairline(.top)
                 }
             }
@@ -226,16 +226,15 @@ struct EditRow: View {
     private var isList: Bool { items.count > 1 }
 
     var body: some View {
-        let change = FeedWords.change(items)
-        let open = memory.isOpen(id)
+        let hasMore = FeedWords.canOpen(items), open = hasMore && memory.isOpen(id)
         VStack(alignment: .leading, spacing: 0) {
-            FoldLine(open: open) {
-                memory.toggle(id)
-                if !isList { memory.load(items[0], from: chat) }
-            } label: {
-                ToolIcon(tool: .edit)
-                ChangeLine(change: change)
-                if items.contains(where: { $0.state == .failed }) { Text("没改成").role(.live).foregroundStyle(Tone.bad).layoutPriority(3) }
+            Group {
+                if hasMore {
+                    FoldLine(open: open) {
+                        memory.toggle(id)
+                        if !isList { memory.load(items[0], from: chat) }
+                    } label: { line }
+                } else { HStack(spacing: Space.s) { line }.frame(maxWidth: .infinity, minHeight: Size.touch, alignment: .leading).padding(.vertical, -5) }
             }
             .accessibilityIdentifier("edit-\(id)")
             if open {
@@ -252,6 +251,14 @@ struct EditRow: View {
         }
     }
 
+    @ViewBuilder private var line: some View {
+        ToolIcon(tool: .edit)
+        ChangeLine(change: FeedWords.change(items))
+        if items.contains(where: { $0.state == .failed }) { failed }
+    }
+
+    private var failed: some View { Text("没改成").role(.live).foregroundStyle(Tone.bad).layoutPriority(3) }
+
     @ViewBuilder private func detail(_ item: FeedItem) -> some View {
         if item.more == true { DetailView(item: item, chat: chat, memory: memory).padding(.top, Space.xs) }
     }
@@ -265,12 +272,13 @@ struct EditRow: View {
             } label: {
                 HStack(spacing: Space.s) {
                     ChangeLine(change: FeedWords.change([item]))
+                    if item.state == .failed { failed }
                     Spacer(minLength: Space.s)
-                    Chevron(open: memory.isOpen(key))
+                    if item.more == true { Chevron(open: memory.isOpen(key)) }
                 }
-                .frame(minHeight: 40).padding(.leading, 28)
+                .frame(minHeight: Size.touch).padding(.leading, 28)
             }
-            .buttonStyle(.fade).disabled(item.more != true)
+            .buttonStyle(.fade).disabled(item.more != true).accessibilityIdentifier(key)
             if memory.isOpen(key) { detail(item).padding(.bottom, Space.s) }
         }
     }
@@ -289,7 +297,11 @@ private struct ChangeLine: View {
     var body: some View {
         Group {
             if type.isAccessibilitySize {
-                VStack(alignment: .leading, spacing: 2) { title; counts }.frame(maxWidth: .infinity, alignment: .leading)
+                VStack(alignment: .leading, spacing: 2) {
+                    title
+                    if !change.folder.isEmpty { FolderText(folder: change.folder) }
+                    counts
+                }.frame(maxWidth: .infinity, alignment: .leading)
             } else {
                 HStack(alignment: .firstTextBaseline, spacing: 0) {
                     title.layoutPriority(2)
@@ -300,7 +312,7 @@ private struct ChangeLine: View {
             }
         }
         .accessibilityElement(children: .ignore)
-        .accessibilityLabel("\(change.title)，\(change.remark.map { $0 + "，" } ?? "")新增 \(change.added) 行，删除 \(change.deleted) 行")
+        .accessibilityLabel(FeedWords.spoken(change))
     }
 
     private var title: some View {

@@ -42,12 +42,12 @@ private final class TestNode: NodeDriver {
         return socket
     }
 
-    func make(known: Bool = false) throws -> AppStore {
+    func make(known: Bool = false, seat: NodeDriver? = nil) throws -> AppStore {
         if known {
             phone.connectionWay = .builtIn
             rig.disk.record = PhoneRecord(embeddedID: id, address: rig.address)
         }
-        let store = AppStore(clock: rig.clock, path: rig.path, disk: rig.disk, phone: phone, driver: driver,
+        let store = AppStore(clock: rig.clock, path: rig.path, disk: rig.disk, phone: phone, driver: seat ?? driver,
                              externalAvailable: { self.oldPath }, makeEmbedded: { _, owner in
             XCTAssertEqual(owner, 71)
             return self.socket(.builtIn)
@@ -212,6 +212,29 @@ private final class TestNode: NodeDriver {
         XCTAssertFalse(store.fallingBack)
     }
 
+    func testFirstRefusalKeepsTheBuiltInGrantAndTriesItBeforeFallback() throws {
+        let r = NodeRig(), store = try r.make(known: true)
+        r.driver.respond("running", id: r.id)
+        r.rig.clock.advance(7000)
+        r.mac.closed?(403)
+        XCTAssertEqual(store.link, .waiting(since: r.rig.clock.now.addingTimeInterval(-7)))
+        XCTAssertEqual(store.node.state, .ready)
+        r.rig.clock.advance(1500)
+        XCTAssertEqual(r.ways, [.builtIn, .builtIn])
+        r.rig.clock.advance(500)
+        r.mac.welcome()
+        XCTAssertEqual(store.usingWay, .builtIn)
+        XCTAssertEqual(r.rig.disk.record?.embeddedID, r.id)
+        r.mac.closed?(403)
+        XCTAssertEqual(store.node.state, .ready)
+        r.rig.clock.advance(1500)
+        r.mac.closed?(403)
+        XCTAssertEqual(store.node.state, .permission)
+        XCTAssertEqual(r.ways.last, .external)
+        r.mac.welcome()
+        XCTAssertTrue(store.fallingBack)
+    }
+
     func testNoFallbackWithoutExternalInterfaceAndRefusedEmbeddedNeedsPermission() throws {
         let r = NodeRig()
         r.oldPath = false
@@ -220,9 +243,109 @@ private final class TestNode: NodeDriver {
         r.mac.closed?(nil)
         XCTAssertEqual(r.ways, [.builtIn, .builtIn])
         r.mac.closed?(403)
+        XCTAssertEqual(store.node.state, .ready)
+        XCTAssertEqual(r.rig.disk.record?.embeddedID, r.id)
+        r.rig.clock.advance(1499)
+        XCTAssertEqual(r.ways.count, 2)
+        r.rig.clock.advance(1)
+        XCTAssertEqual(r.ways.count, 3)
+        r.mac.closed?(403)
         XCTAssertEqual(store.node.state, .permission)
         XCTAssertNil(r.rig.disk.record?.embeddedID)
+        guard case .refused = store.link else { return XCTFail("Expected two refusals") }
+        let refused = store.link
+        r.rig.clock.advance(28_500)
+        r.driver.respond("running", id: r.id)
+        r.rig.clock.advance(30_000)
+        r.driver.respond("running", id: r.id)
+        r.rig.clock.advance(1499)
+        XCTAssertEqual(r.ways.count, 3)
+        r.rig.clock.advance(1)
+        XCTAssertEqual(r.ways.count, 4)
+        XCTAssertEqual(store.link, refused)
+        XCTAssertNil(r.rig.disk.record?.embeddedID)
+        r.mac.closed?(403)
+        store.refresh()
+        XCTAssertEqual(r.ways.count, 5)
+        XCTAssertEqual(store.link, refused)
+        r.mac.closed?(nil)
+        r.rig.path.changed?()
+        r.driver.respond("running", id: r.id)
+        XCTAssertEqual(r.ways.count, 6)
+        r.mac.closed?(403)
+        store.scene(.background)
+        r.rig.clock.advance(90_000)
+        XCTAssertEqual(r.ways.count, 6)
+        store.scene(.active)
+        r.driver.respond("running", id: r.id)
+        XCTAssertEqual(r.ways.count, 7)
+        XCTAssertEqual(store.link, refused)
+        r.mac.welcome()
+        XCTAssertEqual(store.usingWay, .builtIn)
+        XCTAssertEqual(store.node.state, .ready)
+        XCTAssertEqual(r.rig.disk.record?.embeddedID, r.id)
         XCTAssertFalse(r.ways.contains(.external))
+    }
+
+    func testTransientStatusFailureRecoversOnStablePathWithoutExternalVPN() throws {
+        let r = NodeRig()
+        r.oldPath = false
+        let store = try r.make(known: true)
+        r.driver.respond("running", id: r.id)
+        r.mac.welcome()
+        r.mac.onWrite = { [weak mac = r.mac] in if $0.type == "ping" { mac?.emit(HostMessage(type: "pong", t: $0.t)) } }
+        r.rig.clock.advance(30_000)
+        XCTAssertEqual(r.driver.actions.last, .status)
+        for delay in [1500, 3000, 6000, 12_000, 24_000, 30_000, 30_000] {
+            r.driver.respond("failed")
+            let before = r.driver.actions.count
+            r.rig.clock.advance(delay - 1)
+            XCTAssertEqual(r.driver.actions.count, before)
+            r.rig.clock.advance(1)
+            XCTAssertEqual(r.driver.actions.count, before + 1)
+            XCTAssertEqual(r.driver.actions.last, .start)
+        }
+        r.driver.respond("running", id: r.id)
+        XCTAssertEqual(r.ways, [.builtIn, .builtIn])
+        r.mac.welcome()
+        XCTAssertEqual(store.usingWay, .builtIn)
+        store.node.pathChanged()
+        r.driver.respond("failed")
+        store.refresh()
+        XCTAssertEqual(r.driver.actions.last, .start)
+        r.driver.respond("running", id: r.id)
+        r.mac.welcome()
+        XCTAssertEqual(store.usingWay, .builtIn)
+        r.rig.clock.advance(1500)
+        XCTAssertTrue(r.driver.replies.isEmpty)
+    }
+
+    func testOnlyTransientNodeFailuresRestartOnTheirOwn() {
+        for state in ["locked", "localOnly", "unavailable", "running", "signedOut", "expired", "approval"] {
+            let driver = TestNode(), clock = ManualClock(), node = NodeOwner(clock: clock, driver: driver)
+            node.start(grant: "known")
+            driver.respond(state, id: "bad id")
+            node.retryIfNeeded()
+            clock.advance(60_000)
+            XCTAssertEqual(driver.actions.filter { $0 == .start }.count, 1)
+            XCTAssertFalse(node.usable)
+        }
+        let driver = TestNode(), clock = ManualClock(), node = NodeOwner(clock: clock, driver: driver)
+        node.start(grant: "known")
+        driver.respond("running", id: "other")
+        node.retryIfNeeded()
+        XCTAssertEqual(node.state, .permission)
+        XCTAssertEqual(driver.actions, [.start])
+        clock.advance(30_000)
+        driver.respond("failed")
+        node.foreground(false)
+        clock.advance(60_000)
+        XCTAssertEqual(driver.actions, [.start, .status])
+        node.foreground(true)
+        driver.respond("failed")
+        node.stop()
+        clock.advance(60_000)
+        XCTAssertEqual(driver.actions, [.start, .status, .start, .stop])
     }
 
     func testInFlightSendUsesSameNonceAndOnlyQueriesActionAcrossFallback() throws {
@@ -246,6 +369,97 @@ private final class TestNode: NodeDriver {
         r.mac.result(send)
         XCTAssertEqual(chat.items.first?.delivery, .delivered)
         withExtendedLifetime(action) {}
+    }
+
+    func testExternalFallbackReturnsItsSeatAndCanTryAgain() throws {
+        let r = NodeRig(), store = try r.make(known: true)
+        r.driver.respond("running", id: r.id)
+        r.mac.closed?(nil)
+        r.mac.welcome()
+        store.lingers = { nil }
+        store.scene(.background)
+        r.rig.clock.advance(10_000)
+        XCTAssertEqual(store.usingWay, .external)
+        XCTAssertEqual(r.driver.actions, [.start, .stop])
+        XCTAssertNil(store.node.owner)
+        XCTAssertEqual(store.node.state, .ready)
+        XCTAssertEqual(r.rig.disk.record?.embeddedID, r.id)
+        store.scene(.active)
+        store.tryNode()
+        XCTAssertEqual(r.driver.actions.last, .start)
+        guard !r.driver.replies.isEmpty else { return XCTFail("No new owner requested") }
+        r.driver.respond("running", id: r.id)
+        r.mac.welcome()
+        XCTAssertEqual(store.usingWay, .builtIn)
+        XCTAssertEqual(r.ways, [.builtIn, .external, .builtIn])
+        XCTAssertFalse(r.driver.actions.contains(.signOut))
+    }
+
+    func testOnlyTheLastMacOnExternalFallbackStopsTheNode() throws {
+        let first = NodeRig(), second = NodeRig(), hub = NodeHub(first.driver)
+        let a = try first.make(known: true, seat: hub.seat()), b = try second.make(known: true, seat: hub.seat())
+        first.driver.respond("running", id: first.id)
+        first.driver.respond("running", id: second.id)
+        first.mac.closed?(nil)
+        first.mac.welcome()
+        second.mac.welcome()
+        first.rig.clock.advance(2_000)
+        XCTAssertNil(a.node.owner)
+        XCTAssertEqual(b.usingWay, .builtIn)
+        XCTAssertTrue(b.node.usable)
+        XCTAssertEqual(first.driver.actions, [.start, .start])
+        second.mac.closed?(nil)
+        second.mac.welcome()
+        second.rig.clock.advance(1_999)
+        XCTAssertTrue(b.node.usable)
+        second.rig.clock.advance(1)
+        XCTAssertNil(b.node.owner)
+        XCTAssertEqual(first.driver.actions, [.start, .start, .stop])
+        second.mac.closed?(nil)
+        XCTAssertEqual(first.driver.actions.last, .start)
+        first.driver.respond("running", id: second.id)
+        second.mac.welcome()
+        XCTAssertEqual(b.usingWay, .builtIn)
+        XCTAssertNil(a.node.owner)
+        XCTAssertEqual(first.driver.actions.filter { $0 == .stop }.count, 1)
+    }
+
+    func testSleepingNodeRechecksPermissionAndStaysDuringLoginAndConsent() throws {
+        let r = NodeRig(), store = try r.make()
+        r.mac.onWrite = { [weak mac = r.mac] in if $0.type == "ping" { mac?.emit(HostMessage(type: "pong", t: $0.t)) } }
+        r.mac.emit(HostMessage(type: "welcome", features: ["node.allow"]))
+        r.phone.connectionWay = .builtIn
+        r.driver.respond("signedOut")
+        store.node.signIn()
+        r.driver.respond("signedOut", url: "https://login.tailscale.com/a/test")
+        for _ in 0..<4 {
+            r.rig.clock.advance(1_000)
+            r.driver.respond("signedOut")
+        }
+        XCTAssertFalse(r.driver.actions.contains(.stop))
+        r.rig.clock.advance(1_000)
+        r.driver.respond("running", id: r.id)
+        store.confirmNode(try XCTUnwrap(store.node.candidate))
+        r.rig.clock.advance(5_000)
+        XCTAssertFalse(r.driver.actions.contains(.stop))
+        XCTAssertNotNil(store.node.pending)
+        r.mac.emit(HostMessage(type: "node.error", nonce: store.node.pending, code: "busy", stableID: r.id))
+        r.rig.clock.advance(2_000)
+        XCTAssertEqual(r.driver.actions.last, .stop)
+        let before = r.mac.sent("node.allow").count
+        store.confirmNode(try XCTUnwrap(store.node.candidate))
+        XCTAssertEqual(r.driver.actions.last, .start)
+        XCTAssertEqual(r.mac.sent("node.allow").count, before)
+        r.driver.respond("running", id: "different")
+        XCTAssertEqual(r.mac.sent("node.allow").count, before)
+        let candidate = try XCTUnwrap(store.node.candidate)
+        r.rig.clock.advance(2_000)
+        store.confirmNode(candidate)
+        r.driver.respond("starting")
+        r.rig.clock.advance(1_000)
+        r.driver.respond("running", id: candidate.id)
+        XCTAssertEqual(r.mac.sent("node.allow").count, before + 1)
+        XCTAssertEqual(r.mac.sent("node.allow").last?.stableID, candidate.id)
     }
 
     /// Behind other apps the node only works for a line that goes over it.

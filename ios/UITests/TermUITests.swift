@@ -55,14 +55,14 @@ final class TermUITests: XCTestCase {
     @discardableResult
     private func wait(_ id: String, _ seconds: TimeInterval = 6, file: StaticString = #filePath, line: UInt = #line) -> XCUIElement {
         let element = item(id)
-        if !element.waitForExistence(timeout: seconds) { capture("missing-\(id)"); XCTFail("\(id) is missing", file: file, line: line) }
+        if !element.appears(within: seconds) { capture("missing-\(id)"); XCTFail("\(id) is missing", file: file, line: line) }
         return element
     }
 
     private func tap(_ id: String, file: StaticString = #filePath, line: UInt = #line) {
         let element = wait(id, file: file, line: line)
         XCTAssertTrue(element.isEnabled, "\(id) is disabled", file: file, line: line)
-        element.tap()
+        element.tapAtRest()
     }
 
     /// Waits until a button may be used, and tells how long that took.
@@ -77,7 +77,7 @@ final class TermUITests: XCTestCase {
     }
 
     private func gone(_ id: String, _ seconds: TimeInterval = 6, file: StaticString = #filePath, line: UInt = #line) {
-        XCTAssertTrue(item(id).waitForNonExistence(timeout: seconds), "\(id) is still there", file: file, line: line)
+        XCTAssertTrue(item(id).disappears(within: seconds), "\(id) is still there", file: file, line: line)
     }
 
     private var screen: String { item("terminalReady").value as? String ?? "" }
@@ -101,12 +101,12 @@ final class TermUITests: XCTestCase {
 
     /// Text of a web page.
     private func page(_ text: String, file: StaticString = #filePath, line: UInt = #line) {
-        if !app.staticTexts[text].firstMatch.waitForExistence(timeout: 10) { capture("page-missing"); XCTFail("No “\(text)” on the page", file: file, line: line) }
+        if !app.staticTexts[text].firstMatch.appears(within: 10) { capture("page-missing"); XCTFail("No “\(text)” on the page", file: file, line: line) }
     }
 
     private func type(_ text: String) {
         if item("terminalKeyboard").label == "键盘" { tap("terminalKeyboard") }
-        XCTAssertTrue(app.keyboards.firstMatch.waitForExistence(timeout: 4))
+        XCTAssertTrue(app.keyboards.firstMatch.appears(within: 4))
         app.enter(text)
     }
 
@@ -165,7 +165,7 @@ final class TermUITests: XCTestCase {
         XCTAssertEqual(item("terminalReady").frame.minY, before.minY, accuracy: 1)
         capture("keyboard")
         tap("terminalKeyboard")
-        XCTAssertTrue(app.keyboards.firstMatch.waitForNonExistence(timeout: 3))
+        XCTAssertTrue(app.keyboards.firstMatch.disappears(within: 3))
     }
 
     /// Pinyin stands at the cursor while it is composed. Only the characters go out.
@@ -179,9 +179,9 @@ final class TermUITests: XCTestCase {
         Thread.sleep(forTimeInterval: 1)
         let candidate = app.descendants(matching: .any).matching(NSPredicate(format: "label == '你好'")).firstMatch
         var composes = false
-        for _ in 0..<4 where !composes {
+        for _ in 0..<4 {
             for key in ["n", "i", "h", "a", "o"] { app.keyboards.keys[key].firstMatch.tap() }
-            composes = candidate.waitForExistence(timeout: 1.5)
+            composes = candidate.appears(within: 1.5)
             if composes { break }
             for _ in 0..<5 { app.keyboards.keys.matching(NSPredicate(format: "identifier == 'delete'")).firstMatch.tap() }
             app.keyboards.buttons.matching(NSPredicate(format: "identifier == 'Next keyboard'")).firstMatch.tap()
@@ -216,9 +216,9 @@ final class TermUITests: XCTestCase {
         wait("terminalReady", 12)
         type("hello")
         fold(open: true)
-        XCTAssertTrue(app.keyboards.firstMatch.waitForExistence(timeout: 5), "The keyboard went away")
+        XCTAssertTrue(app.keyboards.firstMatch.appears(within: 5), "The keyboard went away")
         wait("draft")
-        XCTAssertLessThan(item("draft").frame.maxX, item("terminalReady").frame.minX, "The conversation stands beside")
+        XCTAssertTrue(eventually(4) { item("draft").frame.maxX < item("terminalReady").frame.minX }, "The conversation stands beside")
         app.typeText("x")
         capture("fold-wide-keyboard")
         XCUIDevice.shared.orientation = .landscapeRight
@@ -237,7 +237,10 @@ final class TermUITests: XCTestCase {
         demo("--meter", "--appearance", values["HL_LOOK"] ?? "light", latency: 600)
         for id in ["term_done", "term_work", "term_done", "term_crew", "term_work"] {
             wait("inboxTitle")
-            for _ in 0..<6 where !(item("session-\(id)").exists && item("session-\(id)").isHittable) { app.swipeUp() }
+            for _ in 0..<6 {
+                if item("session-\(id)").exists && item("session-\(id)").isHittable { break }
+                app.swipeUp()
+            }
             tap("session-\(id)")
             wait("draft")
             Thread.sleep(forTimeInterval: 1.6)
@@ -341,7 +344,7 @@ final class TermUITests: XCTestCase {
         Thread.sleep(forTimeInterval: 1.5)
         let terminal = item("terminalReady")
         terminal.coordinate(withNormalizedOffset: .zero).withOffset(CGVector(dx: 40, dy: 8)).press(forDuration: 0.8)
-        XCTAssertTrue(app.staticTexts["拷贝"].waitForExistence(timeout: 3) || app.buttons["拷贝"].exists || app.menuItems["拷贝"].exists)
+        XCTAssertTrue(app.staticTexts["拷贝"].appears(within: 3) || app.buttons["拷贝"].exists || app.menuItems["拷贝"].exists)
         capture("real-selection")
         terminal.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.9)).tap()
         terminal.pinch(withScale: 1.6, velocity: 2)
@@ -408,7 +411,10 @@ final class TermUITests: XCTestCase {
             wait("inboxTitle")
             let row = item("session-" + id)
             for _ in 0..<4 { app.swipeDown(velocity: .fast) }
-            for _ in 0..<12 where !(row.exists && row.isHittable) { app.swipeUp(velocity: .slow) }
+            for _ in 0..<12 {
+                if row.exists && row.isHittable { break }
+                app.swipeUp(velocity: .slow)
+            }
             row.tap()
         }
         openRow(shell)
@@ -461,7 +467,7 @@ final class TermUITests: XCTestCase {
         Thread.sleep(forTimeInterval: 1.5)
         terminal.coordinate(withNormalizedOffset: CGVector(dx: 0.2, dy: 0.5)).press(forDuration: 0.8)
         let quote = app.descendants(matching: .any).matching(NSPredicate(format: "label == '引用到对话'")).firstMatch
-        XCTAssertTrue(quote.waitForExistence(timeout: 3))
+        XCTAssertTrue(quote.appears(within: 3))
         capture("quote-menu")
         quote.tap()
         let draft = wait("draft")

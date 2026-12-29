@@ -7,6 +7,7 @@ struct InboxRow: View, Equatable {
     let title: String
     let unread: Bool
     var draft: String?
+    var stuck: Stuck?
     let frozen: Date?
     let selected: Bool
     let stopping: Bool
@@ -16,7 +17,7 @@ struct InboxRow: View, Equatable {
     let open: () -> Void
 
     nonisolated static func == (a: Self, b: Self) -> Bool {
-        a.card == b.card && a.title == b.title && a.unread == b.unread && a.draft == b.draft && a.frozen == b.frozen
+        a.card == b.card && a.title == b.title && a.unread == b.unread && a.draft == b.draft && a.stuck == b.stuck && a.frozen == b.frozen
             && a.selected == b.selected && a.stopping == b.stopping && a.closing == b.closing && a.day == b.day && a.last == b.last
     }
 
@@ -26,7 +27,7 @@ struct InboxRow: View, Equatable {
     private var isLive: Bool { card.state == .working }
 
     var body: some View {
-        let text = RowText(card, title: title, unread: unread, draft: draft, day: day)
+        let text = RowText(card, title: title, unread: unread, draft: draft, stuck: stuck, day: day)
         Button(action: open) {
             HStack(alignment: .top, spacing: Space.m) {
                 AnimalView(kind: card.agent, pose: SceneModel.pose(card), fog: frozen != nil, beat: beat).padding(.top, 2)
@@ -60,7 +61,7 @@ struct InboxRow: View, Equatable {
         .padding(.horizontal, selected ? Space.s : 0)
         .hairlineIf(!last && !selected)
         .accessibilityElement(children: .combine)
-        .accessibilityLabel("\(text.title)，\(unread ? "新结果" : Words.state(card))")
+        .accessibilityLabel("\(text.title)，\(text.alert ?? (text.isNew ? "新结果" : Words.state(card)))")
         .accessibilityValue(value(text))
         .accessibilityIdentifier("session-\(card.id)")
     }
@@ -71,8 +72,8 @@ struct InboxRow: View, Equatable {
 
     /// A new result is a word in the colour of the text, not a coloured dot.
     private func footer(_ text: RowText) -> Text {
-        guard text.isNew else { return Text(text.footer) }
-        return Text("\(Text("新结果").fontWeight(.semibold).foregroundStyle(Tone.ink))\(String(text.footer.dropFirst(3)))")
+        guard let lead = text.alert ?? (text.isNew ? "新结果" : nil) else { return Text(text.footer) }
+        return Text("\(Text(lead).fontWeight(.semibold).foregroundStyle(text.alert == nil ? Tone.ink : Tone.bad))\(String(text.footer.dropFirst(lead.count)))")
     }
 
     private func value(_ text: RowText) -> String {
@@ -81,7 +82,7 @@ struct InboxRow: View, Equatable {
 
     private func time(_ stamp: String?) -> some View {
         HStack(alignment: .firstTextBaseline, spacing: 5) {
-            MarkView(mark: Mark(card, unread: unread), frozen: frozen != nil).alignmentGuide(.firstTextBaseline) { $0[VerticalAlignment.center] + rise }
+            MarkView(mark: stuck != nil && !isLive ? .failed : Mark(card, unread: unread), frozen: frozen != nil).alignmentGuide(.firstTextBaseline) { $0[VerticalAlignment.center] + rise }
             Group {
                 if let stamp { Text(stamp) } else { ElapsedText(start: card.stateAt, frozen: frozen) }
             }.role(.live).monospacedDigit().foregroundStyle(Tone.quiet)
@@ -114,6 +115,16 @@ struct RenamePanel: View {
     @FocusState private var focused: Bool
 
     private var trimmed: String { name.trimmingCharacters(in: .whitespacesAndNewlines) }
+    private var isSilent: Bool { app.store.of(card.id).isSilent }
+    /// The name that it has already may be longer.
+    private var issue: String? { trimmed == app.actions.title(card) ? nil : Self.issue(trimmed) }
+
+    /// The Mac takes 64 characters and counts the parts of an emoji one by one. Pure, tested.
+    nonisolated static func issue(_ name: String) -> String? {
+        var short = name
+        while short.unicodeScalars.count > 64 { short.removeLast() }
+        return short.count == name.count ? nil : "名称太长，还要去掉 \(name.count - short.count) 个字"
+    }
 
     var body: some View {
         VStack(spacing: Space.l) {
@@ -122,7 +133,7 @@ struct RenamePanel: View {
                     .role(.said).submitLabel(.done).focused($focused).onSubmit(save)
                     .padding(.leading, Space.l).frame(minHeight: Size.bar)
                     .accessibilityIdentifier("renameField")
-                    // The Mac keeps 96 characters.
+                    // A name from the Mac has at most 96 characters.
                     .onChange(of: name) { _, value in if value.count > 96 { name = String(value.prefix(96)) } }
                 Button { name = ""; focused = true } label: {
                     Image(systemName: "xmark.circle.fill").font(.system(size: 17)).foregroundStyle(Tone.dim)
@@ -132,15 +143,19 @@ struct RenamePanel: View {
                 .opacity(name.isEmpty ? 0 : 1).disabled(name.isEmpty)
             }
             .background(Tone.raised, in: Capsule())
-            Button(app.canAct(card.id) ? "保存名称" : "连上后才能改名", action: save).buttonStyle(.pill(.ink))
-                .disabled(!app.canAct(card.id) || trimmed.isEmpty)
+            if let issue {
+                Text(issue).role(.note).foregroundStyle(Tone.bad).frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, Space.l).padding(.top, -Space.s)
+                    .accessibilityIdentifier("renameIssue")
+            }
+            Button(isSilent ? "连上后才能改名" : "保存名称", action: save).buttonStyle(.pill(.ink))
+                .disabled(!app.canAct(card.id) || trimmed.isEmpty || issue != nil)
                 .accessibilityIdentifier("renameSave")
         }
         .onAppear { name = app.actions.title(card); focused = true }
     }
 
     private func save() {
-        guard app.canAct(card.id), !trimmed.isEmpty else { return }
+        guard app.canAct(card.id), !trimmed.isEmpty, issue == nil else { return }
         if trimmed != app.actions.title(card) { app.actions.rename(card.id, to: trimmed, from: .inbox) }
         done()
     }

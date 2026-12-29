@@ -16,6 +16,7 @@ import UIKit
         var plan: String?
         /// Something lies above the card.
         var isCovered = false
+        var takesEveryTick = false
     }
 
     /// The request of which every line has been in view.
@@ -33,6 +34,9 @@ import UIKit
     @ObservationIgnored private var link: CADisplayLink?
     @ObservationIgnored private var scroll: (view: UIScrollView, watches: [NSKeyValueObservation])?
     @ObservationIgnored private var quiet = 0
+    /// When another request took the place of the last one.
+    @ObservationIgnored private var renewed: TimeInterval = -.infinity
+    var isRenewed: Bool { CACurrentMediaTime() - renewed < 1 }
     /// A panel is on its way down until then.
     @ObservationIgnored private var coveredUntil: TimeInterval = 0
     static let uncovering: TimeInterval = 0.45
@@ -66,11 +70,12 @@ import UIKit
         var isMoving: Bool
 
         /// A slide ends with a long rest of movement that nobody can see.
-        func isLike(_ other: Self) -> Bool {
-            func near(_ a: CGRect, _ b: CGRect) -> Bool {
-                abs(a.minX - b.minX) < 0.5 && abs(a.minY - b.minY) < 0.5 && abs(a.maxX - b.maxX) < 0.5 && abs(a.maxY - b.maxY) < 0.5
-            }
-            return near(text, other.text) && near(buttons, other.buttons) && near(sight, other.sight)
+        func isLike(_ other: Self) -> Bool { hasPlace(of: other) && Self.near(sight, other.sight) }
+        /// Something else can grow or shrink around the card while it stands.
+        func hasPlace(of other: Self) -> Bool { Self.near(text, other.text) && Self.near(buttons, other.buttons) }
+
+        private static func near(_ a: CGRect, _ b: CGRect) -> Bool {
+            abs(a.minX - b.minX) < 0.5 && abs(a.minY - b.minY) < 0.5 && abs(a.maxX - b.maxX) < 0.5 && abs(a.maxY - b.maxY) < 0.5
         }
     }
 
@@ -80,6 +85,7 @@ import UIKit
         guard mark != self.mark else { return }
         if let old = self.mark { decisions.gate.close(old.spot) }
         if mark.prompt != self.mark?.prompt || mark.plan != self.mark?.plan { seen = Seen() }
+        if let old = self.mark, old.prompt.id != mark.prompt.id { renewed = CACurrentMediaTime() }
         if self.mark?.isCovered == true, !mark.isCovered { coveredUntil = CACurrentMediaTime() + Self.uncovering }
         self.mark = mark
         decisions.register(self, at: mark.spot)
@@ -125,11 +131,12 @@ import UIKit
         }
         let now = CACurrentMediaTime()
         // The same twice: the picture with it has been handed over in between.
-        let stands = !look.isMoving && (last.map(look.isLike) ?? false)
+        let stands = !look.isMoving && (last.map(look.hasPlace) ?? false), rests = stands && (last.map(look.isLike) ?? false)
         last = look
         note(look, now)
-        decisions.gate.painted(stands ? picture(look) : nil, at: mark.spot, now: now)
-        quiet = stands ? quiet + 1 : 0
+        if stands, scroll?.view.isDecelerating == true, let picture = picture(look) { decisions.gate.glided(picture, at: mark.spot, now: now) }
+        else { decisions.gate.painted(stands ? picture(look) : nil, at: mark.spot, now: now) }
+        quiet = rests ? quiet + 1 : 0
         // Open, or nothing more to see until something moves again.
         if quiet > 3, decisions.gate.isOpen(mark.spot, now: now) || picture(look) == nil && !seen.isWaiting(now) {
             stop()
@@ -151,7 +158,7 @@ import UIKit
         guard let mark, !mark.isCut, seen.isComplete, look.sight.intersects(look.buttons) else { return nil }
         // What a wider permission means stands above its button, in the same area.
         if mark.asking != nil, !look.sight.insetBy(dx: -2, dy: -2).contains(look.buttons) { return nil }
-        return AnswerGate.Picture(prompt: mark.prompt, asking: mark.asking, place: look.buttons)
+        return AnswerGate.Picture(prompt: mark.prompt, asking: mark.asking, place: look.buttons, takesEveryTick: mark.takesEveryTick)
     }
 
     /// Notes which lines are in view. Buttons that float over the text cover it.

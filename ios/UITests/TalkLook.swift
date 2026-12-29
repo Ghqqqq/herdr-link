@@ -23,12 +23,12 @@ final class TalkLook: XCTestCase {
             case "open":
                 app.launchArguments = ["--fixture-port", values["HL_PORT"] ?? "19711", "--screen", "session", "--session", rest, "--appearance", look] + extra
                 app.launch()
-                _ = one("sessionTitle").waitForExistence(timeout: 8)
+                _ = one("sessionTitle").appears(within: 8)
                 Thread.sleep(forTimeInterval: 1.6)
             case "inbox":
                 app.launchArguments = ["--fixture-port", values["HL_PORT"] ?? "19711", "--appearance", look] + extra
                 app.launch()
-                _ = one("inboxTitle").waitForExistence(timeout: 8)
+                _ = one("inboxTitle").appears(within: 8)
                 Thread.sleep(forTimeInterval: Double(rest) ?? 2.5)
             case "up", "down", "fastup", "fastdown", "left":
                 for _ in 0..<(Int(rest) ?? 1) {

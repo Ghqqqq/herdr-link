@@ -84,6 +84,29 @@ import XCTest
         XCTAssertEqual(app.tuning.sending["term_a"]?.effort, "low")
     }
 
+    /// When it counts says the Mac: Claude changes in the middle of a turn, others at its end.
+    func testTheMacSaysWhenItCounts() async throws {
+        let (rig, app, card) = try await rig { $0.state = .working }
+        func queued(_ message: String?) async {
+            app.tuning.choose(EngineChoice(model: "comet", effort: app.tuning.times["term_a"] == nil ? "max" : "low"), for: card)
+            XCTAssertNil(app.tuning.times["term_a"], "Not what was said about the one before")
+            rig.current.emit(HostMessage(type: "result", nonce: rig.current.sent("engine.set").last?.nonce, status: "queued", message: message))
+            await turn()
+        }
+        await queued("等 Mac 上空出来就立即生效。")
+        XCTAssertEqual(app.tuning.times["term_a"], "等 Mac 上空出来就立即生效")
+        await queued("这一轮结束后生效。")
+        XCTAssertEqual(app.tuning.times["term_a"], "这一轮结束后生效")
+        await queued(nil)
+        XCTAssertNil(app.tuning.times["term_a"], "Then the neutral words stand there")
+    }
+
+    func testTheLevelsHaveNames() {
+        XCTAssertEqual(["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"].map(EngineWords.effort), ["不想", "极浅", "浅", "中", "深", "更深", "最深", "极限"])
+        XCTAssertEqual(EngineWords.both("xhigh"), "更深 xhigh")
+        XCTAssertEqual(EngineWords.both("persistent"), "persistent", "One that nobody here knows")
+    }
+
     func testSilenceIsLookedInto() async throws {
         for (now, isWrong) in [("max", false), ("high", true)] {
             let (rig, app, card) = try await rig()

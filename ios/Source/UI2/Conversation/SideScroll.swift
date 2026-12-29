@@ -5,15 +5,20 @@ import SwiftUI
 struct SideScroll<Content: View>: View {
     /// Background that the content fades into.
     var ground: Color
+    /// A tap shows all of it, when it is wider than its place.
+    var open: (() -> Void)?
     @ViewBuilder var content: Content
     @State private var hasMore = false
+    @State private var isWide = false
 
     var body: some View {
         ScrollView(.horizontal) {
-            content.onGeometryChange(for: Bool.self) { proxy in
-                guard let seen = proxy.bounds(of: .scrollView) else { return false }
-                return proxy.size.width > seen.maxX + 6
-            } action: { hasMore = $0 }
+            content.onGeometryChange(for: [Bool].self) { proxy in
+                guard let seen = proxy.bounds(of: .scrollView) else { return [false, false] }
+                return [proxy.size.width > seen.maxX + 6, proxy.size.width > seen.width + 6]
+            } action: { hasMore = $0[0]; isWide = $0[1] }
+                .contentShape(Rectangle())
+                .gesture(open.flatMap { open in isWide ? TapGesture().onEnded(open) : nil })
         }
         .scrollIndicators(.hidden)
         .scrollBounceBehavior(.basedOnSize, axes: .horizontal)

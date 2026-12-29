@@ -66,7 +66,7 @@ enum FeedRow: Equatable, Identifiable {
         return rows
     }
 
-    private enum Run {
+    fileprivate enum Run {
         case none, tools, edits, dispatch, reports
         init(_ item: FeedItem) {
             switch item.kind {
@@ -78,7 +78,7 @@ enum FeedRow: Equatable, Identifiable {
         }
     }
 
-    private static func finish(_ kind: Run, _ run: [FeedItem], into rows: inout [FeedRow]) {
+    fileprivate static func finish(_ kind: Run, _ run: [FeedItem], into rows: inout [FeedRow]) {
         guard !run.isEmpty else { return }
         switch kind {
         case .none: break
@@ -103,28 +103,97 @@ struct FeedDeck: Equatable {
     /// Place of every item, so that a window can be kept by an item.
     private var places: [String: Int] = [:]
 
+    private var sources: [String] = []
+    private var asks: [Int] = []
+    /// The time in force after each row, including ones with no time.
+    private var ends: [Int64?] = []
+
     static let pause: Int64 = 45 * 60_000
 
     init(_ items: [FeedItem] = []) {
         rows = FeedRow.build(items)
+        sources = items.map(\.id)
         places.reserveCapacity(items.count)
-        var last: Int64?
-        for (index, row) in rows.enumerated() {
-            for item in row.items { places[item.id] = index }
-            let start = row.items.first?.at
-            if row.isAsk, let start, let last, start - last >= Self.pause { times[row.id] = start }
-            last = row.items.last?.at ?? start ?? last
-        }
+        for index in rows.indices { indexRow(index) }
     }
 
     func place(of item: String?) -> Int? { item.flatMap { places[$0] } }
-    var lastAsk: Int? { rows.lastIndex(where: \.isAsk) }
+    var lastAsk: Int? { asks.last }
+
+    private mutating func indexRow(_ index: Int) {
+        let row = rows[index], last = ends.last ?? nil, start = row.items.first?.at
+        for item in row.items { places[item.id] = index }
+        if row.isAsk {
+            asks.append(index)
+            if let start, let last, start - last >= Self.pause { times[row.id] = start }
+        }
+        ends.append(row.items.last?.at ?? start ?? last)
+    }
+
+    private mutating func markLast(_ last: Bool) {
+        if let index = asks.last, case .user(let user, _) = rows[index] { rows[index] = .user(user, last: last) }
+    }
+
+    /// Only the last run can meet the new items. The first two edits or
+    /// reports can still be separate rows. A longer run keeps all its places.
+    private mutating func finish(_ run: [FeedItem], kind: FeedRow.Run) {
+        let index = rows.count
+        FeedRow.finish(kind, run, into: &rows)
+        if run.count > 3 {
+            places[run[run.count - 1].id] = index
+            ends.append(run.last?.at ?? run.first?.at ?? ends.last ?? nil)
+        } else {
+            for i in index..<rows.count { indexRow(i) }
+        }
+    }
+
+    mutating func replaceTail(from first: Int, with items: [FeedItem], visit: () -> Void) {
+        while sources.count > first {
+            visit()
+            guard places.removeValue(forKey: sources.removeLast()) != nil else { continue }
+            ends.removeLast()
+            if rows.last?.isAsk == true {
+                times[rows.removeLast().id] = nil
+                asks.removeLast()
+                markLast(true)
+            } else {
+                var run = rows.removeLast().items
+                if run.count > 1 {
+                    run.removeLast()
+                    finish(run, kind: FeedRow.Run(run[0]))
+                }
+            }
+        }
+        for i in first..<items.count {
+            visit()
+            let item = items[i], kind = FeedRow.Run(item)
+            sources.append(item.id)
+            if kind != .none, i > 0, FeedRow.Run(items[i - 1]) == kind {
+                var run = rows.removeLast().items
+                ends.removeLast()
+                if run.count == 1, i > 1, FeedRow.Run(items[i - 2]) == kind {
+                    run.insert(contentsOf: rows.removeLast().items, at: 0)
+                    ends.removeLast()
+                }
+                run.append(item)
+                finish(run, kind: kind)
+            } else if let row = FeedRow.build([item]).first {
+                if row.isAsk { markLast(false) }
+                rows.append(row)
+                indexRow(rows.count - 1)
+            }
+        }
+    }
 }
 
-/// Keeps the newest deck. Comparing is free while nothing has changed, because
-/// both lists share their storage then.
+/// Each screen keeps one deck. A missed update or a different record needs
+/// a fresh one, otherwise only the changed tail is dealt again.
 @MainActor final class FeedDealer {
-    private var items: [FeedItem] = []
+    #if DEBUG
+    var visits = 0
+    #endif
+    private weak var owner: Conversation?
+    private var revision = -1
     private var deck = FeedDeck()
     private var plan: (item: FeedItem, prompt: Prompt, isSame: Bool)?
 
@@ -136,11 +205,22 @@ struct FeedDeck: Equatable {
         return isSame
     }
 
-    func deck(_ new: [FeedItem]) -> FeedDeck {
-        if new != items {
-            items = new
-            deck = FeedDeck(new)
+    func deck(_ chat: Conversation) -> FeedDeck {
+        guard owner !== chat || revision != chat.revision else { return deck }
+        if owner === chat, revision + 1 == chat.revision, let first = chat.changedFrom, chat.items.count - first <= 80 {
+            deck.replaceTail(from: first, with: chat.items) {
+                #if DEBUG
+                visits += 1
+                #endif
+            }
+        } else {
+            #if DEBUG
+            visits += chat.items.count
+            #endif
+            deck = FeedDeck(chat.items)
         }
+        owner = chat
+        revision = chat.revision
         return deck
     }
 }
@@ -153,15 +233,36 @@ struct DiffRows: Equatable, Sendable {
         var kind: Kind
         var number: Int?
         var text: String
+        /// Goes on with the line above it.
+        var isMore = false
+    }
+
+    /// The same for lines that break: nothing is left out. In pieces, because one picture has a limit.
+    var pieces: [Row] {
+        let length = 600
+        guard rows.contains(where: { $0.text.utf8.count > length }) else { return rows }
+        return rows.flatMap { row -> [Row] in
+            guard row.text.utf8.count > length, row.text.count > length else { return [row] }
+            var pieces: [Row] = [], rest = Substring(row.text)
+            while !rest.isEmpty {
+                pieces.append(Row(id: pieces.isEmpty ? row.id : -(row.id * 1_000 + pieces.count), kind: row.kind, number: pieces.isEmpty ? row.number : nil,
+                                  text: String(rest.prefix(length)), isMore: !pieces.isEmpty))
+                rest = rest.dropFirst(length)
+            }
+            return pieces
+        }
     }
 
     var rows: [Row] = []
+    /// As the Mac sent it, for copying.
+    var source: String
     var added = 0
     var deleted = 0
     /// Longest line in columns. Chinese characters count for more.
     var columns: Double = 0
 
     init(_ raw: String) {
+        source = raw
         let files = Diff.parse(raw)
         for file in files {
             added += file.additions

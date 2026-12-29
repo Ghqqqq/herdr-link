@@ -5,6 +5,8 @@ import SwiftUI
 @MainActor @Observable final class History {
     private struct Listing {
         var chats: [PastChat] = []
+        /// Only panes confirmed with this list can be opened without asking the Mac again.
+        var open: [String: DraftRecipient] = [:]
         /// Where the next page begins.
         var after: String?
     }
@@ -52,11 +54,34 @@ import SwiftUI
     var chats: [PastChat] { (found ?? all).chats }
     private var isPlain: Bool { agent == nil && query.allSatisfy(\.isWhitespace) }
 
-    func show(in column: Column, of mac: AppStore? = nil) {
+    /// What was looked for when one was opened. Whoever comes back from it goes on with the same list.
+    @ObservationIgnored private var left: (query: String, agent: AgentKind?)?
+
+    /// “/resume” alone. The list of the assistant has over a thousand entries on some Macs, ten at a
+    /// time and without a search. With a name behind it the Mac can do it. Pure, tested.
+    nonisolated static func isAsked(_ text: String) -> Bool { ["/resume", "／resume"].contains(text.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()) }
+
+    /// What somebody was about to send asks for this list. True: it is open now, for that assistant.
+    func opens(for text: String, from card: SessionCard?, in column: Column) -> Bool {
+        guard let card, card.canReceiveDraft, Self.isAsked(text) else { return false }
+        let mac = macs.of(card.id)
+        // With files it is ordinary text.
+        guard mac.hasHistory, mac.files(in: card.id).isEmpty else { return false }
+        show(in: column, of: mac, only: card.agent)
+        return true
+    }
+
+    /// `words`: what it looks for at once.
+    func show(in column: Column, of mac: AppStore? = nil, looking words: String = "", only kind: AgentKind? = nil) {
+        let mac = mac ?? macs.front, before = words.isEmpty && mac === store && (kind == nil || kind == left?.agent) ? left : nil
+        left = nil
         clear()
-        change(to: mac ?? macs.front)
+        change(to: mac)
         all.chats = store.keptHistory
         self.column = column
+        query = before?.query ?? words
+        agent = kind ?? before?.agent
+        // Not after the pause that waits for more letters.
         fetch()
     }
 
@@ -71,6 +96,7 @@ import SwiftUI
         clear()
         attempt = nil
         opening = nil
+        left = nil
         store = macs.front
     }
 
@@ -97,7 +123,7 @@ import SwiftUI
     private func search() {
         refusal = nil
         searches += 1
-        found = isPlain ? nil : Listing(chats: all.chats.filter { $0.matches(query, agent) })
+        found = isPlain ? nil : Listing(chats: all.chats.filter { $0.matches(query, agent) }, open: all.open)
         if isPlain, isFresh {
             task?.cancel()
             phase = .ready
@@ -138,7 +164,12 @@ import SwiftUI
                     if start != nil, answer != nil { fetch() } else { phase = .failed }
                     return
                 }
-                list.chats += chats.filter { new in !list.chats.contains { $0.ref == new.ref } }
+                for chat in chats where !list.chats.contains(where: { $0.ref == chat.ref }) {
+                    list.chats.append(chat)
+                    if let id = chat.open, let card = store.sessions.first(where: { $0.id == id && $0.agent == chat.agent }) {
+                        list.open[chat.ref] = DraftRecipient(card)
+                    }
+                }
                 list.after = answer?.after
                 // The first time the Mac knows only some of them. The list grows
                 // with them, but one that is there already never gets shorter.
@@ -185,7 +216,10 @@ import SwiftUI
     func open(_ chat: PastChat, app: AppModel) {
         guard opening == nil else { return }
         refusal = nil
-        if let id = chat.open, store.sessions.contains(where: { $0.id == id }) {
+        if let id = chat.open, let owner = (found ?? all).open[chat.ref], chats.contains(chat),
+           let card = store.sessions.first(where: { $0.id == id && $0.agent == owner.agent }),
+           card.key == owner.key || card.replaces(owner.key, for: owner.agent) {
+            left = (query, agent)
             close()
             app.router.open(id)
             return
@@ -212,7 +246,9 @@ import SwiftUI
             opening = nil
             var reason: String?
             switch pending.state {
-            case .done: return close()
+            case .done:
+                left = (query, self.agent)
+                return close()
             case .rejected(let said): reason = said
             case .unknown, .sending: break
             }
@@ -237,8 +273,14 @@ import SwiftUI
 
     private func renewed(_ chat: PastChat) async -> PastChat? {
         fetch()
-        await task?.value
-        return chats.first { $0.isSame(as: chat) && $0.ref != chat.ref }
+        let request = task
+        await request?.value
+        // There may be more pages, some Macs have over a thousand entries. One that agrees in title,
+        // folder, last words and to the millisecond is not on one of them as well.
+        guard request?.isCancelled == false, phase == .ready else { return nil }
+        let matches = chats.filter { $0.isSame(as: chat) }
+        guard matches.count == 1, let match = matches.first, match.ref != chat.ref, match.gone != true else { return nil }
+        return match
     }
 }
 

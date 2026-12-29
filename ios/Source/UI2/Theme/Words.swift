@@ -42,11 +42,21 @@ enum Words {
         return card.state == .working ? card.activity : card.preview
     }
 
+    /// A session whose message did not arrive, or may not have.
+    static func stuck(_ stuck: Stuck) -> String { stuck.failed > 0 ? "有消息没发出去" : "送达待核对" }
+
+    /// The same for the whole inbox. Nil: everything has arrived.
+    static func stuck(_ all: [Stuck]) -> String? {
+        let failed = all.reduce(0) { $0 + $1.failed }, uncertain = all.reduce(0) { $0 + $1.uncertain }
+        return failed > 0 ? "\(failed) 条消息没发出去" : uncertain > 0 ? "\(uncertain) 条消息待核对" : nil
+    }
+
     static func crew(_ counts: CrewCounts) -> String {
         var parts: [String] = []
         if counts.running > 0 { parts.append("\(counts.running) 个 worker 在跑") }
         if counts.waiting > 0 { parts.append(parts.isEmpty ? "\(counts.waiting) 个 worker 在等主会话" : "\(counts.waiting) 个在等主会话") }
         if parts.isEmpty { parts.append("\(counts.done + counts.failed) 个 worker 已完成") }
+        else if counts.failed > 0 { parts.append("\(counts.failed) 个没做完") }
         return parts.joined(separator: "，")
     }
 

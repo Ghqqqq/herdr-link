@@ -146,7 +146,22 @@ enum FeedWords {
         return result
     }
 
+    /// Lines that changed, or more files than the line itself can name.
+    static func canOpen(_ changes: [FeedItem]) -> Bool {
+        changes.count > 1 || changes.contains { $0.more == true || ($0.files?.count ?? 0) > 1 }
+    }
+
+    /// With the folder, because two files can have the same name.
+    static func spoken(_ change: Change) -> String {
+        [change.title, change.folder.isEmpty ? nil : "在 \(change.folder)", change.remark, "新增 \(change.added) 行", "删除 \(change.deleted) 行"].compactMap { $0 }.joined(separator: "，")
+    }
+
     // MARK: Messages
+
+    /// A message that is used again, and what becomes of the first one.
+    static func again(hasDraft: Bool, hasFiles: Bool) -> [String] {
+        [hasDraft ? "追加到草稿" : "修改后重新发送", hasFiles ? "原来那条不变，附件要重新选" : "原来那条不变"]
+    }
 
     struct Ask: Equatable {
         var pictures: Int

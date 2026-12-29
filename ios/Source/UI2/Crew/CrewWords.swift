@@ -14,11 +14,12 @@ enum CrewWords {
         return parts.joined(separator: "，")
     }
 
-    /// Only what is still going on. The animals next to it show the rest.
+    /// What is still going on, and what went wrong. The animals next to it show the rest.
     static func brief(_ crew: CrewState) -> String {
-        let parts = [crew.running.isEmpty ? nil : "\(crew.running.count) 个在跑", crew.waiting.isEmpty ? nil : "\(crew.waiting.count) 个在等"]
-        let text = parts.compactMap { $0 }.joined(separator: "，")
-        return text.isEmpty ? headline(crew) : text
+        guard !crew.running.isEmpty || !crew.waiting.isEmpty else { return headline(crew) }
+        var crew = crew
+        crew.workers.removeAll { ![.running, .waiting, .failed].contains($0.state) }
+        return headline(crew)
     }
 
     /// What stands at the right edge instead of a time, when there is something to say.

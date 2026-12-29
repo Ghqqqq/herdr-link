@@ -14,14 +14,24 @@ struct ComposerRules: Equatable {
     var showsStop: Bool
     /// Why the text cannot be sent as it is.
     var issue: String?
+    /// How much more fits, once that is not much.
+    var rest: String?
     /// A message can call a command. An answer cannot.
     var takesCommands = false
 
     /// `gone`: the session was closed on the Mac. `target`: who would get the
     /// draft now. Only the assistant it was begun for may.
-    init(card: SessionCard?, turn: Turn, draft: String, online: Bool, marked: Bool, gone: Bool = false, target: DraftTarget = .same, accepts: Bool = true, files: [Attachment] = []) {
+    init(card: SessionCard?, turn: Turn, draft: String, online: Bool, marked: Bool, gone: Bool = false, target: DraftTarget = .same, accepts: Bool = true, files: [Attachment] = [], reading: Bool = false) {
         let blank = draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         issue = blank ? nil : InputRule.issue(draft, submit: true)
+        let bytes = draft.utf8.count, room = InputRule.capacity - bytes
+        if !blank, room < InputRule.capacity / 10 {
+            // The Mac counts bytes, a person counts characters: of the kind that this text is made of.
+            // The beginning of a very long one is enough for that.
+            let part = draft.prefix(InputRule.capacity), count = Double(abs(room)) * Double(part.count) / Double(part.utf8.count)
+            if room < 0 { issue = "超出约 \(Int(count.rounded(.up))) 字，请分段发送" }
+            else { rest = count < 1 ? "已经写满" : "还能写约 \(Int(count)) 字" }
+        }
         let ready = !blank && !marked && issue == nil
         showsStop = false
         if gone {
@@ -53,8 +63,8 @@ struct ComposerRules: Equatable {
         placeholder = !online ? "先写好，连上后送出" : working ? "补充一句" : "回一句"
         issue = issue ?? FileRules.issue(files)
         // Files need no words. With them a “/” is one.
-        send = (ready || blank && !files.isEmpty && !marked) && issue == nil && mine ? .message : nil
-        takesCommands = mine && files.isEmpty
+        send = (ready || blank && (!files.isEmpty || reading) && !marked) && issue == nil && mine ? .message : nil
+        takesCommands = mine && files.isEmpty && !reading
         // Only the main turn can be stopped. Workers are not a reason for the key.
         showsStop = working && online
     }
@@ -115,6 +125,7 @@ struct Composer: View {
     let sent: () -> Void
     @Environment(AppModel.self) private var app
     @Environment(Pane.self) private var pane
+    @Environment(\.dynamicTypeSize) private var type
     @State private var isTall = false
     /// “放着”: the user has read for whom the draft is.
     @State private var isLeft = false
@@ -127,7 +138,8 @@ struct Composer: View {
     private var rules: ComposerRules {
         let turn = FeedWords.turn(chat.turn, card, hasRecord: chat.unavailable == nil)
         return ComposerRules(card: card, turn: turn, draft: chat.draft, online: app.canAct, marked: focus.isMarked, gone: chat.isGone, target: chat.draftTarget,
-                             accepts: app.decisions.accepts(chat.id), files: app.store.files(in: chat.id))
+                             accepts: app.decisions.accepts(chat.id), files: app.store.files(in: chat.id),
+                             reading: app.store.of(chat.id).desk.reading[chat.id]?.isEmpty == false)
     }
 
     var body: some View {
@@ -153,11 +165,14 @@ struct Composer: View {
             if !chat.isGone, let owner = DraftOwner(chat.draftTarget, card: card, leftBy: leftBy, draft: chat.draft, files: app.store.files(in: chat.id).count) {
                 note(owner).onGeometryChange(for: CGFloat.self) { $0.size.height } action: { noteHeight = $0 + 6 }.onDisappear { noteHeight = 0 }
             }
-            if let issue = rules.issue {
-                Text(issue).role(.note).foregroundStyle(Tone.bad).padding(.leading, Space.l).accessibilityIdentifier("draftIssue")
+            // A large editor has its place for the number below.
+            if let words = rules.issue ?? (isTall ? nil : rules.rest) {
+                Text(words).role(.note).monospacedDigit().foregroundStyle(rules.issue == nil ? Tone.dim : Tone.bad).padding(.leading, Space.l).accessibilityIdentifier("draftIssue")
             }
             ZStack(alignment: .bottom) {
-                MessageEditor(text: writing($chat.draft, under: shown), focus: focus, placeholder: rules.placeholder, height: isTall ? tallHeight : nil,
+                MessageEditor(text: writing($chat.draft, under: shown), focus: focus, placeholder: rules.placeholder,
+                              // Five lines of very large text push the keys behind the keyboard.
+                              maxLines: type.isAccessibilitySize ? 3 : 5, height: isTall ? tallHeight : nil,
                               onReturn: { returned(rules) }, composing: { composing($0, under: shown) },
                               onPicture: takesFiles ? { app.store.of(chat.id).desk.take(Clipboard.pictures(), for: chat.id) } : nil)
                     .padding(.leading, isTall || left == 0 ? Space.l - 3 : left + Space.xs)
@@ -171,7 +186,7 @@ struct Composer: View {
                     // The placeholder comes first, the model takes what is left.
                     if showsEngine { Text(rules.placeholder).role(.said).lineLimit(1).padding(.leading, focus.isActive ? 0 : Space.l).layoutPriority(1).hidden() }
                     Spacer(minLength: 0)
-                    if isTall { Text("\(chat.draft.count) 字").role(.note).monospacedDigit().foregroundStyle(Tone.quiet).frame(minHeight: Size.bar).padding(.trailing, Space.s) }
+                    if isTall { Text(rules.rest ?? "\(chat.draft.count) 字").role(.note).monospacedDigit().foregroundStyle(Tone.quiet).frame(minHeight: Size.bar).padding(.trailing, Space.s) }
                     if showsEngine, let card { EngineKey(card: card) { focus.dismiss(); app.tuning.show(card.id) } }
                     if showsSlash { BarKey(symbol: "line.diagonal", label: "命令", id: "slash", size: 18) { chat.draft = "/"; focus.focus() } }
                     if rules.showsStop {
@@ -315,6 +330,7 @@ struct Composer: View {
         // A request can have come up in this moment. The text would answer it.
         guard rules.takesCommands else { return }
         focus.commit()
+        if opensPast(command.name) { return }
         chat.draft = command.hint.isEmpty ? command.name : command.name + " "
         if command.hint.isEmpty { submit(rules) } else { Haptic.tick.play(); focus.focus() }
     }
@@ -368,9 +384,19 @@ struct Composer: View {
         if rules.send != nil { submit(rules) }
     }
 
+    /// “/resume” alone: the phone has that list itself, with everything in it and a search.
+    private func opensPast(_ text: String) -> Bool {
+        guard app.history.opens(for: text, from: card, in: pane.column) else { return false }
+        focus.dismiss()
+        asking = nil
+        chat.draft = ""
+        return true
+    }
+
     private func submit(_ rules: ComposerRules) {
         switch rules.send {
         case .message:
+            if opensPast(chat.draft) { return }
             guard app.decisions.isMessage(in: chat.id) else { app.toaster.show(Decisions.gone, in: .session); return }
             if let command = CommandSearch.called(chat.draft, in: commands(rules)) {
                 if command.careful, asking != command { asking = command; return }

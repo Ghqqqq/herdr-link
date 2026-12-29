@@ -1,4 +1,5 @@
 import XCTest
+import SwiftUI
 @testable import HerdrLink
 
 @MainActor final class PictureTests: XCTestCase {
@@ -76,6 +77,7 @@ import XCTest
 
     private func open(_ count: Int = 5) throws -> (Rig, AppStore, Conversation) {
         let rig = Rig(), store = try rig.online(), chat = store.conversation(rig.id)
+        rig.current.emit(HostMessage(type: "welcome", features: ["feed.picture"]))
         kept += [rig, store]
         chat.open()
         rig.current.snapshot(rig.id, items: (0..<count).map { FeedItem(id: "t\($0)", kind: .tool, pictures: [.init(w: 4, h: 4), .init(w: 8, h: 4)]) })
@@ -151,5 +153,104 @@ import XCTest
         XCTAssertEqual(rig.current.sent("feed.picture").count, 5)
         Purge.run()
         XCTAssertNil(ShotLine.known(shot(3), in: chat), "It leaves with its Mac")
+    }
+}
+
+extension PictureTests {
+    func testOnlyPicturesNearTheScreenAreAskedFor() async throws {
+        Purge.run()
+        defer { Purge.run() }
+        let (rig, store, chat) = try open(100)
+        let app = AppModel(store: store), pane = app.pane(.session)
+        pane.isShown = true
+        let shots = Shot.all(chat.items).filter { $0.number == 0 }
+        let jpeg = Self.jpeg.base64EncodedString(), before = Conversation.decodes.counts
+        rig.current.onWrite = { [weak socket = rig.current] command in
+            guard command.type == "feed.picture" else { return }
+            socket?.emit(HostMessage(type: "feed.picture", id: command.id, nonce: command.nonce, jpeg: jpeg))
+        }
+        let start = CACurrentMediaTime()
+        let window = try feedWindow(ScrollView {
+            VStack(spacing: 0) {
+                ForEach(shots) { shot in PictureStrip(shots: [shot], chat: chat) }
+            }
+        }.environment(app).environment(pane))
+        defer { window.isHidden = true }
+        await wait { ShotLine.known(shots[0], in: chat) != nil }
+        let ms = (CACurrentMediaTime() - start) * 1000
+        try await Task.sleep(for: .milliseconds(250))
+        let count = rig.current.sent("feed.picture").count, after = Conversation.decodes.counts
+        print("FEED pictures \(count) main \(after.main - before.main) background \(after.background - before.background) first ms \(ms)")
+        XCTAssertTrue((2...6).contains(count))
+        XCTAssertEqual(after.main, before.main)
+        XCTAssertEqual(after.background - before.background, count)
+        XCTAssertNil(ShotLine.known(shots[99], in: chat))
+        var views: [UIView] = [window], found: UIScrollView?
+        while let view = views.popLast() {
+            if let scroll = view as? UIScrollView { found = scroll; break }
+            views += view.subviews
+        }
+        let scroll = try XCTUnwrap(found), height = scroll.contentSize.height
+        let cost = try XCTUnwrap(ShotLine.known(shots[0], in: chat))
+        XCTAssertEqual(ShotLine.decodedBytes, count * cost.bytesPerRow * cost.height)
+        print("FEED decoded bytes \(ShotLine.decodedBytes) cost \(cost.bytesPerRow * cost.height)")
+        scroll.contentOffset.y = height - scroll.bounds.height
+        await wait { ShotLine.known(shots[99], in: chat) != nil && ShotLine.known(shots[0], in: chat) == nil }
+        XCTAssertNil(ShotLine.known(shots[0], in: chat))
+        XCTAssertNotNil(ShotLine.known(shots[99], in: chat))
+        let requests = rig.current.sent("feed.picture").count
+        XCTAssertLessThanOrEqual(requests, count + 6)
+        XCTAssertLessThanOrEqual(ShotLine.decodedBytes, 6 * cost.bytesPerRow * cost.height)
+        scroll.contentOffset.y = 0
+        await wait { ShotLine.known(shots[0], in: chat) != nil }
+        XCTAssertNotNil(ShotLine.known(shots[0], in: chat))
+        XCTAssertEqual(rig.current.sent("feed.picture").count, requests, "On the way back only the JPEG needs decoding")
+        XCTAssertEqual(scroll.contentSize.height, height, accuracy: 0.5)
+        // Scroll, leave and return on separate frames. SwiftUI suppresses
+        // the third change of a task's id in a single frame.
+        try await Task.sleep(for: .milliseconds(50))
+        pane.isShown = false
+        await wait { ShotLine.decodedBytes == 0 }
+        XCTAssertEqual(ShotLine.decodedBytes, 0)
+        Purge.run()
+        try await Task.sleep(for: .milliseconds(50))
+        XCTAssertEqual(ShotLine.decodedBytes, 0)
+        XCTAssertEqual(rig.current.sent("feed.picture").count, requests)
+        pane.isShown = true
+        await wait { ShotLine.known(shots[0], in: chat) != nil }
+        XCTAssertNotNil(ShotLine.known(shots[0], in: chat))
+        XCTAssertGreaterThan(rig.current.sent("feed.picture").count, requests)
+        XCTAssertEqual(scroll.contentSize.height, height, accuracy: 0.5)
+    }
+}
+
+extension PictureTests {
+    func testAnotherMacWithoutPictureSupportGetsNoRequest() async throws {
+        let (rig, _, chat) = try open()
+        rig.current.welcome()
+        rig.current.onWrite = { [weak socket = rig.current] request in
+            if request.type == "feed.picture" { socket?.emit(HostMessage(type: "error", nonce: request.nonce, code: "gone")) }
+        }
+        do { _ = try await chat.picture("t0", 0, .small); XCTFail() } catch { XCTAssertEqual(error as? LinkIssue, .unavailable) }
+        XCTAssertTrue(rig.current.sent("feed.picture").isEmpty)
+    }
+}
+
+extension PictureTests {
+    func testTheThumbnailCacheChargesBytes() {
+        let cache = ShotCache<String>("testShots", bytes: 12), epoch = Purge.epoch
+        cache.keep("first", for: "a", bytes: 9, since: epoch)
+        cache.keep("second", for: "b", bytes: 3, since: epoch)
+        XCTAssertEqual(cache["a"], "first")
+        cache.keep("third", for: "c", bytes: 2, since: epoch)
+        XCTAssertNil(cache["b"])
+        XCTAssertEqual(cache.bytes, 11)
+        cache.keep("fourth", for: "d", bytes: 13, since: epoch)
+        XCTAssertNil(cache["d"])
+        cache.keep("same", for: "a", bytes: 4, since: epoch)
+        XCTAssertEqual(cache.bytes, 6)
+        Purge.run()
+        cache.keep("late", for: "e", bytes: 8, since: epoch)
+        XCTAssertEqual(cache.bytes, 0)
     }
 }

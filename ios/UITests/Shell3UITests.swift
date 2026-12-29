@@ -15,7 +15,7 @@ final class Shell3UITests: WalkCase {
         XCTAssertTrue(app.keyboards.firstMatch.exists)
         capture("fold-before")
         pose(.outer)
-        XCTAssertTrue(app.keyboards.firstMatch.waitForNonExistence(timeout: 3), "Nobody sees the editor any more")
+        XCTAssertTrue(app.keyboards.firstMatch.disappears(within: 3), "Nobody sees the editor any more")
         capture("fold-after")
         tap("terminalBack")
         XCTAssertEqual(wait("draft").value as? String, "kept")
@@ -33,10 +33,11 @@ final class Shell3UITests: WalkCase {
     func testTheAppSwitcherShowsNothingOfAShareSheet() {
         launch("--screen", "session", "--session", "term_done", latency: 100)
         wait("draft")
-        settle(1)
-        labelled("减少重复读取").press(forDuration: 1.1)
+        let answer = labelled("减少重复读取")
+        XCTAssertTrue(answer.appears(within: 6))
+        answer.press(forDuration: 1.1)
         let share = app.buttons["分享"]
-        XCTAssertTrue(share.waitForExistence(timeout: 3))
+        XCTAssertTrue(share.appears(within: 3))
         share.tap()
         settle(2)
         capture("share-open")
@@ -55,7 +56,7 @@ final class Shell3UITests: WalkCase {
         app.activate()
         XCTAssertTrue(app.wait(for: .runningForeground, timeout: 5))
         gone("privacyCover")
-        XCTAssertTrue(app.keyboards.firstMatch.waitForExistence(timeout: 3))
+        XCTAssertTrue(app.keyboards.firstMatch.appears(within: 3))
         capture("switcher-returned")
     }
 
@@ -63,7 +64,7 @@ final class Shell3UITests: WalkCase {
     func testTheAppSwitcherWithPinyinInProgress() throws {
         launch("--screen", "session", "--session", "term_done", latency: 100)
         tap("draft")
-        XCTAssertTrue(app.keyboards.firstMatch.waitForExistence(timeout: 4))
+        XCTAssertTrue(app.keyboards.firstMatch.appears(within: 4))
         for _ in 0..<4 {
             for key in ["m", "i"] { app.keyboards.keys[key].firstMatch.tap() }
             settle(0.4)
@@ -86,7 +87,7 @@ final class Shell3UITests: WalkCase {
         app.activate()
         XCTAssertTrue(app.wait(for: .runningForeground, timeout: 5))
         gone("privacyCover")
-        XCTAssertTrue(app.keyboards.firstMatch.waitForExistence(timeout: 3))
+        XCTAssertTrue(app.keyboards.firstMatch.appears(within: 3))
         settle(1)
         app.enter("!")
         XCTAssertEqual(item("draft").value as? String, "private words!")

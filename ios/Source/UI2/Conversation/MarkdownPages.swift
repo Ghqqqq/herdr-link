@@ -141,6 +141,24 @@ enum MarkdownPages {
 
     static func blocks(_ text: String) -> [Block] { page(text).blocks }
 
+    static func cached(_ text: String, exact: Bool = false) -> Page? {
+        cache[exact ? "\u{0}" + text : text]
+    }
+
+    /// Overlapping windows and repeated answers share the same parse.
+    private actor Reader {
+        func read(_ text: String, since epoch: Int, exact: Bool) -> Page? {
+            guard !Task.isCancelled, epoch == Purge.epoch else { return nil }
+            return page(text, since: epoch, exact: exact)
+        }
+    }
+    private static let reader = Reader()
+
+    static func prepared(_ text: String, since epoch: Int, exact: Bool = false) async -> Page? {
+        let value = await reader.read(text, since: epoch, exact: exact)
+        return !Task.isCancelled && epoch == Purge.epoch ? value : nil
+    }
+
     /// `epoch`: `Purge.epoch` from the moment when the text was read.
     /// `exact`: no path is shortened and no link is touched, see `PlanPage`.
     static func page(_ text: String, since epoch: Int = Purge.epoch, exact: Bool = false) -> Page {
@@ -199,7 +217,7 @@ enum MarkdownPages {
 
     private static func parse(_ text: String, depth: Int, _ budget: inout Budget, _ exact: Bool) -> [Block] {
         var result: [Block] = []
-        for block in Markdown.parse(text) {
+        for block in Markdown.parse(text, limit: budget.left) {
             guard budget.take(1) == 1 else { break }
             switch block.kind {
             case .quote(let words):
@@ -225,7 +243,7 @@ enum MarkdownPages {
     nonisolated static func prepare(_ texts: [String], since epoch: Int) async {
         for text in texts {
             guard !Task.isCancelled, epoch == Purge.epoch else { return }
-            _ = page(text, since: epoch)
+            _ = await prepared(text, since: epoch)
         }
     }
 

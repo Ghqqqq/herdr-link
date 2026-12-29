@@ -7,10 +7,11 @@ struct FeedRowView: View, Equatable {
     let row: FeedRow
     /// Time above the row, after a pause.
     var time: Int64?
+    let page: MarkdownPages.Page?
     let chat: Conversation
     let memory: FeedMemory
 
-    nonisolated static func == (a: Self, b: Self) -> Bool { a.row == b.row && a.time == b.time }
+    nonisolated static func == (a: Self, b: Self) -> Bool { a.row == b.row && a.time == b.time && (a.page == nil) == (b.page == nil) }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -25,17 +26,26 @@ struct FeedRowView: View, Equatable {
     @ViewBuilder private var content: some View {
         switch row {
         case .user(let item, let last): UserRow(item: item, last: last, chat: chat, memory: memory)
-        case .assistant(let item): AssistantRow(item: item, chat: chat, memory: memory)
+        case .assistant(let item):
+            if let page { AssistantRow(item: item, page: page, chat: chat, memory: memory) }
+            else { reserved }
         case .activity(let items): ActivityRow(id: row.id, items: items, chat: chat, memory: memory)
         case .edit(let item): EditRow(items: [item], chat: chat, memory: memory)
         case .edits(let items): EditRow(items: items, chat: chat, memory: memory)
         case .question(let item): QuestionRow(item: item)
-        case .plan(let item): PlanRow(item: item, memory: memory)
+        case .plan(let item):
+            if let page { PlanRow(item: item, page: page, memory: memory) }
+            else { reserved }
         case .notice(let item): NoticeRow(item: item)
         case .dispatch(let items): DispatchRow(items: items, memory: memory)
         case .worker(let item): WorkerEventRow(item: item, memory: memory)
         case .reports(let items): ReportsRow(items: items, memory: memory)
         }
+    }
+
+    /// A replacement has no links or pictures from the old version.
+    private var reserved: some View {
+        Color.clear.frame(height: memory.keeper.height(of: row.id)).accessibilityHidden(true)
     }
 
     /// Space above a row. A message by the user begins a new part. Lines about
@@ -119,6 +129,7 @@ private struct QuestionRow: View {
 /// only in what they stand on.
 struct PlanText: View {
     let text: String
+    let page: MarkdownPages.Page
     var ground: Color = Tone.surface
     /// Opens what is too long for this place.
     var read: ((Reading) -> Void)?
@@ -126,7 +137,7 @@ struct PlanText: View {
         let plan = FeedWords.plan(text)
         VStack(alignment: .leading, spacing: 10) {
             Text(plan.title).role(.section).foregroundStyle(Tone.ink).fixedSize(horizontal: false, vertical: true).accessibilityAddTraits(.isHeader)
-            MarkdownView(text: plan.body, ground: ground, isPart: true, read: read)
+            MarkdownView(text: plan.body, prepared: page, ground: ground, isPart: true, read: read)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
     }
@@ -134,6 +145,7 @@ struct PlanText: View {
 
 private struct PlanRow: View {
     let item: FeedItem
+    let page: MarkdownPages.Page
     let memory: FeedMemory
     @State private var height: CGFloat = 0
     /// Height of a folded plan. A plan that is only a little longer stays open.
@@ -142,7 +154,7 @@ private struct PlanRow: View {
     var body: some View {
         let isLong = height > fold * 1.25, open = memory.isOpen(item.id)
         VStack(spacing: 0) {
-            PlanText(text: item.text ?? "") { memory.reading = $0 }
+            PlanText(text: item.text ?? "", page: page) { memory.reading = $0 }
                 .padding(.horizontal, Space.l).padding(.top, 14).padding(.bottom, Space.l)
                 .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { height = $0 }
                 .frame(maxHeight: isLong && !open ? fold : nil, alignment: .top)
@@ -151,8 +163,8 @@ private struct PlanRow: View {
                     if isLong, !open { EdgeFade(edge: .bottom, color: Tone.surface, length: 56).frame(height: 56) }
                 }
             if isLong {
-                Button(open ? "收起" : "看完整计划") { memory.toggle(item.id) }
-                    .role(.liveStrong).foregroundStyle(Tone.ink).frame(maxWidth: .infinity, minHeight: Size.touch).buttonStyle(.fade)
+                Button { memory.toggle(item.id) } label: { Text(open ? "收起" : "看完整计划").role(.liveStrong).foregroundStyle(Tone.ink).frame(maxWidth: .infinity, minHeight: Size.touch) }
+                    .buttonStyle(.fade)
                     .accessibilityIdentifier("planFold")
             }
         }
@@ -171,8 +183,8 @@ private struct NoticeRow: View {
             HStack(alignment: .firstTextBaseline, spacing: Space.s) {
                 Label(item.text ?? "执行出错", systemImage: "exclamationmark.triangle").foregroundStyle(Tone.bad)
                 Spacer(minLength: 0)
-                Button("打开终端") { app.router.openTerminal() }.fontWeight(.semibold).foregroundStyle(Tone.ink)
-                    .frame(minHeight: Size.touch).padding(.vertical, -12).buttonStyle(.fade)
+                Button { app.router.openTerminal() } label: { Text("打开终端").fontWeight(.semibold).foregroundStyle(Tone.ink).frame(minHeight: Size.touch) }
+                    .buttonStyle(.fade).padding(.vertical, -12)
             }
             .role(.live).fixedSize(horizontal: false, vertical: true)
         case .interrupted: quiet("已停止")

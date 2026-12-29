@@ -302,7 +302,7 @@ import WebKit
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         try words.write(to: file)
         let macs = r.make()
-        await r.drain()
+        for _ in 0..<50 where macs.isLoading { await r.drain() }
         XCTAssertFalse(macs.isPaired)
         XCTAssertFalse(macs.isLoading)
         try macs.pair(TwoMacs.one)
@@ -384,10 +384,13 @@ import WebKit
     }
 
     /// Two that lie on disks of the test.
-    private func onDisks(_ r: TwoMacs, _ disks: [TestDisk]) -> Macs {
+    private func onDisks(_ r: TwoMacs, _ disks: [TestDisk], connect: @escaping (String) -> Void = { _ in }) -> Macs {
         let phone = PhoneSettings(defaults: r.defaults), clock = r.clock, names = ["HerdrLink2", "HerdrLink2-mac-1", "HerdrLink2-mac-2"]
         return Macs(MacShelf(folders: { Array(names.prefix(disks.count)) }) { name in
-            AppStore(clock: clock, path: TestPath(), disk: disks[names.firstIndex(of: name) ?? 0], phone: phone, scope: MacShelf.scope(name), jitter: { 0 }) { _ in TestChannel() }
+            AppStore(clock: clock, path: TestPath(), disk: disks[names.firstIndex(of: name) ?? 0], phone: phone, scope: MacShelf.scope(name), jitter: { 0 }) { mac in
+                connect(mac.address)
+                return TestChannel()
+            }
         })
     }
 
@@ -411,6 +414,78 @@ import WebKit
             XCTAssertEqual(macs.all.map(\.taskDraft).filter { !$0.isEmpty }.sorted(), ["anderes", "wichtig"])
         }
         XCTAssertEqual(c.record?.taskDraft, "anderes", "Two texts are never made one")
+    }
+
+    func testFolderDiscoveryDoesNotDelayTheFirstRecordOrAllowAnotherPairing() throws {
+        let a = Rig(), b = Rig()
+        a.disk.record = PhoneRecord(address: TwoMacs.one)
+        a.disk.snapshot = InboxCache(address: TwoMacs.one, sessions: [a.card()])
+        b.disk.record = PhoneRecord(address: TwoMacs.two)
+        var listed: (@MainActor ([String]) -> Void)?
+        let macs = Macs(MacShelf(folders: { XCTFail("Synchronous listing"); return [] }, discover: { listed = $0 }) {
+            $0 == MacShelf.first ? a.make() : b.make()
+        })
+        XCTAssertTrue(macs.isLoading)
+        XCTAssertTrue(macs.isRestoring)
+        XCTAssertEqual(macs.sessions, [a.card()])
+        XCTAssertThrowsError(try macs.pair(TwoMacs.two))
+        XCTAssertThrowsError(try macs.add(TwoMacs.two))
+        XCTAssertTrue(b.sockets.isEmpty)
+        listed?([MacShelf.first, "HerdrLink2-mac-1"])
+        XCTAssertEqual(macs.all.count, 2)
+        XCTAssertEqual(a.sockets.count, 1)
+        XCTAssertEqual(b.sockets.count, 1)
+        XCTAssertFalse(macs.isLoading)
+    }
+
+    func testFirstInboxAppearsWhileTheSecondRecordWaits() async throws {
+        let r = rig(), a = TestDisk(), b = TestDisk()
+        a.record = PhoneRecord(address: TwoMacs.one, focus: "term_a")
+        a.snapshot = InboxCache(address: TwoMacs.one, sessions: [r.card()], inboxAt: r.clock.now,
+                                feeds: ["term_a": SavedFeed(gen: "g", cursor: "c", items: [.init(id: "i1", kind: .assistant, text: "cached")], hasMore: false, turn: .idle)])
+        b.record = PhoneRecord(address: TwoMacs.two, taskDraft: "keep")
+        a.holdLoad = true
+        b.holdLoad = true
+        var connections: [String] = []
+        let macs = onDisks(r, [a, b]) { connections.append($0) }
+        let app = AppModel(store: macs, options: LaunchOptions([]))
+        let previous = ReturnPoint.load()
+        defer { if let previous { previous.save() } else { ReturnPoint.clear() } }
+        ReturnPoint(session: "term_a", terminal: false, at: Date()).save()
+        let host = UIHostingController(rootView: RootView(app: app))
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let window = UIWindow(windowScene: scene)
+        window.rootViewController = host
+        window.makeKeyAndVisible()
+        defer { window.isHidden = true; window.rootViewController = nil }
+        window.layoutIfNeeded()
+        func hasShell(_ controller: UIViewController) -> Bool {
+            controller is ShellController || controller.children.contains(where: hasShell)
+        }
+        XCTAssertFalse(hasShell(host))
+        XCTAssertTrue(connections.isEmpty)
+        a.finishLoad?()
+        for _ in 0..<50 where !hasShell(host) || app.router.route.session == nil {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        XCTAssertTrue(hasShell(host))
+        XCTAssertTrue(macs.isLoading)
+        XCTAssertEqual(app.router.route.session, "term_a")
+        XCTAssertEqual(macs.sessions.map(\.title), [r.card().title])
+        XCTAssertEqual(macs.conversation("term_a").items.first?.text, "cached")
+        XCTAssertThrowsError(try macs.add(TwoMacs.two))
+        XCTAssertThrowsError(try macs.pair(TwoMacs.two))
+        XCTAssertEqual(macs.front.pairedAddress, TwoMacs.one)
+        XCTAssertNil(macs.all[1].pairedAddress)
+        XCTAssertEqual(macs.all[1].link, .none)
+        XCTAssertEqual(b.saves, 0)
+        XCTAssertEqual(connections, [TwoMacs.one])
+        b.finishLoad?()
+        XCTAssertEqual(connections, [TwoMacs.one, TwoMacs.two])
+        XCTAssertFalse(macs.isLoading)
+        XCTAssertEqual(macs.all[1].taskDraft, "keep")
+        await Task.yield()
+        XCTAssertEqual(app.router.route.session, "term_a")
     }
 
     func testNobodyWritesIntoAMacThatIsStillBeingRead() async throws {

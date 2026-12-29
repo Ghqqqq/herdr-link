@@ -106,6 +106,10 @@ final class FileTests: XCTestCase {
         XCTAssertNil(rules("", 1, .needsYou).send)
         XCTAssertNil(rules("", 1, target: .newConversation).send)
         let card = SessionCard(id: "a", agent: .claude, title: "t", folder: "f", state: .idle, stateAt: 0, feed: .ready)
+        let pending = ComposerRules(card: card, turn: .working, draft: "", online: true, marked: false, reading: true)
+        XCTAssertTrue(pending.showsStop)
+        XCTAssertEqual(pending.send, .message)
+        XCTAssertFalse(pending.takesCommands)
         XCTAssertEqual(DraftOwner(.newConversation, card: card, leftBy: nil, draft: "", files: 1)?.sentence, "这些文件是在上一个对话里选的。Claude Code 已经开始新的对话。")
         XCTAssertNil(DraftOwner(.newConversation, card: card, leftBy: nil, draft: ""))
         XCTAssertEqual(DraftOwner(.shell, card: card, leftBy: .codex, draft: "", files: 1)?.way, .drop)
@@ -141,6 +145,253 @@ final class FileTests: XCTestCase {
     private func isThere(_ store: AppStore, _ file: Attachment) async -> Bool { await FileManager.default.fileExists(atPath: store.place(of: file).path) }
 
     private let token = "f_" + String(repeating: "a", count: 32)
+
+    @MainActor func testDraftUploadFullBeforeSendDoesNotBlockFollowingText() throws {
+        for (code, problem) in [("full", FileDesk.Problem.full), ("too_large", .large)] {
+            let rig = Rig(), (store, chat) = try online(rig), picture = file(UUID().uuidString)
+            let mac = rig.current
+            mac.emit(HostMessage(type: "web.ready", nonce: mac.sent("web.open").last?.nonce, port: 43_120, ticket: String(repeating: "a", count: 48)))
+            try put(store, picture, in: rig.id)
+            let put = try XCTUnwrap(mac.sent("file.put").first)
+            mac.emit(HostMessage(type: "file.error", nonce: put.nonce, code: code))
+            XCTAssertEqual(store.desk.problems[picture.id], problem)
+            XCTAssertTrue(chat.send(.submit))
+            chat.draft = "还有"
+            XCTAssertTrue(chat.send(.submit))
+            XCTAssertEqual(chat.items.compactMap(\.delivery), [.failed(problem.words), .sending])
+            XCTAssertEqual(mac.sent("send").map(\.text), ["还有"])
+            XCTAssertEqual(rig.disk.record?.outbox.first?.delivery, .failed(problem.words))
+            mac.result(try XCTUnwrap(mac.sent("send").first))
+            XCTAssertTrue(chat.retry(try XCTUnwrap(chat.items.first?.nonce)))
+            XCTAssertEqual(mac.sent("file.put").count, 2)
+        }
+    }
+
+    @MainActor func testMissingWebLeaseEventuallyReleasesUploadQueue() throws {
+        let rig = Rig(), (store, chat) = try online(rig), picture = file(UUID().uuidString)
+        let mac = rig.current
+        mac.onWrite = { [weak mac] in if $0.type == "ping" { mac?.emit(HostMessage(type: "pong", t: $0.t)) } }
+        try put(store, picture, in: rig.id)
+        XCTAssertTrue(chat.send(.submit))
+        chat.draft = "还有"
+        XCTAssertTrue(chat.send(.submit))
+        for count in 1...3 {
+            rig.clock.advance(11_999)
+            XCTAssertTrue(mac.sent("send").isEmpty)
+            XCTAssertEqual(mac.sent("web.open").count, count)
+            rig.clock.advance(1)
+        }
+        XCTAssertEqual(mac.sent("web.open").count, 3)
+        XCTAssertEqual(Set(mac.sent("web.open").compactMap(\.nonce)).count, 3)
+        XCTAssertEqual(chat.items.compactMap(\.delivery), [.failed(FileDesk.Problem.line.words), .sending])
+        XCTAssertEqual(mac.sent("send").map(\.text), ["还有"])
+        mac.result(try XCTUnwrap(mac.sent("send").first))
+        rig.clock.advance(60_000)
+        XCTAssertEqual(mac.sent("web.open").count, 3)
+        XCTAssertTrue(chat.retry(try XCTUnwrap(chat.items.first?.nonce)))
+        XCTAssertEqual(mac.sent("web.open").count, 4)
+        mac.emit(HostMessage(type: "web.ready", nonce: mac.sent("web.open").first?.nonce, port: 43_120, ticket: String(repeating: "a", count: 48)))
+        XCTAssertNil(store.webLease)
+        mac.emit(HostMessage(type: "web.ready", nonce: mac.sent("web.open").last?.nonce, port: 43_120, ticket: String(repeating: "a", count: 48)))
+        XCTAssertEqual(mac.sent("file.put").count, 1)
+    }
+
+    @MainActor func testWebLeaseErrorsBackOffAndRecoverForAllFiles() throws {
+        let rig = Rig(), (store, chat) = try online(rig), mac = rig.current
+        for _ in 0..<2 { try put(store, file(UUID().uuidString), in: rig.id) }
+        XCTAssertTrue(chat.send(.submit))
+        mac.emit(HostMessage(type: "web.error", nonce: mac.sent("web.open").last?.nonce))
+        rig.clock.advance(1499)
+        XCTAssertEqual(mac.sent("web.open").count, 1)
+        rig.clock.advance(1)
+        XCTAssertEqual(mac.sent("web.open").count, 2)
+        mac.emit(HostMessage(type: "web.ready", nonce: mac.sent("web.open").last?.nonce, port: 80, ticket: "bad"))
+        rig.clock.advance(2999)
+        XCTAssertEqual(mac.sent("web.open").count, 2)
+        rig.clock.advance(1)
+        XCTAssertEqual(mac.sent("web.open").count, 3)
+        mac.emit(HostMessage(type: "web.ready", nonce: mac.sent("web.open").last?.nonce, port: 43_120, ticket: String(repeating: "a", count: 48)))
+        XCTAssertEqual(mac.sent("file.put").count, 2)
+        XCTAssertTrue(store.desk.problems.isEmpty)
+        XCTAssertEqual(chat.items.first?.delivery, .queued)
+    }
+
+    private func picture() throws -> FileChoice {
+        let bytes = try drawn(10, 10, .png)
+        return FileChoice {
+            let copy = try FileDesk.draft("one.png")
+            try bytes.write(to: copy)
+            return copy
+        }
+    }
+
+    @MainActor private func finishReading(_ store: AppStore, _ id: SessionID) async throws {
+        for _ in 0..<100 where store.desk.reading[id]?.isEmpty == false { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertTrue(store.desk.reading[id]?.isEmpty != false)
+    }
+
+    @MainActor func testSlowPictureKeepsOriginalRecipient() async throws {
+        for follows in [false, true] {
+            let rig = Rig(), (store, chat) = try online(rig)
+            greet(rig, key: "before")
+            store.desk.take([try picture()], for: rig.id)
+            var next = rig.card()
+            next.key = "after"
+            next.was = follows ? "before" : nil
+            rig.current.inbox([next])
+            next.was = nil
+            rig.current.inbox([next])
+            chat.draft = "now"
+            try await finishReading(store, rig.id)
+            XCTAssertEqual(store.files(in: rig.id).count, 1)
+            XCTAssertEqual(chat.draftTarget, follows ? .same : .newConversation)
+            XCTAssertEqual(chat.send(.submit), follows)
+            if !follows {
+                XCTAssertTrue(chat.adoptDraft())
+                XCTAssertTrue(chat.send(.submit))
+            }
+        }
+    }
+
+    @MainActor func testWithdrawPictureIntoReplacementDraftRequiresAdoption() throws {
+        for changed in [true, false] {
+            let rig = Rig(), (store, chat) = try online(rig)
+            greet(rig, key: "before")
+            let one = file(UUID().uuidString), two = file(UUID().uuidString)
+            try put(store, one, in: rig.id)
+            XCTAssertTrue(chat.send(.submit))
+            let nonce = try XCTUnwrap(chat.items.last?.nonce)
+            if changed { greet(rig, key: "after") }
+            try put(store, two, in: rig.id)
+            XCTAssertTrue(chat.withdraw(nonce, toDraft: true))
+            XCTAssertEqual(store.files(in: rig.id).map(\.id), [two.id, one.id])
+            chat.draft = "both"
+            XCTAssertEqual(chat.draftTarget, changed ? .newConversation : .same)
+            XCTAssertEqual(chat.send(.submit), !changed)
+            if changed { XCTAssertTrue(chat.adoptDraft()); XCTAssertTrue(chat.send(.submit)) }
+        }
+    }
+
+    @MainActor func testCaptionWaitsForSelectedPictureRead() async throws {
+        let rig = Rig(), (store, chat) = try online(rig)
+        chat.draft = "caption"
+        store.desk.take([try picture(), try picture()], for: rig.id)
+        XCTAssertTrue(chat.send(.submit))
+        XCTAssertFalse(chat.send(.submit))
+        XCTAssertTrue(rig.current.sent("send").isEmpty)
+        try await finishReading(store, rig.id)
+        let files = try XCTUnwrap(rig.disk.record?.outbox.first?.files)
+        XCTAssertEqual(files.count, 2)
+        XCTAssertEqual(chat.draft, "")
+        XCTAssertTrue(store.files(in: rig.id).isEmpty)
+        for (index, file) in files.enumerated() { store.brought(file.id, as: "f_\(index)") }
+        XCTAssertEqual(rig.current.sent("send").map(\.text), ["caption"])
+        XCTAssertEqual(rig.current.sent("send").first?.files, ["f_0", "f_1"])
+    }
+
+    @MainActor func testUnreadableSelectionLeavesCaptionAndReleasesSend() async throws {
+        let rig = Rig(), (store, chat) = try online(rig)
+        chat.draft = "keep"
+        store.desk.take([FileChoice { throw LinkIssue.unavailable }, try picture()], for: rig.id)
+        XCTAssertTrue(chat.send(.submit))
+        try await finishReading(store, rig.id)
+        XCTAssertNotNil(store.desk.notes[rig.id])
+        XCTAssertEqual(chat.draft, "keep")
+        XCTAssertTrue(rig.current.sent("send").isEmpty)
+        XCTAssertTrue(chat.send(.submit))
+        XCTAssertEqual(rig.disk.record?.outbox.first?.files?.count, 1)
+    }
+
+    @MainActor func testOnlyPictureCanBeSentWhileItIsReadAndCancelled() async throws {
+        let rig = Rig(), (store, chat) = try online(rig)
+        store.desk.take([try picture()], for: rig.id)
+        XCTAssertTrue(chat.send(.submit))
+        store.desk.remove(try XCTUnwrap(store.desk.reading[rig.id]?.first?.id), from: rig.id)
+        XCTAssertTrue(chat.items.isEmpty)
+        store.desk.take([try picture()], for: rig.id)
+        XCTAssertTrue(chat.send(.submit))
+        try await finishReading(store, rig.id)
+        store.brought(try XCTUnwrap(rig.disk.record?.outbox.first?.files?.first?.id), as: token)
+        XCTAssertEqual(rig.current.sent("send").map(\.text), [""])
+        XCTAssertEqual(rig.current.sent("send").first?.files, [token])
+    }
+
+    @MainActor func testStopAndFillWaitForTheSameSelection() async throws {
+        for stop in [true, false] {
+            let rig = Rig(), (store, chat) = try online(rig)
+            store.desk.take([try picture()], for: rig.id)
+            chat.draft = "caption"
+            if stop {
+                let nonce = try XCTUnwrap(chat.sendAfterStop())
+                store.stopped(nonce, in: rig.id, problem: nil)
+            } else { XCTAssertTrue(chat.send(.fill)) }
+            XCTAssertTrue(rig.current.sent("send").isEmpty)
+            try await finishReading(store, rig.id)
+            store.brought(try XCTUnwrap(rig.disk.record?.outbox.first?.files?.first?.id), as: token)
+            XCTAssertEqual(rig.current.sent("send").map(\.text), ["caption"])
+            XCTAssertEqual(rig.current.sent("send").first?.mode, stop ? .submit : .fill)
+            XCTAssertEqual(rig.current.sent("send").first?.files, [token])
+        }
+    }
+
+    @MainActor func testReplacementWhileReadingDoesNotInheritTheTap() async throws {
+        let rig = Rig(), (store, chat) = try online(rig)
+        greet(rig, key: "old")
+        store.desk.take([try picture()], for: rig.id)
+        chat.draft = "caption"
+        XCTAssertTrue(chat.send(.submit))
+        greet(rig, key: "new")
+        try await finishReading(store, rig.id)
+        XCTAssertEqual(chat.draft, "caption")
+        XCTAssertEqual(chat.draftTarget, .newConversation)
+        XCTAssertTrue(chat.items.isEmpty)
+        XCTAssertFalse(chat.send(.submit))
+        XCTAssertTrue(chat.adoptDraft())
+        XCTAssertTrue(chat.send(.submit))
+    }
+
+    @MainActor func testReusedRowIDDoesNotBringAlongThePreviousPicture() throws {
+        let rig = Rig(), (store, chat) = try online(rig)
+        greet(rig, key: "old")
+        let picture = file(UUID().uuidString)
+        try put(store, picture, in: rig.id)
+        store.brought(picture.id, as: token)
+        XCTAssertTrue(chat.send(.submit))
+        let sent = try XCTUnwrap(rig.current.sent("send").first)
+        rig.current.result(sent)
+        let row = FeedItem(id: "same", kind: .user, at: rig.clock.now.linkMilliseconds, text: "[Image #1]")
+        rig.current.snapshot(rig.id, items: [row])
+        XCTAssertEqual(chat.items.first?.nonce, sent.nonce)
+        greet(rig, key: "new")
+        rig.current.snapshot(rig.id, items: [row], gen: "g2")
+        XCTAssertNil(chat.items.first?.nonce)
+        greet(rig, key: "old")
+        rig.current.snapshot(rig.id, items: [row], gen: "g3")
+        XCTAssertEqual(chat.items.first?.nonce, sent.nonce)
+    }
+
+    @MainActor func testInterruptSendsPreparedPictureWithItsCaption() async throws {
+        let rig = Rig(), (store, chat) = try online(rig)
+        var card = rig.card()
+        card.state = .working
+        card.turn = .working
+        rig.current.inbox([card])
+        let one = file(UUID().uuidString)
+        try put(store, one, in: rig.id)
+        store.brought(one.id, as: token)
+        chat.draft = "caption"
+        let actions = Actions(store: store, toaster: Toaster())
+        XCTAssertTrue(actions.interrupt(card, with: chat))
+        XCTAssertEqual(rig.disk.record?.outbox.first?.afterStop, true)
+        XCTAssertEqual(rig.disk.record?.outbox.first?.files?.map(\.id), [one.id])
+        XCTAssertTrue(rig.current.sent("send").isEmpty)
+        rig.current.result(try XCTUnwrap(rig.current.sent("stop").first))
+        for _ in 0..<50 where rig.current.sent("send").isEmpty { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertEqual(rig.current.sent("send").map(\.text), ["caption"])
+        XCTAssertEqual(rig.current.sent("send").first?.files, [token])
+        XCTAssertTrue(store.files(in: rig.id).isEmpty)
+        XCTAssertTrue(chat.draft.isEmpty)
+    }
 
     @MainActor func testAMessageWaitsForItsFiles() async throws {
         let rig = Rig(), (store, chat) = try online(rig)
@@ -239,6 +490,33 @@ final class FileTests: XCTestCase {
         XCTAssertFalse(there)
     }
 
+    @MainActor func testAStalledSweepLeavesTheStoreAndANewAttachmentAlone() async throws {
+        let folder = URL.temporaryDirectory.appending(path: UUID().uuidString), rig = Rig()
+        let orphan = folder.appending(path: "files/old")
+        try FileManager.default.createDirectory(at: orphan, withIntermediateDirectories: true)
+        try JSONEncoder().encode(PhoneRecord(address: rig.address)).write(to: folder.appending(path: "phone"))
+        let listing = expectation(description: "Looking for old files")
+        let resume = DispatchSemaphore(value: 0)
+        let disk = ProtectedDisk(directory: folder, listingFiles: { url in
+            XCTAssertFalse(Thread.isMainThread)
+            listing.fulfill()
+            XCTAssertEqual(resume.wait(timeout: .now() + 3), .success, "Cleanup held up the main actor")
+            return (try? FileManager.default.contentsOfDirectory(atPath: url.path)) ?? []
+        })
+        let store = rig.make(disk: disk)
+        let new = file(UUID().uuidString, at: rig.clock.now.linkMilliseconds)
+        XCTAssertFalse(store.attach(new, from: folder.appending(path: "phone"), to: rig.id))
+        await fulfillment(of: [listing], timeout: 2)
+        XCTAssertFalse(store.isRestoring)
+        XCTAssertEqual(rig.sockets.count, 1)
+        try put(store, new, in: rig.id)
+        resume.signal()
+        disk.flush()
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: disk.files.path), [new.id])
+        XCTAssertTrue(FileManager.default.fileExists(atPath: store.place(of: new).path))
+        store.forget()
+    }
+
     @MainActor func testFilesSurviveANewStartForFourteenDays() async throws {
         let folder = URL.temporaryDirectory.appending(path: "file-tests-" + UUID().uuidString), rig = Rig()
         let now = rig.clock.now.linkMilliseconds
@@ -254,11 +532,13 @@ final class FileTests: XCTestCase {
             let lost = disk.files.appending(path: "lost")
             try FileManager.default.createDirectory(at: lost, withIntermediateDirectories: true)
             store.scene(.background)
+            disk.flush()
         }
         let disk = ProtectedDisk(directory: folder), store = rig.make(disk: disk)
         kept.append(store)
         for _ in 0..<50 where store.isRestoring { try await Task.sleep(for: .milliseconds(20)) }
         XCTAssertEqual(store.files(in: rig.id).map(\.id), [new.id])
+        disk.flush()
         XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: disk.files.path), [new.id])
         store.forget()
         XCTAssertFalse(FileManager.default.fileExists(atPath: folder.path))

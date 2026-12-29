@@ -27,7 +27,7 @@ final class DrawerUITests: WalkCase {
         app.launchArguments = ["--fixture-port", String(host.port), "--screen", "session", "--session", session] + (more.contains("--appearance") ? [] : ["--appearance", "dark"]) + more
         app.launch()
         wait("draft", 10)
-        settle(1)
+        XCTAssertTrue(labelled("Answer 14").appears(within: 5))
     }
 
     private func types(_ type: String) -> [TalkHost.Message] { host.terminal.filter { $0["type"] as? String == type } }
@@ -115,7 +115,7 @@ final class DrawerUITests: WalkCase {
         tap("openTerminal")
         wait("terminalReady", 12)
         tap("terminalKeyboard")
-        XCTAssertTrue(app.keyboards.firstMatch.waitForExistence(timeout: 4))
+        XCTAssertTrue(app.keyboards.firstMatch.appears(within: 4))
         settle()
         capture("typing")
         let keyboard = app.keyboards.firstMatch.frame.minY
@@ -130,7 +130,7 @@ final class DrawerUITests: WalkCase {
         // The keyboard of the conversation lies on the drawer, nothing else moves.
         let editor = item("draft").frame.minY
         item("draft").tap()
-        XCTAssertTrue(app.keyboards.firstMatch.waitForExistence(timeout: 4))
+        XCTAssertTrue(app.keyboards.firstMatch.appears(within: 4))
         settle()
         capture("writing")
         XCTAssertEqual(item("draft").frame.minY, editor, accuracy: 1)
@@ -268,7 +268,7 @@ final class DrawerUITests: WalkCase {
                 tap("terminalMore")
                 settle()
                 capture(name + "5-menu")
-                app.buttons["只占下半屏"].firstMatch.tap()
+                app.buttons["只占下半屏"].firstMatch.tapAtRest()
                 wait("terminalHandle")
             }
             tap("terminalBack")

@@ -26,7 +26,8 @@ struct InboxScreen: View {
     @State private var isLongGone = false
 
     var body: some View {
-        let digest = InboxDigest(app.store.sessions, unread: app.unread, held: app.decisions.held, known: app.store.inboxAt != nil)
+        let digest = InboxDigest(app.store.sessions, unread: app.unread, held: app.decisions.held, known: app.store.inboxAt != nil, stuck: app.store.stuck,
+                                 open: app.launches.problems.first.map(LeftoverWords.open) ?? app.store.leftovers.first.map(LeftoverWords.title))
         ZStack(alignment: .top) {
             InboxSky(digest: digest, news: news, captioned: !showsStrip, scroll: scroll)
             list(digest)
@@ -230,11 +231,14 @@ struct InboxScreen: View {
 
     private func session(_ card: SessionCard, _ row: (day: InboxDigest.Group.Day, last: Bool)?, _ digest: InboxDigest) -> some View {
         let unread = row != nil && digest.unread.contains(card.id)
+        let stuck = app.store.stuck[card.id]
         return ZStack(alignment: .top) {
             if let row {
-                InboxRow(card: card, title: app.actions.title(card), unread: unread, draft: draft(card), frozen: app.frozenAt(card.id),
+                InboxRow(card: app.store.withoutCleared(card), title: app.actions.title(card), unread: unread, draft: draft(card), stuck: stuck, frozen: app.frozenAt(card.id),
                          selected: isOpen(card), stopping: app.actions.stopping.contains(card.id),
                          closing: app.actions.closing.contains(card.id), day: row.day, last: row.last) {
+                    // It opens at the message that did not arrive.
+                    app.router.wantsMessage = stuck?.first
                     app.router.open(card.id)
                 }
                 .equatable()

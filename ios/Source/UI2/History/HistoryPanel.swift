@@ -68,6 +68,16 @@ private struct HistoryStart: View {
             if app.store.several {
                 MacPills(chosen: app.history.store, isLocked: app.history.opening != nil) { app.history.look(at: $0) }.padding(.horizontal, Space.xs).padding(.bottom, Space.xs)
             }
+            // The animals below say it only to those who know them.
+            if let only = app.history.agent {
+                HStack(spacing: Space.m) {
+                    Text("只列 \(Words.agent(only)) 的对话").role(.live).foregroundStyle(Tone.dim).lineLimit(1).minimumScaleFactor(0.7).accessibilityIdentifier("historyOnly")
+                    Spacer(minLength: 0)
+                    Button("看全部") { app.history.agent = nil; Haptic.tick.play() }
+                        .role(.liveStrong).foregroundStyle(Tone.ink).frame(minHeight: Size.touch).buttonStyle(.link).accessibilityIdentifier("historyAll")
+                }
+                .padding(.horizontal, Space.s)
+            }
             ZStack(alignment: .leading) {
                 if app.history.store.isAway {
                     row.hidden()
@@ -179,9 +189,12 @@ private struct HistoryEnd: View {
         .task(id: Sight(count: history.chats.count, isReady: history.phase == .ready)) { history.more() }
     }
 
+    /// What the Mac looks through.
+    static let scope = "标题、目录和对话首尾"
+
     private func nothing(_ history: History) -> String {
         let query = history.query.trimmingCharacters(in: .whitespacesAndNewlines)
-        return query.isEmpty ? "这里还没有以前的对话" : "没有找到「\(query)」"
+        return query.isEmpty ? "这里还没有以前的对话" : "没有找到「\(query)」。这里只找\(Self.scope)。"
     }
 }
 
@@ -194,7 +207,7 @@ private struct HistoryBar: View {
         HStack(spacing: Space.s) {
             HStack(spacing: Space.s) {
                 Image(systemName: "magnifyingglass").font(.system(size: 17, weight: .medium)).foregroundStyle(Tone.dim)
-                TextField("标题、目录或内容", text: $history.query, prompt: Text("找以前的对话").foregroundStyle(Tone.quiet))
+                TextField("找以前的对话，\(HistoryEnd.scope)", text: $history.query, prompt: Text(HistoryEnd.scope).font(TextRole.live.font).foregroundStyle(Tone.quiet))
                     .role(.said).autocorrectionDisabled().textInputAutocapitalization(.never).submitLabel(.done)
                     .accessibilityIdentifier("historySearch")
                 if !history.query.isEmpty {

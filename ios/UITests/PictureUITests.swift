@@ -31,8 +31,7 @@ final class PictureUITests: WalkCase {
     }
 
     private func isShown(_ id: String, _ seconds: TimeInterval = 6) -> Bool {
-        let gone = XCTNSPredicateExpectation(predicate: NSPredicate(format: "value == ''"), object: item(id))
-        return XCTWaiter.wait(for: [gone], timeout: seconds) == .completed
+        item(id).matches(NSPredicate(format: "value == ''"), within: seconds)
     }
 
     func testOnePictureAndTheLargeOne() {
@@ -63,11 +62,14 @@ final class PictureUITests: WalkCase {
         XCTAssertTrue(isShown("picture-t3/1"))
         XCTAssertTrue(item("picture-t3/1").isHittable)
         capture("picture-row")
-        for _ in 0..<6 where !(item("picture-t1/0").exists && item("picture-t1/0").isHittable) { item("pictureStrip").swipeRight() }
+        for _ in 0..<6 {
+            if item("picture-t1/0").exists && item("picture-t1/0").isHittable { break }
+            item("pictureStrip").swipeRight()
+        }
         XCTAssertTrue(isShown("picture-t1/0"))
         item("picture-t1/1").tap()
         wait("closePicture", 4)
-        XCTAssertTrue(app.staticTexts["2 / 9"].waitForExistence(timeout: 3) || labelled("第 2 张，共 9 张").exists)
+        XCTAssertTrue(app.staticTexts["2 / 9"].appears(within: 3) || labelled("第 2 张，共 9 张").exists)
         capture("picture-paged")
     }
 
@@ -75,8 +77,7 @@ final class PictureUITests: WalkCase {
     func testOneThatDoesNotCome() {
         host.brokenPictures = 1
         start([tool("t", "Take a screenshot", pictures(1)), TalkHost.item("x", "assistant", ["text": "Look."])])
-        let broken = XCTNSPredicateExpectation(predicate: NSPredicate(format: "value BEGINSWITH '没有取到'"), object: item("picture-t/0"))
-        XCTAssertEqual(XCTWaiter.wait(for: [broken], timeout: 6), .completed)
+        XCTAssertTrue(item("picture-t/0").matches(NSPredicate(format: "value BEGINSWITH '没有取到'"), within: 6))
         let before = labelled("Look.").frame
         capture("picture-broken")
         item("picture-t/0").tap()
@@ -89,7 +90,7 @@ final class PictureUITests: WalkCase {
         host.pictureTime = 1.5
         start([TalkHost.item("x", "assistant", ["text": "One moment."])])
         host.push(a, [tool("t", "Take a screenshot", pictures(1)), TalkHost.item("y", "assistant", ["text": "There it is."])], turn: "idle")
-        XCTAssertTrue(labelled("There it is.").waitForExistence(timeout: 4))
+        XCTAssertTrue(labelled("There it is.").appears(within: 4))
         settle()
         let before = labelled("There it is.").frame
         XCTAssertFalse(isShown("picture-t/0", 0.1))
@@ -107,19 +108,18 @@ final class PictureUITests: WalkCase {
         capture("picture-named")
         item("picture-y//a/before.png").tap()
         wait("closePicture", 4)
-        XCTAssertTrue(app.staticTexts["1 / 2"].waitForExistence(timeout: 3) || labelled("第 1 张，共 2 张").exists)
+        XCTAssertTrue(app.staticTexts["1 / 2"].appears(within: 3) || labelled("第 1 张，共 2 张").exists)
     }
 
     /// macOS has not been asked yet, or somebody has said no. The way out is said, and nothing moves.
     func testAFolderThatIsNotAllowed() {
         start([TalkHost.item("x", "assistant", ["text": "Here: `~/Desktop/access/fig1.png`"]), TalkHost.item("y", "assistant", ["text": "Below."])])
-        let locked = XCTNSPredicateExpectation(predicate: NSPredicate(format: "value CONTAINS '还没允许'"), object: item("picture-x/~/Desktop/access/fig1.png"))
-        XCTAssertEqual(XCTWaiter.wait(for: [locked], timeout: 6), .completed)
+        XCTAssertTrue(item("picture-x/~/Desktop/access/fig1.png").matches(NSPredicate(format: "value CONTAINS '还没允许'"), within: 6))
         let before = labelled("Below.").frame
         capture("picture-locked")
         host.isAllowed = true
         item("picture-x/~/Desktop/access/fig1.png").tap()
-        XCTAssertTrue(app.descendants(matching: .any).matching(NSPredicate(format: "label CONTAINS '隐私与安全性'")).firstMatch.waitForExistence(timeout: 3))
+        XCTAssertTrue(app.descendants(matching: .any).matching(NSPredicate(format: "label CONTAINS '隐私与安全性'")).firstMatch.appears(within: 3))
         capture("picture-allow")
         XCTAssertTrue(isShown("picture-x/~/Desktop/access/fig1.png"))
         XCTAssertEqual(labelled("Below.").frame.minY, before.minY, accuracy: 0.5)

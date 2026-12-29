@@ -121,6 +121,6 @@ import XCTest
         XCTAssertEqual(store.withoutCleared(store.sessions[0]).crew, CrewCounts(running: 2, waiting: 1, done: 1, failed: 0))
         XCTAssertEqual(store.sessions[0].crew, counts, "As the Mac has sent them")
         let line = Words.activity({ var card = store.sessions[0]; card.state = .working; return card }())
-        XCTAssertEqual(line, "2 个 worker 在跑，1 个在等主会话")
+        XCTAssertEqual(line, "2 个 worker 在跑，1 个在等主会话，1 个没做完")
     }
 }

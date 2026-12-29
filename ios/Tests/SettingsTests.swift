@@ -297,4 +297,37 @@ import XCTest
         XCTAssertFalse(next.touches)
         phone.touches = true
     }
+
+    /// As the Mac writes it, so that no field gets lost on the way.
+    func testTheUsageAsItIsWritten() throws {
+        let json = #"{"type":"usage","nonce":"n","usage":[{"label":"Antigravity · Gemini","active":true,"kind":"agy","week":99,"fiveHour":98,"at":1790000000000,"weekAt":1790604800000,"fiveHourAt":1790018000000,"stale":false},{"label":"A","active":false,"stale":true,"at":"soon"}]}"#
+        let rows = try XCTUnwrap(HostMessage.decode(json)?.usage)
+        XCTAssertEqual(rows, [Usage(label: "Antigravity · Gemini", active: true, week: 99, fiveHour: 98, stale: false, kind: "agy", at: 1_790_000_000_000, weekAt: 1_790_604_800_000, fiveHourAt: 1_790_018_000_000),
+                              Usage(label: "A", active: false, stale: true)])
+    }
+
+    /// The Mac reads it from the assistants themselves. What it cannot read stays as it was.
+    func testTheUsageIsReadAnew() async throws {
+        let rig = Rig(), store = try rig.online()
+        let early = await store.refreshUsage()
+        XCTAssertFalse(early, "An older Mac is not asked")
+        XCTAssertTrue(rig.current.sent("usage.refresh").isEmpty)
+        rig.current.emit(HostMessage(type: "welcome", features: ["usage.refresh"]))
+        func ask(_ answer: @escaping (String?) -> HostMessage?) async -> Bool {
+            let task = Task { await store.refreshUsage() }
+            for _ in 0..<6 { await Task.yield() }
+            if let message = answer(rig.current.sent("usage.refresh").last?.nonce) { rig.current.emit(message) } else { rig.clock.advance(18_000) }
+            return await task.value
+        }
+        let fresh = [Usage(label: "账号 1", active: true, week: 75, stale: false, kind: "codex", at: 5), Usage(label: "Antigravity · Gemini", active: true, week: 99, fiveHour: 98, stale: false, kind: "agy", at: 5)]
+        let came = await ask { HostMessage(type: "usage", usage: fresh, nonce: $0) }
+        XCTAssertTrue(came)
+        XCTAssertEqual(store.usage, fresh)
+        let failed = await ask { HostMessage(type: "usage", usage: [], nonce: $0, code: "failed") }
+        XCTAssertFalse(failed)
+        XCTAssertEqual(store.usage, fresh)
+        let silent = await ask { _ in nil }
+        XCTAssertFalse(silent)
+        XCTAssertEqual(store.usage, fresh)
+    }
 }

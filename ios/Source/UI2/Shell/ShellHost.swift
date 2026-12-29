@@ -31,6 +31,7 @@ struct ShellHost: UIViewControllerRepresentable {
 final class ShellController: UIViewController, UIGestureRecognizerDelegate {
     private final class ColumnView: UIView {
         let dim = UIView()
+        var hiddenChanged: ((Bool) -> Void)?
         override init(frame: CGRect) {
             super.init(frame: frame)
             dim.backgroundColor = .black
@@ -42,7 +43,10 @@ final class ShellController: UIViewController, UIGestureRecognizerDelegate {
         /// Glass of the system follows a finger by its place alone, also in a hidden column.
         /// It glowed below the screen that was touched, so its keys go far away.
         override var isHidden: Bool {
-            didSet { layer.sublayerTransform = isHidden ? CATransform3DMakeTranslation(0, 20_000, 0) : CATransform3DIdentity }
+            didSet {
+                layer.sublayerTransform = isHidden ? CATransform3DMakeTranslation(0, 20_000, 0) : CATransform3DIdentity
+                if isHidden != oldValue { hiddenChanged?(isHidden) }
+            }
         }
     }
 
@@ -216,6 +220,8 @@ final class ShellController: UIViewController, UIGestureRecognizerDelegate {
         host.view.backgroundColor = .clear
         let holder = ColumnView()
         if column == .terminal {
+            // A finger can uncover the terminal before the route changes.
+            holder.hiddenChanged = { [terminals = app.terminals] in terminals.isHidden = $0 }
             holder.layer.cornerCurve = .continuous
             holder.layer.borderColor = Tone.Role.screenInk.uiColor.withAlphaComponent(0.16).cgColor
             holder.layer.maskedCorners = [.layerMinXMinYCorner, .layerMaxXMinYCorner]

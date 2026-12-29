@@ -10,42 +10,140 @@ import UIKit
     private(set) var isReading = false
     /// Close to the first message that is laid out.
     private(set) var isNearTop = false
+    private(set) var isNearBottom = false
+    private(set) var returns = 0
     /// Where a waiting request stands in the feed. When it is longer than the
     /// screen, the feed rests at its first line instead of its last one.
     @ObservationIgnored var request: CGRect? {
         didSet {
             guard request != oldValue else { return }
-            if request == nil, oldValue != nil { sticks = true }
+            // Settled, also on the Mac. Whoever reads further up stays there.
+            if request == nil, oldValue != nil, !isReading { sticks = true }
             follow()
         }
     }
     /// Upper edge of the feed, where the header ends. What somebody reads stays
     /// where it is when the header grows or shrinks.
     @ObservationIgnored var top: CGFloat? {
-        didSet { if let top, let oldValue, top != oldValue, !sticks { scroll?.contentOffset.y += top - oldValue } }
+        didSet {
+            guard let top, let oldValue, top != oldValue, !sticks, wanted == nil else { return }
+            scroll?.contentOffset.y += top - oldValue
+            shift = (top - oldValue, CACurrentMediaTime())
+        }
+    }
+    /// Not everything down to the newest message is laid out yet, so the end is not the end.
+    @ObservationIgnored var isPart = false {
+        didSet { if oldValue != isPart { report() } }
     }
     @ObservationIgnored private weak var scroll: UIScrollView?
     @ObservationIgnored private var watches: [NSKeyValueObservation] = []
-    @ObservationIgnored private var height: CGFloat = 0
     @ObservationIgnored private var sticks = true
-    @ObservationIgnored private var growsAbove = false
+    @ObservationIgnored private var anchor: String?
     @ObservationIgnored private var isMoving = false
     @ObservationIgnored private var marks: [String: WeakView] = [:]
+    /// Where the rows are in the feed, and where the upper edge of the page was last.
+    @ObservationIgnored private var rows: [String: CGRect] = [:]
+    @ObservationIgnored private var edge: CGFloat = 0
+    @ObservationIgnored private var width: CGFloat = 0
+    /// How far a header that has just grown has moved the page. A fold does both.
+    @ObservationIgnored private var shift: (by: CGFloat, at: CFTimeInterval) = (0, 0)
+    /// Kept in its place while everything is laid out again.
+    @ObservationIgnored private var wanted: Spot?
+    @ObservationIgnored private var wish = 0
+    @ObservationIgnored private var asked: CFTimeInterval = 0
     #if DEBUG
+    var measured: [String: CGRect] { rows }
+    var viewport: UIScrollView? { scroll }
     @ObservationIgnored private let meter = ScrollMeter()
     #endif
 
     private struct WeakView { weak var view: UIView? }
 
+    /// A place to read: a row, and how much of it has gone above the page.
+    struct Spot: Equatable {
+        var row: String
+        var depth: CGFloat
+        var height: CGFloat
+
+        /// The same words in a row that is higher or lower now: another width, or no longer open.
+        func depth(in now: CGFloat) -> CGFloat {
+            guard height > 0, depth > 0 else { return depth }
+            return depth < height ? depth * now / height : now + depth - height
+        }
+    }
+
+    /// The row at the upper edge of the page. nil: at the newest message.
+    var spot: Spot? { isReading ? atEdge : nil }
+
+    private var atEdge: Spot? {
+        if let wanted { return wanted }
+        guard let row = rows.filter({ $0.value.minY <= edge }).max(by: { $0.value.minY < $1.value.minY }) ?? rows.min(by: { $0.value.minY < $1.value.minY }) else { return nil }
+        return Spot(row: row.key, depth: edge - row.value.minY, height: row.value.height)
+    }
+
+    /// Goes there as soon as that row is laid out, before the first picture.
+    func restore(_ spot: Spot) {
+        sticks = false
+        isReading = true
+        want(spot)
+    }
+
+    /// Lines break elsewhere, after a fold: the same words stay at the top, not the same distance.
+    /// Whatever hears of it first asks for this, while the rest is still as it was.
+    private func keepWords() {
+        guard !sticks else { return }
+        let now = CACurrentMediaTime()
+        if wanted == nil, now - shift.at < 0.5 { edge -= shift.by; shift.by = 0 }
+        if wanted == nil || now - asked > 0.1, let spot { want(spot) }
+    }
+
+    /// The first layout after a fold is not always the last one. A finger ends it earlier.
+    private func want(_ spot: Spot) {
+        wanted = spot
+        asked = CACurrentMediaTime()
+        settle()
+        wish += 1
+        let mine = wish
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.7) { [weak self] in
+            guard let self, self.wish == mine else { return }
+            self.wanted = nil
+            self.report()
+        }
+    }
+
+    func place(_ row: String, at frame: CGRect) {
+        if let old = rows[row], abs(old.width - frame.width) > 1 { keepWords() }
+        if anchor == row, let old = rows[row] {
+            anchor = nil
+            if wanted == nil, !sticks, abs(frame.minY - old.minY) > 0.5 {
+                scroll?.contentOffset.y += frame.minY - old.minY
+            }
+        }
+        rows[row] = frame
+        if wanted?.row == row { settle() }
+    }
+
+    /// Rows have gone. The others move, and say again where they are.
+    func forgetRows() { rows = [:]; anchor = nil }
+    func forget(_ row: String) { rows[row] = nil }
+    var hasRows: Bool { !rows.isEmpty }
+    func height(of row: String) -> CGFloat { rows[row]?.height ?? 0 }
+
+    private func settle() {
+        guard let wanted, let scroll, let row = rows[wanted.row] else { return }
+        let y = row.minY + wanted.depth(in: row.height) - scroll.adjustedContentInset.top
+        if abs(scroll.contentOffset.y - y) > 0.5 { scroll.contentOffset.y = y }
+    }
+
     fileprivate func attach(_ view: UIScrollView) {
         guard scroll !== view else { return }
         scroll = view
-        height = view.contentSize.height
         watches = [
             view.observe(\.contentSize) { [weak self] _, _ in MainActor.assumeIsolated { self?.resized() } },
             view.observe(\.bounds) { [weak self] _, _ in MainActor.assumeIsolated { self?.moved() } }
         ]
         follow()
+        settle()
         #if DEBUG
         meter.watch(view)
         #endif
@@ -53,16 +151,23 @@ import UIKit
 
     fileprivate func attach(_ view: UIView, as name: String) { marks[name] = WeakView(view: view) }
 
-    /// The next growth comes from older messages.
-    func willAddAbove() { growsAbove = true }
+    /// Both ends can change in one pass. Only the movement of the
+    /// retained row, not the change of total height, belongs above the eye.
+    func willMoveRows() { anchor = sticks ? nil : atEdge?.row }
 
     /// A row opens under the finger. Its line stays, even at the end of the feed.
-    func hold() { sticks = false }
+    func hold() {
+        sticks = false
+        wanted = nil
+    }
 
     func toEnd(animated: Bool = true) {
         sticks = true
+        wanted = nil
+        anchor = nil
+        if isPart { returns += 1 }
         guard let scroll else { return }
-        guard animated, !UIAccessibility.isReduceMotionEnabled else { follow(); return }
+        guard animated, !UIAccessibility.isReduceMotionEnabled else { follow(); report(); return }
         // From far away only the last part is travelled, so nothing races past.
         let far = scroll.bounds.height * 1.5
         if end(scroll) - scroll.contentOffset.y > far { scroll.contentOffset.y = end(scroll) - far }
@@ -70,15 +175,21 @@ import UIKit
     }
 
     /// Brings a marked row to the top of the page. False: it is not laid out.
-    @discardableResult func show(_ name: String) -> Bool {
+    @discardableResult func show(_ name: String, animated: Bool = true) -> Bool {
         guard let scroll, let view = marks[name]?.view, view.window != nil else { return false }
         let target = { [weak view] () -> CGFloat in
             guard let view else { return scroll.contentOffset.y }
             let y = view.convert(CGPoint.zero, to: scroll).y - scroll.adjustedContentInset.top - Space.s
             return min(max(-scroll.adjustedContentInset.top, y), self.end(scroll))
         }
-        sticks = false
-        guard !UIAccessibility.isReduceMotionEnabled else { scroll.contentOffset.y = target(); report(); return true }
+        hold()
+        guard animated, !UIAccessibility.isReduceMotionEnabled else {
+            scroll.contentOffset.y = target()
+            // Close to the end the page goes on following it.
+            if !animated { sticks = end(scroll) - scroll.contentOffset.y < 24 }
+            report()
+            return true
+        }
         glide(target) { self.report() }
         return true
     }
@@ -108,39 +219,42 @@ import UIKit
     }
 
     private func resized() {
-        guard let scroll else { return }
-        let growth = scroll.contentSize.height - height
-        height = scroll.contentSize.height
-        if growsAbove, growth != 0 {
-            growsAbove = false
-            // Works under a finger and while the page still rolls.
-            if !sticks || scroll.isTracking || scroll.isDecelerating { scroll.contentOffset.y += growth }
-        }
         follow()
+        settle()
         report()
     }
 
     private func moved() {
-        guard let scroll else { return }
+        guard let scroll, scroll.window != nil else { return }
+        if scroll.isDragging { wanted = nil }
+        if scroll.bounds.width != width {
+            if width > 0 { keepWords() }
+            width = scroll.bounds.width
+        }
+        edge = scroll.contentOffset.y + scroll.adjustedContentInset.top
         if scroll.isTracking || scroll.isDragging || scroll.isDecelerating {
             isMoving = false
             let rest = end(scroll) - scroll.contentOffset.y
-            sticks = rest < 24 && (request == nil || rest > -24)
+            sticks = !isPart && rest < 24 && (request == nil || rest > -24)
         } else { follow() }
         report()
     }
 
     private func report() {
         guard let scroll, scroll.bounds.height > 0 else { return }
-        let away = !isMoving && end(scroll) - scroll.contentOffset.y > 90
+        let away = wanted != nil || isPart && !sticks || !isMoving && end(scroll) - scroll.contentOffset.y > 90
         // Three screens ahead, so that older messages are there before the reader.
-        let near = scroll.contentOffset.y + scroll.adjustedContentInset.top < max(1400, scroll.bounds.height * 2.5) && scroll.contentSize.height > 0
-        guard away != isReading || near != isNearTop else { return }
+        // During a jump the offset already names the destination. Let the
+        // spring get there before laying out more messages above it.
+        let near = (!isMoving || sticks) && scroll.contentOffset.y + scroll.adjustedContentInset.top < max(1400, scroll.bounds.height * 2.5) && scroll.contentSize.height > 0
+        let below = isPart && scroll.contentSize.height - scroll.bounds.maxY < max(1400, scroll.bounds.height * 2.5)
+        guard away != isReading || near != isNearTop || below != isNearBottom else { return }
         // Not during the layout pass that brought us here.
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
             if self.isReading != away { self.isReading = away }
             if self.isNearTop != near { self.isNearTop = near }
+            if self.isNearBottom != below { self.isNearBottom = below }
         }
     }
 }

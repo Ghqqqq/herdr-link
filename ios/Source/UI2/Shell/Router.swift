@@ -10,6 +10,8 @@ import SwiftUI
     private(set) var shownTerminal: SessionID?
     /// Set by “写回答”. The composer of that session takes the focus and clears it.
     var wantsKeyboard: SessionID?
+    /// The message that a session is opened for, by its nonce. The feed shows it and clears it.
+    var wantsMessage: String?
     /// Chosen by the app to fill the second column, not by the user. Until the
     /// user touches it, it does not count as read and is not remembered.
     private(set) var isAutomatic = false
@@ -17,6 +19,10 @@ import SwiftUI
     @ObservationIgnored private var shares: [SessionID: CGFloat] = [:]
     /// Nobody looks at the app. What opens by itself meanwhile does not count as read.
     @ObservationIgnored var isBehind = false
+    /// The conversation whose end cannot be seen: somebody reads further up, or something lies over it.
+    @ObservationIgnored private var turnedAway: SessionID?
+    /// Where somebody was reading when another conversation came in between.
+    @ObservationIgnored private(set) var places: [SessionID: ReadingPlace] = [:]
     @ObservationIgnored private let store: Macs
     @ObservationIgnored let pages: WebPages
 
@@ -33,6 +39,7 @@ import SwiftUI
         let isShell = known ?? store.sessions.first { $0.id == id }.map { $0.agent == .shell } ?? false
         pages.close()
         store.face(id)
+        if !isGood(places[id], in: id) { places[id] = nil }
         if let previous = route.session {
             if previous != id {
                 leave(previous)
@@ -55,7 +62,7 @@ import SwiftUI
             if terminal { shownTerminal = id }
         }
         route = Route(session: id, isShell: isShell, terminal: terminal && !isShell, share: shares[id] ?? Drawer.half)
-        if !automatic, !isBehind { store.markRead(id) }
+        markVisible()
         pages.warm()
     }
 
@@ -64,14 +71,48 @@ import SwiftUI
         guard isAutomatic, let id = route.session else { return }
         isAutomatic = false
         store.focus = id
-        store.markRead(id)
+        markVisible()
     }
 
     /// Whatever arrives in the session in front of the user counts as read.
-    /// Not in the background, and not in a session nobody asked for.
+    /// Not in the background, not in a session nobody asked for, and not before
+    /// it was on the screen: a terminal always shows its end, a conversation may not.
     func markVisible() {
-        guard !isAutomatic, !isBehind, let id = route.session else { return }
+        guard !isAutomatic, !isBehind, let id = route.session, route.showsTerminal || showsNewest(id) else { return }
         store.markRead(id)
+    }
+
+    /// What follows on a live connection comes into sight by itself. What was kept on the phone
+    /// may be older than the inbox.
+    private func showsNewest(_ id: SessionID) -> Bool {
+        guard turnedAway != id, places[id] == nil else { return false }
+        let chat = store.conversation(id), newest = store.sessions.first { $0.id == id }?.lastItem
+        return newest == nil || chat.unavailable != nil || !chat.isStale || chat.items.contains { $0.id == newest }
+    }
+
+    /// Said by the conversation on the screen.
+    func shows(end: Bool, of id: SessionID) {
+        guard end else { turnedAway = id; return }
+        if turnedAway == id { turnedAway = nil }
+        places[id] = nil
+        markVisible()
+    }
+
+    // MARK: Where somebody was reading
+
+    func keep(_ place: ReadingPlace?, of id: SessionID) { places[id] = place }
+
+    /// Only in the same record, and not while something waits for an answer.
+    private func isGood(_ place: ReadingPlace?, in id: SessionID) -> Bool {
+        guard let place, store.sessions.first(where: { $0.id == id })?.state != .needsYou else { return false }
+        let chat = store.conversation(id)
+        return chat.request.gen == place.gen && chat.items.contains { $0.id == place.item }
+    }
+
+    /// A request comes first, also when it is answered meanwhile.
+    func follow(_ sessions: [SessionCard]) {
+        guard !places.isEmpty else { return }
+        for card in sessions where card.state == .needsYou { places[card.id] = nil }
     }
 
     func openTerminal() {
@@ -160,6 +201,8 @@ import SwiftUI
         wantsKeyboard = nil
         isAutomatic = false
         shares = [:]
+        places = [:]
+        turnedAway = nil
     }
 
     /// Builds the session column while nothing happens, for the session that is

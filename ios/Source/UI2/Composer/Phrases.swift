@@ -37,8 +37,8 @@ struct PhraseRow: View {
                         .accessibilityHint("马上发送").accessibilityIdentifier("phrase-\(text)")
                 }
                 // A word, not a sign: “＋” right below brings photos, and a small pencil looks like the key for “/”.
-                Button(action: edit) { Text("编辑").fontWeight(.regular).foregroundStyle(Tone.dim).modifier(Chip()) }
-                    .accessibilityLabel("编辑常用语").accessibilityIdentifier("editPhrases")
+                Button(action: edit) { Text("编辑常用语").fontWeight(.regular).foregroundStyle(Tone.dim).modifier(Chip()) }
+                    .accessibilityIdentifier("editPhrases")
             }
             .buttonStyle(.fade).padding(.horizontal, Margin.bar)
         }

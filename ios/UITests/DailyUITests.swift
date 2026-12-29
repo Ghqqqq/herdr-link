@@ -58,6 +58,89 @@ final class DailyUITests: WalkCase {
         XCTAssertTrue(holds(), what, file: file, line: line)
     }
 
+    // MARK: Old conversations, and lists that are longer than their page
+
+    /// “/resume” never reaches the assistant: the phone has the whole list, with a search. Only one
+    /// that names a conversation goes there.
+    func testResumeOpensOurOwnList() {
+        host.past = [["ref": "r1", "agent": "agy", "title": "Move the index", "at": 1_790_000_000_000, "folder": "atlas", "last": "Moved."],
+                     ["ref": "r2", "agent": "claude", "title": "Release notes", "at": 1_790_000_000_000, "folder": "atlas", "last": "Written."]]
+        host.add(session, agent: "agy", title: "Cache", items: [TalkHost.item("a1", "assistant", ["text": "Done."])])
+        launch()
+        type("/res")
+        command("/resume").tap()
+        XCTAssertTrue(app.staticTexts["只列 Antigravity 的对话"].appears(within: 4))
+        wait("chat-Move the index")
+        settle()
+        capture("resume-list")
+        XCTAssertFalse(item("chat-Release notes").exists)
+        tap("historyAll")
+        wait("chat-Release notes")
+        XCTAssertFalse(item("historyOnly").exists)
+        tap("panelDone")
+        gone("historySearch")
+        XCTAssertEqual(draft, "")
+        XCTAssertTrue(item("draft").stands())
+        type("/resume")
+        tap("send")
+        wait("historyOnly")
+        tap("panelDone")
+        gone("historySearch")
+        XCTAssertEqual(host.sent, [])
+        XCTAssertTrue(item("draft").stands())
+        type("/resume Move")
+        tap("send")
+        until("With a name it goes to the assistant") { self.host.sent == ["/resume Move"] }
+        XCTAssertFalse(item("historyOnly").exists)
+    }
+
+    private static func leaf(_ page: Int, of all: Int) -> TalkHost.Message {
+        let first = page * 10, last = min(all, first + 10)
+        return ["id": "s\(page)", "fp": "s\(page)", "kind": "menu", "title": "Skills", "keys": [String](), "more": true, "freeText": false, "assurance": "checked",
+                "flip": [first > 0 ? "prev" : nil, last < all ? "next" : nil].compactMap { $0 }, "range": "\(first + 1)-\(last) / \(all)",
+                "options": (first..<last).map { row($0 - first + 1, "Skill \($0 + 1)", "of this project") }]
+    }
+
+    func testALongListIsTurnedPageByPage() {
+        host.book = (0..<3).map { Self.leaf($0, of: 24) }
+        host.pages["/skills"] = ["menu": true, "prompt": host.book[0]]
+        host.commands?.append(["name": "/skills", "about": "看看有哪些技能", "asks": true])
+        host.turnTakes = 1.2
+        open()
+        type("/skills")
+        tap("send")
+        wait("page-\(session)")
+        XCTAssertEqual(wait("pageRange").label, "1-10 / 24")
+        XCTAssertTrue(item("row-10").exists, "All of the page, not folded")
+        XCTAssertFalse(labelled("这里没有列全").exists)
+        XCTAssertFalse(item("page-prev").isHittable)
+        // On a low screen the end of the list is further down.
+        if !item("page-next").isHittable { app.swipeUp(velocity: .slow) }
+        reachable("page-next")
+        settle(1)
+        capture("list-first")
+        let place = item("page-next").frame, head = item("page-\(session)").frame.minY
+        item("page-next").tap()
+        capture("list-turning")
+        XCTAssertTrue(app.staticTexts["Skill 1"].exists || labelled("Skill 1").exists, "The rows stay until the others are there")
+        until("The next page") { self.item("pageRange").label == "11-20 / 24" }
+        // At once again, the same key at the same place.
+        XCTAssertEqual(item("page-next").frame.minY, place.minY, accuracy: 1)
+        item("page-next").tap()
+        until("The last page") { self.item("pageRange").label == "21-24 / 24" }
+        settle(1)
+        capture("list-last")
+        XCTAssertEqual(item("page-prev").frame.minY, place.minY, accuracy: 1, "It has fewer rows, and nothing moves")
+        XCTAssertEqual(item("page-\(session)").frame.minY, head, accuracy: 1)
+        tap("page-prev")
+        until("Back") { self.item("pageRange").label == "11-20 / 24" }
+        XCTAssertEqual(host.answers.compactMap { $0["option"] as? String }, ["next", "next", "prev"])
+        XCTAssertEqual(host.answers.compactMap { $0["prompt"] as? String }, ["s0", "s1", "s2"])
+        settle(0.6)
+        tap("row-3")
+        until("A row is chosen as ever") { self.host.answers.last?["option"] as? String == "3" }
+    }
+
     // MARK: A question and the keyboard
 
     private static let question: TalkHost.Message = [
@@ -70,7 +153,7 @@ final class DailyUITests: WalkCase {
     func testAQuestionPutsTheKeyboardAway() {
         open()
         item("draft").tap()
-        XCTAssertTrue(item("dismissKeyboard").waitForExistence(timeout: 3))
+        XCTAssertTrue(item("dismissKeyboard").appears(within: 3))
         host.change(session, ["state": "needs_you", "prompt": Self.question])
         gone("dismissKeyboard", 4)
         settle()
@@ -78,7 +161,7 @@ final class DailyUITests: WalkCase {
         capture("question-came")
         // Own words still work, and the same question doesn't take the keyboard twice.
         item("draft").tap()
-        XCTAssertTrue(item("dismissKeyboard").waitForExistence(timeout: 3))
+        XCTAssertTrue(item("dismissKeyboard").appears(within: 3))
         host.change(session, ["prompt": Self.question.merging(["id": "q2", "fp": "q2", "step": "1/1"]) { $1 }])
         settle(1.5)
         XCTAssertTrue(item("dismissKeyboard").exists)
@@ -98,8 +181,8 @@ final class DailyUITests: WalkCase {
     func testSearchAndSendACommand() {
         open()
         tap("slash")
-        XCTAssertTrue(command("/resume").waitForExistence(timeout: 3))
-        XCTAssertTrue(app.keyboards.firstMatch.waitForExistence(timeout: 3) || hasHinge)
+        XCTAssertTrue(command("/resume").appears(within: 3))
+        XCTAssertTrue(app.keyboards.firstMatch.appears(within: 3) || hasHinge)
         let editor = item("draft").frame, answer = labelled("The cache was read").frame
         item("draft").enter("mo")
         XCTAssertTrue(command("/model").isHittable)
@@ -111,15 +194,15 @@ final class DailyUITests: WalkCase {
         XCTAssertFalse(command("/model").exists)
         XCTAssertEqual(draft, "")
         wait("row-2")
-        XCTAssertTrue(app.keyboards.firstMatch.waitForNonExistence(timeout: 3), "The card needs the room")
+        XCTAssertTrue(app.keyboards.firstMatch.disappears(within: 3), "The card needs the room")
     }
 
     func testSearchInTheExplanationAndAnArgument() {
         open()
         type("/")
-        XCTAssertTrue(command("/resume").waitForExistence(timeout: 3))
+        XCTAssertTrue(command("/resume").appears(within: 3))
         item("draft").enter("release")
-        XCTAssertTrue(command("/atlas-notes").waitForExistence(timeout: 3))
+        XCTAssertTrue(command("/atlas-notes").appears(within: 3))
         command("/atlas-notes").tap()
         until("It waits for its words") { self.draft == "/atlas-notes " }
         XCTAssertEqual(host.sent, [])
@@ -132,7 +215,7 @@ final class DailyUITests: WalkCase {
     func testACarefulCommandAsksOnce() {
         open()
         type("/cl")
-        XCTAssertTrue(command("/clear").waitForExistence(timeout: 3))
+        XCTAssertTrue(command("/clear").appears(within: 3))
         command("/clear").tap()
         wait("commandQuestion")
         XCTAssertEqual(host.sent, [])
@@ -300,7 +383,7 @@ final class DailyUITests: WalkCase {
         type(text)
         item("send").press(forDuration: 1)
         let choice = app.buttons["打断并发送"]
-        XCTAssertTrue(choice.waitForExistence(timeout: 3))
+        XCTAssertTrue(choice.appears(within: 3))
         choice.tap()
     }
 
@@ -311,7 +394,7 @@ final class DailyUITests: WalkCase {
         host.murmur(400)
         item("send").press(forDuration: 1)
         let choice = app.buttons["打断并发送"]
-        XCTAssertTrue(choice.waitForExistence(timeout: 3))
+        XCTAssertTrue(choice.appears(within: 3))
         settle()
         choice.tap()
         until("Stopped", 4) { self.host.stops == 1 }
@@ -323,12 +406,12 @@ final class DailyUITests: WalkCase {
         host.stopTakes = 6
         working()
         interrupt("the other way")
-        XCTAssertTrue(labelled("正在打断").waitForExistence(timeout: 2))
+        XCTAssertTrue(labelled("正在打断").appears(within: 2))
         XCTAssertEqual(host.stops, 1)
         XCTAssertEqual(host.sent, [], "Not before it stands")
         XCTAssertEqual(draft, "")
         until("Then it goes", 12) { self.host.sent == ["the other way"] }
-        XCTAssertTrue(labelled("正在打断").waitForNonExistence(timeout: 3))
+        XCTAssertTrue(labelled("正在打断").disappears(within: 3))
         XCTAssertEqual(host.stops, 1)
     }
 
@@ -342,7 +425,7 @@ final class DailyUITests: WalkCase {
         tap("dismissKeyboard")
         tap("sessionMore")
         let choice = app.buttons["打断并发送"]
-        XCTAssertTrue(choice.waitForExistence(timeout: 3))
+        XCTAssertTrue(choice.appears(within: 3))
         choice.tap()
         until("Stopped and sent") { self.host.sent == ["the other way"] && self.host.stops == 1 }
     }
@@ -351,7 +434,7 @@ final class DailyUITests: WalkCase {
         working()
         host.refuse("unknown", "unavailable", "x")
         interrupt("the other way")
-        XCTAssertTrue(labelled("不确定有没有停下").waitForExistence(timeout: 4))
+        XCTAssertTrue(labelled("不确定有没有停下").appears(within: 4))
         XCTAssertEqual(host.sent, [])
         tap("retry")
         until("It goes on its own") { self.host.sent == ["the other way"] }
@@ -377,7 +460,7 @@ final class DailyUITests: WalkCase {
         host.change(session, ["state": "working"])
         host.push(session, [], turn: "working")
         tap("stop")
-        XCTAssertTrue(item("stop").waitForNonExistence(timeout: 4))
+        XCTAssertTrue(item("stop").disappears(within: 4))
         type("and now this")
         tap("send")
         until("Past it again") { self.host.sends.count == 4 && (self.host.sends[3]["mac"] as? TalkHost.Message)?["text"] as? String == "the other way" }
@@ -416,15 +499,18 @@ final class DailyUITests: WalkCase {
         tap("editPhrases")
         wait("phraseText-2")
         // The minus of the system, then its button.
-        app.images["minus.circle.fill"].firstMatch.tap()
+        app.images["minus.circle.fill"].firstMatch.tapAtRest()
         let delete = app.buttons.matching(NSPredicate(format: "label IN {'Delete', '删除'}")).firstMatch
-        XCTAssertTrue(delete.waitForExistence(timeout: 3))
+        XCTAssertTrue(delete.appears(within: 3))
         delete.tap()
         gone("phraseText-2")
         tap("panelDone")
         gone("addPhrase")
         XCTAssertFalse(item("phrase-继续").exists)
-        for _ in 0..<3 where !item("phrase-looks good").isHittable { item("phrase-跑一遍测试").swipeLeft() }
+        for _ in 0..<3 {
+            if item("phrase-looks good").isHittable { break }
+            item("phrase-跑一遍测试").swipeLeft()
+        }
         tap("phrase-looks good")
         until("The new one sends") { self.host.sent == ["looks good"] }
     }
@@ -513,7 +599,7 @@ final class DailyUITests: WalkCase {
         item("draft").tap()
         item("draft").enter("Reply with one word: the capital of France")
         tap("send")
-        XCTAssertTrue(app.staticTexts.matching(NSPredicate(format: "label BEGINSWITH 'Paris'")).firstMatch.waitForExistence(timeout: 60), "No answer")
+        XCTAssertTrue(app.staticTexts.matching(NSPredicate(format: "label BEGINSWITH 'Paris'")).firstMatch.appears(within: 60), "No answer")
         settle(1.5)
         capture("real-\(agent)-6-answer")
     }
@@ -570,7 +656,10 @@ final class DailyUITests: WalkCase {
 
     /// Large text pushes it below the edge.
     private func press(_ id: String) {
-        for _ in 0..<6 where !item(id).isHittable { app.swipeUp(velocity: .slow) }
+        for _ in 0..<6 {
+            if item(id).isHittable { break }
+            app.swipeUp(velocity: .slow)
+        }
         tap(id)
     }
 

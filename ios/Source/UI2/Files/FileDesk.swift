@@ -15,6 +15,7 @@ struct FileChoice: Sendable {
     struct Waiting: Equatable, Identifiable {
         let id: String
         var isPicture: Bool
+        var recipient: DraftRecipient
     }
 
     enum Problem: Equatable {
@@ -59,7 +60,8 @@ struct FileChoice: Sendable {
     func take(_ choices: [FileChoice], for id: SessionID) {
         let room = FileRules.most - store.files(in: id).count - (reading[id]?.count ?? 0)
         notes[id] = choices.count > room ? "一条消息最多带 \(FileRules.most) 个文件" : nil
-        let new = choices.prefix(max(0, room)).map { (Waiting(id: UUID().uuidString, isPicture: $0.isPicture), $0) }
+        let recipient = DraftRecipient(store.sessions.first { $0.id == id })
+        let new = choices.prefix(max(0, room)).map { (Waiting(id: UUID().uuidString, isPicture: $0.isPicture, recipient: recipient), $0) }
         guard !new.isEmpty else { return }
         reading[id, default: []] += new.map(\.0)
         // Held until all of them are read, also when its Mac is forgotten meanwhile.
@@ -70,22 +72,38 @@ struct FileChoice: Sendable {
                     do { return .success(try await Self.prepare(choice, id: place.id, at: now)) } catch { return .failure(error) }
                 }.value
                 // Another Mac by now, or taken away while it was read.
-                guard pairing == store.pairing, reading[id]?.contains(place) == true else { continue }
+                guard pairing == store.pairing, let owner = reading[id]?.first(where: { $0.id == place.id })?.recipient else { continue }
                 switch result {
                 case .success((let file, let url)):
                     if let reason = FileRules.refusal(file.name, file.size, beside: store.files(in: id)) { notes[id] = reason }
-                    else if !store.attach(file, from: url, to: id) { notes[id] = "手机上没有地方了，没有加上" }
+                    else if !store.attach(file, from: url, to: id, for: owner) { notes[id] = "手机上没有地方了，没有加上" }
                 case .failure(let error): notes[id] = (error as? TooLarge)?.words ?? "这个文件读不出来，没有加上"
                 }
-                reading[id]?.removeAll { $0 == place }
+                finished(place.id, in: id)
             }
-            if pairing == store.pairing, reading[id]?.isEmpty == true { reading[id] = nil }
+        }
+    }
+
+    func resolveRecipients(_ cards: [SessionCard]) {
+        guard !reading.isEmpty else { return }
+        for card in cards where card.was != nil {
+            for (index, place) in (reading[card.id] ?? []).enumerated() where card.replaces(place.recipient.key, for: place.recipient.agent) {
+                reading[card.id]?[index].recipient.key = card.key
+            }
+        }
+    }
+
+    private func finished(_ file: String, in id: SessionID) {
+        reading[id]?.removeAll { $0.id == file }
+        if reading[id]?.isEmpty == true {
+            reading[id] = nil
+            store.conversation(id).finishedReading()
         }
     }
 
     func remove(_ file: String, from id: SessionID) {
         notes[id] = nil
-        reading[id]?.removeAll { $0.id == file }
+        finished(file, in: id)
         store.detach(file, from: id)
     }
 
@@ -142,12 +160,12 @@ struct FileChoice: Sendable {
 
     /// Goes on with whatever is missing there. Safe to call at any time.
     func advance() {
-        let wanted = store.filesToBring
+        let wanted = store.filesToBring.filter { problems[$0.id] == nil && pauses[$0.id] == nil }
         for id in runs.keys where !store.isWanted(id) { finish(id) }
         guard store.delivers, !wanted.isEmpty else { return }
         guard store.isDemo || store.webLease != nil else { return store.openWeb() }
         // Three at once: each waits for the Mac three times, and that is slow on a long line.
-        for file in wanted where runs[file.id] == nil && problems[file.id] == nil && pauses[file.id] == nil && runs.count < 3 {
+        for file in wanted where runs[file.id] == nil && runs.count < 3 {
             let run = Run(file)
             runs[file.id] = run
             progress[file.id] = 0
@@ -209,19 +227,35 @@ struct FileChoice: Sendable {
         let id = run.file.id
         guard runs[id] === run else { return }
         finish(id)
+        fail([id], problem)
+    }
+
+    /// No upload has begun yet. A missing lease costs each waiting file one try.
+    func missedLease(timedOut: Bool) {
+        let waiting = store.filesToBring.map(\.id).filter { problems[$0] == nil && pauses[$0] == nil }
+        fail(waiting, .line, pause: !timedOut)
+    }
+
+    private func fail(_ files: [Attachment.ID], _ problem: Problem, pause: Bool = true) {
+        for id in files { noteFailure(id, problem, pause: pause) }
+        // Mark all of them before releasing any queue. Its next message can need a lease too.
+        for id in files where problems[id] != nil { store.stopWaiting(for: id, because: problem.words) }
+        advance()
+    }
+
+    private func noteFailure(_ id: Attachment.ID, _ problem: Problem, pause: Bool) {
         let count = (tries[id] ?? 0) + 1
         tries[id] = count
         if problem == .line, count < 3 {
             // Two more times, without a word.
+            guard pause else { return }
             pauses[id] = store.clock.after(Double(count) * 1.5) { [weak self] in
                 self?.pauses[id] = nil
                 self?.advance()
             }
         } else {
             problems[id] = problem
-            store.stopWaiting(for: id, because: problem.words)
         }
-        advance()
     }
 
     /// The connection has gone, and every half of a file with it.

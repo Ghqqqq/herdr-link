@@ -41,19 +41,19 @@ final class InboxUITests: XCTestCase {
     @discardableResult
     private func wait(_ id: String, _ seconds: TimeInterval = 8, file: StaticString = #filePath, line: UInt = #line) -> XCUIElement {
         let element = item(id)
-        XCTAssertTrue(element.waitForExistence(timeout: seconds), "\(id) is missing", file: file, line: line)
+        XCTAssertTrue(element.appears(within: seconds), "\(id) is missing", file: file, line: line)
         return element
     }
 
-    private func tap(_ id: String, file: StaticString = #filePath, line: UInt = #line) { wait(id, file: file, line: line).tap() }
+    private func tap(_ id: String, file: StaticString = #filePath, line: UInt = #line) { wait(id, file: file, line: line).tapAtRest() }
 
     private func gone(_ id: String, _ seconds: TimeInterval = 8, file: StaticString = #filePath, line: UInt = #line) {
-        XCTAssertTrue(item(id).waitForNonExistence(timeout: seconds), "\(id) is still there", file: file, line: line)
+        XCTAssertTrue(item(id).disappears(within: seconds), "\(id) is still there", file: file, line: line)
     }
 
     private func label(_ id: String, contains part: String, _ seconds: TimeInterval = 8, file: StaticString = #filePath, line: UInt = #line) {
         let match = app.descendants(matching: .any).matching(NSPredicate(format: "identifier == %@ AND (label CONTAINS %@ OR value CONTAINS %@)", id, part, part)).firstMatch
-        XCTAssertTrue(match.waitForExistence(timeout: seconds), "\(id) does not say “\(part)”, but “\(item(id).label)”", file: file, line: line)
+        XCTAssertTrue(match.appears(within: seconds), "\(id) does not say “\(part)”, but “\(item(id).label)”", file: file, line: line)
     }
 
     private func find(_ id: String, file: StaticString = #filePath, line: UInt = #line) {
@@ -87,6 +87,7 @@ final class InboxUITests: XCTestCase {
     /// Nothing moves under the finger while other requests wait below.
     func testAnsweredCardWaitsForTheFinger() {
         launch("--demo", "--latency", "100")
+        XCTAssertTrue(item("approve-term_p1").stands())
         let next = wait("card-term_p2").frame
         tap("approve-term_p1")
         let start = Date()
@@ -104,13 +105,13 @@ final class InboxUITests: XCTestCase {
         launch("--demo", "--latency", "300")
         find("session-term_crew")
         item("session-term_crew").swipeLeft()
-        XCTAssertTrue(app.buttons["重命名"].firstMatch.waitForExistence(timeout: 2))
+        XCTAssertTrue(app.buttons["重命名"].firstMatch.appears(within: 2))
         XCTAssertFalse(app.buttons["停止"].firstMatch.exists, "Only workers are running")
         item("session-term_crew").swipeRight()
         find("session-term_work")
         item("session-term_work").swipeLeft()
         pause(0.5); capture("swipe")
-        app.buttons["停止"].firstMatch.tap()
+        app.buttons["停止"].firstMatch.tapAtRest()
         label("session-term_work", contains: "已停止")
     }
 
@@ -119,7 +120,7 @@ final class InboxUITests: XCTestCase {
         find("session-term_done")
         item("session-term_done").press(forDuration: 0.9)
         capture("menu")
-        app.buttons["在这里开新任务"].firstMatch.tap()
+        app.buttons["在这里开新任务"].firstMatch.tapAtRest()
         label("folder", contains: "Afterglow")
         wait("taskDraft")
     }
@@ -129,9 +130,9 @@ final class InboxUITests: XCTestCase {
         find("session-crowd_11")
         label("session-crowd_11", contains: "新结果")
         item("session-crowd_11").press(forDuration: 0.9)
-        app.buttons["标为已读"].firstMatch.tap()
+        app.buttons["标为已读"].firstMatch.tapAtRest()
         let news = app.descendants(matching: .any).matching(NSPredicate(format: "identifier == 'session-crowd_11' AND label CONTAINS '新结果'")).firstMatch
-        XCTAssertTrue(news.waitForNonExistence(timeout: 3))
+        XCTAssertTrue(news.disappears(within: 3))
     }
 
     func testPullingGivesAnAnswer() {
@@ -189,7 +190,7 @@ final class InboxUITests: XCTestCase {
         launch("--demo", "--latency", "300")
         tap("newTask")
         let draft = wait("taskDraft")
-        XCTAssertTrue(app.keyboards.firstMatch.waitForExistence(timeout: 3))
+        XCTAssertTrue(app.keyboards.firstMatch.appears(within: 3))
         draft.enter("tidy up")
         tap("panelDone")
         gone("taskDraft")
@@ -202,11 +203,11 @@ final class InboxUITests: XCTestCase {
         tap("newTask")
         wait("taskDraft").enter("keep me")
         tap("agent-shell")
-        XCTAssertTrue(app.keyboards.firstMatch.waitForNonExistence(timeout: 3))
+        XCTAssertTrue(app.keyboards.firstMatch.disappears(within: 3))
         XCTAssertTrue(item("startTask").isEnabled)
         capture("task-terminal")
         tap("agent-claude")
-        XCTAssertTrue(app.keyboards.firstMatch.waitForExistence(timeout: 3))
+        XCTAssertTrue(app.keyboards.firstMatch.appears(within: 3))
         XCTAssertEqual(wait("taskDraft").value as? String, "keep me")
     }
 
@@ -217,22 +218,21 @@ final class InboxUITests: XCTestCase {
         wait("taskDraft")
         tap("agent-claude")
         // The start key stands above the keyboard, so this way is as short as the other.
-        XCTAssertTrue(app.keyboards.firstMatch.waitForExistence(timeout: 3))
+        XCTAssertTrue(app.keyboards.firstMatch.appears(within: 3))
         label("startTask", contains: "直接打开")
         capture("task-empty")
         wait("taskDraft").enter("x")
         label("startTask", contains: "开始")
-        app.typeText(XCUIKeyboardKey.delete.rawValue)
+        app.enter(XCUIKeyboardKey.delete.rawValue)
         label("startTask", contains: "直接打开")
         tap("startTask")
         let draft = wait("draft", 8)
-        XCTAssertTrue(app.keyboards.firstMatch.waitForExistence(timeout: 4), "The first words can be written at once")
-        pause(1)
-        XCTAssertTrue((draft.value(forKey: "hasKeyboardFocus") as? Bool) == true)
+        XCTAssertTrue(app.keyboards.firstMatch.appears(within: 4), "The first words can be written at once")
+        XCTAssertTrue(eventually(1) { (draft.value(forKey: "hasKeyboardFocus") as? Bool) == true })
         capture("task-empty-open")
         draft.enter("tidy up")
         tap("send")
-        XCTAssertTrue(app.staticTexts["tidy up"].firstMatch.waitForExistence(timeout: 5))
+        XCTAssertTrue(app.staticTexts["tidy up"].firstMatch.appears(within: 5))
     }
 
     func testFailedTaskGivesItsTextBack() {
@@ -256,7 +256,7 @@ final class InboxUITests: XCTestCase {
         wait("taskDraft")
         tap("folder")
         let field = wait("folderText")
-        XCTAssertTrue(app.keyboards.firstMatch.waitForExistence(timeout: 3))
+        XCTAssertTrue(app.keyboards.firstMatch.appears(within: 3))
         field.enter("ghos")
         capture("find-folder")
         tap("folder-ghostty")
@@ -268,7 +268,7 @@ final class InboxUITests: XCTestCase {
     func testTaskFromASession() {
         launch("--demo", "--latency", "300", "--screen", "session", "--session", "term_done")
         tap("sessionMore")
-        app.buttons["在这里开新任务"].firstMatch.tap()
+        app.buttons["在这里开新任务"].firstMatch.tapAtRest()
         label("folder", contains: "Afterglow")
         wait("taskDraft").enter("look again")
         capture("task-from-session")
@@ -305,9 +305,9 @@ final class InboxUITests: XCTestCase {
         tap("folder")
         wait("folderText").enter("api")
         let choices = app.descendants(matching: .any).matching(identifier: "folder-api")
-        XCTAssertTrue(choices.element(boundBy: 1).waitForExistence(timeout: 3), "One line for each folder")
+        XCTAssertTrue(choices.element(boundBy: 1).appears(within: 3), "One line for each folder")
         capture("folders-equal")
-        app.buttons.matching(NSPredicate(format: "identifier == 'folder-api' AND label CONTAINS 'atlas'")).firstMatch.tap()
+        app.buttons.matching(NSPredicate(format: "identifier == 'folder-api' AND label CONTAINS 'atlas'")).firstMatch.tapAtRest()
         label("folder", contains: "在 atlas 里")
         capture("folder-parent")
     }
@@ -318,14 +318,14 @@ final class InboxUITests: XCTestCase {
         wait("inboxTitle")
         find("session-crowd_10")
         item("session-crowd_10").press(forDuration: 0.9)
-        app.buttons["在这里开新任务"].firstMatch.tap()
+        app.buttons["在这里开新任务"].firstMatch.tapAtRest()
         label("folder", contains: "api")
         label("folder", contains: "在同一个目录")
         tap("folder")
         capture("folder-menu")
-        app.buttons["api"].firstMatch.tap()
+        app.buttons["api"].firstMatch.tapAtRest()
         capture("folder-submenu")
-        app.buttons.matching(NSPredicate(format: "label BEGINSWITH '和「Codex」'")).firstMatch.tap()
+        app.buttons.matching(NSPredicate(format: "label BEGINSWITH '和「Codex」'")).firstMatch.tapAtRest()
         label("folder", contains: "和「Codex」")
     }
 
@@ -343,7 +343,7 @@ final class InboxUITests: XCTestCase {
         XCTAssertFalse(item("startTask").isEnabled)
         pause(0.6); capture("folder-moved")
         tap("folder")
-        app.buttons["主目录"].firstMatch.tap()
+        app.buttons["主目录"].firstMatch.tapAtRest()
         label("folder", contains: "主目录")
         gone("taskIssue")
         XCTAssertTrue(item("startTask").isEnabled)
@@ -374,7 +374,7 @@ final class InboxUITests: XCTestCase {
         pause(0.6); capture("leftover-panel")
         tap("leftoverMove")
         pause(0.5); capture("leftover-move")
-        app.buttons.matching(NSPredicate(format: "label CONTAINS 'release notes'")).firstMatch.tap()
+        app.buttons.matching(NSPredicate(format: "label CONTAINS 'release notes'")).firstMatch.tapAtRest()
         XCTAssertTrue((wait("draft").value as? String ?? "").contains("CachePolicy"))
         pause(0.6); capture("leftover-moved")
         tap("back")
@@ -389,6 +389,158 @@ final class InboxUITests: XCTestCase {
     }
 
     // MARK: Connection and pairing
+
+    /// A message is refused, more is said after it, and the user leaves. The inbox names the session,
+    /// and one tap leads to that message, not to the end of the conversation.
+    func testAMessageThatDidNotArriveIsOneTapAway() throws {
+        // The Mac goes on where the phone was, or sends its whole record: then the message stands at the end.
+        for resumes in [true, false] { try stuck(resumes) }
+    }
+
+    private func stuck(_ resumes: Bool) throws {
+        let host = try TalkHost()
+        defer { host.stop() }
+        host.resumes = resumes
+        host.add("term_a", title: "Cache", items: [TalkHost.item("u1", "user", ["text": "Why is the search slow?"]), TalkHost.item("a1", "assistant", ["text": "It is read once now."])])
+        host.add("term_b", title: "Docs", items: [TalkHost.item("b1", "assistant", ["text": "Done."])])
+        host.add("term_c", agent: "codex", title: "Release", items: [TalkHost.item("c1", "assistant", ["text": "Tagged."])])
+        launch("--fixture-port", String(host.port))
+        tap("session-term_a")
+        func say(_ text: String) { tap("draft"); item("draft").enter(text); tap("send") }
+        host.refuse("rejected", "unavailable", "Mac 上的窗口正忙，这一条没有写进去")
+        say("run the offline tests")
+        label("delivery", contains: "没有写进去")
+        say("and then the docs")
+        XCTAssertTrue(app.staticTexts["已送达"].appears(within: 5))
+        for number in 0..<24 { host.push("term_a", [TalkHost.item("p\(number)", "assistant", ["text": "Step \(number) is done. The tests of this part are green again, and nothing else had to be changed for it."])]) }
+        pause(1)
+        XCTAssertFalse(app.staticTexts["run the offline tests"].exists && app.staticTexts["run the offline tests"].isHittable, "It has to be far away for this test")
+        tap("back")
+        label("session-term_a", contains: "有消息没发出去")
+        pause(0.6); capture("stuck-inbox-\(resumes)")
+        tap("session-term_a")
+        let message = app.staticTexts["run the offline tests"].firstMatch
+        XCTAssertTrue(message.appears(within: 4))
+        pause(1); capture("stuck-message-\(resumes)")
+        XCTAssertTrue(message.isHittable, "The tap leads to the message")
+        XCTAssertTrue(app.buttons["再发一次"].firstMatch.isHittable)
+        app.buttons["再发一次"].firstMatch.tapAtRest()
+        pause(1)
+        tap("back")
+        gone("delivery")
+        XCTAssertTrue(item("session-term_a").appears(within: 4))
+        XCTAssertFalse(item("session-term_a").label.contains("没发出去"), item("session-term_a").label)
+        XCTAssertEqual(host.sent, ["run the offline tests", "and then the docs", "run the offline tests"])
+    }
+
+    private static let approval: TalkHost.Message = [
+        "id": "p1", "fp": "p1", "kind": "approval", "title": "Bash command", "detail": "git push origin main", "freeText": false, "assurance": "checked",
+        "options": [["id": "1", "label": "Yes", "role": "accept"], ["id": "2", "label": "No", "role": "reject"]]
+    ]
+
+    /// The usual reason for a refusal: a question came first. Its card says both, and answering goes on as ever.
+    func testARequestSaysThatAMessageIsMissing() throws {
+        let host = try TalkHost()
+        defer { host.stop() }
+        host.add("term_a", title: "Cache", items: [TalkHost.item("a1", "assistant", ["text": "It is read once now."])])
+        host.add("term_b", agent: "agy", title: "Docs", items: [TalkHost.item("b1", "assistant", ["text": "Done."])])
+        host.add("term_c", agent: "codex", title: "Release", items: [TalkHost.item("c1", "assistant", ["text": "Tagged."])])
+        launch("--fixture-port", String(host.port))
+        func say(_ text: String, in id: String) {
+            tap("session-\(id)")
+            wait("draft")
+            pause(0.8)
+            tap("draft"); item("draft").enter(text); tap("send")
+            label("delivery", contains: "没有写进去")
+            if item("back").exists { tap("back") } else if item("dismissKeyboard").exists { item("dismissKeyboard").tap() }
+        }
+        host.refuse("rejected", "unavailable", "Mac 上的窗口正忙，这一条没有写进去")
+        say("write the changelog", in: "term_c")
+        host.refuse("rejected", "prompt_pending", "先处理提问，这一条没有写进去", change: ["state": "needs_you", "prompt": Self.approval])
+        say("run the tests", in: "term_a")
+        label("card-term_a", contains: "有消息没发出去")
+        label("inboxTitle", contains: "1 件事等你")
+        label("inboxSubtitle", contains: "2 条消息没发出去")
+        pause(1.2); capture("stuck-request-\(pose)")
+        if pose == "outer" {
+            tap("approve-term_a")
+            label("session-term_a", contains: "有消息没发出去")
+        }
+    }
+
+    /// The Mac takes 64 characters. That is said while the name can still be changed.
+    func testALongNameIsSaidInTheEditor() throws {
+        let host = try TalkHost()
+        defer { host.stop() }
+        host.add("term_a", title: "Cache", items: [TalkHost.item("a1", "assistant", ["text": "Done."])])
+        launch("--fixture-port", String(host.port))
+        wait("session-term_a").press(forDuration: 0.9)
+        app.buttons["重命名"].firstMatch.tapAtRest()
+        wait("renameField")
+        pause(0.6)
+        item("renameField").enter(String(repeating: "abcdefgh", count: 8))
+        label("renameIssue", contains: "还要去掉 5 个字")
+        XCTAssertFalse(item("renameSave").isEnabled)
+        capture("rename-long")
+        for _ in 0..<5 { item("renameField").typeText(XCUIKeyboardKey.delete.rawValue) }
+        gone("renameIssue")
+        XCTAssertTrue(item("renameSave").isEnabled)
+    }
+
+    /// The folder of the last task has no session any more. Holding the key asks instead of starting in
+    /// another one, and a folder where nobody is can still be reached from the phone.
+    func testAFolderThatIsNotOpenHasAWayOn() throws {
+        let host = try TalkHost()
+        defer { host.stop() }
+        host.past = [["ref": "r1", "agent": "claude", "title": "Tidy lumen", "at": 1_790_000_000_000, "folder": "lumen", "last": "Tidy."]]
+        host.models = ["claude": [["model": "comet", "label": "Comet 3", "note": "Slow and thorough", "efforts": ["low", "medium", "high", "xhigh", "max"], "effort": "high"],
+                                  ["model": "pebble", "label": "Pebble 1", "note": "Quick", "efforts": ["low", "medium"], "effort": "medium"]]]
+        for (index, name) in ["harbor", "atlas", "ledger", "notes", "garden", "kites", "maps", "tides", "shop/api", "blog/api"].enumerated() {
+            host.add("term_\(index)", title: "Task \(index)", items: [TalkHost.item("a\(index)", "assistant", ["text": "Done."])])
+            host.change("term_\(index)", ["folder": name.split(separator: "/").last.map(String.init) ?? name, "path": "~/work/\(name)", "lastAt": 1_790_000_000_000 - index])
+        }
+        launch("--fixture-port", String(host.port))
+        tap("newTask")
+        tap("folder")
+        wait("folderText").enter("kites")
+        tap("folder-kites")
+        label("folder", contains: "kites")
+        pause(0.5)
+        tap("startTask")
+        wait("draft", 10)
+        tap("back")
+        wait("newTask")
+        host.remove("term_5")
+        pause(0.6)
+        item("newTask").press(forDuration: 0.9)
+        label("folder", contains: "上次的 kites 没开着")
+        XCTAssertEqual(host.launches.count, 1, "Nothing has started elsewhere")
+        pause(0.8); capture("folder-lost")
+        tap("folder")
+        wait("folderText").enter("lumen")
+        wait("folderHistory")
+        pause(0.8); capture("folder-nowhere")
+        tap("folderHistory")
+        wait("chat-Tidy lumen")
+        XCTAssertEqual(wait("historySearch").value as? String, "lumen")
+        tap("panelDone")
+        // The levels of thinking have names, and both words stand there once.
+        tap("newTask")
+        tap("engine")
+        tap("model-comet")
+        tap("effort-xhigh")
+        XCTAssertTrue(app.staticTexts["更深 xhigh"].exists || item("effort-xhigh").isSelected)
+        pause(0.6); capture("efforts")
+        tap("engineBack")
+        tap("folder")
+        wait("folderText").enter("api")
+        pause(0.4); capture("folder-equal")
+        XCTAssertEqual(app.descendants(matching: .any).matching(NSPredicate(format: "label CONTAINS 'api' AND (label CONTAINS 'shop' OR label CONTAINS 'blog')")).count >= 2, true)
+        item("folderText").enter("nowhere")
+        tap("folderTerminal")
+        gone("folderText")
+        XCTAssertEqual(host.launches.last?["kind"] as? String, "shell")
+    }
 
     func testPairingExplainsARefusalAndGoesOnByItself() {
         launch("--rehearse", "allowed-later")
@@ -424,7 +576,7 @@ final class InboxUITests: XCTestCase {
         // Forget the prepared Mac first.
         wait("inboxTitle")
         tap("inboxMore")
-        app.buttons["连接"].firstMatch.tap()
+        app.buttons["连接"].firstMatch.tapAtRest()
         tap("forget")
         tap("forgetConfirm")
         tap("pasteAddress")
@@ -463,8 +615,7 @@ final class InboxUITests: XCTestCase {
     func testCardBecomesARow() {
         launch("--rehearse", "few")
         // A card that has only just come up does not count a tap yet.
-        wait("approve-crowd_1")
-        pause(0.8)
+        XCTAssertTrue(wait("approve-crowd_1").stands())
         tap("approve-crowd_1")
         gone("card-crowd_1")
         wait("session-crowd_1")
@@ -481,7 +632,7 @@ final class InboxUITests: XCTestCase {
         launch("--rehearse", "crowd-lost")
         wait("inboxTitle")
         let first = item("card-crowd_2")
-        XCTAssertTrue(first.waitForExistence(timeout: 4))
+        XCTAssertTrue(first.appears(within: 4))
         let top = first.frame.minY
         var said = ""
         let start = Date()
@@ -495,7 +646,7 @@ final class InboxUITests: XCTestCase {
         capture("outage-short")
         wait("linkProblem", 12)
         capture("outage-long")
-        app.buttons["怎么办"].firstMatch.tap()
+        app.buttons["怎么办"].firstMatch.tapAtRest()
         label("linkTitle", contains: "找不到 Mac")
     }
 

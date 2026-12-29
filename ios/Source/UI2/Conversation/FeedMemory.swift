@@ -1,5 +1,15 @@
 import SwiftUI
 
+/// Where somebody was reading in a conversation. It is good for this record only.
+struct ReadingPlace: Equatable {
+    var gen: String?
+    /// First item of the row.
+    var item: String
+    var spot: FeedKeeper.Spot
+    /// Newest item when the reader left the end.
+    var mark: String?
+}
+
 /// What the user opened in one conversation, and what was fetched for it. Lives
 /// as long as the screen, so scrolling a row away does not close or reload it.
 @MainActor @Observable final class FeedMemory {
@@ -21,6 +31,8 @@ import SwiftUI
     var worker: String?
     var crewOpen = false
     var editsPhrases = false
+    /// Something is written in the editor. Here so that the menus of all messages do not follow every letter.
+    var hasDraft = false
     /// Height of the bar at the bottom. The open crew ends above it.
     var barHeight: CGFloat = Size.bar
     /// Newest item when the reader left the end. What came later is new.
@@ -30,6 +42,14 @@ import SwiftUI
     let keeper = FeedKeeper()
     let focus = EditorFocus()
     @ObservationIgnored let dealer = FeedDealer()
+    /// Where the reader was when another conversation took the place of this one.
+    @ObservationIgnored let place: ReadingPlace?
+
+    init(_ place: ReadingPlace? = nil) {
+        self.place = place
+        mark = place?.mark
+        if let place { keeper.restore(place.spot) }
+    }
 
     func isOpen(_ id: String) -> Bool { open.contains(id) }
 

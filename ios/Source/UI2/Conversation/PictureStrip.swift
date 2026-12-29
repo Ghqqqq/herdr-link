@@ -35,32 +35,92 @@ struct Shot: Identifiable, Equatable, Sendable {
     }
 }
 
+/// NSCache may exceed its cost limit. Decoded pixels have a hard ceiling.
+@MainActor final class ShotCache<Value> {
+    private let limit: Int
+    private var clock = 0
+    private var entries: [String: (value: Value, bytes: Int, used: Int)] = [:]
+    private(set) var bytes = 0
+
+    init(_ name: String, bytes: Int) {
+        limit = bytes
+        Purge.register(name) { [weak self] in
+            self?.entries.removeAll()
+            self?.bytes = 0
+        }
+    }
+
+    subscript(key: String) -> Value? {
+        guard let entry = entries[key] else { return nil }
+        clock += 1
+        entries[key]?.used = clock
+        return entry.value
+    }
+
+    func remove(_ key: String) { bytes -= entries.removeValue(forKey: key)?.bytes ?? 0 }
+
+    func keep(_ value: Value, for key: String, bytes cost: Int, since epoch: Int) {
+        guard epoch == Purge.epoch, cost <= limit else { return }
+        remove(key)
+        while bytes + cost > limit || entries.count >= 160 {
+            guard let oldest = entries.min(by: { $0.value.used < $1.value.used }) else { break }
+            remove(oldest.key)
+        }
+        clock += 1
+        entries[key] = (value, cost, clock)
+        bytes += cost
+    }
+}
+
 /// Fetches pictures from the Mac, three at a time. What was asked for last comes first: that is what is in sight.
 @MainActor enum ShotLine {
     private static var busy = 0
     private static var waiting: [CheckedContinuation<Void, Never>] = []
     private static let most = 3
 
-    private static let small = PrivateCache<CGImage>("shots", limit: 160)
+    private static let small = ShotCache<CGImage>("shots", bytes: 24 * 1024 * 1024)
+    /// Keep the JPEG for the way back, without keeping its pixels.
+    private static let originals = ShotCache<(Data, CGSize)>("shotJPEGs", bytes: 12 * 1024 * 1024)
+    #if DEBUG
+    static var decodedBytes: Int { small.bytes }
+    #endif
     private static let full = PrivateCache<Data>("shotsFull", limit: 12)
 
     /// By generation: a new one may use the same id for something else.
-    private static func key(_ shot: Shot, _ chat: Conversation) -> String { "\(chat.id) \(chat.request.gen ?? "") \(shot.id)" }
+    static func key(_ shot: Shot, _ chat: Conversation) -> String { "\(Purge.epoch) \(chat.id) \(chat.request.gen ?? "") \(shot.id)" }
     static func known(_ shot: Shot, in chat: Conversation) -> CGImage? { small[key(shot, chat)] }
+
+    static func size(_ shot: Shot, in chat: Conversation) -> CGSize? { originals[key(shot, chat)]?.1 }
+
+    static func release(_ key: String) { small.remove(key) }
 
     static func picture(_ shot: Shot, in chat: Conversation, side: CGFloat) async throws -> CGImage {
         let key = key(shot, chat), epoch = Purge.epoch
         if let known = small[key] { return known }
-        let data = try await turn { try await fetch(shot, chat, .small) }
-        guard let image = await Task.detached(priority: .userInitiated, operation: { PictureRules.small(data, side: side) }).value else { throw LinkIssue.unavailable }
-        small.keep(image, for: key, since: epoch)
-        return image
+        return try await turn {
+            guard epoch == Purge.epoch, key == self.key(shot, chat) else { throw LinkIssue.outdated }
+            if let known = small[key] { return known }
+            let data: Data
+            if let saved = originals[key] { data = saved.0 }
+            else { data = try await fetch(shot, chat, .small) }
+            try Task.checkCancellation()
+            guard let image = await Task.detached(priority: .userInitiated, operation: { PictureRules.small(data, side: side) }).value else { throw LinkIssue.unavailable }
+            guard epoch == Purge.epoch, key == self.key(shot, chat) else { throw LinkIssue.outdated }
+            originals.keep((data, Shot.named(image)), for: key, bytes: data.count, since: epoch)
+            try Task.checkCancellation()
+            small.keep(image, for: key, bytes: image.bytesPerRow * image.height, since: epoch)
+            return image
+        }
     }
 
     static func bytes(_ shot: Shot, in chat: Conversation) async throws -> Data {
         let key = key(shot, chat), epoch = Purge.epoch
         if let known = full[key] { return known }
-        let data = try await turn { try await fetch(shot, chat, .full) }
+        let data = try await turn {
+            guard key == self.key(shot, chat) else { throw LinkIssue.outdated }
+            return try await fetch(shot, chat, .full)
+        }
+        guard key == self.key(shot, chat) else { throw LinkIssue.outdated }
         full.keep(data, for: key, since: epoch)
         return data
     }
@@ -129,7 +189,13 @@ private struct PictureTile: View {
     let open: () -> Void
     @Environment(AppModel.self) private var app
     @Environment(\.displayScale) private var scale
+    @Environment(Pane.self) private var pane
+    @Environment(\.isCovered) private var isCovered
+    @State private var near = false
     @State private var image: CGImage?
+    @Environment(\.feedKeeper) private var keeper
+    @State private var pictureKey: String?
+    @State private var measured: CGSize?
     @State private var problem: Problem?
     @State private var tries = 0
 
@@ -145,12 +211,17 @@ private struct PictureTile: View {
         }
     }
 
-    private struct Wish: Equatable { var id: String; var gen: String?; var canAsk: Bool; var tries: Int }
+    private struct Wish: Equatable { var key: String; var near: Bool; var canAsk: Bool; var tries: Int }
 
     var body: some View {
-        let image = image ?? ShotLine.known(shot, in: chat), size = fixed ?? Shot.named(image)
+        let key = ShotLine.key(shot, chat), visible = near && pane.isShown && !isCovered && !app.isBehind
+        let current = key == pictureKey
+        let image = visible && current ? image : nil
+        let knownSize = fixed == nil ? (current ? measured : nil) ?? ShotLine.size(shot, in: chat) : nil
+        let size = fixed ?? knownSize ?? Shot.named(image)
+        let canAsk = app.canAct(chat.id) && chat.canAskPictures
         // A bare name in a sentence may be no file at all. It takes no room before it is there.
-        let isHidden = image == nil && !shot.isCertain
+        let isHidden = image == nil && knownSize == nil && !shot.isCertain
         Button { tapped(image) } label: {
             Tone.raised.overlay {
                 if let image {
@@ -174,19 +245,44 @@ private struct PictureTile: View {
         .buttonStyle(FadeStyle(pressed: 0.8))
         .accessibilityValue(image != nil ? "" : problem?.words ?? "正在取")
         .frame(width: isHidden ? 0 : nil, height: isHidden ? 0 : nil).opacity(isHidden ? 0 : 1).accessibilityHidden(isHidden)
-        .task(id: Wish(id: shot.id, gen: chat.request.gen, canAsk: app.canAct(chat.id), tries: tries)) {
-            guard self.image == nil, ShotLine.known(shot, in: chat) == nil, app.canAct(chat.id) else { return }
+        .onGeometryChange(for: Bool.self) { proxy in
+            // A strip may itself scroll sideways inside the conversation.
+            let tile = CGRect(origin: .zero, size: proxy.size).insetBy(dx: -1, dy: -1)
+            if let vertical = proxy.bounds(of: .scrollView(axis: .vertical)),
+               !vertical.insetBy(dx: -240, dy: -360).intersects(tile) { return false }
+            return proxy.bounds(of: .scrollView).map { $0.insetBy(dx: -240, dy: -360).intersects(tile) } ?? false
+        } action: { near = $0 }
+        .onDisappear { release() }
+        .task(id: Wish(key: key, near: visible, canAsk: canAsk, tries: tries)) {
+            guard visible else { release(); return }
+            if !current { release(); pictureKey = key; measured = nil; problem = nil }
+            guard self.image == nil else { return }
+            if let known = ShotLine.known(shot, in: chat) { self.image = known; return }
+            guard canAsk || ShotLine.size(shot, in: chat) != nil else { return }
             do {
                 // Long enough that the shorter side fills the place.
                 let size = fixed ?? CGSize(width: 300, height: 188)
                 let long = max(size.width, size.height) * scale * max(1, max(shot.shape / (size.width / size.height), (size.width / size.height) / shot.shape))
                 let new = try await ShotLine.picture(shot, in: chat, side: min(1400, long))
+                try Task.checkCancellation()
+                guard key == ShotLine.key(shot, chat) else { return }
+                if fixed == nil {
+                    if isHidden { keeper?.willMoveRows() }
+                    measured = Shot.named(new)
+                }
                 Motion.strip.run { self.image = new }
             } catch is CancellationError {
             } catch LinkIssue.disconnected, LinkIssue.outdated {
                 // It is asked for again with the next connection or generation.
-            } catch let reason as WebFileProblem { problem = .file(reason)
-            } catch { problem = .line }
+            } catch let reason as WebFileProblem { if !Task.isCancelled { problem = .file(reason) }
+            } catch { if !Task.isCancelled { problem = .line } }
+        }
+    }
+
+    private func release() {
+        if let pictureKey, image != nil {
+            image = nil
+            ShotLine.release(pictureKey)
         }
     }
 

@@ -48,12 +48,15 @@ final class LocalTunnel: @unchecked Sendable {
     private final class Door {
         var goal: Goal
         var listeners: [NWListener] = []
+        var retry: DispatchWorkItem?
         /// How it went, once both addresses have answered.
         var isOpen: Bool?
         var waiting: [@Sendable (Bool) -> Void] = []
         /// Addresses that have not answered yet, and whether one of them said no.
         var missing = 0
         var hasFailed = false
+        /// Gone from the list, but a connection still needs its target.
+        var retiring = false
         init(_ goal: Goal) { self.goal = goal }
     }
 
@@ -89,6 +92,10 @@ final class LocalTunnel: @unchecked Sendable {
     func outcome(_ port: UInt16) -> Outcome? { lock.withLock { outcomes[port] } }
     /// Connections that the Mac has taken, for tests.
     var served: Int { lock.withLock { count } }
+    #if DEBUG
+    private var starts = 0
+    var listeners: (ports: Set<UInt16>, attempts: Int) { queue.sync { (Set(doors.keys), starts) } }
+    #endif
 
     // MARK: Control
 
@@ -107,22 +114,55 @@ final class LocalTunnel: @unchecked Sendable {
 
     /// Opens a port on the phone. False: another app has it. The answer comes
     /// when connections are really taken, a few milliseconds later.
-    func open(_ port: UInt16, to goal: Goal? = nil) async -> Bool {
+    @MainActor func open(_ port: UInt16, to goal: Goal? = nil) async -> Bool {
         await withCheckedContinuation { next in
-            queue.async { [self] in
-                let goal = goal ?? doors[port]?.goal ?? .port(Self.remote(port))
-                let door = doors[port] ?? Door(goal)
-                doors[port] = door
-                if door.goal != goal { aim(port, goal) }
-                if door.isOpen == true || isPaused { next.resume(returning: true); return }
-                door.waiting.append { next.resume(returning: $0) }
-                if door.listeners.isEmpty { listen(door, port) }
-            }
+            queue.async { [self] in open(port, goal) { next.resume(returning: $0) } }
         }
     }
 
+    private func open(_ port: UInt16, _ goal: Goal?, then answer: @escaping @Sendable (Bool) -> Void) {
+        let goal = goal ?? doors[port]?.goal ?? .port(Self.remote(port))
+        let door = doors[port] ?? Door(goal)
+        doors[port] = door
+        door.retiring = false
+        if door.goal != goal { aim(port, goal) }
+        if door.isOpen == true || isPaused { answer(true); return }
+        door.waiting.append(answer)
+        if door.listeners.isEmpty { listen(door, port) }
+    }
+
+    /// A whole list goes on the queue at once, in order with pause and close.
+    func follow(_ ports: Set<UInt16>, keeping needed: Set<UInt16>, ready: @escaping @MainActor @Sendable () -> Void) {
+        queue.async { [self] in
+            for (port, door) in doors {
+                if case .file = door.goal { continue }
+                door.retiring = !ports.contains(port) && !needed.contains(port)
+                if door.retiring { retire(port) }
+            }
+            let group = DispatchGroup()
+            for port in ports {
+                group.enter()
+                open(port, nil) { _ in group.leave() }
+            }
+            group.notify(queue: .main) { MainActor.assumeIsolated { ready() } }
+        }
+    }
+
+    private func retire(_ port: UInt16) {
+        guard let door = doors[port], door.retiring, !pipes.values.contains(where: { $0.port == port }) else { return }
+        shut(door)
+        doors[port] = nil
+        lock.withLock { outcomes[port] = nil }
+    }
+
     /// Another token for the same files. Connections that waited for it go on.
-    func point(_ port: UInt16, to goal: Goal) { queue.async { [self] in aim(port, goal) } }
+    func point(_ port: UInt16, to goal: Goal) {
+        queue.async { [self] in
+            // A late file answer cannot take over a server on the same port.
+            guard case .file = doors[port]?.goal else { return }
+            aim(port, goal)
+        }
+    }
 
     private func aim(_ port: UInt16, _ goal: Goal) {
         guard let door = doors[port] else { return }
@@ -209,10 +249,10 @@ final class LocalTunnel: @unchecked Sendable {
             for door in doors.values { shut(door) }
             for pipe in pipes.values { end(pipe) }
             doors.removeAll()
+            lock.withLock { outcomes.removeAll() }
             held = nil
             tend()
         }
-        lock.withLock { outcomes.removeAll() }
     }
 
     // MARK: On the phone
@@ -221,21 +261,33 @@ final class LocalTunnel: @unchecked Sendable {
 
     /// Both addresses, because `localhost` means both. When another app holds
     /// one of them, the page could end up there, so then none is used.
-    private func listen(_ door: Door, _ port: UInt16) {
-        guard door.listeners.isEmpty, let number = NWEndpoint.Port(rawValue: port) else { return }
+    private func listen(_ door: Door, _ port: UInt16, retry: Bool = true) {
+        guard door.listeners.isEmpty, door.retry == nil, let number = NWEndpoint.Port(rawValue: port) else { return }
         door.isOpen = nil
         door.missing = Self.loopbacks.count
         door.hasFailed = false
+        // After a quick return our own cancelled listeners can still hold the port.
+        if Self.loopbacks.contains(where: { Self.isTaken($0, port) }) {
+            guard retry else { door.missing = 1; answered(door, false); return }
+            let work = DispatchWorkItem { [weak self, weak door] in
+                guard let self, let door else { return }
+                door.retry = nil
+                self.listen(door, port, retry: false)
+            }
+            door.retry = work
+            queue.asyncAfter(deadline: .now() + 0.05, execute: work)
+            return
+        }
         for host in Self.loopbacks {
             let parameters = Self.parameters()
             parameters.requiredLocalEndpoint = .hostPort(host: host, port: number)
             // Connections of the last visit may still be closing.
             parameters.allowLocalEndpointReuse = true
-            guard !Self.isTaken(host, port), let listener = try? NWListener(using: parameters) else { answered(door, false); continue }
+            guard let listener = try? NWListener(using: parameters) else { answered(door, false); continue }
             door.listeners.append(listener)
             let once = Once()
             listener.stateUpdateHandler = { [weak self, weak listener, weak door] state in
-                guard let self, let door else { return }
+                guard let self, let door, let listener, door.listeners.contains(where: { $0 === listener }) else { return }
                 let isFirst = !once.isDone
                 switch state {
                 case .ready:
@@ -245,13 +297,19 @@ final class LocalTunnel: @unchecked Sendable {
                     once.isDone = true
                     if isFirst { self.answered(door, false); return }
                     // The system took it away. Open it again.
-                    guard case .failed = state, let listener, door.listeners.contains(where: { $0 === listener }) else { return }
+                    guard case .failed = state else { return }
                     self.shut(door)
                     if !self.isPaused { self.listen(door, port) }
                 default: break
                 }
             }
-            listener.newConnectionHandler = { [weak self] link in self?.accept(link, port) }
+            listener.newConnectionHandler = { [weak self, weak listener, weak door] link in
+                guard let self, let door, let listener, door.listeners.contains(where: { $0 === listener }) else { link.cancel(); return }
+                self.accept(link, port)
+            }
+            #if DEBUG
+            starts += 1
+            #endif
             listener.start(queue: queue)
         }
     }
@@ -272,10 +330,15 @@ final class LocalTunnel: @unchecked Sendable {
     }
 
     private func shut(_ door: Door) {
+        door.retry?.cancel()
+        door.retry = nil
         let old = door.listeners
         door.listeners = []
         door.isOpen = nil
         old.forEach { $0.cancel() }
+        let waiting = door.waiting
+        door.waiting = []
+        waiting.forEach { $0(false) }
     }
 
     /// `allowLocalEndpointReuse` would also share a port that another app is
@@ -510,6 +573,7 @@ final class LocalTunnel: @unchecked Sendable {
     /// `softly`: everything was said, and what is still on its way arrives.
     private func end(_ pipe: Pipe, softly: Bool = false) {
         guard pipes.removeValue(forKey: ObjectIdentifier(pipe)) != nil else { return }
+        retire(pipe.port)
         for link in [pipe.near, pipe.far].compactMap({ $0 }) {
             link.stateUpdateHandler = nil
             if softly { link.cancel() } else { link.forceCancel() }

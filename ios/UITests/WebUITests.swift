@@ -1,3 +1,4 @@
+import Network
 import XCTest
 
 /// Pages in the app, against a Mac inside of the test. The simulator shares its
@@ -8,7 +9,7 @@ final class WebUITests: WalkCase {
     private var lab: WebLab!
     private let session = "term_" + UUID().uuidString.prefix(8)
     /// Page, a second server of the same project, another host, https.
-    private let page = Int.random(in: 30_000...38_000)
+    private var page = Int.random(in: 30_000...38_000)
     private var api: Int { page + 1 }
     private var cdn: Int { page + 2 }
     private var safe: Int { page + 3 }
@@ -107,27 +108,34 @@ final class WebUITests: WalkCase {
         return nil
     }()
 
-    private func serve() throws {
-        try lab.serve(UInt16(page + offset)) { [self] in site($0) }
-        try lab.serve(UInt16(api + offset)) { [self] request in
-            lock.withLock { visits["api", default: 0] += 1 }
-            return .text("42", "text/plain", ["Access-Control-Allow-Origin": "*"])
+    private func serve(keepingAddress: Bool = false) throws {
+        let sites: [WebLab.Handler] = [
+            { [self] in site($0) },
+            { [self] _ in
+                lock.withLock { visits["api", default: 0] += 1 }
+                return .text("42", "text/plain", ["Access-Control-Allow-Origin": "*"])
+            },
+            { request in
+                request.path == "/style.css" ? .text("@font-face { font-family: Lab; src: url(/lab.ttf) } h1 { letter-spacing: 3px }", "text/css")
+                    : .init(headers: ["Content-Type": "font/ttf", "Access-Control-Allow-Origin": "*"], body: Self.icons)
+            }
+        ]
+        for attempt in 1...8 {
+            let ports = [page, api, cdn].map { $0 + offset }
+            var opened: [UInt16] = []
+            do {
+                for (port, site) in zip(ports, sites) { opened.append(try lab.serve(UInt16(port), site)) }
+                host.listen(on: ports)
+                return
+            } catch {
+                opened.forEach { lab.close($0) }
+                guard case NWError.posix(.EADDRINUSE) = error, !keepingAddress, attempt < 8 else { throw error }
+                page = Int.random(in: 30_000...38_000)
+            }
         }
-        try lab.serve(UInt16(cdn + offset)) { request in
-            request.path == "/style.css" ? .text("@font-face { font-family: Lab; src: url(/lab.ttf) } h1 { letter-spacing: 3px }", "text/css")
-                : .init(headers: ["Content-Type": "font/ttf", "Access-Control-Allow-Origin": "*"], body: Self.icons)
-        }
-        host.listen(on: [page, api, cdn].map { $0 + offset })
     }
 
     // MARK: Steps
-
-    /// Into the background. The home key of the Duo simulator does nothing under XCTest.
-    private func leave() {
-        if hasHinge { XCUIApplication(bundleIdentifier: "com.apple.Preferences").activate() } else { XCUIDevice.shared.press(.home) }
-        let away = XCTNSPredicateExpectation(predicate: NSPredicate { [app] _, _ in app.state != .runningForeground }, object: nil)
-        XCTAssertEqual(XCTWaiter.wait(for: [away], timeout: 6), .completed, "The app is still in front")
-    }
 
     private func talk(_ text: String, before count: Int = 0) {
         let earlier = (0..<count).flatMap { [TalkHost.item("q\($0)", "user", ["text": "Question \($0)"]), TalkHost.item("a\($0)", "assistant", ["text": "Answer \($0), with a few words more than one line needs on a phone."])] }
@@ -142,13 +150,13 @@ final class WebUITests: WalkCase {
 
     private func link(_ label: String, file: StaticString = #filePath, line: UInt = #line) -> XCUIElement {
         let link = app.links.matching(NSPredicate(format: "label CONTAINS %@", label)).firstMatch
-        XCTAssertTrue(link.waitForExistence(timeout: 8), "No link “\(label)”", file: file, line: line)
+        XCTAssertTrue(link.appears(within: 8), "No link “\(label)”", file: file, line: line)
         return link
     }
 
     private func see(_ text: String, _ seconds: TimeInterval = 8, file: StaticString = #filePath, line: UInt = #line) {
         let found = app.webViews.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", text)).firstMatch
-        if !found.waitForExistence(timeout: seconds) {
+        if !found.appears(within: seconds) {
             capture("unseen-" + text.filter(\.isLetter))
             XCTFail("“\(text)” is not on the page. There is: \(app.webViews.staticTexts.allElementsBoundByIndex.prefix(12).map(\.label))", file: file, line: line)
         }
@@ -156,13 +164,12 @@ final class WebUITests: WalkCase {
 
     private func press(_ label: String, file: StaticString = #filePath, line: UInt = #line) {
         let thing = app.webViews.descendants(matching: .any).matching(NSPredicate(format: "label == %@", label)).firstMatch
-        XCTAssertTrue(thing.waitForExistence(timeout: 6), "No “\(label)” on the page", file: file, line: line)
-        thing.tap()
+        XCTAssertTrue(thing.appears(within: 6), "No “\(label)” on the page", file: file, line: line)
+        thing.tapAtRest()
     }
 
     private func says(_ text: String, _ id: String = "pageProblem", _ seconds: TimeInterval = 8, file: StaticString = #filePath, line: UInt = #line) {
-        let found = XCTNSPredicateExpectation(predicate: NSPredicate(format: "label CONTAINS %@", text), object: item(id))
-        if XCTWaiter.wait(for: [found], timeout: seconds) != .completed {
+        if !item(id).matches(NSPredicate(format: "label CONTAINS %@", text), within: seconds) {
             capture("unsaid-\(id)")
             XCTFail("“\(text)” is not said, but “\(item(id).exists ? item(id).label : "nothing")”", file: file, line: line)
         }
@@ -171,7 +178,7 @@ final class WebUITests: WalkCase {
     private func more(_ label: String) {
         tap("pageMore")
         let button = app.buttons[label].firstMatch
-        XCTAssertTrue(button.waitForExistence(timeout: 4), "No “\(label)”")
+        XCTAssertTrue(button.appears(within: 4), "No “\(label)”")
         button.tap()
     }
 
@@ -186,7 +193,7 @@ final class WebUITests: WalkCase {
         open()
         XCTAssertFalse(app.buttons["网页预览"].exists)
         tap("sessionMore")
-        XCTAssertTrue(app.buttons["重命名"].firstMatch.waitForExistence(timeout: 4))
+        XCTAssertTrue(app.buttons["重命名"].firstMatch.appears(within: 4))
         XCTAssertFalse(app.buttons["网页预览"].exists)
         app.coordinate(withNormalizedOffset: CGVector(dx: 0.3, dy: 0.45)).tap()
         settle()
@@ -194,7 +201,7 @@ final class WebUITests: WalkCase {
         see("Atlas")
         // The menu opens at the first touch, before anything else was touched.
         tap("pageMore")
-        XCTAssertTrue(app.buttons["拷贝网址"].firstMatch.waitForExistence(timeout: 3), "The menu does not open")
+        XCTAssertTrue(app.buttons["拷贝网址"].firstMatch.appears(within: 3), "The menu does not open")
         app.coordinate(withNormalizedOffset: CGVector(dx: 0.3, dy: 0.45)).tap()
         settle()
         see("secure true at \(address)")
@@ -230,7 +237,7 @@ final class WebUITests: WalkCase {
         press("Outside")
         see("Somewhere else")
         tap("pageMore")
-        XCTAssertTrue(app.buttons["用 Safari 打开"].firstMatch.waitForExistence(timeout: 4))
+        XCTAssertTrue(app.buttons["用 Safari 打开"].firstMatch.appears(within: 4))
         app.coordinate(withNormalizedOffset: CGVector(dx: 0.3, dy: 0.45)).tap()
         settle()
         tap("pageBack")
@@ -284,7 +291,7 @@ final class WebUITests: WalkCase {
         settle(1)
         link("localhost:\(page)").tap()
         let again = app.webViews.staticTexts[name].firstMatch
-        XCTAssertTrue(again.waitForExistence(timeout: 2))
+        XCTAssertTrue(again.appears(within: 2))
         settle()
         XCTAssertEqual(again.frame.minY, top, accuracy: 1)
         XCTAssertEqual(count("/"), loads, "It was not loaded again")
@@ -295,9 +302,8 @@ final class WebUITests: WalkCase {
         host.change(session, ["lastItem": "later"])
         settle()
         link("localhost:\(page)").tap()
-        XCTAssertTrue(app.webViews.staticTexts[name].firstMatch.waitForExistence(timeout: 2))
-        let loaded = XCTNSPredicateExpectation(predicate: NSPredicate { [self] _, _ in count("/") == loads + 1 }, object: nil)
-        XCTAssertEqual(XCTWaiter.wait(for: [loaded], timeout: 5), .completed)
+        XCTAssertTrue(app.webViews.staticTexts[name].firstMatch.appears(within: 2))
+        XCTAssertTrue(eventually(5) { count("/") == loads + 1 })
         settle(1.5)
         XCTAssertEqual(app.webViews.staticTexts[name].firstMatch.frame.minY, top, accuracy: 60, "Still at the same place")
         // What it stored is there after the app was closed.
@@ -369,7 +375,7 @@ final class WebUITests: WalkCase {
         capture("web-silent-\(look)")
         tap("pageRemedy")
         says("\(page) 端口上没有网页在运行")
-        try serve()
+        try serve(keepingAddress: true)
         see("secure true")
     }
 
@@ -403,7 +409,7 @@ final class WebUITests: WalkCase {
         says("版本太旧")
         capture("web-old-\(look)")
         host.lab = lab
-        try serve()
+        try serve(keepingAddress: true)
         tap("pageRemedy")
         see("secure true", 15)
         tap("pageClose")
@@ -494,8 +500,7 @@ final class WebUITests: WalkCase {
         let loads = count("/")
         settle()
         app.typeKey("r", modifierFlags: .command)
-        let loaded = XCTNSPredicateExpectation(predicate: NSPredicate { [self] _, _ in count("/") > loads }, object: nil)
-        XCTAssertEqual(XCTWaiter.wait(for: [loaded], timeout: 5), .completed, "Cmd-R")
+        XCTAssertTrue(eventually(5) { count("/") > loads }, "Cmd-R")
         press("Second page")
         see("The second page")
         app.typeKey("[", modifierFlags: .command)
@@ -551,7 +556,7 @@ final class WebUITests: WalkCase {
         settle()
         capture("web-reader-\(look)")
         let link = text.links.firstMatch
-        XCTAssertTrue(link.waitForExistence(timeout: 4))
+        XCTAssertTrue(link.appears(within: 4))
         link.tap()
         see("The second page")
         tap("pageClose")
@@ -569,8 +574,9 @@ final class WebUITests: WalkCase {
         talk("It runs at http://localhost:\(page + 8)/")
         host.roundTrip = 0.4
         for _ in 0..<3 {
+            let before = lab.accepted
             open()
-            settle(3)
+            XCTAssertTrue(eventually(3) { lab.accepted > before && lab.idle == 1 })
             link("localhost:\(page + 8)").tap()
             see("answer 42")
         }
@@ -634,13 +640,24 @@ final class WebUITests: WalkCase {
         link("localhost:\(page)").tap()
         see("Atlas")
         let field = app.webViews.textFields.firstMatch
-        XCTAssertTrue(field.waitForExistence(timeout: 6))
+        XCTAssertTrue(field.appears(within: 6))
         field.tap()
         field.typeText(" and Ben")
         settle()
         capture("web-form-\(look)")
         press("Save")
         see("and+Ben")
+    }
+
+    func testTheSecondPortIsTaken() throws {
+        let other = try WebLab()
+        defer { other.stop() }
+        page = Int(other.tunnelPort) - offset - 1
+        let first = UInt16(page + offset)
+        try serve()
+        XCTAssertFalse([page, api, cdn].contains(Int(other.tunnelPort) - offset))
+        // Even the page that had already started has given its port back.
+        try other.serve(first) { _ in .html("Free") }
     }
 
     func testTheBackground() throws {
@@ -650,9 +667,11 @@ final class WebUITests: WalkCase {
         link("localhost:\(page)").tap()
         see("answer 42")
         for seconds in [1.0, 6] {
-            leave()
+            backgroundApp()
             settle(seconds)
             app.activate()
+            // activate() can return while the other app is still sliding away.
+            XCTAssertTrue(eventually(6) { app.state == .runningForeground && !item("privacyCover").exists })
             // At once, before the Mac has given a new lease.
             press("Second page")
             see("The second page", 12)
@@ -713,8 +732,7 @@ final class WebUITests: WalkCase {
         let phone = width()
         XCTAssertLessThan(phone, 500)
         more("按电脑宽度显示")
-        let wide = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in width() >= 900 }, object: nil)
-        XCTAssertEqual(XCTWaiter.wait(for: [wide], timeout: 8), .completed, "\(width())")
+        XCTAssertTrue(eventually(8) { width() >= 900 }, "\(width())")
         capture("web-wide-\(look)")
     }
 
@@ -755,7 +773,7 @@ final class WebUITests: WalkCase {
         open()
         for (name, target) in [("light", "localhost:\(page)/ "), ("dark", "/dark")] {
             let link = name == "light" ? app.links.matching(NSPredicate(format: "label ENDSWITH %@", "\(page)/")).firstMatch : self.link(target)
-            XCTAssertTrue(link.waitForExistence(timeout: 6))
+            XCTAssertTrue(link.appears(within: 6))
             link.tap()
             see("answer 42")
             settle(1)
@@ -805,14 +823,14 @@ final class WebUITests: WalkCase {
         talk("It runs at \(address)/", before: 12)
         open()
         func idle(_ count: Int, _ what: String) {
-            let done = XCTNSPredicateExpectation(predicate: NSPredicate { [self] _, _ in lab.idle == count }, object: nil)
-            XCTAssertEqual(XCTWaiter.wait(for: [done], timeout: 6), .completed, "\(what): \(lab.idle) of \(lab.accepted)")
+            XCTAssertTrue(eventually(6) { lab.idle == count }, "\(what): \(lab.idle) of \(lab.accepted)")
         }
         idle(1, "The link is in sight")
         for _ in 0..<3 { app.swipeDown() }
         idle(0, "It has scrolled away")
         for _ in 0..<4 { app.swipeUp() }
         idle(1, "It is back")
+        XCTAssertTrue(eventually(6) { lab.ready(for: 0.5) == 1 })
         let before = lab.accepted
         link("localhost:\(page)").tap()
         see("Atlas")
@@ -826,7 +844,7 @@ final class WebUITests: WalkCase {
         idle(1, "And it is there for the next tap")
         link("localhost:\(page)").tap()
         see("Atlas")
-        leave()
+        backgroundApp()
         idle(0, "In the background")
     }
 
@@ -842,7 +860,8 @@ final class WebUITests: WalkCase {
         address.sin_addr.s_addr = INADDR_LOOPBACK.bigEndian
         let isOpen = withUnsafePointer(to: &address) { $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { connect(link, $0, socklen_t(MemoryLayout<sockaddr_in>.size)) } }
         guard isOpen == 0 else { return -1 }
-        Thread.sleep(forTimeInterval: lab.roundTrip + 0.3)
+        // The phone's connection and this one have both finished their handshake.
+        guard eventually(lab.roundTrip + 0.3, { lab.ready() == 2 }) else { return -1 }
         let words = "HL1 \(lab.ticket) \(port)\nGET / HTTP/1.1\r\nHost: x\r\n\r\n", start = ContinuousClock.now
         guard send(link, words, words.utf8.count, 0) > 0 else { return -1 }
         var bytes = [UInt8](repeating: 0, count: 65_536), all = ""
@@ -865,14 +884,18 @@ final class WebUITests: WalkCase {
             lab.roundTrip = Double(delay) / 1000
             for (name, port) in [("plain", page + 5), ("full", page)] {
                 for round in 1...3 {
+                    let before = lab.accepted
                     open("--meter")
-                    settle(3)
+                    let target = link("localhost:\(port)")
+                    // Calibrate with the link on screen and the same head start as in testTheWayIsReadyBeforeTheTap.
+                    XCTAssertTrue(eventually(3) {
+                        lab.accepted > before && lab.idle == 1 && lab.ready(for: 0.5) == 1 && target.isHittable
+                    }, "No connection ready before the tap")
                     let real = self.delay(to: UInt16(page + 5 + offset))
                     XCTAssertEqual(Double(real), Double(delay), accuracy: 30, "The measuring itself is wrong")
                     let came = lab.accepted
-                    link("localhost:\(port)").tap()
-                    let meter = XCTNSPredicateExpectation(predicate: NSPredicate(format: "label != '-'"), object: item("pageMeter"))
-                    XCTAssertEqual(XCTWaiter.wait(for: [meter], timeout: 15), .completed)
+                    target.tap()
+                    XCTAssertTrue(item("pageMeter").matches(NSPredicate(format: "label != '-'"), within: 15))
                     let first = item("meter").label.split(separator: " ").first.map(String.init) ?? "-"
                     let content = item("pageMeter").label
                     lines.append("TIME \(delay) ms\t\(name)\t\(round)\tfirst change \(first)\tcontent \(content)\tdelay \(real), age of the first \(String(format: "%.1f", lab.ages.dropFirst().first ?? 0)) s, came \(lab.accepted - came)")
@@ -880,9 +903,11 @@ final class WebUITests: WalkCase {
                     if round == 3 {
                         tap("pageClose")
                         gone("pageContent")
-                        settle(1)
-                        link("localhost:\(port)").tap()
-                        XCTAssertEqual(XCTWaiter.wait(for: [XCTNSPredicateExpectation(predicate: NSPredicate(format: "label != '-' AND label != %@", content), object: item("pageMeter"))], timeout: 5), .completed)
+                        let again = link("localhost:\(port)")
+                        // The page can leave several spare connections for the next tap.
+                        XCTAssertTrue(eventually(1) { lab.ready() > 0 && again.isHittable }, "No way back to the page, \(lab.idle) idle")
+                        again.tap()
+                        XCTAssertTrue(item("pageMeter").matches(NSPredicate(format: "label != '-' AND label != %@", content), within: 5))
                         lines.append("TIME \(delay) ms\t\(name)\tagain\tfirst change \(item("meter").label.split(separator: " ").first ?? "-")\tcontent \(item("pageMeter").label)")
                     }
                 }

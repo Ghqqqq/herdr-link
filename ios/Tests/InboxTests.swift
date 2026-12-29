@@ -452,6 +452,111 @@ final class InboxTests: XCTestCase {
         XCTAssertEqual(words("t", false), "原来的会话已经关闭", "Never a number")
     }
 
+    // MARK: Messages of open sessions that did not arrive
+
+    /// Sent, then the user goes on to something else. The inbox says it once, also after a new
+    /// start, and stops when the message was sent again, recorded or taken back.
+    @MainActor func testAMessageThatDidNotArriveIsSaidInTheInbox() async throws {
+        let rig = Rig()
+        let app = AppModel(store: try rig.online())
+        rig.current.inbox([rig.card(), rig.card("other")])
+        func title() -> String { InboxDigest(app.store.sessions, stuck: app.store.stuck).title }
+        func send(_ text: String) throws -> PhoneMessage {
+            let chat = app.store.conversation(rig.id), before = rig.current.sent("send").count
+            chat.open()
+            rig.current.snapshot(rig.id)
+            chat.draft = text
+            chat.send(.submit)
+            chat.close()
+            XCTAssertEqual(rig.current.sent("send").count, before + 1)
+            return try XCTUnwrap(rig.current.sent("send").last)
+        }
+        let first = try send("打包")
+        XCTAssertTrue(app.store.stuck.isEmpty, "On its way")
+        rig.current.result(first, "rejected")
+        XCTAssertEqual(app.store.stuck, [rig.id: Stuck(first: try XCTUnwrap(first.nonce), failed: 1)])
+        XCTAssertEqual(title(), "1 条消息没发出去")
+        let card = try XCTUnwrap(app.store.sessions.first { $0.id == rig.id })
+        XCTAssertEqual(RowText(card, title: "测试", unread: true, stuck: app.store.stuck[rig.id]).footer, "有消息没发出去，Codex 在 Atlas")
+
+        // Known before the Mac is there.
+        let later = Rig()
+        (later.disk.record, later.disk.snapshot) = (rig.disk.record, rig.disk.snapshot)
+        XCTAssertEqual(later.make().stuck, app.store.stuck)
+
+        XCTAssertTrue(app.store.conversation(rig.id).retry(try XCTUnwrap(first.nonce)))
+        XCTAssertTrue(app.store.stuck.isEmpty, "Sent again")
+        rig.current.result(try XCTUnwrap(rig.current.sent("send").last))
+        XCTAssertTrue(app.store.stuck.isEmpty)
+        XCTAssertEqual(title(), "都忙完了")
+
+        let second = try send("再打包")
+        rig.current.result(second, "unknown")
+        XCTAssertEqual(app.store.stuck[rig.id]?.uncertain, 1)
+        XCTAssertEqual(title(), "1 条消息待核对")
+        // The record of the Mac names it: it is there.
+        app.store.conversation(rig.id).open()
+        rig.current.snapshot(rig.id, items: [FeedItem(id: "u1", kind: .user, at: 1, text: "再打包", nonce: second.nonce)])
+        XCTAssertTrue(app.store.stuck.isEmpty, "Recorded")
+
+        let third = try send("最后一次")
+        rig.current.result(third, "rejected")
+        XCTAssertFalse(app.store.stuck.isEmpty)
+        XCTAssertTrue(app.store.conversation(rig.id).putBack(try XCTUnwrap(third.nonce)))
+        XCTAssertTrue(app.store.stuck.isEmpty, "Taken back")
+        // The session closes: from then on it is a text without a session.
+        let fourth = try send("noch eins")
+        rig.current.result(fourth, "rejected")
+        XCTAssertFalse(app.store.stuck.isEmpty)
+        rig.current.inbox([rig.card("other")])
+        XCTAssertTrue(app.store.stuck.isEmpty)
+        XCTAssertEqual(app.store.leftovers.map(\.id), [rig.id])
+    }
+
+    func testTheSentenceNeverSaysAllDoneAboveARefusal() {
+        let lost = ["a": Stuck(first: "n", failed: 2)], unsure = ["a": Stuck(first: "n", uncertain: 1)]
+        func said(_ cards: [SessionCard], unread: Set<SessionID> = [], _ stuck: [SessionID: Stuck], open: String? = nil) -> [String] {
+            let digest = InboxDigest(cards, unread: unread, stuck: stuck, open: open)
+            return [digest.title, digest.subtitle]
+        }
+        XCTAssertEqual(said([card("a", .done)], lost), ["2 条消息没发出去", "没有任务在跑"])
+        XCTAssertEqual(said([card("a", .done)], unsure), ["1 条消息待核对", "没有任务在跑"])
+        XCTAssertEqual(said([card("a", .done)], unread: ["a"], lost), ["1 个新结果", "另有 2 条消息没发出去"])
+        XCTAssertEqual(said([card("a", .working)], lost), ["1 个进行中", "另有 2 条消息没发出去"])
+        XCTAssertEqual(said([card("a", .needsYou)], ["a": Stuck(first: "n", failed: 1, uncertain: 1)]), ["1 件事等你", "另有 1 条消息没发出去"])
+        XCTAssertEqual(said([card("a", .needsYou), card("b", .working), card("c", .done)], unread: ["c"], lost), ["1 件事等你", "另有 1 个进行中，2 条消息没发出去"], "On one line")
+        XCTAssertEqual(said([card("a", .done)], [:], open: "有任务没开始").first, "有任务没开始")
+        XCTAssertEqual(said([card("a", .done)], ["b": Stuck(first: "n", failed: 1)]).first, "都忙完了", "Of a session that is not in the list")
+        // It stands where it is seen, however old its session is.
+        let now = morning.linkMilliseconds
+        let cards = (1...12).map { card("h\($0)", .done, last: now - Int64($0) * 20 * hour) }
+        let digest = InboxDigest(cards, stuck: ["h12": Stuck(first: "n", failed: 1)], now: morning)
+        XCTAssertEqual(digest.groups.first?.title, "最近")
+        XCTAssertEqual(digest.groups.first?.cards.first?.id, "h12")
+        XCTAssertEqual(digest.groups.flatMap(\.cards).count, 12)
+        // Work that goes on keeps its word, and says the other one as well.
+        let live = RowText(card("a", .working, activity: "swift test"), title: "a", unread: true, stuck: lost["a"])
+        XCTAssertEqual([live.line, live.footer], ["swift test", "有消息没发出去，Claude Code 在 atlas"])
+        XCTAssertFalse(live.isNew)
+    }
+
+    /// The Mac counts code points after trimming.
+    func testANameThatIsTooLongIsSaidInTheEditor() {
+        XCTAssertNil(RenamePanel.issue(String(repeating: "a", count: 64)))
+        XCTAssertEqual(RenamePanel.issue(String(repeating: "a", count: 65)), "名称太长，还要去掉 1 个字")
+        XCTAssertEqual(RenamePanel.issue(String(repeating: "👨‍👩‍👧", count: 13)), "名称太长，还要去掉 1 个字", "13 to see, 65 to count")
+        XCTAssertNil(RenamePanel.issue(String(repeating: "👨‍👩‍👧", count: 12)))
+        XCTAssertNil(RenamePanel.issue(String(repeating: "名", count: 64)))
+    }
+
+    func testWorkersThatFailedAreNamedWhileOthersRun() {
+        XCTAssertEqual(Words.crew(CrewCounts(running: 2, waiting: 0, done: 3, failed: 1)), "2 个 worker 在跑，1 个没做完")
+        XCTAssertEqual(Words.crew(CrewCounts(running: 1, waiting: 1, done: 0, failed: 2)), "1 个 worker 在跑，1 个在等主会话，2 个没做完")
+        func worker(_ id: String, _ state: Worker.State) -> Worker { Worker(id: id, name: id, backend: .codex, task: "t", state: state, startedAt: 1, roundAt: 1, round: 1) }
+        let crew = CrewState(run: nil, workers: [worker("a", .running), worker("b", .failed), worker("c", .done), worker("d", .stopped)], confirmedAt: Date())
+        XCTAssertEqual(CrewWords.brief(crew), "1 个在跑，1 个没做完")
+    }
+
     // MARK: Stop
 
     /// The reviewer's sequence: A is on the screen, A ends, B begins.

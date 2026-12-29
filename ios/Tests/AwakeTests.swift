@@ -839,6 +839,8 @@ import SwiftUI
         app.show("term_b")
         app.sceneChanged(.active)
         XCTAssertEqual(app.router.route.session, "term_b")
+        rig.current.snapshot("term_b", items: [FeedItem(id: "j1", kind: .assistant)])
+        app.router.markVisible()
         XCTAssertTrue(store.isUnread(rig.id))
         XCTAssertFalse(store.isUnread("term_b"))
         XCTAssertTrue(store.isUnread("term_c"))
@@ -856,6 +858,7 @@ import SwiftUI
         app.router.open(rig.id)
         app.router.markVisible()
         XCTAssertTrue(store.isUnread(news.id))
+        rig.current.snapshot(rig.id, items: [FeedItem(id: "i7", kind: .assistant)])
         app.sceneChanged(.active)
         XCTAssertFalse(store.isUnread(news.id))
     }

@@ -236,7 +236,10 @@ import SwiftUI
         let mac = mac
         guard mac.accepts, !mustChoose else { return nil }
         let last = defaults.string(forKey: "lastAssistant").flatMap(AgentKind.init(rawValue:)) ?? .claude
-        let folder = Self.start(Self.folders(mac.sessions), sessions: mac.sessions, here: nil, last: lastFolder)
+        let folders = Self.folders(mac.sessions), folder = Self.start(folders, sessions: mac.sessions, here: nil, last: lastFolder)
+        // Without looking, somebody means the folder of the last time. When that is not open any more, or
+        // when nobody can say which one it is, the panel asks.
+        guard !Self.isLost(lastFolder, folders), Self.unclear(folder, mac.sessions).isEmpty else { return nil }
         let kind = agent == .shell ? last : agent
         let choice = engines(of: mac).choice(for: kind)
         return QuickStart.Plan(kind: kind, folder: folder, access: access(for: kind, on: mac), engine: choice.words(), mac: macs.several ? macs.title(mac) : nil,
@@ -378,6 +381,8 @@ import SwiftUI
         var id: String { like ?? "home" }
         /// The Mac calls it the same.
         var title: String { like == nil || name == "~" ? "主目录" : name }
+        /// The same where there is no second line: “shop/api”.
+        var told: String { parent.map { "\($0)/\(title)" } ?? title }
         static let home = Folder(name: "默认目录", like: nil)
 
         init(name: String, like: SessionID?, path: String? = nil, parent: String? = nil) {
@@ -411,6 +416,9 @@ import SwiftUI
         }
         return folders + [.home]
     }
+
+    /// The last task started in a folder that no session is in now. Pure, tested.
+    nonisolated static func isLost(_ last: Folder?, _ folders: [Folder]) -> Bool { last.map { last in !folders.contains(where: last.isSame) } ?? false }
 
     /// As much of the way as it takes to tell it from the others: “a”, or “a/src”
     /// when both parents are called src.

@@ -21,7 +21,7 @@ final class AwakeUITests: WalkCase {
         app.launchArguments = ["--fixture-port", String(host.port), "--awake", "--appearance", "dark"] + more
         app.launch()
         // Asked once for each installation.
-        for name in ["允许", "Allow"] where board.buttons[name].waitForExistence(timeout: 3) { board.buttons[name].tap(); break }
+        for name in ["允许", "Allow"] where board.buttons[name].appears(within: 3) { board.buttons[name].tap(); break }
         wait("session-\(a)", 12)
     }
 
@@ -42,7 +42,7 @@ final class AwakeUITests: WalkCase {
     func testItGoesOnBehindOtherApps() {
         start()
         item("session-\(a)").tap()
-        XCTAssertTrue(labelled("On it.").waitForExistence(timeout: 8))
+        XCTAssertTrue(labelled("On it.").appears(within: 8))
         XCTAssertEqual(host.visits, 1)
         leave()
         // More than the system gives to everybody.
@@ -55,7 +55,7 @@ final class AwakeUITests: WalkCase {
         // Without the Mac: what is there now came while the app was away.
         host.close(true)
         app.activate()
-        XCTAssertTrue(labelled("Written while nobody looked.").waitForExistence(timeout: 3))
+        XCTAssertTrue(labelled("Written while nobody looked.").appears(within: 3))
         capture("awake-back")
     }
 
@@ -66,7 +66,7 @@ final class AwakeUITests: WalkCase {
         host.change(a, ["state": "needs_you", "prompt": ["id": "p1", "fp": "f", "kind": "approval", "title": "Bash command", "detail": "git push origin main",
                                                          "options": [["id": "1", "label": "Yes", "role": "accept"], ["id": "2", "label": "No", "role": "reject"]], "freeText": false, "assurance": "checked"]])
         let notice = board.descendants(matching: .any).matching(NSPredicate(format: "label CONTAINS 'Atlas site' AND label CONTAINS 'git push'")).firstMatch
-        XCTAssertTrue(notice.waitForExistence(timeout: 12), "No notice")
+        XCTAssertTrue(notice.appears(within: 12), "No notice")
         capture("awake-notice")
         notice.tap()
         XCTAssertTrue(app.wait(for: .runningForeground, timeout: 6))

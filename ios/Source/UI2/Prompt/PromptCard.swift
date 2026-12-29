@@ -73,7 +73,7 @@ struct PromptCard: View {
         let fold = measure.fold(isWhole: isWhole, of: prompt)
         let plan = prompt.kind == .plan ? writtenPlan ?? ask.source : nil
         let isKnown = prompt.kind == .plan ? plan != nil : !(prompt.kind == .approval && ask.isIncomplete)
-        let mark = CardWatch.Mark(prompt: prompt, asking: asking, isCut: fold != .whole || !isKnown, spot: spot, plan: plan, isCovered: isCovered)
+        let mark = CardWatch.Mark(prompt: prompt, asking: asking, isCut: fold != .whole || !isKnown, spot: spot, plan: plan, isCovered: isCovered, takesEveryTick: card.takesEveryTick)
         PromptBody(prompt: prompt, ask: ask, before: app.decisions.answersBefore(prompt, in: card.id), isWhole: isWhole,
                    measure: Binding { self.measure(prompt) } set: { measured = $0 })
             .background { CardProbe(watch: watch, part: .text, mark: mark, decisions: app.decisions) }
@@ -99,7 +99,10 @@ struct PromptCard: View {
     }
 
     private func answer(_ prompt: Prompt, _ option: Prompt.Option) {
-        app.decisions.answer(prompt, on: card, with: .option(option.id), at: place == .session ? .session : .inbox)
+        let spot = AnswerGate.Spot(session: card.id, place: place == .session ? .session : .inbox)
+        if !app.decisions.answer(prompt, on: card, with: .option(option.id), at: spot.place) {
+            UIAccessibility.post(notification: .announcement, argument: app.decisions.nudge(prompt, at: spot).text)
+        }
     }
 
     private func header(_ shown: SessionCard) -> some View {
@@ -118,7 +121,8 @@ struct PromptCard: View {
                         .layoutPriority(1)
                 }
                 HStack(alignment: .firstTextBaseline, spacing: Space.s) {
-                    Text(place == .brief ? shown.prompt.map { $0.kind == .menu ? $0.title : Ask($0, agent: card.agent).summary } ?? Words.state(card) : Words.place(card))
+                    let lost = place == .session ? nil : app.store.stuck[card.id].map(Words.stuck)
+                    Text("\(Text(lost ?? "").fontWeight(.semibold).foregroundStyle(Tone.bad))\(lost == nil ? "" : "，")\(second(shown))")
                         .role(place == .brief ? .live : .note).foregroundStyle(Tone.dim).lineLimit(2)
                     if place != .session, let mac = card.mac {
                         Spacer(minLength: 0)
@@ -130,6 +134,12 @@ struct PromptCard: View {
         .contentShape(Rectangle())
         .accessibilityElement(children: .combine)
         .accessibilityHint(place == .session ? "" : "打开会话")
+    }
+
+    /// Below the name.
+    private func second(_ shown: SessionCard) -> String {
+        guard place == .brief else { return Words.place(card) }
+        return shown.prompt.map { $0.kind == .menu ? $0.title : Ask($0, agent: card.agent).summary } ?? Words.state(card)
     }
 
     @ViewBuilder private func remark(_ prompt: Prompt, _ ask: Ask) -> some View {
@@ -159,9 +169,9 @@ private struct UnreadableRequest: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: Space.m) {
-            Text(app.isOffline(card.id) || app.store.of(card.id).waitingReason != nil ? "连上后才能看到问题和回答。" : isNew ? "正在看它在问什么。" : "它在等你，要到终端里处理。")
+            Text(app.store.of(card.id).isSilent ? "连上后才能看到问题和回答。" : isNew ? "正在看它在问什么。" : "它在等你，要到终端里处理。")
                 .role(.live).foregroundStyle(Tone.dim).fixedSize(horizontal: false, vertical: true)
-            if app.canAct(card.id), !isNew {
+            if !app.store.of(card.id).isSilent, !isNew {
                 Button("打开终端") { app.router.open(card.id, terminal: true) }.buttonStyle(.pill(.lit))
                     .accessibilityIdentifier("terminal-\(card.id)")
             }
