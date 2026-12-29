@@ -113,9 +113,20 @@ class Engines:
         # only while operating the picker or recovering a covered paste.
         while change := next((op for op in self.changes if op.tid == action.tid), None):
             self.worker.acting.discard(action)
-            await change.finished.wait()
+            action.check_time()
+            # Recheck wall time after sleep or a clock adjustment too.
+            left = (action.data["madeAt"] + 43_200_001 - now()) / 1000
+            try:
+                await asyncio.wait_for(change.finished.wait(), min(left, 1))
+            except TimeoutError:
+                continue
             action.check_time()
         self.worker.acting.add(action)
+
+    def wake(self, before, after):
+        for tid, change in self.waiting.items():
+            if before.get(tid, {}).get("agent_status") != after.get(tid, {}).get("agent_status"):
+                change.retry.set()
 
 
 class Change(Action):
@@ -124,6 +135,7 @@ class Change(Action):
         self.agent = data["agent"]
         self.wanted = engine.choice(data)
         self.finished = asyncio.Event()
+        self.retry = asyncio.Event()
         self.engines = worker.engines
         if self.agent != "claude":
             self.engines.changes.add(self)
@@ -264,7 +276,11 @@ class Change(Action):
         ticket = None
         while True:
             if ticket:
-                await asyncio.sleep(.35)
+                try:
+                    await asyncio.wait_for(self.retry.wait(), .35)
+                except TimeoutError:
+                    pass
+                self.retry.clear()
                 require(self.staged or os.pread(lease.fileno(), 16, 0) == ticket, "replaced")
                 pane = self.inbox.panes.get(self.tid)
                 if not self.staged and self.inbox.online and pane and self.matches(pane) and (

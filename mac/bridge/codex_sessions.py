@@ -3,6 +3,7 @@ from collections import Counter
 from compression import zstd
 from contextlib import closing
 from dataclasses import dataclass
+from functools import lru_cache
 import json
 import os
 from pathlib import Path
@@ -17,14 +18,22 @@ def _nfc(text):
     return normalize("NFC", text) if isinstance(text, str) else ""
 
 
-def _title(p):
+def _title(p, *, exact=True):
     title = _nfc(p.get("terminal_title_stripped"))
     if not title:
         title = re.sub(r"^[\u2800-\u28ff] ", "", _nfc(p.get("terminal_title")))
     name, _, folder = title.rpartition(" | ")
+    if name.strip() and not exact:
+        return name, folder
+    if not exact and ("…" in title or title.endswith("...")):
+        return title, ""
     if (name.strip() and folder.strip() and "/" not in folder
             and "…" not in title and not name.endswith("...") and not folder.endswith("...")):
         return name, folder
+
+
+def observed_title(p):
+    return _title(p, exact=False)
 
 
 def _user(row):
@@ -36,14 +45,36 @@ def _user(row):
             and not (isinstance(source, str) and '"subagent"' in source))
 
 
-def _threads(root, names, deadline):
+@lru_cache(maxsize=16)
+def _database(root, directory_stamp):
     # The suffix is a schema version. A stale pre-migration database must
     # never win, even if the newest one cannot currently be opened.
     versions = {int(m[1]): p for p in root.glob("state_*.sqlite")
                 if (m := re.fullmatch(r"state_([0-9]+)\.sqlite", p.name))}
-    if not versions:
+    return versions[max(versions)] if versions else None
+
+
+def _stamp(path):
+    try:
+        st = os.lstat(path)
+        return st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns
+    except OSError:
+        return None
+
+
+def _generation(root):
+    directory = _stamp(root)
+    if not directory:
+        return
+    db = _database(root, directory)
+    return (db, db and _stamp(db), db and _stamp(str(db) + "-wal"),
+            _stamp(str(root) + "/session_index.jsonl"))
+
+
+def _threads(root, names, deadline):
+    path = _database(root, _stamp(root))
+    if not path:
         raise FileNotFoundError()
-    path = versions[max(versions)]
     wal, shm = (Path(str(path) + suffix) for suffix in ("-wal", "-shm"))
     if any(file.is_symlink() for file in (path, wal, shm)) or not path.is_file():
         raise OSError()
@@ -78,7 +109,7 @@ def _leaf(roots, sid):
     return resolve("codex", dict(kind="id", value=sid), roots)[-1][0]
 
 
-def _index(root, names, roots, deadline):
+def _index(root, names, roots, deadline, incomplete):
     from feed._files import FeedUnavailable, stream, valid_id
 
     latest = {}
@@ -107,7 +138,9 @@ def _index(root, names, roots, deadline):
         except FeedUnavailable as exc:
             if exc.reason == "ambiguous":
                 raise ValueError() from exc
-            continue  # deleted or moved out of sessions/ into the archive
+            # A rollout can become readable without changing the index.
+            incomplete.add(name)
+            continue
         if not path.is_relative_to(root.resolve() / "sessions"):
             continue
         with stream(path) as file:
@@ -120,6 +153,7 @@ def _index(root, names, roots, deadline):
 def _lookup(roots, titles, deadline):
     names = {name for name, _ in titles}
     result = {title: {} for title in titles}
+    incomplete = set()
     for root in roots.codex:
         if not root.exists():
             continue
@@ -128,7 +162,7 @@ def _lookup(roots, titles, deadline):
         except (OSError, sqlite3.Error):
             if monotonic() >= deadline:
                 raise TimeoutError()
-            rows = _index(root, names, roots, deadline)
+            rows = _index(root, names, roots, deadline, incomplete)
         for sid, name, cwd in rows:
             name = _nfc(name)
             if (name not in names or not isinstance(cwd, str) or not cwd.startswith("/")
@@ -143,19 +177,24 @@ def _lookup(roots, titles, deadline):
                 result[title][sid] = cwd
     if monotonic() >= deadline:
         raise TimeoutError()
-    return result
+    return result, incomplete
 
 
-def _evidence(text, title, choices, roots, deadline):
+def _evidence(text, title, choices, roots, deadline, incomplete=False):
     """An exact status path or a complete recent message, never recency alone."""
-    if not text or monotonic() >= deadline:
+    # An unreadable namesake can share both the status path and the messages.
+    if incomplete or not text or monotonic() >= deadline:
         return
     try:
         from history import BAD, Display, codex_log
+        from prompts import codex_status_row
     except ImportError:
         return
 
-    rows = [line.strip() for line in _nfc(text).splitlines()]
+    rows = [line.strip() for line in _nfc(text).rstrip().splitlines()]
+    # Shortcuts and warnings occupy a separate row below the status.
+    if rows and codex_status_row(rows[-1]):
+        rows.pop()
     # Codex can wrap the status line across several terminal rows.
     display = Display(roots.home)
     footers = [sep.join(rows[i:]).rstrip() for i in range(max(0, len(rows)-6), len(rows))
@@ -195,15 +234,25 @@ def _evidence(text, title, choices, roots, deadline):
 class Window:
     title: tuple | None = None
     choices: dict | None = None
+    incomplete: bool = False
     bound: str | None = None
     query_at: float = 0
     deferred: bool = False
     probe_at: float = 0
     missing: float | None = None
     sample: int | None = None
+    generation: tuple | None = None
+    # A new conversation is named twice before it has an id: with its first
+    # message at once, and with a title of Codex's own some seconds later.
+    # None until the first look.
+    fresh: bool | None = None
 
     def observe(self, p, now):
         title = _title(p)
+        if observed_title(p):
+            self.fresh = bool(self.fresh) and not self.bound
+        elif self.fresh is None or p.get("terminal_title_stripped") or p.get("terminal_title"):
+            self.fresh = True  # just the folder
         if not title and self.bound and not (p.get("terminal_title_stripped") or p.get("terminal_title")):
             if self.missing is None:
                 self.missing = now
@@ -211,7 +260,7 @@ class Window:
                 return self
         self.missing = None
         if title != self.title:
-            return Window(title, query_at=self.query_at, deferred=now < self.query_at)
+            return Window(title, query_at=self.query_at, deferred=now < self.query_at, fresh=self.fresh)
         return self
 
     def probe(self, p, screen, choices, stores, now):
@@ -224,12 +273,18 @@ class Window:
         sample = hash(text)
         if self.bound and sample == self.sample:
             return
-        self.sample = sample
-        return _evidence(text, self.title, choices, stores, now + .2)
+        if sid := _evidence(text, self.title, choices, stores, now + .2, self.incomplete):
+            self.sample = sample
+            return sid
 
 
 _lock = threading.Lock()
 _windows = {}
+
+
+@lru_cache(maxsize=1)
+def _stores(roots, home, codex, override):
+    return roots()
 
 
 def repair(panes, screen):
@@ -241,17 +296,20 @@ def repair(panes, screen):
             _windows.clear()
             return
         from readers import roots
-        stores = roots()
+        stores = _stores(roots, os.getenv("HOME"), os.getenv("CODEX_HOME"), os.getenv("HERDR_LINK_CODEX_ROOTS"))
+        paths = tuple(stores.codex)
+        generation = tuple(map(_generation, paths))
         now = monotonic()
         windows = {}
         due = set()
         for tid, p in unknown.items():
-            key = tid, p["pane_id"], p["agent_name"], tuple(stores.codex)
-            window = _windows.get(key, Window()).observe(p, now)
+            key = tid, p["pane_id"], p["agent_name"], paths
+            window = (_windows.get(key) or Window()).observe(p, now)
             _windows[key] = windows[tid] = window
             p["codex_watch"] = True
-            if window.title and window.choices is None:
-                if now >= window.query_at:
+            changed = window.generation is not None and window.generation != generation
+            if window.title and (not window.choices or window.incomplete or changed):
+                if now >= window.query_at or changed:
                     due.add(window.title)
                 elif window.deferred:
                     p["codex_retry"] = window.query_at
@@ -261,14 +319,21 @@ def repair(panes, screen):
 
         if due:
             try:
-                results = _lookup(stores, due, now + .2)
+                results, incomplete = _lookup(stores, due, now + .2)
             except (OSError, sqlite3.Error, ValueError, RecursionError, EOFError, ImportError, zstd.ZstdError):
-                results = {}
+                results, incomplete = {}, set()
             for window in windows.values():
-                if window.title in due and window.choices is None and now >= window.query_at:
+                if window.title in due:
                     window.query_at = now + 2
                     window.deferred = False
-                    window.choices = results.get(window.title)
+                    window.generation = generation
+                    choices = results.get(window.title)
+                    partial = window.title[0] in incomplete
+                    if choices != window.choices or partial != window.incomplete:
+                        window.bound = window.sample = None
+                        window.probe_at = 0
+                        window.choices = choices
+                        window.incomplete = partial
 
         _assign(panes, windows, screen, stores, now)
 
@@ -287,24 +352,22 @@ def _assign(panes, windows, screen, stores, now):
         for sid in window.choices or ():
             if any(path.endswith(("-" + sid, "_" + sid)) or "-" + sid + "_" in path for path in paths):
                 taken.add(sid)
-        if window.bound in taken:
-            window.bound = None
-        elif window.bound:
-            taken.add(window.bound)
 
-    # No first-pane-wins rule. Two unbound windows claiming even a
-    # single remaining record need evidence tying it to one of them.
-    eligible = {tid: {sid: cwd for sid, cwd in w.choices.items() if sid not in taken or sid == w.bound}
+    # Only authoritative ids are reserved. Two inferred windows can swap
+    # conversations, so compare all proposals before publishing either.
+    eligible = {tid: {sid: cwd for sid, cwd in w.choices.items() if sid not in taken}
                 for tid, w in windows.items() if w.choices}
-    demand = Counter(sid for tid, choices in eligible.items() if not windows[tid].bound for sid in choices)
+    demand = Counter(sid for choices in eligible.values() for sid in choices)
     proposals = {}
     for tid, choices in eligible.items():
         w = windows[tid]
-        if len(choices) == 1 and w.bound:
+        if w.bound not in choices:
+            w.bound = w.sample = None
+        if w.incomplete:
             continue
         if len(choices) == 1 and demand[next(iter(choices))] == 1:
             proposals[tid] = next(iter(choices))
-        elif choices and (sid := w.probe(panes[tid], screen, choices, stores, now)):
+        elif choices and (sid := w.probe(panes[tid], screen, choices, stores, now) or w.bound):
             proposals[tid] = sid
     counts = Counter(proposals.values())
     for tid, sid in proposals.items():
@@ -315,5 +378,27 @@ def _assign(panes, windows, screen, stores, now):
         if w.bound:
             p["agent_session"] = dict(source="herdr:codex", agent="codex", kind="id", value=w.bound)
             p["project"] = w.choices[w.bound]
-        elif eligible.get(tid):
-            p["feed_reason"] = "ambiguous"
+            if w.incomplete or len(eligible[tid]) > 1 or demand[w.bound] > 1:
+                p["codex_choices"] = eligible[tid]
+                p["codex_incomplete"] = w.incomplete
+        elif observed := w.title or observed_title(p):
+            # Even a clipped name rules out an unnamed startup, but cannot bind an id.
+            if not w.fresh:
+                p["codex_pending"] = observed
+            if w.choices:
+                p["feed_reason"] = "ambiguous"
+
+
+def confirm(p, view):
+    """Check the caller's fresh Screen or plain text without another pane read.
+
+    An unresolved window is addressed by title and foreground group.
+    Only a contested inferred id requires evidence from the live frame.
+    """
+    from wire import require
+    if choices := p.get("codex_choices"):
+        from readers import roots
+        title = _title(p)
+        text = view if isinstance(view, str) else getattr(view, "text", "")
+        require(title and _evidence(text, title, choices, roots(), monotonic() + .2, p.get("codex_incomplete"))
+                == p["agent_session"]["value"], "changed")

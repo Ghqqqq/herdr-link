@@ -1,5 +1,7 @@
 """Run with python3 -I -B. Use the lab scratch area when present."""
+import asyncio
 from base64 import b64encode
+from collections import deque
 from compression import zstd
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
@@ -15,7 +17,7 @@ import sys
 import tempfile
 from time import perf_counter, thread_time, time
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 HERE = Path(__file__).resolve().parent
 FIXTURES = HERE / "feed_fixtures"
@@ -555,6 +557,281 @@ class FeedTests(unittest.TestCase):
                 self.assertNotEqual(batch.gen, old.gen)
                 self.assertEqual(texts(batch), ["4" if mode == "truncate" else "5"])
 
+    def test_regrown_prefix(self):
+        path = self.paths[CLAUDE]
+        append(path, *(human(i, str(i).zfill(4) + "x"*128) for i in range(80)))
+        f = self.reader(CLAUDE)
+        old = f.snapshot(80)
+        path.write_bytes(path.read_bytes().replace(b"0020xxx", b"editxxx") + line(human(80)))
+        self.assertIsNone(self.reader(CLAUDE).since(old.gen, old.cursor))
+        reset = f.poll()
+        self.assertTrue(reset.reset)
+        self.assertNotEqual(reset.gen, old.gen)
+        self.assertTrue(texts(reset)[19].startswith("edit"))
+
+    def test_regrown_long_prefix(self):
+        path = self.paths[CLAUDE]
+        append(path, *(human(i, f"{i:04}" + "x"*4096) for i in range(500)))
+        f = self.reader(CLAUDE)
+        old = f.snapshot(4)
+        path.write_bytes(path.read_bytes().replace(b"0210xxx", b"editxxx") + line(human(500)))
+        self.assertIsNone(self.reader(CLAUDE).since(old.gen, old.cursor))
+        with patch.object(f._log, "read", wraps=f._log.read) as read:
+            f.poll()
+            self.assertLess(sum(end-start for (start, end), _ in read.call_args_list), 512 * 1024)
+        for _ in range(10):
+            if (delta := f.poll()) and delta.reset:
+                break
+        self.assertNotEqual(f.gen, old.gen)
+        with patch.object(f._log, "read", wraps=f._log.read) as read:
+            self.assertIsNone(f.poll())
+            read.assert_not_called()
+
+    def test_growth_during_verification(self):
+        path = self.paths[CLAUDE]
+        row = line(human(0, "x"*12000 + "old"))
+        append(path, row, b" " * (10*BLOCK - len(row) - 1) + b"\n")
+        f = self.reader(CLAUDE)
+        f.snapshot(4)
+        append(path, human(1))
+        old = f.poll()
+        with path.open("r+b") as file:
+            file.seek(row.index(b"old"))
+            file.write(b"new")
+        append(path, b" " * (4*BLOCK-1) + b"\n", human(2))
+        self.assertIsNone(self.reader(CLAUDE).since(old.gen, old.cursor))
+        for _ in range(21):
+            if (delta := f.poll()) and delta.reset:
+                break
+        self.assertNotEqual(old.gen, f.gen)
+        self.assertIsNone(f.since(old.gen, old.cursor))
+        self.assertTrue(texts(delta)[0].endswith("new"))
+
+    def test_verification_budget(self):
+        path = self.paths[CLAUDE]
+        append(path, human(0))
+        tail = line(human(1)) + line(human(2))
+        with path.open("ab") as file:
+            file.truncate(4096 * BLOCK - len(tail) - 1)
+        append(path, b"\n" + tail)
+        f = self.reader(CLAUDE)
+        f.snapshot(1)
+        for chunk in (b" "*BLOCK, b" "*BLOCK, line(human(3))):
+            append(path, chunk)
+            with patch.object(f._log, "read", wraps=f._log.read) as read:
+                delta = f.poll()
+                self.assertLessEqual(sum(b-a for (a,b), _ in read.call_args_list), 8*BLOCK)
+        self.assertEqual(texts(delta), ["3"])
+        self.assertEqual(self.reader(CLAUDE).since(delta.gen, delta.cursor).items, [])
+
+    def test_quiet_verification(self):
+        path = self.paths[CLAUDE]
+        append(path, human(0))
+        with path.open("ab") as file:
+            file.truncate(200 * 1024**2)
+        append(path, b"\n", human(1), human(2))
+        f = self.reader(CLAUDE)
+        f.snapshot(1)
+        with patch("feed._files.time.monotonic", return_value=0) as clock:
+            append(path, human(3))
+            self.assertEqual(texts(f.poll()), ["3"])
+            with patch.object(f._log, "read", wraps=f._log.read) as read:
+                for _ in range(800):
+                    clock.return_value += .25
+                    self.assertIsNone(f.poll())
+                self.assertLessEqual(sum(b-a for (a,b), _ in read.call_args_list), 50 * 1024**2)
+            for _ in range(610):
+                clock.return_value += 1
+                self.assertIsNone(f.poll())
+            with patch.object(f._log, "read", wraps=f._log.read) as read:
+                clock.return_value += 1
+                self.assertIsNone(f.poll())
+                read.assert_not_called()
+
+    def test_partial_verification_budget(self):
+        path = self.paths[CLAUDE]
+        append(path, human(0))
+        f = self.reader(CLAUDE)
+        f.snapshot(1)
+        for _ in range(16):
+            append(path, b" " * BLOCK)
+            with patch.object(f._log, "read", wraps=f._log.read) as read:
+                self.assertIsNone(f.poll())
+                self.assertLessEqual(sum(b-a for (a,b), _ in read.call_args_list), 4*BLOCK)
+        # Even when the new tail is itself incomplete, an earlier newline
+        # in a regrown suffix must be found once the writer goes quiet.
+        with path.open("r+b") as file:
+            file.seek(f._log.end)
+            file.write(line(human(1)))
+        append(path, b" ")
+        for _ in range(40):
+            if delta := f.poll():
+                break
+        self.assertEqual(texts(delta), ["1"])
+        append(path, human(2))
+        self.assertEqual(texts(f.poll()), ["2"])
+
+    def test_page_then_completion(self):
+        from readers import Reader
+        from worker import Feeds, Worker
+        path = self.paths[CLAUDE]
+        append(path, human(0), start_call("old"), *(human(i) for i in range(1, 61)))
+        p = dict(pane_id="p", project="", agent_session=ref(CLAUDE), kind=CLAUDE, unsupported=False)
+        reader = Reader(p, None)
+        reader.handle = f = self.reader(CLAUDE)
+        snap = f.snapshot(60)
+        reader.gen = snap.gen
+        worker = Worker.__new__(Worker)
+        worker.conn = worker.serial = 1
+        worker.high, worker.bulk, worker.queued = deque(), deque(), 0
+        worker.inbox, worker.flow = Mock(panes={}), Mock()
+        worker.writable, worker.output = asyncio.Event(), asyncio.Event()
+        worker.writable.set()
+        feeds = worker.feeds = Feeds(worker)
+        feeds.cache["term_a"] = reader
+        feeds.open(dict(id="term_a", limit=60))
+        worker.send(dict(type="feed.picture", id="term_a"))
+        worker.send(dict(type="feed.page", id="term_b"))
+        asyncio.run(feeds.more(dict(type="feed.before", id="term_a", gen=snap.gen, nonce="before_01",
+                                    before=snap.items[0]["id"], limit=60, version=0), feeds.active))
+        page = json.loads(worker.bulk[-1][-1])
+        append(path, end_call("old"))
+        delta = f.poll()
+        feeds.send_batch(feeds.active, delta, delta.items, False)
+        with self.subTest("reconnect"):
+            cold = self.reader(CLAUDE).since(page["gen"], page.get("cursor", snap.cursor))
+            self.assertEqual(cold.items, [dict(page["items"][1], state="ok", more=True)])
+        with self.subTest("queue"):
+            self.assertEqual([entry[2] for entry in worker.high], ["feed.page", "feed.delta"])
+            self.assertEqual([entry[3] for entry in worker.bulk], ["term_a", "term_b"])
+            self.assertEqual(worker.queued, sum(len(entry[-1]) for entry in worker.high + worker.bulk))
+
+    def test_resume_expanded_page(self):
+        path = self.paths[CLAUDE]
+        append(path, human(0), start_call("distant"), dict(type="progress", data="x"*1_100_000),
+               *(human(i) for i in range(1, 61)))
+        f = self.reader(CLAUDE)
+        snap = f.snapshot(60)
+        page = f.before(snap.items[0]["id"], 60)
+        append(path, end_call("distant"))
+        expected = [dict(page.items[-1], state="ok", more=True)]
+        self.assertEqual(f.poll().items, expected)
+        self.assertEqual(self.reader(CLAUDE).since(page.gen, page.cursor).items, expected)
+
+    def test_distant_result_on_next_page(self):
+        path = self.paths[CLAUDE]
+        append(path, human(0), start_call("unseen"), dict(type="progress", data="x"*1_100_000), human(1))
+        f = self.reader(CLAUDE)
+        snap = f.snapshot(1)
+        append(path, end_call("unseen"))
+        self.assertEqual(f.poll().items, [])
+        page = f.before(snap.items[0]["id"], 2)
+        self.assertEqual(page.items[-1]["state"], "ok")
+
+    def test_page_wire_floor(self):
+        from readers import Reader
+        path = self.paths[CLAUDE]
+        append(path, human(0), start_call("older"), *(human(i, "x"*64000) for i in range(1, 10)),
+               *(human(i) for i in range(10, 70)))
+        p = dict(pane_id="p", project="", agent_session=ref(CLAUDE), kind=CLAUDE, unsupported=False)
+        reader = Reader(p, None)
+        reader.handle = f = self.reader(CLAUDE)
+        initial = Reader(p, None)
+        initial.handle = self.reader(CLAUDE)
+        bounded = initial.read(p, dict(limit=100))[0]
+        snap = f.snapshot(60)
+        page = reader.page(snap.items[0]["id"], 60)
+        self.assertEqual((page.has_more, len(page.items)), (True, 8))
+        append(path, end_call("older"))
+        with self.subTest("snapshot"):
+            self.assertTrue(bounded.has_more)
+            self.assertEqual(initial.handle.poll().items, [])
+        cold = self.reader(CLAUDE)
+        for handle, batch in ((f, f.poll()), (cold, cold.since(page.gen, page.cursor))):
+            with self.subTest(live=handle is f):
+                self.assertEqual(batch.items, [])
+                older = handle.before(page.items[0]["id"], 60)
+                self.assertEqual(older.items[1]["state"], "ok")
+
+    def test_handover_results(self):
+        from readers import Reader
+        path = self.paths[CLAUDE]
+        append(path, human(0))
+        for i in range(80):
+            append(path, start_call(str(i)), end_call(str(i)))
+        old = self.reader(CLAUDE).snapshot(32)
+        p = dict(pane_id="p", project="", agent_session=ref(CLAUDE), kind=CLAUDE, unsupported=False)
+        reader = Reader(p, None)
+        self.addCleanup(reader.close)
+        reader.gen, reader.recent = old.gen, dict(cursor=old.cursor)
+        f = self.reader(CLAUDE)
+        with patch("readers.feed.open_feed", return_value=f), patch.object(f, "_record", wraps=f._record) as decode:
+            batch, snapshot = reader.batch(p, dict(limit=60))
+            self.assertTrue(snapshot)
+            self.assertEqual((batch.gen, len(batch.items), batch.items[-32:]), (old.gen, 60, old.items))
+            self.assertLessEqual(decode.call_count, 122)
+        self.assertEqual(f.detail(batch.items[-1]["id"]).body, "Friday")
+        append(path, start_call("later"))
+        pending, = f.poll().items
+        append(path, end_call("later"))
+        self.assertEqual(f.poll().items, [dict(pending, state="ok", more=True)])
+        new = path.with_suffix(".new")
+        new.write_bytes(path.read_bytes())
+        new.replace(path)
+        reader.close()
+        with patch("readers.roots", return_value=self.roots):
+            self.assertNotEqual(reader.batch(p, dict(limit=60))[0].gen, old.gen)
+
+    def test_shared_rollout_names(self):
+        path = self.paths[CODEX]
+        append(path, meta(), msg(1))
+        for i in range(16):
+            sid = f"other{i}"
+            day = path.parent.with_name(f"day{i}")
+            day.mkdir()
+            append(day / f"rollout-01-{sid}.jsonl", meta(sid), msg(i))
+        with patch("os.scandir", wraps=os.scandir) as scans:
+            for i in range(16):
+                self.reader(CODEX, ref(CODEX, f"other{i}")).snapshot(1)
+            self.assertLess(scans.call_count, 32)
+        f = self.reader(CODEX)
+        f.snapshot(5)
+        child = path.with_name("rollout-0002-garden_next.jsonl")
+        header = line(meta(history_base={"thread_id": "garden", "end_byte_offset": path.stat().st_size}))
+        append(child, header[:-1])
+        self.assertIsNone(f.poll())
+        append(child, b"\n", msg(2))
+        self.assertEqual(texts(f.poll()), ["1", "2"])
+        append(path.with_name("rollout-0003-garden_fork.jsonl"), header, msg(3))
+        with self.assertRaisesRegex(FeedUnavailable, "ambiguous"):
+            f.poll()
+
+    def test_same_stamp_rollout(self):
+        from feed._files import RolloutWatch
+        path = self.paths[CODEX]
+        append(path, meta(), msg(1))
+        coarse = 1_700_000_000_000_000_000
+        with patch.object(RolloutWatch, "_stamp", return_value=(1, 2, coarse, coarse, 0, 64)):
+            f = self.reader(CODEX)
+            f.snapshot(5)
+            append(path.with_name("rollout-0002-garden.jsonl"), meta(), msg(2))
+            with self.subTest("open"), self.assertRaisesRegex(FeedUnavailable, "ambiguous"):
+                self.reader(CODEX)
+            with self.subTest("poll"), self.assertRaisesRegex(FeedUnavailable, "ambiguous"):
+                with patch("feed._files.time.monotonic", return_value=10**10):
+                    f.poll()
+
+    def test_recent_rollout_same_stamp(self):
+        from feed._files import RolloutWatch
+        path = self.paths[CODEX]
+        append(path, meta(), msg(1))
+        recent = int(time()) * 10**9 - 500_000_123
+        with patch.object(RolloutWatch, "_stamp", return_value=(1, 2, recent, recent, 0, 64)):
+            self.reader(CODEX).snapshot(5)
+            append(path.with_name("rollout-0002-garden.jsonl"), meta(), msg(2))
+            with self.assertRaisesRegex(FeedUnavailable, "ambiguous"):
+                self.reader(CODEX)
+
     def test_branch_and_compaction(self):
         path = self.paths[CLAUDE]
         append(path, human(1, parentUuid=None), human(2, parentUuid="u1"), human(3, parentUuid="u2"))
@@ -636,6 +913,30 @@ class FeedTests(unittest.TestCase):
         append(sibling, meta(history_base=link), msg(4))
         with self.assertRaisesRegex(FeedUnavailable, "ambiguous"):
             self.reader(CODEX)
+
+    def test_rotation_grace(self):
+        for agent, head in ((CODEX, line(meta())), (CLAUDE, line(human(0)))):
+            path = self.paths[agent]
+            append(path, head)
+            f = self.reader(agent)
+            snap = f.snapshot(5)
+            path.rename(path.with_suffix(".old"))
+            with patch("feed.time.monotonic", return_value=10) as clock:
+                for i in range(4):
+                    self.assertIsNone(f.poll())
+                    clock.return_value += .06
+                append(path, head[:-1])
+                self.assertIsNone(f.poll())
+                append(path, b"\n", msg(1) if agent == CODEX else human(1))
+                reset = f.poll()
+                self.assertTrue(reset.reset)
+                self.assertNotEqual(reset.gen, snap.gen)
+                self.assertEqual(texts(reset)[-1], "1")
+                path.rename(path.with_suffix(".gone"))
+                self.assertIsNone(f.poll())
+                clock.return_value += 2
+                with self.assertRaisesRegex(FeedUnavailable, "no_record"):
+                    f.poll()
 
     def test_wrong_session_after_rotation(self):
         path = self.paths[CODEX]
@@ -1982,6 +2283,218 @@ class AntigravityTests(unittest.TestCase):
                 self.assertNotEqual(reset.gen, b.gen)
                 self.assertLessEqual(len(reset.items), 4)
         self.assertEqual(texts(reset), ["new"])
+
+    def test_busy_large_feed(self):
+        self.writer.execute("begin")
+        for i in range(20000):
+            self.step(i, 15, pb((1, f"row {i}"), (3, "x"*900)))
+        self.writer.execute("commit")
+        f = self.reader()
+        rows = f._rows
+        commits = []
+
+        def during_read():
+            for row in rows():
+                if row[0] == 128 and not commits:
+                    self.writer.execute("begin exclusive")
+                    self.step(19999, 15, pb((1, "committed")))
+                    self.writer.execute("commit")
+                    commits.append(True)
+                yield row
+
+        with patch.object(f, "_read", wraps=f._read) as blobs:
+            with patch.object(f, "_rows", during_read):
+                old = f.snapshot(40)
+            self.assertEqual(texts(old)[-1], "committed")
+            self.assertEqual(blobs.call_count, 0)
+            for i in range(20000, 20004):
+                self.step(i, 15, pb((1, f"row {i}")))
+                delta = f.poll()
+                self.assertEqual(texts(delta), [f"row {i}"])
+                self.assertEqual(delta.gen, old.gen)
+            self.assertEqual(blobs.call_count, 0)
+        self.step(0, 15, pb((1, "new 0"), (3, "x"*900)))
+        self.assertTrue(f.poll().reset)
+        self.assertNotEqual(f.gen, old.gen)
+
+    def test_page_after_title(self):
+        for i in range(4):
+            self.step(i, 15, pb((1, str(i))))
+        f = self.reader()
+        snap = f.snapshot(2)
+        self.step(4, 15, pb((1, "pending")))
+        f.title()
+        page = f.before(snap.items[0]["id"], 2)
+        self.assertEqual(texts(page), ["0", "1"])
+        self.assertEqual(texts(self.reader().since(page.gen, page.cursor)), ["pending"])
+
+    def test_continuous_commits(self):
+        self.writer.execute("pragma journal_mode=wal")
+        for i in range(512):
+            self.step(i, 15, pb((1, str(i))))
+        f = self.reader()
+        snap = f.snapshot(40)
+        rows = f._rows
+        latest = 511
+
+        def during_read():
+            nonlocal latest
+            for row in rows():
+                if row[0] == 128:
+                    latest += 1
+                    self.step(latest, 15, pb((1, str(latest))))
+                    self.assertEqual(self.writer.execute("pragma wal_checkpoint(truncate)").fetchone()[0], 0)
+                yield row
+
+        with patch.object(f, "_rows", during_read):
+            for i in range(6):
+                latest += 1
+                self.step(latest, 15, pb((1, str(latest))))
+                delta = f.poll()
+                self.assertIsNotNone(delta)
+                self.assertEqual((delta.gen, texts(delta)[-1]), (snap.gen, str(latest)))
+                self.assertFalse(f._db.in_transaction)
+            self.assertEqual(latest, 511 + 2*6)
+            self.step(0, 15, pb((1, "x")))
+            self.assertTrue(f.poll().reset)
+        self.assertIsNone(self.reader().since(snap.gen, snap.cursor))
+
+    def test_atomic_history_and_tail(self):
+        self.writer.execute("pragma journal_mode=wal")
+        for i in range(256):
+            self.step(i, 15, pb((1, str(i))))
+        f = self.reader()
+        old = f.snapshot(40)
+        self.step(255, 15, pb((1, "pre")))
+        rows = f._rows
+        changed = False
+
+        def during_read():
+            nonlocal changed
+            for row in rows():
+                if row[0] == 128 and not changed:
+                    changed = True
+                    self.writer.execute("begin")
+                    for idx in (231, 255):
+                        self.step(idx, 15, pb((1, "new")))
+                    self.writer.execute("commit")
+                yield row
+
+        with patch.object(f, "_rows", during_read):
+            batch = f.poll()
+        self.assertTrue(changed)
+        self.assertTrue(batch.reset)
+        self.assertNotEqual(batch.gen, old.gen)
+        self.assertEqual([texts(batch)[-25], texts(batch)[-1]], ["new", "new"])
+        self.assertFalse(f._db.in_transaction)
+
+    def test_burst_beyond_tail(self):
+        for i in range(256):
+            self.step(i, 15, pb((1, str(i))))
+        f = self.reader()
+        rows = f._rows
+        added = False
+
+        def during_read():
+            nonlocal added
+            for row in rows():
+                if row[0] == 128 and not added:
+                    added = True
+                    self.writer.execute("begin")
+                    for i in range(256, 400):
+                        self.step(i, 15, pb((1, str(i))))
+                    self.writer.execute("commit")
+                yield row
+
+        with patch.object(f, "_rows", during_read):
+            snap = f.snapshot(40)
+        self.assertEqual(texts(snap)[-1], "399")
+        self.assertIsNone(f.poll())
+
+    def test_cascade_between_batches(self):
+        for i in range(256):
+            self.step(i, 15, pb((1, str(i))))
+        f = self.reader()
+        rows = f._rows
+        switches = []
+
+        def during_read():
+            for row in rows():
+                if row[0] in (127, 128) and len(switches) < 2:
+                    switches.append(row[0])
+                    sid, text = ("other", "foreign") if row[0] == 127 else ("garden", "231")
+                    self.writer.execute("begin")
+                    self.writer.execute("update trajectory_meta set cascade_id=?", (sid,))
+                    self.step(231, 15, pb((1, text)))
+                    self.writer.execute("commit")
+                yield row
+
+        with patch.object(f, "_rows", during_read):
+            snap = f.snapshot(40)
+        self.assertEqual(switches, [127, 128])
+        self.assertEqual(texts(snap)[-25], "231")
+
+    def test_title_from_same_snapshot(self):
+        from readers import Reader
+        self.step(0, 14, pb((2, "before")))
+        p = dict(pane_id="p", project="", agent_session=ref(AGY), kind=AGY, unsupported=False)
+        reader = Reader(p, None)
+        reader.handle = f = self.reader()
+        snapshot = f.snapshot
+
+        def after_read(limit):
+            batch = snapshot(limit)
+            self.step(0, 14, pb((2, "after")))
+            return batch
+
+        with patch.object(f, "snapshot", after_read):
+            batch, _, title, _, _ = reader.read(p, dict(limit=10))
+        self.assertEqual(title, texts(batch)[0])
+        self.assertEqual(texts(f.poll()), ["after"])
+
+    def test_tail_blob_snapshot(self):
+        self.writer.execute("pragma journal_mode=wal")
+        self.step(0, 15, pb((1, "old")))
+        self.step(1, 15, pb((1, "old"), (3, "b"*30000)))
+        f = self.reader()
+        rows = f._rows
+        changed = False
+
+        def during_read():
+            nonlocal changed
+            for row in rows():
+                self.assertFalse(f._db.in_transaction)
+                if row[0] == 0 and not changed:
+                    changed = True
+                    self.writer.execute("begin")
+                    self.step(0, 15, pb((1, "new")))
+                    self.step(1, 15, pb((1, "new"), (3, "b"*30000)))
+                    self.writer.execute("commit")
+                yield row
+
+        with patch.object(f, "_rows", during_read):
+            snap = f.snapshot(40)
+        self.assertTrue(changed)
+        self.assertIn(texts(snap), (["old", "old"], ["new", "new"]))
+        if texts(snap)[0] == "old":
+            self.assertEqual(texts(f.poll()), ["new", "new"])
+
+    def test_page_wire_floor(self):
+        from readers import Reader
+        call = agy_call("older", "run_command", CommandLine="date")
+        self.step(0, 132, b"", status=2, call=call)
+        for i in range(1, 11):
+            self.step(i, 15, pb((1, "x"*64000 if i < 10 else "newest")))
+        p = dict(pane_id="p", project="", agent_session=ref(AGY), kind=AGY, unsupported=False)
+        reader = Reader(p, None)
+        reader.handle = f = self.reader()
+        snap = f.snapshot(1)
+        page = reader.page(snap.items[0]["id"], 60)
+        self.assertEqual((page.has_more, len(page.items)), (True, 8))
+        self.step(0, 132, agy_result("RunCommand", b"", "Friday"), call=call)
+        self.assertEqual(f.poll().items, [])
+        self.assertEqual(self.reader().since(page.gen, page.cursor).items, [])
+        self.assertEqual(f.before(page.items[0]["id"], 60).items[0]["state"], "ok")
 
     def test_resolution_and_locks(self):
         self.step(0, 14, pb((2, "test")))

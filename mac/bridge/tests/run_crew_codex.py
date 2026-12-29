@@ -236,6 +236,28 @@ class TestNative(unittest.TestCase):
         self.assertEqual(list(workers)[:3], ["running", "69", "68"])
         self.assertEqual(self.reader.counts(), dict(running=1, waiting=0, done=72, failed=0))
 
+    def test_explicit_plugin_provider_and_conflicting_roots(self):
+        folder = self.root / "plugin_data/codex-fugato"
+        def job(key, **values):
+            return dict(active(key, status="completed"), host="codex", **values)
+        save(folder, job("missing"), job("self", backend="codex"), job("unknown", backend="other"),
+             job("wrong", backend="antigravity", conversationRoots=["another"]),
+             job("gem", backend="antigravity"))
+        self.assertEqual([(w["name"], w["backend"]) for w in self.workers().values()], [("Gem", "gemini")])
+
+    def test_large_roster_reads_only_the_selected_history(self):
+        rollout(self.root, "orchard", meta("orchard"))
+        for i in range(72):
+            sid = "leaf" + str(i)
+            rollout(self.root, sid, spawn(sid), event(1, "task_started"),
+                    *(event(n+2, "agent_message", phase="commentary", message=str(n)) for n in range(60)),
+                    event(80, "task_complete"))
+        self.assertEqual(len(self.workers()), 60)
+        logs = self.reader._stores[0].native.logs
+        self.assertLessEqual(sum(len(log.log) for log in logs.values()), 72)
+        for i in range(10):
+            self.assertEqual(len(self.reader.detail("leaf"+str(i))["log"]), 60)
+
     def test_stat_torn_replaced_and_links(self):
         parent = rollout(self.root, "orchard", meta("orchard"))
         path = rollout(self.root, "bird", spawn("bird"))

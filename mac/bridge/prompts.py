@@ -6,6 +6,7 @@ There is no generic approval fallback. Unknown versions go to the terminal.
 """
 from __future__ import annotations
 
+from collections import Counter
 from dataclasses import astuple, dataclass, replace
 from hashlib import sha256
 import json
@@ -85,6 +86,23 @@ def undock(ansi, agent="claude", *, panel=None):
         return ansi, None
     full = not any(_SGR.sub("", row).strip() for row in rows[height:])
     return "\n".join(rows), width if full else None
+
+
+def codex_viewer(screen):
+    """Only the focused file column owns Esc. A parked tab says 'focus sidebar'."""
+    if screen.scrolled or not screen.codex_side or not screen.panel:
+        return None
+    rows = screen.panel.splitlines()
+    if len(rows) < 4 or len(rows) != len(screen.text.splitlines()):
+        return None
+    tabs = _SGR.sub("", rows[0]).rstrip()
+    if not re.fullmatch(r" (?:[^ ×│][^×│]*  × +)+\+  ›", tabs):
+        return None
+    footer = _SGR.sub("", rows[-1]).strip()
+    if footer == "↑/↓ read · f3 find · Tab link · ⌃x [ select":
+        footer = _SGR.sub("", rows[-2]).strip()
+    if footer in ("esc close · c copy path · p show path", "p/esc hide path · c copy path"):
+        return rows[0], footer
 
 
 _DOTS = re.compile(r"[\u2801-\u28ff]")
@@ -190,6 +208,78 @@ class Parsed:
     preview: bool = False  # Include the visible screen beside a partial prompt.
     question: bool = False  # A question, including its review or write-in editor.
     queue_frame: str = ""  # Only for an unobstructed folded queue with an empty editor.
+    menu_action: str = ""  # What Return does after an arrow, including its scope.
+    window: tuple = ()  # First row, last row and total, when the list says.
+
+
+def _same_action(first, now):
+    if first.menu_action == now.menu_action:
+        return True
+    title = first.prompt["title"]
+    if title == "Select model":
+        # Claude may show the newly focused model's explicit default.
+        before, _, old = first.menu_action.partition("\n")
+        after, _, new = now.menu_action.partition("\n")
+        return (before == after and bool(old) and first.state.focus != now.state.focus
+                and new == "◐ Medium effort (default) ←/→ to adjust")
+    if title == "Switch Model":
+        # Antigravity can reset effort when the range itself changes.
+        before, *old = first.menu_action.splitlines()
+        after, *new = now.menu_action.splitlines()
+        return (before == after and first.state.focus != now.state.focus and
+                len(old) == len(new) == 2 and old[1].split() != new[1].split() and
+                all(bar.count("◉") == 1 and len(re.findall("[●◉○]", bar)) == len(ticks.split())
+                    and ticks.split() == [level for level in engine.LEVELS if level in ticks.split()]
+                    for bar, ticks in (old, new)))
+    if title.startswith("Select Reasoning Level for "):
+        # More reasoning opens a child. The other rows change either the
+        # session or the default, and may not switch between those scopes.
+        for child, parent in ((now, first), (first, now)):
+            if (child.menu_rows[int(child.state.focus)-1][1] == "More reasoning…"
+                    and child.menu_action == "enter select · esc back"
+                    and parent.menu_action in ("enter session · esc back", "enter default · s session · esc back")):
+                return True
+    return False
+
+
+def _same_rows(first, now, shift):
+    if first.window or now.window:
+        if not first.window or not now.window or first.window[2] != now.window[2]:
+            return False
+        if "←/→ Page" in first.menu_action:
+            return not shift and first.window == now.window and first.menu_rows == now.menu_rows
+        if first.window[0] + shift != now.window[0]:
+            return False
+    # The chosen row and every other row still in view must agree.
+    return (-len(now.menu_rows) < shift < len(first.menu_rows) and
+            all(row == first.menu_rows[j + shift] for j, row in enumerate(now.menu_rows)
+                if 0 <= j + shift < len(first.menu_rows)))
+
+
+def flipped(first, now, direction):
+    """Require new rows in the requested direction, not just a moving caret."""
+    if (not now or not first.window or not now.window or first.base != now.base or
+            direction not in first.prompt.get("flip", ()) or not _same_action(first, now)):
+        return False
+    forward = direction == "next"
+    left, right = (first, now) if forward else (now, first)
+    overlap = left.window[1] - right.window[0] + 1
+    if (left.window[0] >= right.window[0] or left.window[1] >= right.window[1] or
+            overlap < 0 or left.menu_rows == right.menu_rows or
+            overlap and left.menu_rows[-overlap:] != right.menu_rows[:overlap]):
+        return False
+    start, end, total = first.window
+    if first.actions[direction][0].keys[0] in ("left", "right"):
+        if now.window[2] != total:
+            return False
+        if not overlap:
+            return True
+    # Claude can load more history on the way. Page Down moves by the
+    # number of rows, even when the first jump puts the caret at the bottom.
+    size = end - start + 1
+    target = start + int(first.state.focus) - 1 + (size if forward else -size)
+    return (now.window[2] >= total and
+            now.window[0] + int(now.state.focus) - 1 == min(max(1, target), now.window[2]))
 
 
 def ready(first: Parsed, now: Parsed | None, step: Step, text: str | None) -> bool:
@@ -202,17 +292,18 @@ def ready(first: Parsed, now: Parsed | None, step: Step, text: str | None) -> bo
     if first.menu_rows:
         if not now.menu_rows or not now.state.focus or now.state.focus == "0":
             return False
+        if step.commits and now.state.focus not in now.actions:
+            return False
         wanted = int(expected.focus) - 1
         seen = int(now.state.focus) - 1
         shift = wanted - seen
         if not (0 <= wanted < len(first.menu_rows) and 0 <= seen < len(now.menu_rows)):
             return False
+        if not _same_action(first, now):
+            return False
         if not (first.prompt["more"] or now.prompt["more"]):
             return first.menu_rows == now.menu_rows and shift == 0
-        # The chosen row and every other row still in view must agree.
-        # Do not chase a changed label, a reorder or a disappearing row.
-        return all(row == first.menu_rows[j + shift] for j, row in enumerate(now.menu_rows)
-                   if 0 <= j + shift < len(first.menu_rows))
+        return _same_rows(first, now, shift)
     if "$text" in expected.draft:
         if not text or "\n" in text or "\r" in text:
             return False
@@ -228,7 +319,7 @@ def selections(agent: str, parsed: Parsed, options: list[str], *, write_in=False
         return None
     # Antigravity accepts an empty selection. Claude shows "Not answered"
     # and puts up another confirmation instead of submitting the answer.
-    if not options and agent != "agy":
+    if not options and agent != "agy" and not write_in:
         return None
     ids = [o["id"] for o in parsed.prompt["options"] if "checked" in o]
     target = set(options)
@@ -260,14 +351,16 @@ def selections(agent: str, parsed: Parsed, options: list[str], *, write_in=False
             key(name="space")
         checked.symmetric_difference_update((oid,))
         state = replace(state, checked=tuple(i for i in ids if i in checked))
-    if agent == "claude":
-        move(len(ids) + 2)  # past the write-in editor to Submit or Next
-    elif write_in:
+    if write_in:
         if not parsed.prompt.get("freeText"):
             return None
         move(len(ids) + 1)
+        if agent == "claude":
+            return steps + _claude_paste(state, True, bool(steps))
         key(name="enter")  # opens Your answer, preserving the verified ticks
         return steps + _agy_paste(state)
+    if agent == "claude":
+        move(len(ids) + 2)  # past the write-in editor to Submit or Next
     elif int(state.focus) > len(ids):
         move(len(ids))  # Enter on Write-in would open the editor instead
     key(name="enter", commits=True)
@@ -322,6 +415,8 @@ _BOTTOM = re.compile(r"[╰└╚][─━═]{6,}[╯┘╝]")
 
 
 def _cells(s):
+    if s.isascii():
+        return len(s)
     return sum(2 if unicodedata.east_asian_width(c) in "WF" else 1
                for c in s if not unicodedata.combining(c))
 
@@ -338,9 +433,11 @@ def _lines(screen, *, editor=False, dialog=False):
         _require(ansi_text.plain(ansi) == ansi_text.plain(text))
     # A transcript can contain format characters such as emoji joiners.
     # For dialogs validate these on the consumed fields in _finish instead.
-    forbidden = ("Cc", "Cs") if dialog else ("Cc", "Cs", "Cf", "Zl", "Zp")
-    _require(all(c == "\n" or (editor and c == "\u200d")
-                 or unicodedata.category(c) not in forbidden for c in text))
+    if dialog:
+        _require(not re.search(r"[\x00-\x09\x0b-\x1f\x7f-\x9f\ud800-\udfff]", text))
+    else:
+        _require(all(c == "\n" or (editor and c == "\u200d")
+                     or unicodedata.category(c) not in ("Cc", "Cs", "Cf", "Zl", "Zp") for c in text))
     # Only LF starts a terminal row. A Unicode separator inside a transcript
     # must neither shift the ANSI row indices nor create a dialog boundary.
     lines = [s.rstrip() for s in text.removesuffix("\n").split("\n")]
@@ -367,6 +464,12 @@ def _before(lines):
     # Only a UI heading outside the dialog can identify an overlay. Never
     # scan arbitrary command, patch, answer or transcript prose for keywords.
     _require(not any(_OVERLAY.fullmatch(s.strip()) for s in lines[-3:]))
+    # A model list still showing its own controls above a second dialog
+    # leaves keyboard ownership uncertain during a repaint.
+    for i, row in enumerate(lines):
+        if row.strip() in MODEL_TITLES.values():
+            _require(not any(re.search(r"enter (?:to save|select).*esc (?:to cancel|(?:go )?back)$", s, re.I)
+                             for s in lines[i+1:]))
 
 
 def _trim(lines):
@@ -438,8 +541,8 @@ def _prose(lines, right, *, padding=None, metadata=False):
                  or text.endswith((":", "{", "}", ";", "\\")))
         if marker in ("```", "~~~"):
             fence = "" if marker == fence else fence or marker
-        if (previous and not block and not (metadata and _METADATA.match(text)) and _cells(previous) <= right
-                and _cells(previous) + 1 + _cells(text.split()[0]) > right):
+        if (previous and not block and not (metadata and _METADATA.match(text))
+                and (right is None or _cells(previous) <= right < _cells(previous) + 1 + _cells(text.split()[0]))):
             out[-1] += " " + text
         else:
             out.append(text)
@@ -680,7 +783,7 @@ def _digest(value):
 
 
 def _safe_text(value):
-    _require(all(unicodedata.category(c) not in ("Cf", "Zl", "Zp") for c in value))
+    _require(value.isascii() or all(unicodedata.category(c) not in ("Cf", "Zl", "Zp") for c in value))
 
 
 def _identity(value):
@@ -698,6 +801,7 @@ def _finish(agent, kind, title, *, detail="", note="", warning="", diff="", step
     if kind in ("text", "choice"):
         _question_safe(title)
     if question:
+        _require(title)
         _safe_text(title)
         if len(title) > 160:
             detail, title = title, _public(title)[:160]
@@ -739,6 +843,7 @@ def _finish(agent, kind, title, *, detail="", note="", warning="", diff="", step
             prompt[name] = _public(value)
     actions, options = {}, []
     if menu:
+        displayed = set()
         _require(len(menu.rows) == len(roles) == len(keys))
         for i, (row, role, action) in enumerate(zip(menu.rows, roles, keys), 1):
             _require(row.label)
@@ -756,6 +861,11 @@ def _finish(agent, kind, title, *, detail="", note="", warning="", diff="", step
             options.append(row.label + " " + row.hint)
             # The notes editor consumes printable keys, including digits.
             if state.mode not in ("notes", "write-in"):
+                if question:
+                    # The phone removes the checkbox from the clipped label.
+                    shown = option["label"].removeprefix(row.marker + " "), option.get("hint")
+                    _require(shown not in displayed)
+                    displayed.add(shown)
                 prompt["options"].append(option)
                 actions[oid] = action
         # The available submit button depends on checked state. Its
@@ -802,7 +912,9 @@ def _approval_roles(menu, yes, no):
     stop = refusals[0]
     denials = labels[stop + 1:]
     _require(all(re.match(r"No\b", label) for label in denials))
-    return ["accept"] + ["accept_more"] * (stop - 1) + ["reject"] + ["neutral"] * len(denials)
+    middle = ["neutral" if re.match(r"(?:No(?:,|$)|Deny\b|Decline\b|Reject\b|Never\b|拒绝|不允许)", label, re.I)
+              else "accept_more" for label in labels[1:stop]]
+    return ["accept"] + middle + ["reject"] + ["neutral"] * len(denials)
 
 
 def _patch(lines):
@@ -912,7 +1024,12 @@ def _codex_plan(lines, start, width):
             plan = _prose(lines[i + 1:start], width - 2, padding=2)
             break
     keys = [_move(menu.state(), n, "enter") for n in range(1, 4)]
-    return _approval("codex", _PLAN, menu, plan, ["accept", "accept", "reject"], keys, kind="plan")
+    # An unfamiliar heading cannot supply the card's plan. Still bind
+    # the adjacent passage so a different proposal cannot inherit its keys.
+    before = _trim(lines[:start])
+    context = "" if plan or len(before) < 2 else "\n".join(before)
+    return _approval("codex", _PLAN, menu, plan, ["accept", "accept", "reject"], keys,
+                     kind="plan", context=context)
 
 
 def _codex_approval(lines, preview, width):
@@ -973,19 +1090,20 @@ def _codex_approval(lines, preview, width):
         row.label = label
         row.hint = key
     roles = _approval_roles(menu, "Yes, just this once" if network else "Yes, proceed", (_CANCEL,))
+    cancel = roles.index("reject")
     for i, (row, role) in enumerate(zip(menu.rows, roles)):
         if role == "accept":
             _require(row.hint == "y")
         elif role == "reject":
             _require(row.hint in ("esc", "n"))
-        elif role == "neutral":
-            _require(row.hint == "d")
         elif row.hint == "d":
-            # Codex also offers decline-and-continue before cancel. The
-            # same key can instead persist a network policy denial.
-            roles[i] = "neutral" if row.label == _BLOCK_HOST else "reject"
+            # A network denial can persist. Only the known command
+            # decline-and-continue is another one-time refusal.
+            once = title == _COMMAND and row.label == "No, continue without running it"
+            roles[i] = "reject" if once and i < cancel else "neutral"
         else:
-            _require(row.hint in ("a", "p"))
+            _require(i < cancel and row.hint in ("a", "p"))
+            roles[i] = "accept_more"
     return _approval("codex", title, menu, detail, roles, keys, note=note, warning=warning,
                      diff=diff, context=preview, detail_label=detail_label)
 
@@ -1009,33 +1127,39 @@ def _codex_question(lines, width):
     if footer.startswith("enter"):
         head, draft = _field(content, "›", "Type your answer (optional)")
         _require(not any(_NUMBER.fullmatch(s) or s.strip().startswith("›") for s in head))
-        return _text("codex", _prose(head, width - 3), step, draft, context=context)
+        return _text("codex", _question_text(head), step, draft, context=context)
     notes = None
     if footer.startswith("tab or"):
         content, notes = _field(content, "›", "Add notes")
-    menu = _menu(content, "codex", columns=True, hint_edge=width - 3)
+    menu = _menu(content, "codex", columns=True)
     for row in menu.rows:
         _split_hint(row)
     _require(all(r.hint for r in menu.rows))
     _require(not any(s.strip().startswith("›") for s in menu.head))
-    return _choice("codex", menu, _prose(menu.head, width - 3), step, context=context, notes=notes)
+    return _choice("codex", menu, _question_text(menu.head), step, context=context, notes=notes)
 
 
 _QUEUE = "• Queued follow-up inputs"
-_ANSWER = "    ⇧← to answer"
+_ANSWER = ("    ⇧← to answer", "    ⇧← to respond")
 _QUEUE_NOTE = re.compile(r"  \? (1 question|(?:[2-9]|[1-9][0-9]) questions)(?: · [0-9]{1,2}s)?")
 _QUEUE_KEYS = r"enter submit ⌃\] skip ⇧→ (?:main prompt|prev question)(?: ⇧← next question)?"
 
 
 def _folded(lines):
     # The same note can survive in history above a later composer.
-    if _ANSWER not in lines:
+    if _QUEUE not in lines and not any(row.startswith("    ⇧← ") for row in lines):
         return False
     top = next((i for i in range(len(lines)-1, -1, -1) if _RULE.fullmatch(lines[i])), -1)
     if top < 0:
         return False
     upper = next((i for i in range(top-1, -1, -1) if lines[i] == lines[top]), -1)
-    return upper >= 3 and _trim(lines[:upper])[-1:] == [_ANSWER]
+    note = _trim(lines[:upper]) if upper >= 2 else []
+    if note and note[-1] in _ANSWER:
+        return True
+    # A changed caption still owns the editor. Only known bindings can
+    # open it automatically in _codex.
+    return (len(note) >= 2 and note[-2].startswith("  ? ") and
+            (note[-1].startswith("    ⇧← ") or len(note) >= 3 and note[-3] == _QUEUE))
 
 
 def _queue_break(line, following, width):
@@ -1108,7 +1232,7 @@ def _queued_question(lines, start, width, editor=None):
     draft = ""
     if editor is not None:
         note = _QUEUE_NOTE.fullmatch(lines[start+1])
-        _require(note and lines[start+2] == _ANSWER and _ANSWER not in lines[start+3:])
+        _require(note and lines[start+2] in _ANSWER and not any(row in _ANSWER for row in lines[start+3:]))
         index, count = 1, int(note[1].split()[0])
         _require(len(earlier) >= count)
         (title, header), labels = earlier[-count]
@@ -1122,6 +1246,7 @@ def _queued_question(lines, start, width, editor=None):
             index, count = int(pos[1]), int(pos[2])
             _require(index <= count)
             content = content[1:]
+        _require((index < count) == ("next question" in footer))
         if partial:
             # Only the bottom of the panel survived. The distinct queue
             # bindings and Other row still identify the visible options.
@@ -1129,8 +1254,6 @@ def _queued_question(lines, start, width, editor=None):
             first = next((m for row in content if (m := _NUMBER.fullmatch(row))), None)
             _require(first)
             skipped = int(first["number"]) - 1
-        else:
-            _require((index < count) == ("next question" in footer))
         menu = _menu(_queue_descriptions(content, width - 2, folded=False),
                      "codex", question=True, offset=skipped)
         _require(len(menu.rows) >= 2 and all(row.checked is None for row in menu.rows))
@@ -1150,7 +1273,6 @@ def _queued_question(lines, start, width, editor=None):
             # A panel that shows its own question is whole without it.
             partial = partial or not title
             _require(title or extra.label == "Other")
-            title = title or "Queued follow-up inputs"
     for row in menu.rows:
         _split_hint(row)
     state = menu.state("queued", draft)
@@ -1161,11 +1283,13 @@ def _queued_question(lines, start, width, editor=None):
     text.append(Step(text="$text", recheck=bool(text), before=selected if text else None))
     text.append(Step(keys=["enter"], recheck=True, before=replace(selected, draft="$text")))
     step = f"{sent+index}/{sent+count}" if start >= 0 or count > 1 else ""
+    # Count from the end of the live queue. Taking earlier answers shifts
+    # index and count together. Clipping the transcript changes neither.
+    position = count - index + 1
     result = _finish("codex", "choice", title, note=header, offset=skipped,
                      menu=menu, state=state, keys=keys, text=text, question=True, partial=partial,
-                     roles=["neutral"] * len(menu.rows), context=_QUEUE)
-    # The count shrinks when Codex takes the answers that wait. It is still
-    # the same question, so the number stays out of its fingerprint.
+                     roles=["neutral"] * len(menu.rows), context=(_QUEUE, str(position)))
+    # The displayed step can include earlier answers still on screen.
     if step:
         result.prompt["step"] = step
     if editor is not None:
@@ -1185,7 +1309,7 @@ def _codex(lines, width, screen):
         return _queued_question(lines, _start(lines, _QUEUE + "$") if _QUEUE in lines else -1, width)
     if _QUEUE in lines:
         start = _start(lines, _QUEUE + "$")
-        if lines[start+2:start+3] == [_ANSWER] and _folded(lines):
+        if start+2 < len(lines) and lines[start+2] in _ANSWER and _folded(lines):
             tail = _trim(lines[start+3:])
             if tail and _RULE.fullmatch(tail[0]) and len(tail) >= 4 and tail[1].startswith("›"):
                 editor = composer("codex", screen)
@@ -1212,13 +1336,20 @@ def _codex(lines, width, screen):
     preview = ""
     if lines[i].strip().startswith("Would you like to make"):
         before = _trim(lines[:i])
-        if before and before[-1].strip() == "+ Show details":
-            for j in range(len(before)-2, -1, -1):
-                if re.match(r"^• (?:Edited|Added|Deleted) ", before[j]):
-                    preview = "\n".join(before[j:])
-                    break
-                if not before[j].startswith(" "):
-                    break
+        start = end = len(before)
+        while end:
+            j = end - 1
+            # The expander can change both its caption and its gutter.
+            if j and re.match(r"^ +[0-9]+ [+-]", before[j-1]):
+                j -= 1
+            while j >= 0 and (not before[j] or before[j].startswith(" ")):
+                j -= 1
+            if j < 0 or not re.match(r"^• (?:Edited|Added|Deleted) ", before[j]):
+                _require(not any(re.match(r"^ +(?:\+ |[0-9]+ [+-])", row) for row in before[j+1:end]))
+                break
+            _require(j + 1 < end)
+            start = end = j
+        preview = "\n".join(before[start:])
     return _codex_approval(lines[i:], preview, width)
 
 
@@ -1353,7 +1484,12 @@ def _claude_answer(menu, state, *, multi=False, plan=False):
         else:
             text.extend(_arrows(state, editor))
     selected = replace(state, focus=str(editor))
-    text.append(Step(text="$text", recheck=bool(text), before=selected if text else None))
+    return keys, text + _claude_paste(selected, multi, bool(text))
+
+
+def _claude_paste(selected, multi, recheck):
+    editor = int(selected.focus)
+    text = [Step(text="$text", recheck=recheck, before=selected if recheck else None)]
     checks = selected.checked
     if multi and str(editor) not in checks:
         checks += (str(editor),)
@@ -1364,27 +1500,42 @@ def _claude_answer(menu, state, *, multi=False, plan=False):
         text.append(Step(keys=["down"], recheck=True, before=pasted, commits=False))
         pasted = replace(pasted, focus=str(editor + 1))
     text.append(Step(keys=["enter"], recheck=True, before=pasted))
-    return keys, text
+    return text
 
 
-def _plan_words(text):
-    """Compare rendered Markdown, without dropping intervening prose or code."""
-    words = []
+def _plan_words(text, *, markdown=False):
+    """Keep the physical rows for literal code checks after matching prose."""
+    words, rows = [], {}
+    fence = ""
     for row in text.splitlines():
         s = row.strip()
-        if (not s or s.startswith(("```", "~~~"))
-                or re.fullmatch(r"[─━┌┐└┘├┤┬┴┼╭╮╯╰]+", s)
-                or re.fullmatch(r"-{3,}|\*{3,}|_{3,}", s)
-                or ("|" in s and re.fullmatch(r"[ |:\-]+", s))):
+        if markdown and (not fence and s.startswith(("```", "~~~")) or fence and s == fence):
+            fence = "" if fence else s[:3]
             continue
-        s = re.sub(r"^(?:#{1,6}|[-+*•◦▪]|\d+[.)]|>) +", "", s)
-        s = re.sub(r"!?\[([^\[\]]+)\]\((?:[^()]|\([^()]*\))*\)", r"\1", s)
-        # Paired emphasis, not multiplication, globs or snake_case.
-        s = re.sub(r"(?<!\w)(\*{1,3})(?=\S)([^*]+?)(?<=\S)\1(?!\w)", r"\2", s)
-        s = re.sub(r"(?<!\w)(_{1,2})(?=\S)([^_]+?)(?<=\S)\1(?!\w)", r"\2", s)
-        s = s.replace("│", " ").replace("|", " ").replace("`", "")
+        if not s:
+            continue
+        if not markdown or fence:
+            rows[len(words)] = row
+        if not markdown:
+            if re.fullmatch(r"[─━┌┐└┘├┤┬┴┼╭╮╯╰]+", s):
+                continue
+            if s.startswith("│") and s.endswith("│"):
+                s = s.replace("│", " | ")
+            s = re.sub(r"^[•◦▪] +", "", s)
+        elif not fence:
+            if (re.fullmatch(r"-{3,}|\*{3,}|_{3,}", s)
+                    or re.fullmatch(r"\|[ |:\-]+\|", s)):
+                continue
+            if s.startswith("|") and s.endswith("|"):
+                s = s.replace("|", " | ")
+            s = re.sub(r"^(?:#{1,6}|[-+*•◦▪]|>) +", "", s)
+            s = re.sub(r"!?\[([^\[\]]+)\]\((?:[^()]|\([^()]*\))*\)", r"\1", s)
+            # Paired emphasis, not multiplication, globs or snake_case.
+            s = re.sub(r"(?<!\w)(\*{1,3})(?=\S)([^*]+?)(?<=\S)\1(?!\w)", r"\2", s)
+            s = re.sub(r"(?<!\w)(_{1,2})(?=\S)([^_]+?)(?<=\S)\1(?!\w)", r"\2", s)
+            s = s.replace("`", "")
         words.extend(s.split())
-    return " ".join(words)
+    return " ".join(words), rows
 
 
 @dataclass
@@ -1429,12 +1580,19 @@ class ClaudePlan:
         if len(markdown.encode()) > PLAN_LIMIT or any(
                 c not in "\n\r\t" and unicodedata.category(c) in ("Cc", "Cf", "Zl", "Zp") for c in markdown):
             return False
-        visible = _plan_words(self.visible)
+        visible, rows = _plan_words(self.visible)
         # A line at either scrolled edge can start or end mid-sentence.
         # Require all visible words, including both boundaries, in sequence.
         if not visible or not re.search(r"\w", visible):
             return False
-        return " " + visible + " " in " " + _plan_words(markdown) + " "
+        source, code = _plan_words(markdown, markdown=True)
+        start = (" " + source + " ").find(" " + visible + " ")
+        if start < 0:
+            return False
+        first = source.count(" ", 0, start)
+        end = first + len(visible.split())
+        return all(rows.get(i-first) == row for i, row in code.items()
+                   if i < end and i + len(row.split()) > first)
 
 
 def _claude_plan(menu, body, footer, width, *, above=False, below=False):
@@ -1680,7 +1838,6 @@ def _claude_question(lines, ansi, planning, width, *, clipped=False):
                        context=(tabs, planning))
     title = _question_text(s.removeprefix("  │ ") for s in menu.head)
     partial = clipped or not title
-    title = title or header or "Ask"
     if skipped or (clipped and menu.labels[-1] != _OTHER and "ctrl+g to edit" not in footer):
         _require("enter to select" in footer and not next_row and all(r.checked is None for r in menu.rows))
         if menu.labels[-1] == _OTHER:
@@ -1832,9 +1989,13 @@ def _agy_plan(lines, ansi, width):
     _require(len(candidates) == 1)
     focus = _artifact_focus(candidates[0])
     _require(all(s.strip().startswith("│") for s in body[1:]))
-    preview = _prose([s.replace("│", " ", 1) for s in body[1:]], width)
+    rows = [s.replace("│", " ", 1) for s in body[1:]]
+    _require(not re.search(r"(?im)^ *(?:…|\.{3}(?= |$|\d)|\[?\d+ (?:more (?:lines?|rows?)|(?:lines?|rows?) hidden)\]? *$"
+                           r"|还有 *\d+ *行)", "\n".join(rows)))
+    # A Markdown paragraph has soft breaks. No rail here proves the
+    # width, and the pane rectangle can still describe another layout.
+    preview = _prose(rows, None)
     _require(preview.startswith("# ") and "\n" in preview)
-    _require(not re.search(r"(?m)^ *(?:…|\.{3}) \d+ more lines? *$", preview))
     menu = _Menu([], [_Row("Approve", "y"), _Row("Reject", "n")], 0)
     return _finish("agy", "plan", "implementation_plan.md", detail=preview, menu=menu,
                    roles=["accept", "reject"], keys=[[Step(text="y")], [Step(text="n")]],
@@ -1987,21 +2148,19 @@ def _agy_question(prefix, lines, width, *, clipped=False):
             text.extend(_agy_paste(replace(state, focus=str(len(menu.rows)+1))))
         advance = ("Submit All" if last else "Submit") if multi else ""
         detail = title if _cells(title) > 160 else "Submit All" if last else ""
-        return _finish("agy", "choice", title or "Question", step=step, detail=detail, menu=menu,
+        return _finish("agy", "choice", title, step=step, detail=detail, menu=menu,
                        state=state, keys=keys, roles=["neutral"] * len(menu.rows), text=text,
                        advance=advance, context=(questions, editor.label), question=True, partial=partial)
     _require(not re.fullmatch(multi_keys, footer) and not (total > 1 and re.fullmatch(select, footer))
              and footer != editing and not re.fullmatch(write_in, footer))
     def compact_title(head):
-        if not header[2]:
-            return _prose(head, width - 2)
-        return _prose([lines[0]] + head, width - 2).partition(": ")[2]
+        return _question_text([header[2] or ""] + head)
 
     if footer.startswith("enter submit"):
         head, draft = _field(content, "❯›>", "Type your answer")
         _require(not any(_NUMBER.fullmatch(s) for s in head))
         return _text("agy", compact_title(head), step, draft)
-    menu = _menu(content, "agy", columns=True, hint_edge=width - 2)
+    menu = _menu(content, "agy", columns=True)
     return _choice("agy", menu, compact_title(menu.head), step, toggles="space toggle" in footer)
 
 
@@ -2286,21 +2445,25 @@ _DECISION = re.compile(
     r"^(?:yes|no|allow|deny|permit|approve(?! for me$)|continue|cancel|do not allow)\b|"
     r"允许|批准|拒绝|是否|确认|同意|订阅|登录|信任|授予", re.I)
 _PICK_NUMBER = re.compile(r"(?:[›❯] |  ) *([1-9]\d*)[.)] +(\S.*)")
-_PICK_MORE = re.compile(r"(?:[↑↓](?: \d+ more)?|\[\d+-\d+ of \d+ items\])")
+_PICK_MORE = re.compile(r"(?:[↑↓](?: \d+ more)?|\[(\d+)-(\d+) of (\d+) items\])")
 _PICK_RETURN = r"(?:enter|return) (?:to )?([a-z]+)"
 _PICK_ESCAPE = r"esc (?:to )?(?:go )?([a-z]+)"
 _DECISION_KEY = re.compile(
     r"\b(?:approve|submit|authorize|purchase|pay|trust|grant|confirm|allow|accept|reject|deny)\b", re.I)
 
 
-def _picker_safe(lines):
+def _picker_safe(lines, *, conversation=False):
     for raw in lines:
         line = raw.strip()
         _safe_text(line)
+        _require(_public(line) == line)
+        # A title or matching passage in a verified resume list can
+        # itself be a question, or mention a permission or an account.
+        if conversation:
+            continue
         _require(not (_SENSITIVE.search(line.casefold()) or _TRUST.match(line) or
                       _SECRET_FIELD.match(line) or _DIALOG_HEAD.match(line) or
                       _DECISION.search(line) or re.search(r"[│┃║›❯]", line)))
-        _require(_public(line) == line)
 
 
 class _Picker:
@@ -2308,9 +2471,12 @@ class _Picker:
         self.agent = agent
         self.title = title.strip()
         self.footer = footer
+        self.action = footer.strip()
+        self.tab = ""
         self.focus = None
         self.rows = []
-        self.more = False
+        self.above = self.below = False
+        self.window = ()
         self.keys = []
         self.note = ""
         self.context = []
@@ -2321,11 +2487,23 @@ class _Picker:
             if key not in self.keys:
                 self.keys.append(key)
 
+    def marker(self, line):
+        mark = _PICK_MORE.fullmatch(line.strip())
+        if not mark:
+            return False
+        if mark[1]:
+            self.window = tuple(map(int, mark.groups()))
+        else:
+            self.above |= mark[0].startswith("↑")
+            self.below |= mark[0].startswith("↓")
+        return True
+
     def add(self, line, *, number="", note="", selected=None):
         if selected is None:
             _require(re.match(r"^(?:[›❯>↑↓] |  ) *\S", line))
             selected = line[0] in "›❯>"
-            self.more |= line[0] in "↑↓"
+            self.above |= line[0] == "↑"
+            self.below |= line[0] == "↓"
             line = line[2:].strip()
         if selected:
             _require(self.focus is None)
@@ -2351,9 +2529,9 @@ class _Picker:
                 _require(self.rows and self.rows[-1][2] and re.match(r"^ {8,}\S", raw))
                 number, label, note, saved = self.rows[-1]
                 self.rows[-1] = number, label, note + " " + raw.strip(), saved
-        self.more |= bool(self.rows and self.rows[0][0] != "1")
+        self.above |= bool(self.rows and self.rows[0][0] != "1")
 
-    def finish(self):
+    def finish(self, *, resume=False):
         _require(self.focus is not None and self.rows and len(self.title) in range(1, 161))
         _require(len(self.note.encode()) <= 1024)
         # Apply the same heading guard as a neutral tool question. In a
@@ -2362,20 +2540,40 @@ class _Picker:
         _picker_safe([self.title, self.note, *self.context])
         for _, label, note, _ in self.rows:
             _require(len(note) <= 1024)
-            _picker_safe([label, note])
-        # A changed number or window offset cannot disambiguate equal
-        # labels and descriptions, especially in a conversation list.
-        _require(len({(r[1], r[2]) for r in self.rows}) == len(self.rows))
+            _picker_safe([label, note], conversation=resume)
+        counts = Counter((r[1], r[2]) for r in self.rows)
+        _require(resume or len(counts) == len(self.rows))
         start = max(0, self.focus - 40)
-        self.more |= len(self.rows) > 40
+        if self.window:
+            first, last, total = self.window
+            _require(1 <= first <= last <= total)
+            _require((not self.above or first > 1) and (not self.below or last < total))
+            self.above, self.below = first > 1, last < total
+        self.above |= start > 0
+        self.below |= start + 40 < len(self.rows)
+        more = self.above or self.below
         rows = tuple(self.rows[start:start+40])
         state = State(str(self.focus-start), mode="menu")
-        prompt = dict(kind="menu", title=self.title, keys=self.keys, more=self.more,
+        prompt = dict(kind="menu", title=self.title, keys=self.keys, more=more,
                       options=[], freeText=False, assurance="checked")
         if self.note:
             prompt["note"] = self.note
         actions = {"esc": [Step(keys=["esc"])]}
+        if self.window:
+            prompt["range"] = f"{first}-{last} / {total}"
+        if self.window and (resume or "←/→ Page" in self.action):
+            # Both Antigravity tabs accept the horizontal page keys.
+            back, ahead = ("pageup", "pagedown") if self.agent == "claude" else ("left", "right")
+            for direction, exists, key in (("prev", first > 1, back), ("next", last < total, ahead)):
+                if exists:
+                    prompt.setdefault("flip", []).append(direction)
+                    actions[direction] = [Step(keys=[key])]
         for i, (_, label, note, saved) in enumerate(rows, 1):
+            # Keep their slots for the arrow checks, but never offer keys
+            # for two conversations the person cannot tell apart.
+            if counts[label, note] > 1:
+                prompt["more"] = True
+                continue
             item = dict(id=str(i), label=label, current=saved, role="neutral")
             if note:
                 item["note"] = note
@@ -2383,10 +2581,10 @@ class _Picker:
             actions[str(i)] = _move(state, i, "enter")
         # Keep the same appearance while a scroll changes the viewport,
         # or the assistant updates a hint about the highlighted row.
-        base = _digest((self.agent, "menu", self.title, self.context,
-                        None if self.more else rows))
+        base = _digest((self.agent, "menu", self.title, self.tab, self.context,
+                        None if more else rows))
         prompt["fp"] = _digest((base, rows, prompt, self.focus, self.footer))
-        return Parsed(prompt, actions, base, state, menu_rows=rows)
+        return Parsed(prompt, actions, base, state, menu_rows=rows, menu_action=self.action, window=self.window)
 
 
 def _picker_footer(pattern, footer):
@@ -2428,8 +2626,7 @@ def _codex_picker(lines):
         rows = left[1:]
     rows = _trim(rows)
     for i in (-1, 0):
-        if rows and _PICK_MORE.fullmatch(rows[i].strip()):
-            menu.more = True
+        if rows and menu.marker(rows[i]):
             rows.pop(i)
     if any(_PICK_NUMBER.fullmatch(r) for r in rows):
         _require(not preview)
@@ -2534,7 +2731,15 @@ _RESUME = re.compile(r"(?:(?:↑/↓ to navigate · )?space to preview · enter 
                      r" · ctrl\+r to rename · esc to close")
 
 
-def _claude_picker(lines):
+def _picker_tab(ansi, title, mark):
+    rows = [row for row in ansi.splitlines() if _STYLE.sub("", row).strip() == title.strip()]
+    _require(len(rows) == 1)
+    spans = re.findall(r"\x1b\[" + mark + r"m(?:\x1b\[38;[0-9;]+m)* *([^\x1b]+?) *\x1b\[0m", rows[0])
+    _require(len(spans) == 1 and spans[0] in re.split("  +", title.strip()))
+    return spans[0]
+
+
+def _claude_picker(lines, ansi):
     if len(lines) > 1 and _RESUME.fullmatch(_words(lines[-2:])):
         lines = lines[:-2] + [_words(lines[-2:])]
     footer = lines[-1].strip()
@@ -2547,6 +2752,7 @@ def _claude_picker(lines):
     head = groups.pop(0)
     title = re.sub(r" \(\d+ of \d+\)$", "", head[0])
     menu = _Picker("claude", title, footer)
+    menu.action = footer.removeprefix("↑/↓ to navigate · ")
     menu.note = _words(head[1:])
     menu.context = head[1:]
     if title == "Resume session":
@@ -2554,17 +2760,22 @@ def _claude_picker(lines):
         rows = [row for group in groups for row in group]
         _require(rows and rows[0].startswith("⌕ "))
         menu.context.append(rows.pop(0))
-        if rows and _PICK_MORE.fullmatch(rows[-1].strip()):
-            menu.more = True
+        if rows and menu.marker(rows[-1]):
             rows.pop()
+        if rows and menu.marker(rows[0]):
+            rows.pop(0)
+        elif len(rows) > 1 and menu.marker(rows[1]):
+            rows.pop(1)
         if len(rows) % 2:
             _require(rows[0].startswith("  ") and " · " not in rows[0])
             menu.context.append(rows.pop(0))
         for label, note in zip(rows[::2], rows[1::2]):
             _require(note.startswith("  ") and " · " in note)
             menu.add(label, note=note.strip())
-        count = re.search(r" \(\d+ of (\d+)\)$", head[0])
-        menu.more |= bool(count and int(count[1]) > len(menu.rows))
+        count = re.search(r" \((\d+) of (\d+)\)$", head[0])
+        if count and menu.focus:
+            first = int(count[1]) - menu.focus + 1
+            menu.window = first, first + len(menu.rows) - 1, int(count[2])
     elif "←/→ to switch · / to search" in footer:
         # In this layout the first Down moves from the tabs into row 1.
         # No Return from the tabs, even though a dim caret is drawn.
@@ -2572,12 +2783,14 @@ def _claude_picker(lines):
                  groups[2][0].endswith("…") and all(re.fullmatch(
                      r"(?:❯ |  )[\w.:*-]+(?:\([^\n]*\))?", row) for row in groups[2][1:]))
         menu.context += groups[0]
+        menu.tab = _picker_tab(ansi, title, r"(?:7|48;[0-9;]+)")
         menu.note = _words(groups[0])
         for row in groups[2]:
             menu.add(row)
         if footer == "↓ to navigate · ←/→ to switch · / to search · esc to close":
             _require(menu.focus == 1)
             menu.focus = 0
+            menu.action = "←/→ to switch · / to search · enter to select · esc to close"
         else:
             _require(footer == "↑/↓ to navigate · ←/→ to switch · / to search · enter to select · esc to close")
     else:
@@ -2595,11 +2808,13 @@ def _claude_picker(lines):
             if len(groups) == 2:
                 menu.extra_keys(groups[1][0])
                 menu.note = _words([menu.note, groups[1][0]])
+                menu.action += "\n" + groups[1][0]
             menu.numbered(groups[0])
         elif len(groups) == 2 and _DASH.fullmatch(groups[1][0]):
             _require(len(groups[1]) >= 3 and _DASH.fullmatch(groups[1][-2])
                      and not any("❯" in row for row in groups[1]))
             menu.extra_keys(groups[1][-1].replace("(", " "))
+            menu.action = menu.action.replace(" · ctrl+e to edit", "")
             for row in groups[0]:
                 _require(re.fullmatch(r"(?:❯ |  )(?:✔ |  )\S.*", row))
                 menu.add(row)
@@ -2626,23 +2841,71 @@ def _claude_picker(lines):
             for row in groups[1]:
                 _require(re.fullmatch(r"(?:❯ |  )\S.*  +\S.*", row))
                 menu.add(row)
-    return menu.finish()
+    return menu.finish(resume=title == "Resume session")
 
 
-def _agy_picker(lines):
+def _agy_resume(body, footer, ansi):
+    _require(len(body) >= 6 and body[1:3] == ["", "  Conversations"] and
+             "enter Select  " in footer and "tab Switch Tab  esc Go back / Clear search" in footer)
+    menu = _Picker("agy", body[2], footer)
+    menu.context = body[:4]
+    if "\x1b[4m" in ansi:
+        menu.tab = _picker_tab(ansi, body[0], "4")
+    menu.note = menu.tab or body[0].strip()
+    search = not body[3].startswith("  Type to search conversations...")
+    if search:
+        _require(re.fullmatch(r"  \w+: \S.*", body[3]) and not body[4])
+        menu.note += " · " + body[3].strip()
+    rows = _trim(body[4:])
+    if rows and menu.marker(rows[-1]):
+        rows = _trim(rows[:-1])
+    # A full title can touch the folder. They are painted in separate runs.
+    titles = {}
+    for raw in ansi.splitlines():
+        if " step" in raw:
+            runs = [s for s in _STYLE.split(raw) if s]
+            if len(runs) > 1:
+                titles["".join(runs).rstrip()] = runs[0][2:].rstrip()
+    for row in rows:
+        if row.startswith("    └ "):
+            _require(search and menu.rows)
+            number, label, note, current = menu.rows[-1]
+            menu.rows[-1] = number, label, note + " " + row.strip(), current
+            continue
+        _require(re.match(r"(?:> |  )\S", row))
+        title = titles.get(row) or re.split(r"  +", row[2:], maxsplit=1)[0]
+        note = row[2+len(title):].strip()
+        _require(re.fullmatch(r"(?:.+  +)?\d+ steps?  +\S.*", note))
+        label = title.removeprefix("[CURRENT] ")
+        _require(0 < len(label) <= 512)
+        if row.startswith("> "):
+            _require(menu.focus is None)
+            menu.focus = len(menu.rows) + 1
+        menu.rows.append(("", label, note, title != label))
+    if menu.window:
+        start, end, _ = menu.window
+        _require(len(menu.rows) <= end - start + 1 <= len(rows))
+    return menu.finish(resume=True)
+
+
+def _agy_picker(lines, ansi):
     _require(len(lines) > 5 and _AGY_COMPOSER.fullmatch(lines[-1].strip()))
     panel = _trim(lines[:-1])
     _require(panel)
+    if len(panel) > 1 and panel[-2].startswith("Keyboard: ") and panel[-1].startswith("  esc "):
+        panel = panel[:-2] + [panel[-2] + panel[-1]]
     footer = panel[-1]
     _picker_footer(r"Keyboard: ↑/↓ Navigate  (?:←/→ (?:Effort|Page)  )?"
                    r"(?:ctrl\+f Grouped View  )?" + _PICK_RETURN +
-                   r"  (?:f2 Rename  f4 Delete  tab Switch Tab  )?" +
+                   r"  (?:(?:f2 Rename  f4 Delete  )?tab Switch Tab  )?" +
                    _PICK_ESCAPE + r"(?: / Clear search)?", footer)
     top = next((i for i in range(len(panel)-3, -1, -1) if _RULE.fullmatch(panel[i]) and
                 panel[i+1] == ">" and panel[i+2] == panel[i]), None)
     _require(top is not None)
     body = _trim(panel[top+3:-1])
     _require(body)
+    if body[0].endswith("(tab to cycle)") and body[2:3] == ["  Conversations"]:
+        return _agy_resume(body, footer, ansi)
     # A boxed, static preview is the one safe second column. It has
     # an unbroken left and right border and no selectable controls.
     preview = next((i for i, row in enumerate(body) if "╭─" in row), None)
@@ -2677,8 +2940,9 @@ def _agy_picker(lines):
                  (len(head) == 3 and "enter Actions" in footer and head[2].endswith(")")))
     menu = _Picker("agy", title, footer)
     menu.context = head
-    menu.more = bool(tail and _PICK_MORE.fullmatch(tail[-1].strip()))
-    if menu.more:
+    if head[0].endswith("(tab to cycle)") and "\x1b[4m" in ansi:
+        menu.tab = _picker_tab(ansi, head[0], "4")
+    if tail and menu.marker(tail[-1]):
         tail.pop()
     if tail:
         _require((len(tail) == 3 and "←/→ Effort" in footer and "◂" in tail[0] and "▸" in tail[0])
@@ -2687,14 +2951,17 @@ def _agy_picker(lines):
         if len(tail) == 3:
             # Horizontal effort changes must be visible to the final key guard.
             menu.footer += "\n" + "\n".join(tail[:2])
+            menu.action = menu.footer
     for row in body[start:end+1]:
         menu.add(row)
     return menu.finish()
 
 
-def _picker(agent, lines):
+def _picker(agent, lines, ansi=""):
     try:
-        return {"agy": _agy_picker, "codex": _codex_picker, "claude": _claude_picker}[agent](lines)
+        if agent == "codex":
+            return _codex_picker(lines)
+        return (_agy_picker if agent == "agy" else _claude_picker)(lines, ansi)
     except _Unsafe:
         return None
 
@@ -2843,15 +3110,21 @@ def _command_page(agent, screen, rows):
         start = max((i for i in range(2, len(rows)) if _RULE.fullmatch(rows[i])
                      and rows[i-1] == ">" and rows[i-2] == rows[i]), default=-1)
         rows = rows[start+1:]
+    # The same heading can stay above a new question. Keep the body and
+    # controls, but let a clock, spinner or progress meter repaint.
+    body = []
     for row in rows:
-        title = row.strip()
-        if title and not re.fullmatch(r"[─━╌┄┈═▔-]{6,}", title):
-            # The right column follows the selection in Command Center.
-            if agent == "codex" and title.partition("│")[0].strip():
-                title = title.partition("│")[0]
-            title = re.sub(r"\bLoading(?:…|\.\.\.)", "", title, flags=re.I)
-            return agent, " ".join(_METER.sub("", title).split())
-    return None
+        line = row.strip(" │┃║")
+        if not line or re.fullmatch(r"[─━╌┄┈═▔-]{6,}", line):
+            continue
+        if re.search(r"^(?:[›❯>] +)?(?:\d+[.)] +|[›❯>] +)(?:yes|no|allow|deny|approve|reject|accept|decline)\b|"
+                     r"\b(?:enter|return) +(?:to +)?(?:confirm|submit|approve|delete|allow|deny|accept|reject)\b|"
+                     r"\b(?:yes */ *no|y */ *n)\b", line, re.I):
+            return None
+        line = re.sub(r"\bLoading(?:…|\.\.\.)", "", line, flags=re.I)
+        if stable := " ".join(_METER.sub("", line).split()):
+            body.append(stable)
+    return (agent, _digest(body)) if body else None
 
 
 def navigation(agent, parsed, screen, *, command=False):
@@ -3035,7 +3308,7 @@ def recognize(agent: str, screen: Screen) -> Parsed | ClaudePlan | None:
                     return _claude_switch(lines)
                 except _Unsafe:
                     return None
-        return _picker(agent, lines)
+        return _picker(agent, lines, screen.ansi)
 
 
 def parse(agent: str, screen: Screen) -> Parsed | None:
@@ -3056,9 +3329,10 @@ _HOLDS_INPUT = re.compile(
     r"\b(?:esc (?:to )?(?:cancel|skip|back|go back|dismiss|close|done)|tab (?:to )?amend|"
     r"tab (?:to add|or esc to clear) notes|(?:enter|return) (?:to )?(?:confirm|submit|select|choose)|"
     r"space (?:to )?toggle|action required \(\d+ left\)|submit with unanswered questions\?|"
-    r"press enter to confirm|type your answer \(optional\)|reverse-i-search|search history|"
+    r"press (?:enter|return) to|(?:enter|return) to (?:allow|delete)|"
+    r"type your answer \(optional\)|reverse-i-search|search history|"
     r"history search|keyboard shortcuts|help menu)\b|↑/?↓ (?:to )?(?:navigate|choose)|"
-    r"^[/](?:help|history|login|update)$", re.I)
+    r"^[/](?:help|history|login|update)$|按(?:下)?(?:回车|回車|enter|return)", re.I)
 _DIALOG_HEAD = re.compile(
     r"^(?:ask (?:· | .+ +submit$)|question \d+/\d+|implement this plan\?|"
     r"ready to code\?|accept this file edit\?|allow creation of this file\?|run this command\?|"
@@ -3157,14 +3431,19 @@ def _claude_status_row(rows, width):
     return status
 
 
-def _claude_footer(rows, width):
-    """The status, and below it the list of agents while some are running."""
+def _claude_main(rows):
+    # A filled main mark followed only by passive agents and counts.
     first = next((i for i, s in enumerate(rows[1:], 1)
                   if s.strip().removeprefix("❯ ").strip() == "⏺ main"), None)
+    if first is not None and all(re.match(r"◯ |[↑↓] \d+ more$", s.strip().removeprefix("❯ ").strip())
+                                 for s in rows[first+1:] if s.strip()):
+        return first
+
+
+def _claude_footer(rows, width):
+    """The status, and below it the list of agents while some are running."""
+    first = _claude_main(rows)
     if first is not None:
-        # The filled mark says whose conversation the editor belongs to. Of more
-        # than five agents the list only counts the rest: `↓ 10 more`.
-        _require(all(re.match(r"◯ |[↑↓] \d+ more$", s.strip().removeprefix("❯ ").strip()) for s in rows[first+1:] if s.strip()))
         rows = rows[:1] + [s for s in rows[1:first] if s.strip()]
     _require(_claude_status(_claude_status_row(rows, width)))
 
@@ -3189,7 +3468,8 @@ def elsewhere(agent, screen):
         return False
     below = rows[ends[-1] + 1:]
     field = rows[ends[-2] + 1:ends[-1]] if len(ends) > 1 else []
-    return (any("esc to stop" in s or re.search(r"\besc to ?(?:s|st|sto|stop)?…", s) for s in below)
+    return (any("esc to stop" in s or re.search(r"\besc to ?(?:s|st|sto|stop)?…", s)
+                for s in below[:_claude_main(below)])
             or any(s.removeprefix("❯ ").strip() == "◯ main" for s in below)
             or bool(field and re.match(r"❯\sMessage @", field[0])))
 
@@ -3218,13 +3498,14 @@ _CODEX_STATUS = re.compile(
     r"(?: *(?:Plan mode|Default mode)(?: \(⇧tab to cycle\))?(?: · )?)?"
     r"(?: *⚠ \d+(?: warnings?)? · f2(?: to view)?)?", re.I)
 _AGY_COMPOSER = re.compile(
-    r"(?:(?:\? for shortcuts|esc to cancel) +)?(?:(?:auto|accept-edits|plan) · )?" + _MODEL +
+    r"(?:(?:\? for shortcuts|esc to cancel|Press up to edit queued messages) +)?"
+    r"(?:(?:auto|accept-edits|plan) · )?" + _MODEL +
     r"|Press up to edit queued messages")
 _PASTE = re.compile(r"\[Pasted text #[1-9]\d*(?: \+(\d+) lines?| (\d+) chars?)?\]")
 _CONTENT = re.compile(r"\[Pasted Content (\d+) chars?\]")
 _AGY_MEDIA = re.compile(r"▸ 📎 ([1-9][0-9]{0,5}) media attached(?: \([^()]+\))? +\(ctrl\+o to expand\)")
 _WORK = {
-    "codex": re.compile(r"• Working \([\dhms .]+[•·] esc to interrupt\)"),
+    "codex": re.compile(r"• (?:Working|Thinking) \([\dhms .]+[•·] esc to interrupt\)"),
     "agy": re.compile(r"[⠁-⣿] (?:Working|Thinking|Loading|Generating|Running)(?:…|\.\.\.)"),
     "claude": re.compile(r"[✢✳✶✻✽✦✧✷✸✹✺✼✾✿❋·] [A-Za-z]+ing…(?: \([^()]*\))?"),
 }
@@ -3232,15 +3513,23 @@ _CODEX_TIP = re.compile(r"↑/?↓ choose · enter select · esc dismiss · type
 
 
 def _without_news(agent, rows):
-    """Antigravity's note about a new model stands right above the editor until
-    Esc. It asks nothing, and letters go into the editor."""
+    """Antigravity's announcements and queued messages above the editor
+    take no keys. Keep the row numbers for the editor's ANSI checks."""
     if agent != "agy":
         return rows
-    end = next((i for i in range(len(rows) - 1, -1, -1) if rows[i].strip() == "┃ esc to dismiss"), None)
+    queued = " (alt+m to send immediately)"
+    end = next((i for i in range(len(rows) - 1, -1, -1) if rows[i].strip() == "┃ esc to dismiss"
+                or rows[i].rstrip().endswith(queued)), None)
     if end is None or not (end + 2 < len(rows) and _RULE.fullmatch(rows[end+1].strip()) and
                            re.match(r">(?:\s|$)", rows[end+2])):
         return rows
     start = end
+    if rows[end].rstrip().endswith(queued):
+        while start and rows[start].startswith(("▸ ", "  ")) and rows[start-1].startswith(("▸ ", "  ")):
+            start -= 1
+        if rows[start].startswith("▸ "):
+            return rows[:start] + [""] * (end - start + 1) + rows[end+1:]
+        return rows
     while start and rows[start-1].strip().startswith("┃ "):
         start -= 1
     note = [s.strip()[2:] for s in rows[start:end]]
@@ -3252,7 +3541,7 @@ def _without_news(agent, rows):
 
 
 def _dialog_controls(agent, rows):
-    """A spinner or a newly painted composer cannot erase visible controls."""
+    """Check the active panel or the rows beneath a verified editor."""
     rows = _without_news(agent, rows)
     previous = ""
     for i, row in enumerate(rows):
@@ -3293,6 +3582,23 @@ def _claude_examples(rows):
     return rows
 
 
+def codex_status_row(row):
+    # A right-aligned note can change independently of the hints
+    # on the left. Never treat a second set of controls as a note.
+    row = row.strip()
+    if _CODEX_STATUS.fullmatch(re.sub(" +", " ", row)):
+        return True
+    parts = re.split("  +", row, maxsplit=1)
+    if len(parts) != 2 or not _CODEX_STATUS.fullmatch(parts[0]):
+        return False
+    note = parts[1]
+    if (_HOLDS_INPUT.search(note) or _DIALOG_HEAD.match(note)
+            or _SECRET_FIELD.match(note) or _DECISION.search(note)
+            or re.search(r"\b(?:payment|trust|purchase|password)\b", note, re.I)):
+        return None
+    return True
+
+
 def _status(agent, rows, width):
     # No free-form rows after the status. In particular Codex keeps the
     # entire ordinary field on screen during reverse search and help.
@@ -3307,16 +3613,9 @@ def _status(agent, rows, width):
             status.pop(0)
         _require(len(status) == 1 and _AGY_COMPOSER.fullmatch(status[0]))
     else:
-        # A right-aligned note can change independently of the hints
-        # on the left. Never treat a second set of controls as a note.
-        parts = re.split("  +", rows[-1].strip(), maxsplit=1)
-        if _CODEX_STATUS.fullmatch(status[-1]):
-            status.pop()
-        elif len(parts) == 2 and _CODEX_STATUS.fullmatch(parts[0]):
-            note = parts[1]
-            _require(not (_HOLDS_INPUT.search(note) or _DIALOG_HEAD.match(note)
-                          or _SECRET_FIELD.match(note) or _DECISION.search(note)
-                          or re.search(r"\b(?:payment|trust|purchase|password)\b", note, re.I)))
+        hint = codex_status_row(rows[-1])
+        _require(hint is not None)
+        if hint:
             status.pop()
         if status:
             _require(len(status) <= 2 and re.match(r"(?:GPT-|o[134]\b)", status[0], re.I)
@@ -3371,7 +3670,7 @@ def _ink(raw):
     return result
 
 
-def _typed_row(line, raw, agent):
+def _typed_row(line, raw, agent, *, completing=False):
     body = line[2:]
     styles = _ink(raw)[2:]
     _require(len(styles) == len(body))
@@ -3389,12 +3688,23 @@ def _typed_row(line, raw, agent):
         if inverse or not (dim or color in ("grey", "5;8", "2;168;168;168", "2;154;160;166")):
             break
         end -= 1
-    if agent == "claude" and end and styles[end-1][1]:
+    if agent == "codex":
+        return "" if not end and body == "Ask Codex to do anything" and all(s[0] for s in styles) else body
+    if agent == "agy":
+        if not end and re.fullmatch(r"(?:Accept-edits mode: file edits auto-approved|"
+                                    r"Auto mode: edits & safe commands auto-approved|"
+                                    r"Plan mode: research & plan only) \(shift\+tab to cycle\)", body):
+            return ""
+        if completing and body[:end] == "/skills" and body[end:] == " reload":
+            return body[:end]
+        return body
+    if end and styles[end-1][1]:
         # Claude paints a block cursor on the first ghost character, or
         # on one extra blank after the draft. Preserve real inverted text.
         if body[end-1] == " " or end < len(body):
             end -= 1
-    return body[:end]
+        return body[:end]
+    return body
 
 
 def _input_width(s):
@@ -3497,18 +3807,29 @@ def _completion(agent, field, prefix, footer, width):
         selected = [s[2:].split("  ", 1)[0] for s in prefix[start:] if s.startswith("› ")]
         _require(field.startswith("@") and selected == [field[1:]])
         return prefix[:-1]
-    # The command list touches the rule. Earlier messages can themselves
-    # start with a slash and must not be read as the highlighted command.
-    start = len(prefix)
+    # Allow a gap between the matches and the rule. A changed caret is
+    # evidence of a list, never evidence that the intended row is selected.
+    end = len(prefix)
+    while end and not prefix[end-1].strip():
+        end -= 1
+    start = end
     while start and prefix[start-1].strip():
         start -= 1
-    above = [s.strip() for s in prefix[start:]]
+    above = [s.strip() for s in prefix[start:end]]
     if agent == "claude" and field.startswith("@"):
         files = [s[2:] for s in above if s.startswith("+ ")]
         _require(not files or files[0] == field[1:])
-    selected = [s.split()[1] for s in above if s.startswith(("❯ /", "› /", "❯ …", "› …"))]
-    if selected or (field.startswith("/") and any(re.match(r"^/\S+  ", s) for s in above)):
-        _require(selected == [field])
+    if field.startswith("/"):
+        # Claude indents the matches, even the selected one. A flush
+        # transcript bullet or previous prompt can itself name a path.
+        matches = [m for row, s in zip(prefix[start:end], above)
+                   if (m := re.match(r"(\S +|[^\w\s/…]+ *)?([/…]\S+)", s))
+                   and (agent != "claude" or row.startswith("  ") or m[2].startswith(field))
+                   and (m[1] == _MARKER[agent] + " " or "/" not in m[2][1:]
+                        and (s.startswith("  ", m.end()) or m[2].startswith(field)))]
+        if matches:
+            _require([m[2] for m in matches if m[1]] == [field]
+                     and all(not m[1] or m[1] == _MARKER[agent] + " " for m in matches))
     return prefix
 
 
@@ -3537,16 +3858,17 @@ def _input(agent, screen, *, after_paste=False):
     # The live bottom during scrollback can omit SGR altogether. Without
     # it a visible suggestion and a real draft can be indistinguishable.
     _require(not (agent == "claude" and re.match(r"❯\sMessage @", first)))
-    rows = [_typed_row(line, style, agent) for line, style in
+    rows = [_typed_row(line, style, agent, completing=len(footer) > 1 and bottom == top + 2) for line, style in
             zip(screen.text.splitlines()[top+1:bottom], raw[top+1:bottom])]
     _require(len(rows) == bottom-top-1)
     field = "\n".join(rows)
     _require(footer)
+    prefix = _without_news(agent, lines)[:top]
     media = 0
     if agent == "agy" and top:
         # Only the row touching the verified upper rule belongs to this
         # editor. An older "media attached" in the transcript is irrelevant.
-        note = lines[top-1].strip()
+        note = prefix[-1].strip()
         if note.startswith(("▸ 📎", "▾ 📎")):
             count = _AGY_MEDIA.fullmatch(note)
             _require(count)
@@ -3555,6 +3877,11 @@ def _input(agent, screen, *, after_paste=False):
     # _status below still verifies the complete hint or its clipped prefix.
     status = footer[0].strip().partition("    ")[0]
     hint = agent == "claude" and re.search(r"(?:^| · )/", status)
+    # Without focus the first letter of this hint is dim too.
+    if (agent == "claude" and field == "Press up to edit queued messages"
+            and "esc to interrupt" in status and any(s.strip().startswith("⎿  Queued ·") for s in lines[:top])
+            and all(dim and not inverse for dim, inverse, _ in _ink(raw[top+1])[2:])):
+        rows, field = [""], ""
     if field and not (hint and field == " ") and not any(
             re.search(r"\x1b\[(?:[1-9]|0;)", s) for s in raw[top:bottom+1]):
         # Antigravity's plain live-bottom draft drops the shortcuts hint.
@@ -3564,7 +3891,6 @@ def _input(agent, screen, *, after_paste=False):
     # the cursor. Keep every space if there is any actual text.
     if not field.strip():
         rows, field = [""], ""
-    prefix = _without_news(agent, lines)[:top]
     if agent == "claude" and ("\x1b[7m" in raw[top+1] or engine.claude_editor_hint(footer[0])):
         prefix = _claude_examples(prefix)
     if shell:
@@ -3599,15 +3925,15 @@ def _input(agent, screen, *, after_paste=False):
     agy_streaming = agent == "agy" and footer[0].strip().startswith("esc to cancel")
     if agent == "codex" and screen.codex_side and not field and not first[1:].strip():
         # /diff can own the keys while the editor remains visible.
-        _require(any("for shortcuts" in row for row in footer))
+        _require(any("for shortcuts" in row for row in footer) or codex_viewer(screen))
     # File/command completions can be above the top rule with a normal
     # status below it. Their selection keys have priority over the draft.
     above = [s.strip() for s in prefix[-6:] if s.strip()]
-    _require(not any(_OVERLAY.fullmatch(s) or re.search(r"enter/tab insert|↑/↓ select ·|reverse-i-search|"
-                               r"Showing detailed transcript|Filter history…", s, re.I) for s in above))
+    if agent == "codex":
+        _require(not any(re.search(r"^enter/tab insert\b|↑/↓ select · ←/→ filter$", s, re.I) for s in above))
     _require(not (re.search(r"\s@\S*$", field) and any(s.startswith("+ ") for s in above)))
     if shell or field.startswith(("!", "/", "@")):
-        _require(not _dialog_controls(agent, prefix))
+        _require(not _asks_above(agent, lines))
     chip = (agent == "claude" and "paste again to expand" in status
             # Codex uses cyan for both images and folded text.
             or agent == "codex" and "\x1b[38;5;6m" in raw[top+1] and bool(_CONTENT.search(field))
@@ -3615,11 +3941,17 @@ def _input(agent, screen, *, after_paste=False):
     return _Input(rows, width - (4 if agent == "claude" else 3), chip, agy_streaming, media)
 
 
-def agy_media(screen):
-    """Zero only for a recognised editor with no attachment row."""
+def agy_media(screen, *, override=False):
+    """An explicit override can have an unfamiliar editor below the media row."""
     try:
         return _input("agy", screen, after_paste=True).media
     except _Unsafe:
+        if override and not screen.scrolled:
+            for line in screen.text.splitlines():
+                if re.match(r"^\s*(?:[▸▾]\s*)?(?:📎|\d+ media attached\b)", line):
+                    count = _AGY_MEDIA.fullmatch(line.strip())
+                    return int(count[1]) if count else None
+            return 0
         return None
 
 
@@ -3759,10 +4091,8 @@ def holds(agent: str, screen: Screen, text: str) -> bool:
             wanted = len(text) - len(text.lstrip(" "))
             if seen > wanted:
                 text = " " * (seen - wanted) + text
-    # A physical row can end anywhere, including before a word or a
-    # punctuation cluster that would seem to fit. Match visible characters
-    # in order. Only at a row boundary can there be padding, an unpainted
-    # run of spaces, a real LF or no separator at all.
+    # Only a plausible wrap can lose a boundary. Allow for the renderers'
+    # right padding and for words and punctuation that move as a unit.
     pos = 0
     for i, row in enumerate(field.parts):
         if i + 1 < len(field.parts):
@@ -3780,7 +4110,20 @@ def holds(agent: str, screen: Screen, text: str) -> bool:
         else:
             following = field.parts[i+1]
             indent = len(following) - len(following.lstrip(" "))
+            left, right = row + text[pos:spaces], following[indent:]
+            if (not _wraps(left, right, field.width - 5)
+                    and _input_width(left) + _input_width(right.split(" ", 1)[0]) <= field.width - 5):
+                return False
             pos = max(pos, spaces - indent)
+    return False
+
+
+def _claude_controls(tail):
+    # Only rows below the editor can be pinned notices. An earlier
+    # example in the transcript or the draft itself can quote a control.
+    for i in range(len(tail)-1, max(0, len(tail)-_CLAUDE_NOTES-3), -1):
+        if _RULE.fullmatch(tail[i]):
+            return any(_HOLDS_INPUT.search(row) for row in tail[i+1:])
     return False
 
 
@@ -3790,7 +4133,11 @@ def safe_to_paste(agent, screen):
         return False
     if agent == "claude" and engine.claude_backdrop(screen.text.rstrip().splitlines(), screen.ansi) is not None:
         return False
+    if agent == "codex" and _folded([s.rstrip() for s in screen.text.splitlines()]):
+        return False
     tail = _input_tail(agent, screen.text)
+    if agent == "claude" and _claude_controls(tail):
+        return False
     for row in tail[-14:]:
         s = re.sub(r"^[›❯>]\s*", "", row)
         if (_TRUST.match(s) or _SECRET_FIELD.match(s) or _DIALOG_HEAD.match(s)
@@ -3820,7 +4167,12 @@ def paste_seen(agent, before, after, text):
     # A completion must still be the exact command. An echo elsewhere
     # on screen must never turn a partial command into a selection.
     if text.startswith(("/", "@", "!")) and re.search(
-            r"(?m)^\s*[›❯>] [/…@]|tab Complete|enter/tab insert", after.text):
+            r"(?m)^ *(?:\S +)?[/…@]\S+  |^ *[›❯>]\s[/…@]|tab Complete|enter/tab insert", after.text):
+        return holds(agent, after, text)
+    # An override can use weaker evidence only for an unfamiliar field.
+    # Attachments have their own check and do not necessarily insert text.
+    if (not text.startswith(("📎 ", "[Image #")) and draft(agent, before) == ""
+            and draft(agent, after) is not None):
         return holds(agent, after, text)
     def lower(view):
         rows = ansi_text.plain(view.ansi or view.text).rstrip().splitlines()
@@ -3852,22 +4204,26 @@ def clear(agent: str, screen: Screen) -> bool:
         rows = _lines(screen, editor=True)
     except _Unsafe:
         return False
-    if agent == "codex" and _folded(rows):
+    if (agent == "codex" and _folded(rows)) or _asks_above(agent, rows):
         return False
-    if agent == "claude" and composer(agent, screen) is not None:
-        rules = [i for i, row in enumerate(rows) if _RULE.fullmatch(row) or _SESSION_RULE.fullmatch(row)]
-        top, bottom = rules[-2:]
-        if ("\x1b[7m" in (screen.ansi or screen.text).splitlines()[top+1]
-                or any(engine.claude_editor_hint(s) for s in rows[bottom+1:])):
-            rows = _claude_examples(rows[:top]) + rows[top:]
-        return not _dialog_controls(agent, rows)
-    return not _dialog_controls(agent, rows) and (
-        bool(_WORK[agent].fullmatch(rows[-1].strip())) or composer(agent, screen) is not None)
+    if composer(agent, screen) is not None:
+        # The transcript and the draft can both quote a whole dialog.
+        bottom = next(i for i in range(len(rows)-1, -1, -1) if _RULE.fullmatch(rows[i]))
+        footer = rows[bottom:]
+        if agent == "claude":
+            # _claude_footer already verified the passive agent list.
+            footer = footer[:_claude_main(footer)]
+        return not _dialog_controls(agent, footer)
+    return bool(_WORK[agent].fullmatch(rows[-1].strip())) and not _dialog_controls(agent, rows)
 
 
 def _input_tail(agent, text):
     """Limit both the backwards scan and its editor lookbehind to the current turn."""
     rows = _without_news(agent, text.splitlines())
+    if agent == "claude" and "⏺ main" in text:
+        bottom = next((i for i in range(len(rows)-1, -1, -1) if _RULE.fullmatch(rows[i])), None)
+        if bottom is not None and (first := _claude_main(rows[bottom:])):
+            rows = rows[:bottom+first]
     tail = []
     for index in range(len(rows) - 1, -1, -1):
         plain = rows[index].strip()
@@ -3915,7 +4271,7 @@ def looks_open(agent: str, screen: Screen) -> bool:
         return True
     if agent == "claude" and engine.claude_backdrop(screen.text.rstrip().splitlines(), screen.ansi) is not None:
         return True
-    if agent == "codex" and _ANSWER in screen.text and _folded([s.rstrip() for s in screen.text.splitlines()]):
+    if agent == "codex" and _folded([s.rstrip() for s in screen.text.splitlines()]):
         return True
     if clear(agent, screen):
         return False
@@ -3947,7 +4303,7 @@ def looks_open(agent: str, screen: Screen) -> bool:
         if i == len(tail) - 1 and _SHORTCUTS.match(s):
             # The composer may have no visible input row during a survey.
             # Preserve explicit cancel controls, including the agents badge.
-            return bool(_HOLDS_INPUT.search(s))
+            return bool(_HOLDS_INPUT.search(s)) or (agent == "claude" and _claude_controls(tail))
         if agent == "agy":
             if s.lower() in _AGY_HEADINGS:
                 return True

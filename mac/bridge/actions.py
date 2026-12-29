@@ -1,12 +1,14 @@
 """One serialized operation per terminal. No input is retried on failure."""
 import asyncio
-from contextlib import AsyncExitStack, contextmanager
+from contextlib import AsyncExitStack, contextmanager, nullcontext
 from dataclasses import dataclass, replace
+import os
 import re
 import secrets
 import time
 
 import arbiter
+import builtin_commands
 import engine
 import files
 import herdr
@@ -20,6 +22,24 @@ def paste(text):
     return "\x1b[200~" + text + "\x1b[201~"
 
 
+CODEX_COMMANDS = {c["name"] for c in builtin_commands.USUAL["codex"] + builtin_commands.OTHER["codex"]}
+
+
+def codex_path(text):
+    word = text.split(None, 1)[0]
+    if word in CODEX_COMMANDS or re.fullmatch(r"/prompts:\w[\w.:-]{0,127}", word):
+        return False
+    return ("/" in word[1:] or "." in word
+            or any(c.isupper() or not c.isascii() and c.isalpha() for c in word)
+            or os.path.exists(word))
+
+
+def full_size_path(view, text):
+    # The escape can put a valid 16 KiB message one byte over holds' limit.
+    # Check the folded paste's own count, as for a folded attachment caption.
+    return len(text.encode()) > 16384 and prompts.joined("codex", view, "", text)
+
+
 # As in terminal.write_keys, send modified keys as their terminal bytes.
 QUEUE_KEYS = {"shift+left": "\x1b[1;2D", "shift+right": "\x1b[1;2C", "ctrl+]": "\x1d"}
 
@@ -28,7 +48,7 @@ def steps(parsed, data, agent):
     if "options" in data:
         require(parsed.prompt.get("multi") is True)
         if "text" in data:
-            require(agent == "agy" and parsed.prompt.get("freeText") is True)
+            require(agent in ("agy", "claude") and parsed.prompt.get("freeText") is True)
             plan = prompts.selections(agent, parsed, data["options"], write_in=True)
         else:
             plan = prompts.selections(agent, parsed, data["options"])
@@ -38,7 +58,8 @@ def steps(parsed, data, agent):
         if "text" in data:
             require(parsed.prompt.get("freeText") is True)
         else:
-            require((option == "esc" and parsed.prompt["kind"] == "menu") or
+            require((parsed.prompt["kind"] == "menu" and
+                     (option == "esc" or option in parsed.prompt.get("flip", ()))) or
                     any(o["id"] == option for o in parsed.prompt["options"]))
     require(plan)
     sequence = []
@@ -60,6 +81,11 @@ def steps(parsed, data, agent):
             if step.keys[0] in QUEUE_KEYS:
                 require(agent == "codex" and parsed.question)
                 sequence.append(("pane.send_text", dict(text=QUEUE_KEYS[step.keys[0]]), step))
+            elif step.keys[0] in ("pageup", "pagedown"):
+                # Herdr has no named page keys. Use the terminal's bytes.
+                from terminal import KEYS
+                require(agent == "claude" and data.get("option") in parsed.prompt.get("flip", ()))
+                sequence.append(("pane.send_text", dict(text=KEYS[step.keys[0]].decode()), step))
             else:
                 sequence.append(("pane.send_keys", dict(keys=step.keys), step))
         else:
@@ -133,9 +159,16 @@ class Action:
         self.tick_issued = False
         self.text_issued = False
         self.message = data.get("text", "")
+        self.unpadded = None
         self.check_editor = None
         self.last_view = self.last_draft = None
         self.navigation = None
+        self.dismissing = False
+        self.viewer_keys = set()
+        if data.get("close") or self.kind == "close":
+            # Pin the displayed command before waiting behind other input.
+            self.closing_command = self.inbox.commands.get(self.tid)
+            self.closing_page = self.inbox.menus.get(self.tid)
         self.before_paste = None
         self.erase_until = None
         self.first = self.kind == "launch" and "text" in data
@@ -149,6 +182,7 @@ class Action:
             self.leave_queue = None
             observed = self.inbox.panes.get(self.tid, {})
             self.requested_turn = turn(observed)
+            self.run_group = observed.get("run_group")
             self.run = observed.get("run")
             self.run_at = observed.get("run_at", 0)
         self.start_group = None
@@ -171,8 +205,10 @@ class Action:
 
     async def write(self, method, *, commits=True, mark=None, tick=False, guard=None, **params):
         self.connected()
+        submitted = None
 
         def before_send():
+            nonlocal submitted
             # The socket is already connected. Do the final observations on
             # the writing thread so no executor queue can age the check.
             self.connected()
@@ -188,7 +224,15 @@ class Action:
                 self.text_issued = True
                 self.pasted_at = now()
             if mark:
+                if (self.last_target["kind"] != "shell" and not self.data.get("files")
+                        and not prompts.placeholder(self.message) and params.get("keys") == ["enter"]):
+                    key = self.inbox.submission_key(self.last_target)
+                    submitted = herdr.note_enter(self.last_target, key, self.last_stamp, self.message, self.unpadded,
+                                                 prompts.draft(self.last_target["kind"], self.last_view))
                 self.worker.loop.call_soon_threadsafe(mark, self.pasted_at)
+            if (self.data.get("close") or self.page) and params.get("keys") == ["esc"]:
+                navigation = self.navigation if self.page else self.navigation[1]
+                self.dismissing = self.last_stamp[0], navigation, self.last_view
             if self.kind == "engine.set" and self.agent == "claude" and commits:
                 if params.get("text") == paste("/model"):
                     self.check_paste_time()
@@ -214,7 +258,10 @@ class Action:
                     params["cwd"] = self.resume.launch_folder()
                 self.cwd = params["cwd"]
                 self.scope = herdr.startup_scope(self.cwd) if self.full_access else None
-            return herdr.api(method, before_send=before_send, guard=guard, **params)
+            reply = herdr.api(method, before_send=before_send, guard=guard, **params)
+            if submitted:
+                submitted["group"] = self.group
+            return reply
 
         operation = self.worker.io(issue)
         try:
@@ -307,6 +354,10 @@ class Action:
             self.connected()
             if self.page:
                 return await self.close_page(p)
+            if self.kind == "stop" and self.requested_turn:
+                # Workers may receive the session fields in a different order.
+                claim = herdr.recipient(p), *self.requested_turn[1:]
+                await activity.enter_async_context(arbiter.stop_claim(self.worker, self.tid, claim))
             first = await getattr(self, self.kind)(p)
         # Observers and other actions can proceed during confirmation.
         # Launch holds the new terminal (not the reference) through Enter.
@@ -344,23 +395,7 @@ class Action:
     def check_recipient(self, p):
         # An unknown program cannot be written to, but it can be closed.
         require(self.data["agent"] == p["kind"] and (self.kind == "close" or not p["unsupported"]), "changed")
-        seen = self.inbox.panes.get(self.tid)
-        key = self.data["key"]
-        if p["kind"] == "shell" or p["agent_session"]:
-            if key == herdr.recipient(p):
-                return
-        # Only the first observed binding can inherit a provisional key.
-        require(seen and seen["pane_id"] == p["pane_id"] and seen["kind"] == p["kind"]
-                and seen["agent_name"] == p["agent_name"], "changed")
-        require(key == seen.get("provisional") or
-                (key == seen.get("previous_key") and herdr.identity(p) == herdr.identity(seen)), "changed")
-        # These reads can run ahead of the inbox. The terminal lock
-        # serializes the first binding across all actions using this key.
-        bound = self.inbox.resolved.get(self.tid)
-        if bound and bound[0] == key:
-            require(bound[1] == herdr.recipient(p), "changed")
-        elif p["agent_session"]:
-            self.inbox.resolved[self.tid] = key, herdr.recipient(p)
+        self.inbox.check_recipient(p, self.data["key"])
 
     def check_target(self, initial, current):
         if self.kind in ("send", "engine.set"):
@@ -383,6 +418,55 @@ class Action:
                 (self.answered and (p["agent_status"] == "unknown" or
                                     (p["agent_status"] == "blocked" and p["launch_pending"]))))
 
+    def follows_escape(self, p, parsed, stamp, view, navigation):
+        if not self.dismissing or not navigation:
+            return False
+        appearance, previous, before = self.dismissing
+        if (stamp[0], navigation) == (appearance, previous):
+            return before == view or bool(prompts.navigation(p["kind"], parsed, view))
+        # Codex returns from reasoning level to model, or from advanced
+        # reasoning to the level list. Another picker is not a parent.
+        command = self.inbox.commands.get(self.tid)
+        if p["kind"] == "codex" and command and command[2] == "/model" and parsed:
+            child = prompts.model_panel("codex", before)
+            parent = prompts.model_panel("codex", view)
+            return bool(child and parent and parent[2] == child[2] - 1)
+        return False
+
+    def leave_viewer(self, p, view, record, group):
+        viewer = prompts.codex_viewer(view)
+        if not viewer:
+            return
+        require(self.kind in ("send", "answer", "engine.set") and self.nonce and not self.issued,
+                "prompt_pending")
+        # Never repeat Esc on the same paint. The next Esc could stop a turn.
+        require(len(self.viewer_keys) < 3, "prompt_pending")
+        if viewer in self.viewer_keys:
+            raise Redraw("prompt_pending")
+
+        @contextmanager
+        def guard():
+            with nullcontext(record) if record else arbiter.record(self.tid):
+                current = herdr.resolve(self.tid)
+                self.check_target(p, current)
+                require(not (current.get("scroll") or {}).get("offset_from_bottom"), "bottom")
+                started = elapsed()
+                fresh = herdr.screen(current, bottom=True)
+                if prompts.codex_viewer(fresh) != viewer:
+                    raise Redraw("prompt_pending")
+                require(herdr.foreground(current) == group, "changed")
+                latest = herdr.resolve(self.tid)
+                self.check_target(p, latest)
+                herdr.confirm_recipient(latest, fresh)
+                require(herdr.same_viewport(current, latest) and elapsed() - started <= 250, "busy")
+                if self.kind == "send":
+                    self.check_time()
+                self.viewer_keys.add(viewer)
+                yield
+
+        herdr.api("pane.send_keys", pane_id=p["pane_id"], keys=["esc"], guard=guard, before_send=self.connected)
+        raise Redraw("prompt_pending")
+
     def no_prompt(self, initial, record=None, dismiss=None, *, submitted=False):
         self.navigation = None
         tid = initial["terminal_id"]
@@ -397,13 +481,16 @@ class Action:
         navigating = self.kind == "send" or self.page
         command = navigating and (not self.text_issued or submitted) and self.inbox.command_active(p)
         try:
-            parsed, pending, stamp, view = herdr.inspect_dialog(p, record=record, command=command)
+            inspect = self.inbox.inspect_command if command else herdr.inspect_dialog
+            parsed, pending, stamp, view = inspect(p, record=record)
         except Reject as exc:
             if str(exc) == "bottom" and p["agent_status"] == "blocked":
                 raise Redraw("prompt_pending")
             raise
         self.last_view = view
         require(view.text.strip(), "bottom")
+        if p["kind"] == "codex" and view.codex_side:
+            self.leave_viewer(p, view, record, self.group)
         if self.kind == "engine.set" and p["kind"] == "claude":
             if not self.saved:
                 self.remember_screen(view)
@@ -423,10 +510,23 @@ class Action:
                     raise Redraw("prompt_pending")
             if self.left_queue:
                 require(prompts.composer("codex", view) == "", "bottom")
-        if navigating and pending:
-            if command and p["kind"] == "claude" and turn(p):
-                command = prompts.claude_modal(view)
-            self.navigation = prompts.navigation(p["kind"], parsed, view, command=command)
+        if command and pending and p["kind"] == "claude" and turn(p):
+            command = prompts.claude_modal(view)
+        if command and pending:
+            navigation = prompts.navigation(p["kind"], parsed, view, command=True)
+            if self.page:
+                if not self.dismissing or self.follows_escape(p, parsed, stamp, view, navigation):
+                    self.navigation = navigation
+            elif token := self.inbox.page_token(tid, stamp, navigation):
+                menu = self.inbox.menus.get(tid)
+                matches = menu and menu.matches(stamp, navigation)
+                if self.data.get("close"):
+                    owner = self.inbox.commands.get(tid)
+                    matches = (owner and owner == self.closing_command and owner[4] <= self.data["madeAt"]
+                               and (self.follows_escape(p, parsed, stamp, view, navigation) if self.dismissing
+                                    else matches and menu is self.closing_page))
+                if matches:
+                    self.navigation = token, navigation
         if self.page and not self.issued:
             token = self.inbox.page_token(tid, stamp, self.navigation)
             require(command and not parsed and token == self.data["prompt"]
@@ -457,7 +557,7 @@ class Action:
         elif pending or (not self.page and p["agent_status"] == "blocked" and not self.editor_status(p)):
             raise Redraw("prompt_pending")
         elif self.kind == "stop":
-            require(self.requested_turn and turn(p) == self.requested_turn, "not_running")
+            require(self.requested_turn and turn(p) == self.requested_turn and self.group == self.run_group, "not_running")
             self.interruptions = interruptions(p["kind"], view.text)
             require(not prompts.elsewhere(p["kind"], view), "unavailable")
             aside = prompts.away(p["kind"], view)
@@ -468,6 +568,11 @@ class Action:
                 require(not prompts.elsewhere(p["kind"], view) and not prompts.away(p["kind"], view), "bottom")
             if self.first:
                 require(not herdr.startup_splash(p, view), "bottom")
+            if p["kind"] == "agy" and (self.text_issued or self.data.get("sure")) and not self.data.get("files"):
+                # Antigravity keeps attachments outside the pasted text.
+                media = prompts.agy_media(view, override=self.data.get("sure", False))
+                require(media is not None, "bottom")
+                require(media == 0, "draft")
             if self.data.get("sure"):
                 require(prompts.safe_to_paste(p["kind"], view), "prompt_pending")
                 if not self.text_issued:
@@ -477,7 +582,8 @@ class Action:
             if self.check_editor:
                 self.check_editor(p, view)
             elif self.text_issued:
-                if not prompts.holds(p["kind"], view, self.message):
+                if not (prompts.holds(p["kind"], view, self.message) or self.unpadded and (
+                        prompts.holds(p["kind"], view, self.unpadded) or full_size_path(view, self.message))):
                     if self.kind == "send" and p["kind"] == "claude":
                         self.last_draft = prompts.draft("claude", view)
                         if self.last_draft == "":
@@ -492,8 +598,11 @@ class Action:
                 require(self.last_draft == "", "draft")
         # A slow read or a wait for another observer can outlive the
         # recipient or the turn. Verify both on the writing thread.
+        require(herdr.foreground(p) == self.group, "changed")
         latest = herdr.resolve(tid)
         self.check_target(initial, latest)
+        if not herdr.same_viewport(p, latest):
+            raise Redraw("bottom")
         if self.kind == "engine.set" and dismiss is None:
             require(self.editor_status(p) and self.editor_status(latest), "busy")
             if self.check_editor and not turn(p) and turn(latest):
@@ -503,14 +612,18 @@ class Action:
         if dismiss is not None:
             if any(latest[k] != p[k] for k in ("agent_status", "sequence", "completion_seq")):
                 raise Redraw("stale" if self.page else "prompt_pending")
+            if self.kind == "send" and (not self.inbox.command_active(latest)
+                    or self.inbox.commands.get(tid) != self.closing_command or tid not in self.inbox.menus):
+                self.navigation = None
+                raise Reject("prompt_pending")
         elif not self.page and latest["agent_status"] == "blocked" and not (
                 self.editor_status(latest) and p["agent_status"] == "blocked" and latest["sequence"] == p["sequence"]):
             raise Redraw("prompt_pending")
         if self.kind == "stop":
             require(turn(latest) == self.requested_turn and
                     self.inbox.panes.get(tid, {}).get("run") == self.run, "not_running")
-        require(herdr.foreground(latest) == self.group, "changed")
         self.last_target = latest
+        self.last_stamp = stamp
         return started
 
     async def close_page(self, p):
@@ -523,11 +636,12 @@ class Action:
         self.inbox.invalidate(self.tid)
         self.inbox.request_screen(self.tid)
 
-    async def guarded_write(self, p, method, *, dismiss=None, **params):
+    async def guarded_write(self, p, method, *, dismiss=None, early=None, **params):
         prepare = self.group is None
         closing = prepare and (self.page or self.data.get("close"))
         dismissed, count, retry = None, 0, 0
-        deadline = time.monotonic() + 2
+        normal, proof = early or (time.monotonic(), None)
+        deadline = normal + 2
         redrawing = False
 
         @contextmanager
@@ -539,6 +653,14 @@ class Action:
                 with arbiter.record(p["terminal_id"]) as record:
                     require(elapsed() < until, "busy")
                     started = self.no_prompt(p, record, dismiss)
+                    # Codex can briefly drop its title while painting a paste.
+                    # An inconclusive early look leaves the normal guard due.
+                    if (proof and self.last_target.get("codex_choices")
+                            and not self.last_target.get("terminal_title_stripped") and not self.last_target.get("terminal_title")):
+                        raise Redraw("bottom")
+                    herdr.confirm_recipient(self.last_target, self.last_view)
+                    if proof and proof != (self.last_view, self.last_target, self.last_stamp):
+                        raise Redraw("bottom")
                     checked = elapsed()
                     require(checked < until, "busy")
                     if checked - started > 250:
@@ -574,6 +696,17 @@ class Action:
                     prepare = False
                 return await self.write(method, pane_id=p["pane_id"], guard=guard, **params)
             except Reject as exc:
+                if (self.kind == "send" and not self.issued and not self.check_editor
+                        and str(exc) == "draft" and self.last_draft
+                        and herdr.awaiting_clear(p, self.inbox.submission_key(p), self.group, self.last_draft)):
+                    # Enter was acknowledged but the old text is still painted.
+                    exc = Redraw("draft")
+                if proof and str(exc) in ("bottom", "draft", "prompt_pending"):
+                    # The last look differed. No key was issued. Restore
+                    # the ordinary repaint wait and the full guard.
+                    await asyncio.sleep(max(0, normal - time.monotonic()))
+                    proof = None
+                    continue
                 if (self.kind == "engine.set" and p["kind"] == "claude" and dismiss is not None
                         and (isinstance(exc, Redraw) or str(exc) == "bottom") and time.monotonic() < deadline):
                     # A repaint or turn end during the final observation.
@@ -595,8 +728,9 @@ class Action:
                         try:
                             await self.write("pane.send_keys", pane_id=p["pane_id"], keys=["esc"],
                                              commits=self.page, guard=lambda: guard(page))
-                        except Redraw:
-                            pass  # the guard declined the key, look again
+                        except Reject as check:
+                            if not isinstance(check, Redraw) and str(check) != "bottom":
+                                raise
                         else:
                             dismissed, count = page, count + 1
                             retry = time.monotonic() + .45
@@ -664,51 +798,107 @@ class Action:
         finally:
             self.check_editor = self.erase_until = None
 
-    async def sure_look(self, p):
+    async def sure_look(self, p, unpadded=None):
         """Also used after attachment pastes. Keep this check through sendall."""
         def visible(current, view):
-            require(self.before_paste and prompts.paste_seen(
-                current["kind"], self.before_paste, view, self.message), "unavailable")
+            before, kind = self.before_paste, current["kind"]
+            require(before and (prompts.paste_seen(kind, before, view, self.message)
+                    or unpadded and (prompts.paste_seen(kind, before, view, unpadded)
+                                     or full_size_path(view, self.message) and prompts.draft(kind, before) == "")),
+                    "unavailable")
 
         self.check_editor = visible
         await self.worker.io(self.no_prompt, p)
+
+    async def paste_look(self, p):
+        sample = time.monotonic()
+        normal = sample + .3
+        before, stamp = self.last_target, self.last_stamp
+        while True:
+            try:
+                await self.worker.io(self.no_prompt, p)
+            except Reject as exc:
+                if str(exc) not in ("draft", "bottom", "prompt_pending", "busy"):
+                    raise
+                # The empty editor can outlive the usual 300 ms. Retry
+                # only the look, within the normal redraw budget.
+                if str(exc) == "draft" and self.last_view and prompts.draft(p["kind"], self.last_view) == "":
+                    now = time.monotonic()
+                    sample = max(sample + .05, now)
+                    if sample >= normal + 2:
+                        raise
+                    await asyncio.sleep(sample - now)
+                    continue
+                break
+            except (OSError, ValueError, herdr.ApiError):
+                break
+            view, latest = self.last_view, self.last_target
+            if (self.last_stamp == stamp and not view.panel and not view.codex_side
+                    and herdr.identity(before) == herdr.identity(latest) and herdr.same_viewport(before, latest)
+                    and all(before.get(k) == latest.get(k) for k in ("agent_status", "sequence", "completion_seq", "focused"))
+                    and self.message in view.text and prompts.composer(p["kind"], view) == self.message):
+                # The second, identical sample must be the locked Enter guard.
+                await asyncio.sleep(.04)
+                return normal, (view, latest, stamp)
+            break
+        await asyncio.sleep(max(0, normal - time.monotonic()))
+        return normal, None
 
     async def send(self, p):
         mac = self.data.get("mac")
         attachments = self.data.get("files") or files.media_draft(p["kind"], mac)
         join = mac and mac["do"] == "join"
+        caption = self.message
         if join:
-            self.message = typed(mac["text"] + "\n" + self.message)
+            self.message = typed(mac["text"] + "\n" + caption)
         elif mac and not attachments:  # files.send validates tokens before touching a draft
             await self.empty_editor(p, mac["text"])
+        # Codex parses a leading slash as a command, then drops the escape
+        # space from the echo. Only the phone's part may gain this space.
+        if p["kind"] == "codex" and caption.startswith("/") and await self.worker.io(codex_path, caption):
+            self.unpadded = self.message
+            caption = " " + caption
+            self.message = mac["text"] + "\n" + caption if join else caption
         text = self.message
         submit = self.data.get("mode", "submit") == "submit"
 
         def mark(at):
             if p["kind"] != "shell":
-                self.inbox.command(self.last_target, text if not self.data.get("files") else "")
-                self.worker.feeds.expect(p, self.nonce, text, at, first=self.first or not p["agent_session"])
+                self.inbox.command(self.last_target, text if not self.data.get("files") else "",
+                                   self.data.get("madeAt", 0))
+                self.worker.feeds.expect(p, self.nonce, text, at, first=self.first or not p["agent_session"],
+                                         unpadded=self.unpadded)
 
         if attachments:
-            return await files.send(self, p, mark)
+            return await files.send(self, p, mark, caption)
         # Append, preserving every local character even if the paste
         # fails. A cursor in the middle cannot pass the combined check.
-        addition = "\n" + self.data["text"] if join else text
+        addition = "\n" + caption if join else text
         if join:
             self.check_editor = lambda current, view: self.match_draft(current, view, mac["text"])
         await self.guarded_write(p, "pane.send_text", text=paste(addition))
+        early = None
         if submit or join or self.data.get("sure"):
-            await asyncio.sleep(.046 if p["kind"] == "shell" else .3)
+            if (self.kind == "send" and p["kind"] != "shell" and not mac
+                    and not self.data.get("sure") and not self.data.get("close")
+                    and len(text.encode()) <= 800 and text.isprintable() and not text.lstrip().startswith(("/", "!"))
+                    and "@" not in text and "[Image #" not in text and not prompts.placeholder(text)
+                    and not self.inbox.command_active(self.last_target)):
+                early = await self.paste_look(p)
+            else:
+                await asyncio.sleep(.046 if p["kind"] == "shell" else .3)
             if self.data.get("sure"):
-                await self.sure_look(p)
+                await self.sure_look(p, self.unpadded)
             if join:
                 def combined(current, view):
-                    require(prompts.joined(current["kind"], view, mac["text"], addition), "draft")
+                    require(prompts.joined(current["kind"], view, mac["text"], addition)
+                            or self.unpadded and prompts.joined(current["kind"], view, mac["text"],
+                                                                "\n" + self.data["text"]), "draft")
                 self.check_editor = combined
                 if not submit:
                     await self.worker.io(self.no_prompt, p)
         if submit:
-            await self.guarded_write(p, "pane.send_keys", keys=["enter"], mark=mark)
+            await self.guarded_write(p, "pane.send_keys", keys=["enter"], mark=mark, early=early)
             if p["kind"] == "codex" and re.fullmatch(r"/[\w:-]+(?: .*)?", text) and not join:
                 # A pre-existing notice isn't evidence about this Return.
                 if prompts.unknown_command(self.last_view, text):
@@ -796,8 +986,9 @@ class Action:
         @contextmanager
         def guard():
             with arbiter.record(tid) as record:
+                shown = op.answer_view(p)
                 started = elapsed()
-                current, latest = op.check_answer(record, p, first, step, 0, stamp, group)
+                current, latest = op.check_answer(record, shown, first, step, 0, stamp, group)
                 require(current.queue_frame and current.queue_frame == first.queue_frame
                         and turn(latest) == turn(p) and not (latest.get("scroll") or {}).get("offset_from_bottom")
                         and worker.inbox.panes.get(tid, {}).get("run") == p["run"]
@@ -849,14 +1040,26 @@ class Action:
                 # The socket is connected. Repeat only the observation, never
                 # anything after yield (including a failed or lost write).
                 deadline = elapsed() + 2000
-                for _ in range(4):
+                slow, repaint = 0, False
+                while slow < 4:
+                    if repaint:
+                        # Outside the record, so that other observers can look.
+                        time.sleep(.05)
+                        repaint = False
                     require(elapsed() < deadline, "busy")
                     with arbiter.record(self.tid) as record:
                         self.connected()
+                        shown = self.answer_view(p)
                         started = elapsed()
                         require(started < deadline, "busy")
-                        self.check_answer(record, p, first, step, index, stamp, group)
+                        try:
+                            self.check_answer(record, shown, first, step, index, stamp, group,
+                                              started=started)
+                        except Redraw:
+                            repaint = True
+                            continue
                         if elapsed() - started > 250:
+                            slow += 1
                             continue
                         require(elapsed() < deadline, "busy")
                         try:
@@ -877,6 +1080,7 @@ class Action:
                             checked = elapsed()
                             require(checked < deadline, "busy")
                             if checked - started > 250:
+                                slow += 1
                                 continue
                             yield
                             return
@@ -899,8 +1103,18 @@ class Action:
             self.inbox.request_screen(self.tid)
         return first
 
-    def check_answer(self, record, p, first, step, index, stamp, group):
+    def answer_view(self, p):
+        # Preserve the original turn and startup checks, but a Mac scroll
+        # since the first snapshot can change which screen is live.
+        shown = herdr.resolve(self.tid)
+        require(herdr.identity(shown) == herdr.identity(p) and
+                shown["agent_name"] == p["agent_name"], "prompt_changed")
+        return dict(p, scroll=shown.get("scroll"), rect=shown["rect"])
+
+    def check_answer(self, record, p, first, step, index, stamp, group, *, started=None):
         parsed, _, current, view = herdr.inspect_dialog(p, record=record)
+        if started is not None and elapsed() - started > 250:
+            raise Redraw("busy")
         # A write-in can already have claimed this appearance for its
         # paste. Only its own next step may continue that claim.
         ours = self.issued and record.data.get("owner") == self.claim
@@ -929,7 +1143,15 @@ class Action:
             # Compare against the last checked viewport, after any scrolling.
             self.submitted_menu = parsed
             self.last_view = view
+        try:
+            require(herdr.foreground(p) == group, "prompt_changed")
+        except Reject:
+            if picker:
+                self.picker = False
+            raise Reject("prompt_changed")
         latest = herdr.resolve(self.tid)
+        if not herdr.same_viewport(p, latest):
+            raise Redraw("prompt_changed")
         if self.kind == "engine.set":
             self.check_target(p, latest)
             require(not turn(latest) or p["kind"] == "claude", "busy")
@@ -949,6 +1171,12 @@ class Action:
                         "prompt_changed")
         require(herdr.identity(latest) == herdr.identity(p) and
                 latest["agent_name"] == p["agent_name"], "prompt_changed")
+        try:
+            herdr.confirm_recipient(latest, view)
+        except Reject:
+            raise Reject("prompt_changed")
+        if p["kind"] == "codex" and view.codex_side:
+            self.leave_viewer(p, view, record, group)
         if self.startup:
             launch = self.startup
             require(herdr.startup_open(record, launch.start_name) and
@@ -958,20 +1186,18 @@ class Action:
                     (latest["sequence"] == p["sequence"] or
                      (p["agent_status"] == "unknown" and latest["agent_status"] == "blocked")) and
                     herdr.matches_folder(launch.scope, launch.cwd, latest, parsed.trust), "prompt_changed")
-        try:
-            require(herdr.foreground(latest) == group, "prompt_changed")
-        except Reject:
-            if picker:
-                # A foreground takeover is final even if the same group
-                # is back by the time cleanup would inspect the picker.
-                self.picker = False
-            raise Reject("prompt_changed")
         self.connected()
         return parsed, latest
 
     def evidence(self, current, first):
         with arbiter.record(self.tid) as record:
             parsed, pending, stamp, view = herdr.inspect_dialog(current, record=record)
+            if first and self.data.get("option") in first.prompt.get("flip", ()):
+                if record.data.get("owner") == self.claim and prompts.flipped(first, parsed, self.data["option"]):
+                    record.release()
+                    record.save(sync=True)
+                    return "flip", (parsed, pending, record.stamp())
+                return None, None
             if first and self.toggle:
                 if (parsed and stamp[0] == self.last_step[0] and stamp[1] == self.last_step[1] + 1
                         and record.data.get("owner") == self.claim
@@ -1034,9 +1260,12 @@ class Action:
     async def confirm(self, p, first):
         evidence = None
         menu = first and first.prompt["kind"] == "menu"
+        delay = .08 if menu or (first and self.toggle) else 0
         async with asyncio.timeout(5):
             while True:
-                await asyncio.sleep(.08)
+                if delay:
+                    await asyncio.sleep(delay)
+                delay = .08
                 try:
                     current = await self.worker.io(herdr.resolve, self.tid)
                     require(herdr.identity(current) == herdr.identity(p), "gone")
@@ -1062,23 +1291,90 @@ class Action:
                     evidence = signal, stamp_time
                 elif stamp_time - evidence[1] >= (.3 if menu else .15):
                     return
+                if evidence and not menu:
+                    delay = min(delay, .15 - (stamp_time - evidence[1]))
 
     async def rename(self, p):
         await self.write("pane.rename", pane_id=p["pane_id"], label=self.data["title"])
 
     async def close(self, p):
-        @contextmanager
-        def guard():
-            # On the writing thread, with the socket connected: the program
-            # and its state are those the user has just confirmed.
+        inspect = not self.data["working"] and p["kind"] != "shell"
+        deadline = elapsed() + 2000
+        if ("argv_group" in p and p["argv_group"] is None
+                and not self.inbox.process_cache.get(self.tid, (0, None))[1]):
+            # The shell may be in front of a stopped, unnamed assistant.
+            # Let the normal scanner finish before checking its child.
+            self.inbox.process_cache.pop(self.tid, None)
+            self.inbox.scanning.set()
+            while self.tid not in self.inbox.process_cache and elapsed() < deadline:
+                await asyncio.sleep(.06)
+
+        def owned(current):
+            return (self.closing_page and self.closing_page.state in ("idle", "done")
+                    and self.closing_page is self.inbox.menus.get(self.tid)
+                    and self.closing_command == self.inbox.commands.get(self.tid)
+                    and self.inbox.command_active(current))
+
+        def target():
             current = herdr.resolve(self.tid)
             require(current["pane_id"] == p["pane_id"], "changed")
             self.check_recipient(current)
-            require(self.data["working"] or herdr.state(current) not in ("working", "needs_you"), "at_work")
-            yield
+            state = herdr.state(current)
+            require(self.data["working"] or state not in ("working", "needs_you")
+                    or state == "needs_you" and owned(current), "at_work")
+            return current
+
+        @contextmanager
+        def guard():
+            with arbiter.record(self.tid) if inspect or p["kind"] == "codex" else nullcontext() as record:
+                current = target()
+                view = None
+                child = self.inbox.process_cache.get(self.tid, (0, None))[1]
+                if inspect:
+                    started = elapsed()
+                    try:
+                        read = self.inbox.inspect_command if owned(current) else herdr.inspect_dialog
+                        parsed, pending, stamp, view = read(current, record=record)
+                    except Reject as exc:
+                        if str(exc) == "bottom":
+                            raise Redraw("at_work")
+                        raise
+                    kind = current["kind"]
+                    menu = (owned(current) and not stamp[2] and self.closing_page.matches(
+                        stamp, prompts.navigation(kind, parsed, view, command=True)))
+                    require(menu or not parsed and herdr.state(current) != "needs_you", "at_work")
+                    stopped = herdr.state(current) == "stopped"
+                    if not menu and (pending or not (stopped or child or prompts.clear(kind, view)
+                                                     or prompts.draft(kind, view))):
+                        raise Redraw("at_work")
+                if child:
+                    info = herdr.process(current)
+                    require(herdr.shell_foreground(info) and info["shell_pid"] == child[0]
+                            and herdr.stopped_child(*child), "at_work")
+                elif "argv_session" in current or "binding_group" in current:
+                    herdr.foreground(current)
+                if inspect:
+                    latest = target()
+                    require(not menu or owned(latest), "at_work")
+                    require(menu or herdr.state(latest) != "needs_you", "at_work")
+                    require(not stopped or herdr.state(latest) == "stopped", "at_work")
+                    if not herdr.same_viewport(current, latest):
+                        raise Redraw("at_work")
+                    current = latest
+                herdr.confirm_recipient(current, view)
+                if inspect and (elapsed() - started > 250 or elapsed() >= deadline):
+                    raise Redraw("at_work")
+                yield
 
         try:
-            await self.write("pane.close", pane_id=p["pane_id"], guard=guard)
+            while True:
+                try:
+                    await self.write("pane.close", pane_id=p["pane_id"], guard=guard)
+                    break
+                except (Redraw, herdr.ViewportChanged):
+                    require(not self.issued and elapsed() < deadline, "at_work")
+                    await asyncio.sleep(.06)
+                    require(elapsed() < deadline, "at_work")
         except herdr.ApiError:
             self.issued = False
         except Exception:
@@ -1171,8 +1467,21 @@ class Action:
                 check = await self.worker.io(herdr.resolve, self.target)
                 require(check["pane_id"] == self.pid and check["kind"] == "shell"
                         and not check["unsupported"] and not check["launch_pending"], "gone")
-                started = await self.write("agent.start", name=self.start_name, kind=kind,
-                                           pane_id=self.pid, timeout_ms=7000, **options)
+                track = self.inbox is not None and kind in ("codex", "agy")
+                if track:
+                    self.inbox.begin_launch(self.target, self.pid, kind, self.start_name, self.deadline)
+                verified = None
+                try:
+                    started = await self.write("agent.start", name=self.start_name, kind=kind,
+                                               pane_id=self.pid, timeout_ms=7000, **options)
+                    agent = started.get("agent") or {}
+                    require(agent.get("pane_id", self.pid) == self.pid and
+                            agent.get("terminal_id", self.target) == self.target and
+                            agent.get("name", self.start_name) == self.start_name, "gone")
+                    verified = agent
+                finally:
+                    if track:
+                        self.inbox.end_launch(self.target, verified)
                 break
             except herdr.ApiError as exc:
                 # Only this refusal guarantees no CLI was started. A lost
@@ -1180,10 +1489,6 @@ class Action:
                 if str(exc) != "agent_pane_busy":
                     raise
                 delay = min(.35, delay * 1.5)
-        agent = started.get("agent") or {}
-        require(agent.get("pane_id", self.pid) == self.pid and
-                agent.get("terminal_id", self.target) == self.target and
-                agent.get("name", self.start_name) == self.start_name, "gone")
         self.session = agent.get("agent_session")
         self.start_group = agent.get("foreground_process_group_id")
         self.saw_agent = False
@@ -1206,7 +1511,8 @@ class Action:
                 require(self.resume.matches(p), "changed")
             self.session = p["agent_session"]
         info = herdr.process(p)
-        if not self.saw_agent and herdr.shell_foreground(info):
+        if not self.saw_agent and (herdr.shell_foreground(info) or
+                                   ("argv_group" in p and p["argv_group"] is None)):
             return StartupFrame()
         group = herdr.foreground(p, info)
         require(self.start_group in (None, group), "gone")

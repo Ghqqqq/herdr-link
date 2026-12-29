@@ -1,5 +1,6 @@
 """Phone file storage and guarded editor integration. Only temporary homes."""
 from contextlib import contextmanager
+import hashlib
 import os
 from pathlib import Path
 import secrets
@@ -108,6 +109,167 @@ class Storage(unittest.TestCase):
         self.store.clean(now() + 16 * files.DAY)
         self.assertFalse(old.parent.exists())
         self.assertTrue(other.is_dir())
+
+    def staged(self, tail):
+        ready = self.transfer(put_request(size=8))
+        token = ready["token"]
+        path = Path(ready["dir"]) / (".put-" + files.digest(token).hex())
+        path.touch(mode=0o600)
+        for proof, data in ((b"abcd", b"abcd"), (b"abcdefgh", tail)):
+            st = path.stat()
+            reply = self.transfer(dict(type="file.finish", conn=1, token=token, code="stage",
+                                       dev=st.st_dev, ino=st.st_ino, modified=st.st_mtime_ns,
+                                       changed=st.st_ctime_ns, upto=len(proof),
+                                       sha256=hashlib.sha256(proof).hexdigest()))
+            self.assertEqual(reply["type"], "file.ready")
+            with path.open("ab") as out:
+                out.write(data)
+        return path, files.digest(token)
+
+    def test_torn_write_rechecked(self):
+        path, token = self.staged(b"ef")
+        row = "SELECT size,upto,proof FROM attachment_puts WHERE token=?"
+        for day in (13, 15, 17):
+            self.store.daily(now() + day * files.DAY)
+            self.assertEqual(path.read_bytes(), b"abcdef")
+            self.assertEqual(self.db.execute(row, (token,)).fetchone(),
+                             (4, 8, hashlib.sha256(b"abcdefgh").digest()))
+        with path.open("ab") as out:
+            out.write(b"gh")
+        self.store.daily(now() + 19 * files.DAY)
+        self.assertFalse(path.exists())
+        self.assertIsNone(self.db.execute(row, (token,)).fetchone())
+
+    def test_interrupted_rollback(self):
+        for edit in (False, True):
+            path, token = self.staged(b"efgh")
+            box = path.parent / (".discard-" + token.hex()[:32])
+            box.mkdir(mode=0o700)
+            moved = path.rename(box / token.hex()[32:])
+            if edit:
+                moved.write_bytes(b"useredit")
+            self.store.clean(now() + 15 * files.DAY)
+            pending = self.db.execute("SELECT 1 FROM attachment_puts WHERE token=?", (token,)).fetchone()
+            self.assertEqual(bool(pending), edit)
+            if edit:
+                self.assertEqual(moved.read_bytes(), b"useredit")
+            else:
+                self.assertFalse(box.exists())
+
+    def test_replacement_at_delete(self):
+        remove = os.unlink
+        for upload in (lambda: self.staged(b"efgh"), self.upload):
+            path, _ = upload()
+            with self.subTest(name=path.name):
+                def replace(name, *, dir_fd):
+                    # The last check has passed. Reuse the original name now.
+                    if path.exists():
+                        path.rename(path.with_suffix(".saved"))
+                    path.write_bytes(b"foreign")
+                    remove(name, dir_fd=dir_fd)
+
+                with patch.object(os, "unlink", replace):
+                    self.store.clean(now() + 15 * files.DAY)
+                self.assertTrue(path.exists())
+                self.assertEqual(path.read_bytes(), b"foreign")
+
+    def test_recheck_moved_file(self):
+        move = files.move_exclusive
+        for case in ("replaced", "edited", "occupied"):
+            with self.subTest(case=case):
+                path, _ = self.staged(b"efgh")
+                original = path.stat()
+
+                def swap(src, name, dst, target):
+                    if name != path.name:
+                        return move(src, name, dst, target)
+                    if case == "replaced":
+                        path.rename(path.with_suffix(".saved"))
+                    path.write_bytes(b"abcdefgh" if case == "replaced" else b"useredit")
+                    path.chmod(0o600)
+                    os.utime(path, ns=(original.st_atime_ns, original.st_mtime_ns))
+                    move(src, name, dst, target)
+                    if case == "occupied":
+                        path.write_bytes(b"new arrival")
+
+                with patch.object(files, "move_exclusive", swap):
+                    self.store.clean(now() + 15 * files.DAY)
+                if case == "occupied":
+                    self.assertEqual(path.read_bytes(), b"new arrival")
+                    saved, = path.parent.glob(".discard-*/*")
+                    self.assertEqual(saved.read_bytes(), b"useredit")
+                elif case == "edited":
+                    self.assertEqual(path.read_bytes(), b"useredit")
+                else:
+                    self.assertNotEqual(path.stat().st_ino, original.st_ino)
+                    self.assertEqual(path.read_bytes(), b"abcdefgh")
+
+    def test_interrupted_uploads(self):
+        # Commit each next prefix before the host writes it. Interrupt on
+        # either side of a write, at rename and before the final commit.
+        db = sqlite3.connect(self.root.parent / "ledger.db")
+        self.store.run(db, lambda: None)
+        self.addCleanup(db.close)
+        owned, keep = [], []
+        for step in ("created", "before", "partial", "written", "renamed", "commit",
+                     "replaced", "edited", "shorter", "linked"):
+            ready = self.transfer(put_request(size=8))
+            token = ready["token"]
+            path = Path(ready["dir"]) / (".put-" + files.digest(token).hex())
+            path.touch(mode=0o600)
+            st = path.stat()
+            m = dict(type="file.finish", conn=1, token=token, dev=st.st_dev, ino=st.st_ino)
+
+            def stage(data):
+                current = path.stat()
+                proof = dict(m, code="stage", upto=len(data), sha256=hashlib.sha256(data).hexdigest(),
+                             modified=current.st_mtime_ns, changed=current.st_ctime_ns)
+                self.assertEqual(self.transfer(proof)["type"], "file.ready")
+
+            stage(b"")
+            if step != "created":
+                stage(b"abcd")
+                if step != "before":
+                    path.write_bytes(b"abcd")
+                    stage(b"abcdefgh")
+                    if step != "partial":
+                        with path.open("ab") as f:
+                            f.write(b"efgh")
+            if step in ("renamed", "commit", "replaced", "edited"):
+                path = path.rename(path.with_name(ready["name"]))
+            if step == "commit":
+                db.execute("CREATE TRIGGER fail BEFORE INSERT ON attachments BEGIN SELECT RAISE(ABORT, 'test'); END")
+                st = path.stat()
+                with self.assertRaises(sqlite3.IntegrityError):
+                    self.transfer(dict(m, code="", modified=st.st_mtime_ns, changed=st.st_ctime_ns))
+            if step == "replaced":
+                keep.append(path.rename(path.with_suffix(".saved")))
+                path.write_bytes(b"abcdefgh")
+                path.chmod(0o600)
+            if step == "edited":
+                path.write_bytes(b"useredit")
+                os.utime(path, ns=(st.st_atime_ns, st.st_mtime_ns))
+            if step == "shorter":
+                path.write_bytes(b"abcd")
+            if step == "linked":
+                keep.append(path.rename(path.with_suffix(".link")))
+                path.symlink_to(keep[-1])
+            (keep if step in ("replaced", "edited", "shorter", "linked") else owned).append(path)
+        foreign = path.with_name(".put-" + "0" * 64)
+        foreign.write_bytes(b"not ours")
+        keep.append(foreign)
+        db.close()
+        db = sqlite3.connect(self.root.parent / "ledger.db")
+        self.addCleanup(db.close)
+        self.store = files.Files(None)
+        self.store.device, self.store.root = "one", self.root
+        self.store.run(db, self.store.daily, now() + 13 * files.DAY)
+        self.assertTrue(all(p.exists() for p in owned + keep))
+        self.store.daily(now() + 15 * files.DAY)
+        self.assertFalse(any(p.exists() for p in owned))
+        self.assertTrue(all(p.exists() for p in keep))
+        with files.folder(self.root) as root:
+            self.assertEqual(self.store.total(root), sum(p.stat().st_size for p in keep if not p.is_symlink()))
 
     def test_no_links_or_overwrite(self):
         target = self.root.parent / "foreign"
@@ -331,6 +493,42 @@ def pastes(server):
 
 
 class Paste(unittest.TestCase):
+    def test_codex_path_caption(self):
+        with phone("codex") as (c, s):
+            path, token = upload(c)
+            s.drafts[lab.TID] = "local"
+            c.act("send", text="/Users question", files=[token], mac=dict(do="join", text="local"))
+            self.assertEqual(pastes(s), ["\n", f'"{path}"', " /Users question"])
+            self.assertEqual(s.items[lab.TID][-1]["text"], "local\n[Image #1]  /Users question")
+
+    def test_agy_local_media_after_text_paste(self):
+        for before in ("", "from Mac"):
+            with self.subTest(before=before), phone("agy") as (c, s):
+                s.drafts[lab.TID] = before
+                fields = dict(mac=dict(do="join", text=before)) if before else {}
+                n = c.issue("send", text="new", **fields)
+                lab.eventually(lambda: s.drafts[lab.TID].endswith("new"))
+                s.media = 5
+                c.outcome(n, "unknown", "draft")
+                self.assertEqual(s.media, 5)
+                self.assertEqual(s.drafts[lab.TID], "from Mac\nnew" if before else "new")
+                self.assertEqual([method for method, _, _ in s.effects], ["pane.send_text"])
+
+    def test_first_upload_reopens_failed_ledger(self):
+        with phone() as (c, s):
+            c.finish()
+            path = c.base / "state/ledger.db"
+            saved = path.rename(path.with_suffix(".saved"))
+            path.mkdir()
+            c.start()
+            request = put_request()
+            del request["conn"]
+            c.send(request.pop("type"), **request)
+            self.assertEqual(c.get("file.error")["code"], "failed")
+            path.rename(path.with_suffix(".failed"))
+            saved.rename(path)
+            self.assertTrue(Path(upload(c)[0]).exists())
+
     def test_restart_chips_and_ledger(self):
         with phone() as (c, s):
             self.assertIn("files", c.features)

@@ -18,6 +18,10 @@ _LIMIT = 256 * _MB
 _ROW = 2 * _MB
 # A host can have hundreds of thousands of rows unrelated to its crew.
 _MARKERS = (b'"SubAgentActivity"', b'"CollabAgentToolCall"', b'"spawn_agent"', b'"followup_task"')
+# Only the last of consecutive commentary messages can be current activity.
+# Other records, including turn boundaries, always go through the decoder.
+_COMMENT = re.compile(rb'\{(?:"timestamp":[^,{}]+,)?"type":"event_msg",(?:"timestamp":[^,{}]+,)?'
+                      rb'"payload":\{"type":"agent_message","phase":"commentary","message":"[^"]+"\}\}')
 _PRIVATE = re.compile(
     r'gAAAAA|(?:^|[\s;\'"])\w+=|--(?:token|password|prompt)\b'
     r'|(?im:^[ \t#]*(?:(?:AGENTS|CLAUDE)\.md instructions|(?:developer|system)(?:\s*:| instructions)))'
@@ -60,7 +64,7 @@ def _header(stream, path):
                 return sid, parent, data, spawn
 
 
-def _rows(stream, end, host):
+def _rows(stream, end, host, summary=False):
     """Only complete lines. Leave a torn suffix for the next append."""
     offset = stream.tell()
     stream.seek(offset - 1)
@@ -95,10 +99,19 @@ def _rows(stream, end, host):
                         yield start + left, _decode(block[left:lo])
         else:
             pos = start + lo
+            last = None
             for line in block[lo:hi].split(b"\n"):
                 if line and len(line) <= _ROW:
-                    yield pos, _decode(line)
+                    if summary and _COMMENT.fullmatch(line):
+                        last = (pos, line)
+                    else:
+                        if last:
+                            yield last[0], _decode(last[1])
+                            last = None
+                        yield pos, _decode(line)
                 pos += len(line) + 1
+            if last:
+                yield last[0], _decode(last[1])
     # An oversized unfinished line can never become a readable row.
     stream.seek(end if end - offset > _ROW else offset)
 
@@ -156,7 +169,7 @@ class _Dispatch:
 
 
 class _Rollout:
-    def __init__(self, sid, parent, data, spawn, display):
+    def __init__(self, sid, parent, data, spawn, display, detail=False):
         self.sid, self.parent, self.display = sid, parent, display
         self.capture = None
         self.name = _field(data.get("agent_nickname") or spawn.get("agent_nickname"), 120)
@@ -170,7 +183,8 @@ class _Rollout:
         self.unphased = ""
         self.state = "running"
         self.tokens = None
-        self.log = deque(maxlen=120)
+        self.expanded = detail
+        self.log = deque(maxlen=120) if detail else []
         self.files = {}
         self.checks = self.failed = 0
         self.commands = set()
@@ -294,12 +308,12 @@ class _Rollout:
                     self.task = _brief(text)
             elif sub in ("message", "function_call", "local_shell_call", "function_call_output"):
                 self._display(row, at)
-        if self.capture:
+        if self.capture and self.expanded:
             self.capture.codex(row, self, at, position)
 
     def _message(self, at, text, phase, key=""):
         final = phase == "final_answer"
-        if text := _visible(text, 600 if phase == "commentary" else 65536):
+        if text := _visible(text, 65536 if self.expanded and phase != "commentary" else 600):
             if final:
                 self.summary = text
             self._log(at, "report" if final else "message", text[:600], key)
@@ -313,6 +327,8 @@ class _Rollout:
             return  # the matching response_item or completion
         self.last_id = key[:160]
         self.unphased = ""
+        if not self.expanded:
+            self.log.clear()
         self.log.append(dict(at=at, kind=kind, text=text[:600]))
 
     def _display(self, row, at):
@@ -452,8 +468,8 @@ class _Index:
         today = self.sessions / time.strftime("%Y/%m/%d")
         check = {self.sessions}
         check.update(p for p in (today, today.parent, today.parent.parent) if p in self.cache.entries)
-        for log in logs.values():
-            check.update(log.file.parents[:3])
+        for folder in {log.file.parent for log in logs.values()}:
+            check.update((folder, folder.parent, folder.parent.parent))
         for _ in range(min(len(self.watch), 8)):
             folder = self.watch.popleft()
             if folder in self.cache.entries:
@@ -476,12 +492,13 @@ class Native:
         self.root, self.sid, self.display = root, sid, display
         self.index = _index(root)
         self.logs = {}
+        self.opened = None
 
-    def _read(self, files, path, sid):
+    def _read(self, files, path, sid, detail=False):
         stamp = files.stamp(path)
         if not stamp or stamp[1] > _LIMIT:
             return
-        old = self.logs.get(sid)
+        old = self.opened if detail else self.logs.get(sid)
         if old and old.file == path and old.stamp == stamp:
             return old
         try:
@@ -496,10 +513,10 @@ class Native:
                     if not meta or meta[:2] != (sid, self.index.paths[sid][path]):
                         self.index._update(files, path)
                         return
-                    log = _Rollout(*meta, self.display)
-                    if self.capture:
+                    log = _Rollout(*meta, self.display, detail)
+                    if self.capture and (detail or sid == self.sid or sid in self.index.children):
                         log.capture = self.capture(sid, meta[2])
-                for position, row in _rows(stream, stamp[1], sid == self.sid):
+                for position, row in _rows(stream, stamp[1], sid == self.sid, not detail):
                     log.row(row, sid == self.sid, position)
                 log.offset = stream.tell()
                 log.fingerprint = _fingerprint(stream, log.offset)
@@ -549,9 +566,22 @@ class Native:
                     if child != self.sid:
                         queue.append((child, sid, notices.get(child) or _Dispatch()))
         self.logs = logs
+        if self.opened and self.opened.sid not in logs:
+            self.opened = None
         return workers
+
+    def expand(self, files, sid):
+        log = self.logs.get(sid)
+        if log and files.stamp(log.file) == log.stamp:
+            self.opened = self._read(files, log.file, sid, True)
+            if self.opened and self.opened.stamp == log.stamp:
+                return self.opened
 
     def detail(self, sid):
         # Revalidate every link in case a parent or child has been replaced.
         if sid in self.read() and sid in self.logs:
-            return self.logs[sid].detail()
+            if not self.logs[sid].log:
+                return self.logs[sid].detail()
+            with ExitStack() as stack:
+                if log := self.expand(_Files(self.root, stack, self.index.cache), sid):
+                    return log.detail()

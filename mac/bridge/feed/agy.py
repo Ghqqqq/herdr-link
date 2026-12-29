@@ -352,6 +352,8 @@ def _decode(display, idx, kind, status, buf, checksum, detail=False):
 
 
 class _Busy(FeedUnavailable):
+    transient = True
+
     def __init__(self):
         super().__init__("no_record")
 
@@ -387,7 +389,7 @@ def generation_model(db):
 
 
 class Antigravity(Feed):
-    """One short autocommit read per blob. No locks held between feed calls."""
+    """Short autocommit reads. No locks held between feed calls."""
     def __init__(self, ref, roots):
         self._path = _path(ref, roots)
         self._display = Display(roots.home)
@@ -409,11 +411,13 @@ class Antigravity(Feed):
         self._file_id = digest(repr((self._identity, self._path.stem)).encode())
         self._version = None
         self._db = sqlite3.connect(self._path.as_uri() + "?mode=ro", uri=True,
-                                   timeout=0, autocommit=True)
+                                   timeout=.005, autocommit=True)
         try:
             self._db.execute("pragma query_only=on")
             self._db.execute("pragma trusted_schema=off")
             self._check()
+            wal = self._db.execute("pragma journal_mode").fetchone() == ("wal",)
+            self.changes = self._path.with_suffix(".db-wal") if wal else None
         except BaseException:
             self.close()
             raise
@@ -456,21 +460,84 @@ class Antigravity(Feed):
             return old, ""
         return _decode(self._display, idx, kind, status, buf, checksum, detail)
 
+    def _batch_rows(self, start, end):
+        return self._db.execute(
+            "select idx,step_type,status,step_format,length(step_payload),"
+            "case when length(step_payload)<=16384 then step_payload end from steps "
+            "where idx between ? and ? order by idx limit 128", (start, end)).fetchall()
+
+    def _history(self, end):
+        start = -(1 << 63)
+        while start <= end:
+            rows = self._batch_rows(start, end)
+            if not rows:
+                break
+            yield from rows
+            start = rows[-1][0] + 1
+
+    def _rows(self):
+        # Leave the mutable tail for a short snapshot that includes appends
+        # during the historical scan. No statement stays open while yielding.
+        boundary = self._db.execute("select idx from steps order by idx desc limit 1 offset ?",
+                                    (_TAIL,)).fetchone()
+        self._tail_start = boundary[0] + 1 if boundary else -(1 << 63)
+        yield from self._history(self._tail_start - 1)
+        self._db.execute("begin")
+        try:
+            self._check()
+            self._tail_version = self._version_now()
+            self._tail_engine = generation_model(self._db)
+            rows = self._batch_rows(self._tail_start, (1 << 63)-1)
+            if len(rows) == 128 and self._db.execute("select max(idx) from steps").fetchone()[0] > rows[-1][0]:
+                raise _Busy()  # retry with a new boundary after a large commit
+            self._streamed = False
+            space = 8 * 1024 * 1024
+            for i, (idx, kind, status, fmt, length, payload) in enumerate(rows):
+                if payload is None:
+                    require(type(length) is int)
+                    if length > space:
+                        # Keep large media streaming, fenced by data_version.
+                        self._streamed = True
+                        continue
+                    with self._db.blobopen("steps", "step_payload", idx, readonly=True) as blob:
+                        rows[i] = idx, kind, status, fmt, length, blob.read()
+                    space -= length
+        finally:
+            self._db.execute("rollback")
+        yield from rows
+
+    def _verified(self, steps):
+        # A commit during the scan may have changed any historical row.
+        # Check the entire ordered prefix against the tail's version.
+        indices = iter(steps)
+        for idx, kind, status, fmt, length, payload in self._history(self._tail_start - 1):
+            if (next(indices, None) != idx or type(kind) is not int
+                    or type(status) is not int or fmt != 0):
+                return False
+            if isinstance(payload, bytes):
+                checksum = crc32(f"{kind}:{status}:{length}".encode(), crc32(payload))
+            else:
+                step, _ = self._read(idx, kind, status, length)
+                checksum = step.checksum
+            if checksum != steps[idx].checksum:
+                return False
+        return next(indices, self._tail_start) >= self._tail_start
+
     def _scan(self):
         # An older row can be rewritten without changing its idx, type, status
         # or size. Recheck bytes only after a commit, reusing unchanged items.
         self._check()
-        rows = self._db.execute(
-            "select idx,step_type,status,step_format,length(step_payload) from steps order by idx"
-        ).fetchall()
         steps = {}
         unknown = 0
         calls = {}
-        for idx, kind, status, fmt, length in rows:
+        for idx, kind, status, fmt, length, payload in self._rows():
             require(type(idx) is int and idx >= 0 and idx not in steps and fmt == 0
                     and type(kind) is int and type(status) is int)
             unknown += kind not in _BODY
-            steps[idx], _ = self._read(idx, kind, status, length)
+            if isinstance(payload, bytes):
+                steps[idx], _ = self._decoded(idx, kind, status, payload, crc32(payload), False)
+            else:
+                steps[idx], _ = self._read(idx, kind, status, length)
             if steps[idx].calls:
                 for key, name in steps[idx].calls.items():
                     require(calls.setdefault(key, name) == name)
@@ -481,12 +548,17 @@ class Antigravity(Feed):
             if (not self._db or self._path.is_symlink()
                     or identity(self._path.stat()) != self._identity):
                 self._connect()
-            for _ in range(2):
+            for _ in range(3 if self._version is None else 2):
                 version = self._version_now()
                 if version == self._version:
                     return
                 try:
                     steps, unknown = self._scan()
+                    if version != self._tail_version and not self._verified(steps):
+                        continue
+                    if ((version != self._tail_version or self._streamed)
+                            and self._version_now() != self._tail_version):
+                        continue
                 except (FeedUnavailable, sqlite3.Error):
                     if version != self._version_now():
                         continue  # the writer changed a row between short reads
@@ -494,12 +566,11 @@ class Antigravity(Feed):
                 if identity(self._path.stat()) != self._identity:
                     self._connect()
                     continue
-                if version == self._version_now():
-                    self._project_steps(steps)
-                    self.engine = generation_model(self._db)
-                    self._version = version
-                    self.unknown_steps = self.bad_records = unknown
-                    return
+                changed = self._project_steps(steps)
+                self.engine = self._tail_engine
+                self._version = self._tail_version
+                self.unknown_steps = self.bad_records = unknown
+                return changed
             raise _Busy()
 
     def _project_steps(self, steps):
@@ -551,8 +622,11 @@ class Antigravity(Feed):
         self._ids = list(items)
         self._boundary = self._fingerprint(len(steps), len(items))
         self._tail = "".join(f"{steps[k].checksum:08x}" for k in self._indices[-_TAIL:])
-        if self._last and (rewritten or self._changed(self._last.cursor) is None):
-            self.gen = token_hex(12)
+        if self._last:
+            changed = self._changed(self._last.cursor)
+            if rewritten or changed is None:
+                self.gen = token_hex(12)
+            return changed
 
     def _fingerprint(self, n, count):
         # Bind a resume token to the old ordered item ids, row indices and
@@ -573,7 +647,8 @@ class Antigravity(Feed):
             return None
         if (not re.fullmatch("[0-9a-f]{24}", gen) or not 0 <= n <= len(self._steps)
                 or not 0 <= visible <= count <= len(self._items) or end != (self._indices[n - 1] if n else -1)
-                or boundary != self._fingerprint(n, count)
+                or boundary != (self._boundary if n == len(self._steps) and count == len(self._items)
+                                else self._fingerprint(n, count))
                 or not re.fullmatch(f"[0-9a-f]{{{8 * min(n, _TAIL)}}}", tail)):
             return None
         changed = set(self._indices[n:])
@@ -598,7 +673,7 @@ class Antigravity(Feed):
 
     def poll(self) -> Batch | None:
         try:
-            self._refresh()
+            changed = self._refresh()
         except _Busy:
             if self._last:
                 return None  # busy, try again without advancing the cursor
@@ -612,17 +687,18 @@ class Antigravity(Feed):
         now = self._batch([])
         if now.turn == self._last.turn and now.cursor == self._last.cursor:
             return None
-        return self._resume(self.gen, self._last.cursor)
+        return self._resume(self.gen, self._last.cursor, changed)
 
     def since(self, gen: str, cursor: str) -> Batch | None:
         self._refresh()
         return self._resume(gen, cursor)
 
-    def _resume(self, gen, cursor):
+    def _resume(self, gen, cursor, changed=None):
         if (not isinstance(cursor, str) or cursor.partition(".")[0] != gen
                 or (self._last and self.gen != gen)):
             return None
-        changed = self._changed(cursor)
+        if changed is None:
+            changed = self._changed(cursor)
         if changed is None:
             return None
         visible, ids = changed
@@ -631,21 +707,33 @@ class Antigravity(Feed):
         self._last = self._batch([self._items[k] for k in self._ids[self._visible:] if k in ids])
         return self._last
 
-    def before(self, item_id: str, limit: int) -> Batch:
+    def before(self, item_id: str, limit: int, *, accept=None) -> Batch:
         if not self._last:
             self._refresh()
         end = self._ids.index(item_id) if item_id in self._items else 0
         start = max(0, end - max(0, limit))
+        if accept:
+            for i in range(end-1, start-1, -1):
+                if not accept(self._items[self._ids[i]]):
+                    start = i + 1
+                    break
         if start < end and start < self._visible:
             self._visible = start
             if self._last:
                 # Paging changes the visible floor, not the committed rows.
                 base = self._last.cursor.rsplit(".", 1)[0]
                 self._last = replace(self._last, cursor=f"{base}.{start}")
-        return self._batch([self._items[k] for k in self._ids[start:end]], start > 0)
+        page = self._batch([self._items[k] for k in self._ids[start:end]], start > 0)
+        # A title read can observe rows that poll has yet to deliver.
+        if self._last and self._last.gen == page.gen:
+            page.cursor = self._last.cursor
+        return page
 
     def picture_version(self):
         return identity(self._path.stat()), self._version_now()
+
+    def picture_source(self, item_id):
+        return self._steps[self._pictures[item_id]].pictures
 
     def picture(self, item_id, n):
         idx = self._pictures[item_id]

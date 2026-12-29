@@ -2,7 +2,7 @@
 from collections import deque
 
 from crew import _MB, _command, _decode, _ms, _number, _parts
-from crew_live_events import Events, clean, fields, fingerprint, outcome, paths, plan, private, result, sensitive, usage
+from crew_live_events import Events, clean, fields, fingerprint, outcome, paths, plan, private, question, result, sensitive, usage
 from feed import FeedUnavailable, agy, claude, codex
 from feed._files import digest, valid_id
 from feed._shared import array, command, obj, string, tool
@@ -10,6 +10,13 @@ from feed._shared import array, command, obj, string, tool
 
 def _hidden(record):
     return private(record) or any(private(obj(part)) for part in array(record.get("content")))
+
+
+def _questions(item, args):
+    # The feed abbreviates titles and labels. Retain only the vetted fields.
+    if item.get("kind") == "question" and args.get("questions"):
+        item["questions"] = [question(q | dict(text=q.get("text") or q.get("title") or q.get("header")))
+                             for q in map(obj, array(args["questions"])[:32])]
 
 
 class Native(Events):
@@ -81,7 +88,7 @@ class Native(Events):
                             self.edits[f["path"]] = f
                     self.info["files"] = list(self.edits.values())
         elif kind == "question":
-            text = "\n".join(clean(q.get("title")) for q in item.get("questions", []))
+            extra["state"] = "running" if state == "running" else "answered" if state == "ok" else "stopped"
         elif kind not in ("message", "report", "tool", "plan", "notice", "brief", "answer"):
             return
         if kind == "brief":
@@ -101,10 +108,19 @@ class Native(Events):
                 if old:
                     extra["endedAt"] = at or None
                     at = old[1]
+                    turn = old[2]
                 if kind == "command" and state in ("ok", "failed") and key not in self.seen:
                     self.seen.append(key)
                     self.info["commands"] = self.info.get("commands", 0) + 1
                     self.info["failedCommands"] = self.info.get("failedCommands", 0) + int(state == "failed")
+        if kind == "question":
+            for i, q in enumerate(item.get("questions", [])):
+                if q:
+                    self.emit((turn, key, i), kind, q.get("text") or q.get("title"), at, turn,
+                              options=q.get("options", []), expiresAt=q.get("expiresAt"), **extra)
+            return
+        if ref and item.get("more"):
+            extra["revision"] = ref[2] if len(ref) == 3 else fingerprint(str(raw))
         return self.emit((turn, key), kind, text, at, turn, ref=ref if item.get("more") else None, **extra)
 
     def claude(self, row, transcript, pos):
@@ -139,6 +155,7 @@ class Native(Events):
                         self.emit(key or (pos, i), "plan", "\n".join(s["text"] for s in steps), at, turn, steps=steps)
                         continue
                     item = tool(self.display, name, args)
+                    _questions(item, args)
                     if item.get("tool") == "other":
                         item["label"] = name
                     if item.get("kind") == "edit":
@@ -165,7 +182,10 @@ class Native(Events):
                 # Never mistake arbitrary tool results (a file read, for instance)
                 # for output of a command.
                 ref = (pos, i) if old.get("tool") == "run" else None
-                self._item(old | part.data, key, number, at, ref, data)
+                item = old | part.data
+                if ref and item.get("more"):
+                    ref = (*ref, fingerprint(str((data, block))))
+                self._item(item, key, number, at, ref, data)
                 for j, answer in enumerate((part.answers or {}).values()):
                     self.emit((key, j), "answer", answer, at, number)
 
@@ -217,6 +237,7 @@ class Native(Events):
         args = codex._object(raw.get("arguments") or raw.get("action") or raw)
         if private(args):
             return
+        _questions(item, args)
         if not key and item.get("tool") != "run":
             key = pos
         self._item(item, key, turn, at, (pos, 0), raw, command(args.get("command") or args.get("cmd")))
@@ -305,7 +326,7 @@ def agy_output(db, display, sid, ref):
 
 
 def native_output(stream, ref, display, sid, agent=None):
-    pos, index = ref
+    pos, index = ref[:2]
     stream.seek(pos)
     row = _decode(stream.readline(2 * _MB + 1))
     if Native.hidden(row):
@@ -321,5 +342,11 @@ def native_output(stream, ref, display, sid, agent=None):
     else:
         event = codex.decode(row, (0, pos), display, sid, True)
         if event and event.parts:
-            return result(event.parts[0].body)
+            body = event.parts[0].body
+            item = obj(obj(row.get("payload")).get("item"))
+            if item.get("type") == "CommandExecution" and body:
+                error = display.clean(string(item.get("stderr")))
+                if error and not body.endswith(error):
+                    body += ("" if body.endswith("\n") else "\n") + error
+            return result(body)
     return result()

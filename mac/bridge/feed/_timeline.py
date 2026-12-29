@@ -213,6 +213,11 @@ class Starts:
         index, offset = pos[:2]
         log = feed._logs[index]
         if index != self.index or offset < self.low:
+            if offset > SEARCH and not log.compressed and b"\n" not in log.read(offset - SEARCH - 1, offset - 1):
+                # One spanning result fills the whole look-behind.
+                self.index, self.low = index, offset
+                self.found.clear()
+                return None
             self.index, self.low = index, max(0, offset - SEARCH)
             self.found.clear()
             marker = b'"call-started"' if feed._claude else b'"item_started"'
@@ -336,10 +341,15 @@ class Timeline:
         authority = checked = False
         context = None
         latest_turn = False
+        boundary = self.end
         for pos, line in _older(feed, self.end):
             self.oldest = pos
             if line is None:
-                line = feed._logs[pos[0]].line(pos[1])
+                # The previous offset is the exact end of a spanning row.
+                log = feed._logs[pos[0]]
+                end = boundary[1] if pos[0] == boundary[0] else log.end
+                line = log.line(pos[1]) if log.compressed else log.read(pos[1], end)
+            boundary = pos
             event = feed._record(pos, line)
             line = None
             if not event:
@@ -414,7 +424,8 @@ class Timeline:
                 if result or shell or (name and not event.provisional and starts.get(feed, pos, key)):
                     if name:
                         remember(pending, key, (*pending.get(key, ())[-3:], loc))
-                        if part.pictures:
+                        if part.pictures or (feed._claude and part.result and not part.body
+                                             and not part.answers and "kind" not in part.data):
                             # No body or image bytes. Avoid parsing a multi-MB result twice.
                             remember(media, loc, part)
                         if not part.result and not shell:
@@ -446,7 +457,23 @@ class Timeline:
                     row.cancel()
                 yield row
 
-    def page(self, feed, limit, before=None):
+    def restore(self, feed, floor):
+        # A page cursor can reach much further back than the initial
+        # snapshot. A floor without its call origins loses late results.
+        self.pages = self.backwards(feed, True)
+        for _ in range(CALLS):
+            row = next(self.pages, None)
+            if not row or row.origin.pos < floor:
+                self.peek = row
+                return floor == (*self.end, 0)
+            self.keep(row)
+            self.anchor = row.data["id"]
+            self.floor = row.origin.pos
+            if self.floor == floor:
+                return True
+        return False
+
+    def page(self, feed, limit, before=None, *, accept=None):
         seed = before is None
         if seed or not self.pages or self.anchor != before:
             self.pages = self.backwards(feed, seed)
@@ -460,6 +487,9 @@ class Timeline:
             row = self.peek or next(self.pages, None)
             self.peek = None
             if not row:
+                break
+            if accept and not accept(row.data):
+                self.peek = row
                 break
             self.keep(row, historical=not seed)
             items.append(row.data)
@@ -580,6 +610,8 @@ class Timeline:
                     origin = self._find(feed, event.pos, key, picture=bool(part.pictures and not feed._claude),
                                         canonical=part.fallback and self.authoritative)
                     if not origin and not (part.pictures and part.fallback):
+                        # Its call may still be waiting on the next page.
+                        self.pages = self.peek = None
                         feed.dropped_results += 1
                         continue
                 elif not origin and name and not event.provisional:

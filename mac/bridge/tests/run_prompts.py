@@ -1,4 +1,5 @@
 """Synthetic examples and saved lab frames only. No live terminal or Herdr calls."""
+import asyncio
 from dataclasses import replace
 from pathlib import Path
 import json
@@ -11,15 +12,17 @@ import tempfile
 import textwrap
 from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
 sys.path.insert(0, str(HERE))
 from trust_screens import trust_screen
+import actions
 import arbiter
 import herdr
 import prompts
+import terminal
 from actions import Action
 from prompts import Screen, State, Step, clear, composer, holds, live_lines, looks_open, parse, ready, selections
 from wire import Reject
@@ -62,6 +65,12 @@ def captured(path):
                   bool(scroll["offset_from_bottom"] or data["truncated"]))
 
 
+def repaint(view, old, new):
+    assert old in view.ansi
+    raw = view.ansi.replace(old, new)
+    return replace(view, ansi=raw, text=herdr.parser_text(raw), rows=max(view.rows, len(raw.splitlines())))
+
+
 def command_screen(agent, name):
     path = HERE / "prompt_screens/pages" / (agent + ".json")
     raw = "\n".join(json.loads(path.read_bytes())[name])
@@ -94,6 +103,54 @@ class PlanFiles(unittest.TestCase):
         parsed, pending, stamp, _ = herdr.inspect_dialog(self.pane, background=True)
         self.assertTrue(pending)
         return parsed, stamp
+
+    def test_quiet_frames(self):
+        self.pane.update(agent_status="idle")
+        quiet = REAL["claude-edit2"]
+        self.view.return_value = quiet
+        recognize = self.enterContext(patch.object(prompts, "recognize", wraps=prompts.recognize))
+        observe = self.enterContext(patch.object(arbiter.Record, "observe", autospec=True,
+                                                 side_effect=arbiter.Record.observe))
+
+        def look(*, fresh=True, pending=False, **options):
+            recognize.reset_mock()
+            _, waiting, stamp, _ = herdr.inspect_dialog(self.pane, background=True, **options)
+            self.assertEqual(waiting, pending)
+            self.assertEqual(recognize.call_count, int(fresh))
+            return stamp
+
+        self.assertEqual(look(), look(fresh=False))
+        self.assertEqual((self.view.call_count, observe.call_count), (2, 2))
+        for change in (dict(focused=False), dict(ansi=quiet.ansi + "\x1b[0m"),
+                       dict(rows=quiet.rows + 1), dict(cols=quiet.cols + 1)):
+            self.view.return_value = replace(self.view.return_value, **change)
+            look()
+            look(fresh=False)
+        self.pane.update(agent_session=dict(kind="id", value="next"))
+        look()
+        look(fresh=False)
+        look(command=True)
+        look()
+        with arbiter.record("term_plan") as record:
+            look(record=record)  # launch observation
+            recognize.reset_mock()
+            herdr.inspect_dialog(self.pane, record=record)
+            recognize.assert_called_once()
+        for change in (dict(launch_pending=True), dict(launch_pending=False, agent_status="working")):
+            self.pane.update(change)
+            look()
+            look()
+        self.pane.update(agent_status="idle")
+        look()
+        look(fresh=False)
+        self.view.return_value = REAL["claude-bash"]
+        approval = look(pending=True)
+        self.assertEqual(approval, look(pending=True))
+        self.view.return_value = quiet
+        self.assertNotEqual(approval, look())
+        self.view.return_value = frame("repainting")
+        look()
+        look()
 
     def test_scrolled_appearance_and_last_look(self):
         expected = None
@@ -193,6 +250,21 @@ class PlanFiles(unittest.TestCase):
         for old, new in [("↓", " ↓"), ("↓", ""), ("Yes, manually approve edits", "Yes, always"),
                          ("Would you like to proceed?", "Proceed?"), ("1. Yes", "2. Yes")]:
             self.assertIsNone(self.inspect(frame(self.top.text.replace(old, new)))[0])
+
+    def test_plan_code_is_literal(self):
+        middle = captured(self.fixtures / "middle.json")
+        compact = re.sub(r" *\| *", "|", self.markdown)
+        self.assertTrue(prompts.recognize("claude", middle).matches(compact))
+        for shown, other in [("echo hello | wc -c", "echo hello wc -c"),
+                             ("    run()", "run()"), ("echo  ok", "echo ok"),
+                             ("- flag", "flag"), ("echo $HOME", "echo $OTHER")]:
+            with self.subTest(shown=shown):
+                line = next(row for row in middle.ansi.splitlines() if "primary = " in row)
+                view = repaint(middle, line, "   " + shown)
+                self.path.write_text(self.markdown.replace('primary = "red"', shown))
+                self.assertEqual(self.inspect(view)[0].actions["2"], [Step(text="2")])
+                self.path.write_text(self.markdown.replace('primary = "red"', other))
+                self.assertIsNone(self.inspect(view)[0])
 
     def test_uncut_fallback_and_limits(self):
         screen = SCREENS["claude", "plan"]
@@ -734,6 +806,42 @@ def lab_prompt(agent, name):
 
 
 class LiveLayouts(unittest.TestCase):
+    def test_adjacent_preview(self):
+        for caption in ("Show details", "Show diff", "显示详情"):
+            with self.subTest(caption=caption):
+                edit, create = [repaint(LAB["codex", n], "Show details", caption) for n in ("edit", "create")]
+                first = parse("codex", edit)
+                self.assertEqual(first.actions["1"], [Step(text="y")])
+                for other in (create, repaint(edit, "Jupiter", "Neptune")):
+                    changed = parse("codex", other)
+                    self.assertNotEqual(first.prompt["fp"], changed.prompt["fp"])
+                clipped = lab_frame(edit.ansi.splitlines()[1:], edit.cols, edit.rows)
+                self.assertIsNone(parse("codex", clipped))
+                self.assertTrue(looks_open("codex", clipped))
+        edit = LAB["codex", "edit"]
+        changed_marker = repaint(edit, "    + Show details", "▶ 显示详情")
+        changed_line = repaint(changed_marker, "Jupiter", "Neptune")
+        self.assertNotEqual(parse("codex", changed_marker).prompt["fp"], parse("codex", changed_line).prompt["fp"])
+        two = frame("• Added notes.md (+1 -0)\n    1 +Notes\n    + Show diff\n\n" + edit.text)
+        self.assertNotEqual(parse("codex", two).prompt["fp"],
+                            parse("codex", repaint(two, "+Notes", "+Other")).prompt["fp"])
+
+    def test_plan_previews(self):
+        code = repaint(SCREENS["agy", "plan"], "tests pass.", "tests pass.\n    │ ```js\n    │ ...items,\n    │ ```")
+        self.assertIn("...items,", parse("agy", code).prompt["detail"])
+        for omission in ("… 6 more lines", "... 6 more lines", "… 6 more rows", "… 还有 6 行",
+                         "… 6 lines hidden", "…", "[6 more lines]", "6 lines hidden"):
+            with self.subTest(omission=omission):
+                view = repaint(SCREENS["agy", "plan"], "tests pass.", "tests pass.\n    │ " + omission)
+                self.assertIsNone(parse("agy", view))
+                self.assertTrue(looks_open("agy", view))
+        for heading in ("Proposed Plan", "Suggested Plan", "拟议方案"):
+            view = frame(heading + "\n  Step one\n\n" + SCREENS["codex", "plan"].text)
+            first = parse("codex", view)
+            changed = parse("codex", repaint(view, "Step one", "Step two"))
+            self.assertNotEqual(first.prompt["fp"], changed.prompt["fp"])
+            self.assertFalse(ready(first, changed, first.actions["2"][-1], None))
+
     def test_all_lab_frames(self):
         self.assertEqual(len(LAB), 101)
         for key, screen in LAB.items():
@@ -848,6 +956,30 @@ class LiveLayouts(unittest.TestCase):
         self.assertEqual(selections("claude", editor, ["1", "3"])[0], Step(["up"], commits=False))
         for agent, name in [("codex", "choice"), ("claude", "choice"), ("agy", "command")]:
             self.assertIsNone(selections(agent, read(agent, name), ["1"]))
+
+    def test_claude_ticks_and_write_in(self):
+        shots = dict(inputs("writein"))
+        for name, value in (("multiedit", "Tulip"), ("other1", "Yellow")):
+            view = input_screen(shots[name])
+            first = parse("claude", view)
+            ticked = frame(view.text.replace("2. [ ]", "2. [✔]"), view.cols)
+            self.assertEqual(parse("claude", ticked).state.checked, ("2",))
+            sequence = actions.steps(first, dict(options=["2"], text=value), "claude")
+            self.assertEqual([params.get("text") or params["keys"][0] for _, params, _ in sequence],
+                             ["2", "down", "down", "down", actions.paste(value), "down", "enter"])
+            for i, (target, draft) in enumerate(((1, None), (2, None), (3, None), (4, None),
+                                                   (4, value), (5, value)), 1):
+                step = sequence[i][2]
+                now = parse("claude", claude_repaint(ticked, target, draft))
+                self.assertTrue(ready(first, now, step, value), (name, target, draft))
+                self.assertFalse(ready(first, parse("claude", claude_repaint(view, target, draft)), step, value))
+                if draft:
+                    self.assertEqual(now.state.checked, ("2", "4"))
+                    self.assertFalse(ready(first, now, step, "changed"))
+            already = parse("claude", ticked)
+            self.assertEqual(selections("claude", already, ["2"], write_in=True), already.actions["text"])
+            self.assertEqual(selections("claude", first, [], write_in=True), first.actions["text"])
+            self.assertIsNone(selections("claude", already, ["4"], write_in=True))
 
     def test_resize_prose_and_append(self):
         for agent, narrow, wide in [("claude", "palette-60", "palette-120"),
@@ -1191,7 +1323,8 @@ class LiveLayouts(unittest.TestCase):
                 altered = permission_menu(screen, [labels[0], *middle, labels[-1], *suffix], flush=agent == "agy")
                 parsed = parse(agent, altered)
                 self.assertIsNotNone(parsed)
-                roles = ["accept"] + ["accept_more"] * len(middle) + ["reject"] + ["neutral"] * len(suffix)
+                roles = ["accept", "accept_more", "reject"] if agent == "codex" else [
+                    "accept", "neutral", "accept_more", "reject", "neutral"]
                 self.assertEqual([o["role"] for o in parsed.prompt["options"]], roles)
                 self.assertEqual(first.actions["1"], parsed.actions["1"])
                 self.assertNotEqual(first.base, parsed.base)
@@ -1252,6 +1385,224 @@ def inputs(agent):
 
 def input_screen(data):
     return lab_frame(data["ansi"], data["cols"], data["rows"], data.get("scrolled", False))
+
+
+def viewer_screen(*, path=False, tabs=1, readable=False, change=None, screen=herdr.screen):
+    data = json.loads((HERE / "prompt_screens/codex-viewer.json").read_text())
+    rows = data["rows"]
+    if path:
+        rows[-1] = data["path"]
+    elif readable:
+        rows[-2] += rows[-1].split("│")[1]
+        rows[-1] = rows[-1].split("│")[0] + "│ ↑/↓ read · f3 find · Tab link · ⌃x [ select"
+    if tabs == 2:
+        rows[0] = rows[0].replace("demo.html  × ", "demo.html  ×   notes.md  × ")
+    if change:
+        rows = change(rows)
+    with patch.object(herdr, "read", return_value=dict(text="\n".join(rows))):
+        return screen(dict(kind="codex", rect=data))
+
+
+class OrdinaryUse(unittest.TestCase):
+    def setUp(self):
+        root = self.enterContext(tempfile.TemporaryDirectory())
+        self.enterContext(patch.object(arbiter, "directory", return_value=Path(root)))
+        self.enterContext(patch.object(herdr, "foreground", return_value=1))
+        self.resolve = self.enterContext(patch.object(herdr, "resolve"))
+        self.screen = self.enterContext(patch.object(herdr, "screen"))
+        self.api = self.enterContext(patch.object(herdr, "api"))
+        self.enterContext(patch("actions.asyncio.sleep"))
+
+    def submit(self, agent, before, pasted, text, *, viewers=()):
+        from inbox import Inbox
+        writes = []
+        pane = dict(terminal_id="term_send", pane_id="p", kind=agent, agent_name=agent, agent_status="working",
+                    unsupported=False, agent_session=dict(kind="id", value="demo"), launch_pending=False,
+                    sequence=1, completion_seq=None, rect=dict(width=120, height=40))
+        self.resolve.return_value = pane
+        frames = iter([*viewers, before, pasted])
+        self.screen.return_value = next(frames)
+
+        async def io(fn, *args, **kwargs):
+            return fn(*args, **kwargs)
+
+        def issue(method, *, before_send, guard, **params):
+            with guard():
+                before_send()
+                writes.append((method, params.get("text", params.get("keys"))))
+                self.screen.return_value = next(frames, pasted)
+
+        self.api.side_effect = issue
+        worker = SimpleNamespace(inbox=Inbox(None), serial=1, stop=asyncio.Event(), io=io, loop=Mock())
+        request = dict(type="send", agent=agent, id=pane["terminal_id"], key=herdr.recipient(pane),
+                       nonce="ordinary", madeAt=actions.now(), text=text)
+        self.assertTrue(clear(agent, before))
+        self.assertFalse(looks_open(agent, before))
+        self.assertEqual(prompts.draft(agent, before), "")
+        self.assertFalse(looks_open(agent, pasted))
+        self.assertTrue(holds(agent, pasted, text))
+        asyncio.run(Action(worker, request).send(pane))
+        self.assertEqual(writes, [("pane.send_keys", ["esc"])] * len(viewers) +
+                         [("pane.send_text", actions.paste(text)), ("pane.send_keys", ["enter"])])
+
+    def test_codex_viewer(self):
+        data = dict(inputs("codex"))
+        before = input_screen(data["idle"])
+        for screens in ((viewer_screen(),), (viewer_screen(path=True), viewer_screen()),
+                        (viewer_screen(path=True, tabs=2), viewer_screen(readable=True, tabs=2))):
+            for view in screens:
+                self.assertTrue(view.codex_side)
+                self.assertTrue(clear("codex", view))
+                self.assertFalse(looks_open("codex", view))
+            self.submit("codex", before, input_screen(data["ascii"]), "A tiny note.", viewers=screens)
+        command = input_screen(dict(inputs("commands"))["codex-compact"])
+        self.submit("codex", before, command, "/compact", viewers=(viewer_screen(readable=True),))
+
+    def test_codex_viewer_evidence(self):
+        for change in (lambda rows: [rows[0].replace("×", "*"), *rows[1:]],
+                       lambda rows: [rows[0], rows[1].replace("│", " "), *rows[2:]],
+                       lambda rows: [*rows[:-1], rows[-1].replace("close", "cancel")],
+                       lambda rows: [*rows[:-1], rows[-1].split("│")[0] + "│ ⌃x s focus sidebar"]):
+            self.assertFalse(prompts.codex_viewer(viewer_screen(change=change)))
+        self.assertFalse(prompts.codex_viewer(replace(viewer_screen(), scrolled=True)))
+        self.assertFalse(prompts.codex_viewer(replace(viewer_screen(), codex_side=False)))
+
+    def test_viewer_escape_guard(self):
+        from inbox import Inbox
+        pane = dict(terminal_id="term_view", pane_id="p", kind="codex", agent_name="codex", agent_status="working",
+                    unsupported=False, agent_session=dict(kind="id", value="demo"), launch_pending=False,
+                    sequence=1, completion_seq=None, rect=dict(width=144, height=47))
+        self.resolve.return_value = pane
+        worker = SimpleNamespace(inbox=Inbox(None), serial=1, stop=asyncio.Event())
+        action = Action(worker, dict(type="send", id="term_view", agent="codex", key=herdr.recipient(pane),
+                                     nonce="viewer", madeAt=actions.now(), text="hello"))
+        keys = []
+
+        def issue(method, *, guard, before_send, **params):
+            with guard():
+                before_send()
+                keys.extend(params["keys"])
+        self.api.side_effect = issue
+        editor = input_screen(dict(inputs("codex"))["working"])
+        view = viewer_screen()
+        # The column disappeared before the write. Esc would stop the turn.
+        self.screen.side_effect = [view, editor]
+        with self.assertRaises(actions.Redraw):
+            action.no_prompt(pane)
+        self.assertEqual(keys, [])
+        self.screen.side_effect = None
+        for screen, count in ((view, 1), (view, 1), (viewer_screen(path=True), 2),
+                              (viewer_screen(tabs=2), 3), (viewer_screen(path=True, tabs=2), 3)):
+            self.screen.return_value = screen
+            with self.assertRaisesRegex(Reject, "prompt_pending"):
+                action.no_prompt(pane)
+            self.assertEqual(keys, ["esc"] * count)
+
+    def test_agy_queued_messages(self):
+        data = dict(inputs("agy"))
+        rows = data["queued"]["ansi"]
+        for queue in (["▸ Press Enter to continue"], ["▸ A very long message..."], ["▸ 📎 check attachments"],
+                      ["▸ /tmp  project folder", "  continued"],
+                      ["▸ Is that all?", "▸ Press Enter to", "  continue", "▸ 1. Yes"]):
+            head = [rows[0], *queue[:-1], queue[-1] + " (alt+m to send immediately)"]
+            for model in ("", " " * 84 + "Gemini Neon · high"):
+                before = lab_frame([*head, *rows[2:-1], rows[-1] + model], 143, 47)
+                pasted = lab_frame([*head, *data["ascii"]["ansi"]], 143, 47)
+                self.submit("agy", before, pasted, "A tiny note.")
+                self.assertTrue(prompts.safe_to_paste("agy", before))
+                self.assertTrue(holds("agy", repaint(pasted, "A tiny note.", "/tmp/log"), "/tmp/log"))
+                bad = repaint(before, "queued messages", "queued messages · enter to confirm")
+                self.assertFalse(clear("agy", bad))
+                self.assertTrue(looks_open("agy", bad))
+
+    def test_transcripts_and_pastes(self):
+        examples = (
+            "Should we try again?",
+            "1. Check the log\n2. Run tests",
+            "Press Enter to continue",
+            "Yes / No",
+            "⏺ /Users/demo/project",
+            "• /tmp/build.log\n• /tmp/report.txt",
+            "$ echo '>'\n>>> print('a → b')",
+            "Claude Code:\n❯ 1. Yes\n  2. No\nEsc to cancel",
+            "Codex:\n› 1. Yes, proceed\n  2. No\n↑/↓ select · Enter to confirm",
+            "Antigravity:\n> 1. Allow\n↑/↓ Navigate · enter Select",
+            "| Key | Result |\n| --- | --- |\n| Return | Yes |",
+            "Press Return to save the file.",
+            "按回车确认，然后检查结果。",
+            "按下回車鍵繼續",
+            "Use Enter to delete a row.",
+            "Enter to allow, Esc to cancel",
+            "Do you want to proceed?",
+            "Question 1/3: Choose a format",
+            "Keyboard shortcuts\nTry reverse-i-search.",
+            "The footer says: space to toggle",
+        )
+        for agent in ("claude", "codex", "agy"):
+            data = dict(inputs(agent))
+            working, ascii_view = (input_screen(data[k]) for k in ("working", "ascii"))
+            for text in examples:
+                with self.subTest(agent=agent, transcript=text):
+                    def above(view):
+                        rows = [*text.splitlines(), "", *view.ansi.splitlines()]
+                        return lab_frame(rows, view.cols, max(view.rows, len(rows)))
+                    self.submit(agent, above(working), above(ascii_view), "A tiny note.")
+                with self.subTest(agent=agent, paste=text):
+                    pasted = repaint(ascii_view, "A tiny note.", text.replace("\n", "\n  "))
+                    self.assertTrue(clear(agent, pasted))
+                    self.submit(agent, working, pasted, text)
+
+    def test_path_bullet_before_leading_path(self):
+        data = dict(inputs("commands"))["claude-path"]
+        view = input_screen(data)
+        text = "/Users/demo/example.txt is a sample path. Reply only PATHOK. No tools."
+        idle = dict(inputs("claude"))["idle"]
+        for bullet in ("⏺ /Users/demo/project", "⏺ /tmp", "• /tmp is the build folder",
+                       "⏺ /tmp  project folder", "❯ /tmp/test.log"):
+            for gap in ([], [""]):
+                with self.subTest(bullet=bullet, gap=gap):
+                    prefix = [bullet, *gap]
+                    self.submit("claude", lab_frame(prefix + idle["ansi"], 120, 40),
+                                lab_frame(prefix + view.ansi.splitlines(), 120, 40), text)
+
+    def test_running_agent_descriptions(self):
+        editor = ComposerTests().claude
+        footer = ("⏵⏵ bypass permissions on · 16 background tasks · esc to interrupt · ← 16 agents · ↓ to manage",
+                  "", "⏺ main", "◯ general-purpose  Document Press Enter to continue",
+                  "◯ Explore  Fix: enter to confirm · esc to cancel", "◯ Explore  How does esc to stop work?",
+                  "◯ Explore  1. Yes", "◯ Explore  ↑/↓ to navigate", "↓ 10 more")
+        before = editor(*footer)
+        self.assertEqual(composer("claude", before), "")
+        self.submit("claude", before, editor(*footer, field="❯\xa0hello"), "hello")
+        self.assertFalse(prompts.elsewhere("claude", before))
+        self.assertTrue(prompts.safe_to_paste("claude", before))
+        self.assertTrue(prompts.elsewhere("claude", editor(*footer, "esc to stop")))
+        for changed in (editor(*footer, "Press Enter to continue"), editor("enter to confirm", *footer),
+                        repaint(before, "⏺ main", "◯ main")):
+            self.assertFalse(clear("claude", changed))
+
+    def test_quoted_controls_before_command(self):
+        for agent in ("claude", "codex", "agy"):
+            prefix = ["⏺ The old dialog said: Press Enter to continue", ""]
+            idle = dict(inputs(agent))["idle"]
+            command = dict(inputs("commands"))[agent + "-compact"]
+            self.submit(agent, lab_frame(prefix + idle["ansi"], 120, 40),
+                        lab_frame(prefix + command["ansi"], 120, 40), "/compact")
+
+    def test_dim_queued_hint(self):
+        data = dict(inputs("claude"))
+        hint = "Press up to edit queued messages"
+        dim = "\x1b[2m" + hint + "\x1b[0m"
+        for name in ("queued", "streaming"):
+            original = input_screen(data[name])
+            view = repaint(original, "\x1b[7mP\x1b[0m\x1b[2m" + hint[1:] + "\x1b[0m", dim)
+            self.assertFalse(holds("claude", view, hint))
+            self.submit("claude", replace(view, focused=False), input_screen(data["ascii"]), "A tiny note.")
+            self.assertEqual(prompts.draft("claude", repaint(view, "Queued ·", "Finished ·")), hint)
+            for literal in (hint, "local " + dim, dim.replace("queued", "other")):
+                self.assertEqual(prompts.draft("claude", repaint(view, dim, literal)), herdr.parser_text(literal))
+        self.assertEqual(prompts.draft("claude", repaint(input_screen(data["ascii"]),
+                                                        "A tiny note.\x1b[0m\x1b[7m \x1b[0m", dim)), hint)
 
 
 class ComposerTests(unittest.TestCase):
@@ -1488,6 +1839,15 @@ class ComposerTests(unittest.TestCase):
         for footer in (("⚠ fugato-live: Codex · 2 running",), ("● Frege · 4m", "something new"), ("⚠ a: b", mode + " · something new")):
             self.assertIsNone(composer("claude", self.claude(*footer)))
         self.assertTrue(prompts.elsewhere("claude", self.claude("⚠ a: b", mode + " (shift+tab to cycle) · esc to stop")))
+        for notice in ("按回车确认", "Press Enter to allow", "Enter to delete", "Enter to confirm"):
+            with self.subTest(notice=notice):
+                for field in ("❯\xa0", "❯\xa0hello"):
+                    view = self.claude(notice, "? for shortcuts", field=field)
+                    self.assertIsNone(composer("claude", view))
+                    self.assertFalse(holds("claude", view, "hello"))
+                    self.assertTrue(looks_open("claude", view))
+                    self.assertFalse(prompts.framed("claude", view))
+                    self.assertFalse(prompts.safe_to_paste("claude", view))
 
     def dock(self, screen, width=60, rows=None):
         """The same screen with a plugin's pane beside its first rows, as Claude Code 2.1.354 paints it."""
@@ -1762,7 +2122,10 @@ class ComposerTests(unittest.TestCase):
                 with self.subTest(agent=agent, value=value):
                     cursor = "\x1b[7m \x1b[0m" if agent == "claude" else ""
                     ghost = (cursor + f"\x1b[{dim}m{value}\x1b[0m")
-                    for painted, wanted in [(ghost, ""), ("typed" + ghost, "typed"), (value + cursor, value)]:
+                    empty = agent == "claude" or agent == "codex" and value == "Ask Codex to do anything"
+                    suffix = "" if agent == "claude" else value
+                    for painted, wanted in [(ghost, "" if empty else value), ("typed" + ghost, "typed" + suffix),
+                                            (value + cursor, value)]:
                         screen = lab_frame(rows[:i] + [marker + painted] + rows[i+1:], 120, 40)
                         self.assertEqual(composer(agent, screen), wanted)
                         self.assertEqual(holds(agent, screen, value), wanted == value)
@@ -1771,6 +2134,21 @@ class ComposerTests(unittest.TestCase):
                         plain = replace(screen, ansi="")
                         self.assertIsNone(composer(agent, plain))
                         self.assertFalse(holds(agent, plain, value))
+
+    def test_recoloured_draft(self):
+        for agent in ("codex", "agy", "claude"):
+            view = input_screen(dict(inputs(agent))["ascii"])
+            for color in ("38;2;154;160;166", "2", "38;5;8"):
+                with self.subTest(agent=agent, color=color):
+                    grey = f"\x1b[{color}mA tiny note.\x1b[0m"
+                    local = repaint(view, "A tiny note.", grey)
+                    self.assertNotEqual(composer(agent, local), "")
+                    self.assertNotEqual(prompts.draft(agent, local), "")
+                    hidden = repaint(view, "A tiny note.", "hello" + grey)
+                    self.assertFalse(holds(agent, hidden, "hello"))
+                    hidden = lab_frame([""] * 10 + hidden.ansi.splitlines(), hidden.cols, hidden.rows + 10)
+                    self.assertFalse(prompts.paste_seen(agent, input_screen(dict(inputs(agent))["idle"]),
+                                                        hidden, "hello"))
 
     def test_no_colour_no_guess(self):
         for agent in ("claude", "codex", "agy"):
@@ -1840,6 +2218,24 @@ class ComposerTests(unittest.TestCase):
                     self.assertNotEqual(screen.text, changed.text)
                     self.assertFalse(holds(agent, changed, text))
 
+    def test_completion_marker_and_gap(self):
+        for agent, name, draft in (("claude", "claude-clear", "/cle"), ("codex", "codex-partial", "/comp")):
+            view = input_screen(dict(inputs("commands"))[name])
+            if agent == "claude":
+                view = repaint(view, "/clear", "/cle")
+            idle = input_screen(dict(inputs(agent))["idle"])
+            for marker in ("▶ ", "> ", "→ ", "▸ ", "◆ ", "  ", "➔", "** ", "✨️ ", "⏺ ", "• "):
+                with self.subTest(agent=agent, marker=marker):
+                    changed = repaint(view, prompts._MARKER[agent] + " /", marker + "/")
+                    self.assertFalse(holds(agent, changed, draft))
+                    self.assertTrue(looks_open(agent, changed))
+                    self.assertFalse(prompts.paste_seen(agent, idle, changed, draft))
+            rows = view.ansi.splitlines()
+            rows.insert(next(i for i, row in enumerate(rows) if "───" in row), "")
+            gap = lab_frame(rows, view.cols, view.rows + 1)
+            self.assertFalse(holds(agent, gap, draft))
+            self.assertTrue(looks_open(agent, gap))
+
     def test_dialog_controls_override_activity(self):
         working = {"claude": "✢ Thinking…", "agy": "⠋ Working...", "codex": "• Working (1s • esc to interrupt)"}
         for (agent, name), screen in {**SCREENS, **LAB}.items():
@@ -1855,8 +2251,13 @@ class ComposerTests(unittest.TestCase):
                              "↑/↓ Navigate · f full diff", "Press enter to confirm or esc to cancel",
                              "───────────\nWould you continue?", "───────────\n\nQuestion 1/3: Choose"):
                 with self.subTest(agent=agent, control=fragment):
-                    for suffix in ([spinner], idle, [spinner] + idle):
-                        self.assertFalse(clear(agent, lab_frame(fragment.splitlines() + suffix, 120, 60)))
+                    controls = fragment.splitlines()
+                    # A spinner alone cannot retire a dialog. A verified editor
+                    # separates transcript examples from controls beneath it.
+                    for rows in (controls + [spinner], idle + controls):
+                        self.assertFalse(clear(agent, lab_frame(rows, 120, 60)))
+                    for suffix in (idle, [spinner] + idle):
+                        self.assertTrue(clear(agent, lab_frame(controls + suffix, 120, 60)))
 
     def test_partial_and_foreign_frames(self):
         for agent in ("claude", "agy", "codex"):
@@ -2034,6 +2435,7 @@ class Safety(unittest.TestCase):
                 for cols in (45, 200):
                     resized = parse(agent, replace(screen, cols=cols))
                     self.assertEqual(first.base, resized.base)
+                    self.assertEqual(first.prompt["fp"], resized.prompt["fp"])
                 transcript = "Earlier 👩‍👩‍👧‍👦 · 👨🏾‍💻 · e\u0301 · \u2066note\u2069\u2028text\u2029end"
                 noisy = replace(screen, rows=screen.rows + 1, text=transcript + "\n" + screen.text,
                                 ansi=transcript + "\n" + screen.ansi)
@@ -2112,6 +2514,8 @@ class Safety(unittest.TestCase):
                             label = " ".join([prefix, str(rng.randrange(10000))] + words)
                             option["label"] = label if i < stop else "No, " + label
                             self.assertEqual(option["role"], "accept_more" if i < stop else "neutral")
+                            if prefix == "No," and agent != "codex":
+                                option["role"] = "neutral"
                         labels = [o["label"] + (f" ({o['hint']})" if agent == "codex" else "")
                                   for o in expected]
                         changed = permission_menu(screen, labels, int(first.state.focus), flush=agent == "agy")
@@ -2151,8 +2555,11 @@ class Safety(unittest.TestCase):
                     self.assertIsNotNone(parsed)
                     self.assertEqual(parsed.state.focus, str(n+2))
                     self.assertEqual([o["label"] for o in parsed.prompt["options"]], labels)
+                    roles = ["accept_more"] * n
+                    if n >= 4:
+                        roles[3] = "neutral"  # No / No, ask later
                     self.assertEqual([o["role"] for o in parsed.prompt["options"]],
-                                     ["accept"] + ["accept_more"] * n + ["reject"])
+                                     ["accept"] + roles + ["reject"])
                     self.assertEqual(parsed.actions, {str(i): [Step(text=str(i))] for i in range(1, n+3)})
                     self.assertIsNone(parse(agent, permission_menu(screen, labels, 0)))
                     if n:
@@ -2168,7 +2575,7 @@ class Safety(unittest.TestCase):
                   "Different decline (d)", "No, and tell Codex what to do differently (esc)"]
         parsed = parse("codex", permission_menu(codex, labels))
         self.assertEqual([opt["role"] for opt in parsed.prompt["options"]],
-                         ["accept", "accept_more", "accept_more", "reject", "reject"])
+                         ["accept", "accept_more", "accept_more", "neutral", "reject"])
         self.assertEqual([opt["hint"] for opt in parsed.prompt["options"]], ["y", "p", "a", "d", "esc"])
         self.assertEqual(parsed.actions["3"], [Step(text="a")])
         self.assertEqual(parsed.actions["4"], [Step(text="d")])
@@ -2234,6 +2641,10 @@ class Safety(unittest.TestCase):
             parsed = parse(agent, permission_menu(REAL[name], rows))
             self.assertEqual([o["role"] for o in parsed.prompt["options"]],
                              ["accept", "accept_more", "accept_more", "reject", "neutral"])
+            for denial in ("No, always deny this", "Deny from now on"):
+                changed = parse(agent, permission_menu(REAL[name], [rows[0], denial, rows[-2]]))
+                self.assertEqual([o["role"] for o in changed.prompt["options"]], ["accept", "neutral", "reject"])
+                self.assertEqual(changed.actions["3"], [Step(text="3")])
         for labels in (["Yes", "No, and tell Claude what to do differently"],
                        ["Yes", "No", "Permission 3", "No"]):
             self.assertIsNone(parse("claude", permission_menu(REAL["claude-hook-bash"], labels)))
@@ -2280,6 +2691,10 @@ class Safety(unittest.TestCase):
         before = parse("codex", permission_menu(screen, net))
         self.assertEqual(before.actions["2"], [Step(text="d")])
         self.assertEqual(before.prompt["options"][1]["role"], "neutral")
+        for denial in (block.replace("block", "ban"), block.replace("in the future", "permanently")):
+            changed = parse("codex", permission_menu(screen, [net[0], denial, net[2]]))
+            self.assertEqual([o["role"] for o in changed.prompt["options"]], ["accept", "neutral", "reject"])
+            self.assertEqual(changed.actions["3"], [Step(keys=["esc"])])
         for old, new in [("updates.example.org", "updates.example.org\n  other"),
                          ("Yes, just this once", "Yes, proceed"), ("Reason:", "$")]:
             self.assertIsNone(read("codex", "network", (old, new)))
@@ -3016,9 +3431,13 @@ class AskScreens(unittest.TestCase):
             first_row = next(j for j, row in enumerate(rows) if row.startswith("> 1."))
             for start in range(rows.index("Question"), first_row + 1):
                 partial = parse("agy", frame("\n".join(rows[start:])))
+                if not any(row.strip() for row in rows[start:first_row]):
+                    self.assertIsNone(partial)
+                    continue
                 self.assertTrue(partial.preview and partial.prompt["more"])
                 self.assertEqual(partial.prompt["options"], original.prompt["options"])
-            self.assertNotIn("step", partial.prompt)
+                if start > rows.index("Question") + 3:
+                    self.assertNotIn("step", partial.prompt)
 
     def test_agy_write_in(self):
         for prefix, entered, typed in (("own", "2", "3"), ("ownm", "3", "4")):
@@ -3079,7 +3498,9 @@ class AskScreens(unittest.TestCase):
         bar = next(i for i, row in enumerate(rows) if row.startswith("  │ "))
         first = next(i for i, row in enumerate(rows) if row.startswith("  ❯ 1."))
         third = next(i for i, row in enumerate(rows) if row.startswith("    3."))
-        for part in (rows[bar+1:], rows[first:], rows[:bar]+rows[first:], rows[:third]+["  ↓", "", rows[-1]]):
+        for part in (rows[first:], rows[:bar]+rows[first:]):
+            self.assertIsNone(parse("claude", frame("\n".join(part))))
+        for part in (rows[bar+1:], rows[:third]+["  ↓", "", rows[-1]]):
             question = parse("claude", frame("\n".join(part)))
             self.assertTrue(question.preview and question.prompt["more"])
             self.assertEqual(question.actions["1"], [Step(text="1")])
@@ -3089,6 +3510,35 @@ class AskScreens(unittest.TestCase):
         self.assertTrue(parse("claude", long).preview)
         self.assertIsNone(parse("claude", frame("\n".join(rows).replace("    2.", "    5."))))
         self.assertIsNone(parse("claude", frame("\n".join(rows).replace("旧的搜索服务", "Password: "))))
+
+    def test_question_without_stem(self):
+        for agent, view in (("claude", REAL["claude-question"]), ("agy", REAL["agy-question"]),
+                            ("codex", self.view("codex", "one-1-open"))):
+            rows = view.ansi.splitlines()
+            start = next(i for i, row in enumerate(rows) if re.match(r"^ *[›❯>] 1\. ", herdr.parser_text(row)))
+            cut = lab_frame(rows[start:], view.cols, view.rows)
+            with self.subTest(agent=agent):
+                self.assertTrue(looks_open(agent, cut))
+                self.assertIsNone(parse(agent, cut))
+
+    def test_ambiguous_long_labels(self):
+        view = REAL["claude-question"]
+        rows = view.ansi.splitlines()
+        start = next(i for i, row in enumerate(rows) if "Which output format should be used?" in row)
+        for i, tail in enumerate(("同意", "不同意")):
+            index = start + 1 + i * 2
+            label = "旧" * 512 + tail
+            parts = [label[j:j+55] for j in range(0, len(label), 55)]
+            rows[index] = rows[index].replace(("JSON", "CSV")[i], parts[0]) + "".join(
+                "\n       " + part for part in parts[1:])
+            rows[index+1] = "       \x1b[0m\x1b[38;2;168;168;168m请选择\x1b[0m"
+        clipped = lab_frame(rows[start-3:], view.cols, view.rows)
+        self.assertTrue(looks_open("claude", clipped))
+        self.assertIsNone(parse("claude", clipped))
+        rows[start+1] = rows[start+1].replace("旧", "新", 1)
+        visible = parse("claude", lab_frame(rows[start-3:], view.cols, view.rows))
+        self.assertTrue(visible.preview)
+        self.assertEqual(visible.actions["2"], [Step(text="2")])
 
     def test_long_write_in_and_multi(self):
         view = self.view("claude", "long-1")
@@ -3168,6 +3618,29 @@ class AskScreens(unittest.TestCase):
         self.assertFalse(draft.queue_frame)
         self.assertNotEqual(draft.prompt["fp"], folded.prompt["fp"])
 
+    def test_changed_queue_caption(self):
+        view = self.view("codex", "timer-1-counting")
+        for old, new in (("Working", "Thinking"), ("to answer", "to respond"),
+                         ("to answer", "回答问题"), ("to answer", "to delete")):
+            with self.subTest(new=new):
+                changed = repaint(view, old, new)
+                self.assertTrue(looks_open("codex", changed))
+                self.assertFalse(clear("codex", changed))
+                self.assertFalse(prompts.safe_to_paste("codex", changed))
+                parsed = parse("codex", changed)
+                if new in ("Thinking", "to respond"):
+                    self.assertEqual(parsed.prompt, parse("codex", view).prompt)
+                    self.assertTrue(parsed.queue_frame)
+                else:
+                    self.assertIsNone(parsed)
+
+    def test_named_shortcuts(self):
+        for key, data in actions.QUEUE_KEYS.items():
+            self.assertEqual(terminal.KEYS[key], data.encode())
+            self.assertEqual(terminal.KEYS[key.replace("+", "-")], data.encode())
+        self.assertEqual(terminal.KEYS["f2"], b"\x1bOQ")
+        self.assertEqual(terminal.KEYS["f4"], b"\x1bOS")
+
     def test_queue_header(self):
         for first in ("长"*72, "甲。乙", "哪种？", "Done!", "First. Next", "Yes?"):
             title, header = prompts._queue_title(["  " + first, "  下面的内容"], 148)
@@ -3194,9 +3667,74 @@ class AskScreens(unittest.TestCase):
         self.assertEqual(part.prompt["fp"], first.prompt["fp"])
         self.assertEqual(part.prompt["options"], first.prompt["options"])
         part = parse("codex", frame(text[text.index("  › 1."):]))
-        self.assertTrue(part.preview and part.prompt["more"])
-        self.assertEqual(part.prompt["options"], first.prompt["options"])
-        self.assertNotIn("step", part.prompt)
+        self.assertIsNone(part)
+        # The footer says more questions follow, but the crop lost the position.
+        ambiguous = frame(text[text.index("  Which colour?"):])
+        self.assertIsNone(parse("codex", ambiguous))
+        self.assertTrue(looks_open("codex", ambiguous))
+        self.assertFalse(clear("codex", ambiguous))
+
+    def test_same_question_twice(self):
+        def same(name):
+            view = self.view("codex", name)
+            for old, new in (("fruits", "colour"), ("Apple", "Red"), ("Pear", "Green"), ("Plum", "Blue")):
+                view = repaint(view, old, new)
+            return view
+        folded, first, second = [parse("codex", same(n)) for n in ("0-folded", "1-open", "3-next")]
+        self.assertEqual(folded.prompt, first.prompt)
+        self.assertEqual(first.prompt["options"], second.prompt["options"])
+        self.assertNotEqual(first.base, second.base)
+        self.assertNotEqual(first.prompt["fp"], second.prompt["fp"])
+        self.assertFalse(ready(first, second, Step(keys=["enter"], before=first.state), None))
+        with tempfile.TemporaryDirectory() as tmp, patch.object(arbiter, "directory", return_value=Path(tmp)):
+            with arbiter.record("term_twice") as record:
+                before = record.observe("k", first)
+                record.claim("test")
+                after = record.observe("k", second)
+                self.assertNotEqual(before[0], after[0])
+                self.assertFalse(after[2])
+                record.claim("again")
+                # Codex took the waiting answer. The transcript still identifies question two.
+                text = same("3-next").text
+                shrunk = text[:text.index("• Messages")] + text[text.index("• Queued"):]
+                remaining = parse("codex", frame(shrunk))
+                self.assertEqual(remaining.base, second.base)
+                self.assertEqual(remaining.prompt["fp"], second.prompt["fp"])
+                claimed = record.observe("k", remaining)
+                self.assertTrue(claimed[2])
+                crop = frame(text[text.index("• Queued"):])
+                cropped = parse("codex", crop)
+                self.assertNotEqual(cropped.prompt["fp"], first.prompt["fp"])
+                self.assertFalse(ready(first, cropped, Step(keys=["enter"], before=first.state), None))
+                self.assertEqual(cropped.prompt["fp"], second.prompt["fp"])
+                self.assertEqual(record.observe("k", cropped), claimed)
+
+            # A delayed answer to the first question must fail the last look.
+            pane = dict(kind="codex", terminal_id="term_late", pane_id="p", agent_status="working",
+                        agent_name="codex", unsupported=False, rect=dict(width=120, height=40))
+            worker = SimpleNamespace(inbox=Mock(online=True), serial=1, stop=asyncio.Event())
+            action = Action(worker, dict(type="answer", id=pane["terminal_id"], nonce="late",
+                                         option="1", fp=first.prompt["fp"]))
+            with (arbiter.record(action.tid) as record, patch.object(herdr, "screen", return_value=crop),
+                  patch.object(herdr, "resolve", return_value=pane), patch.object(herdr, "foreground", return_value=1)):
+                stamp = record.observe(herdr.recipient(pane), first)
+                with self.assertRaisesRegex(Reject, "prompt_changed"):
+                    action.check_answer(record, pane, first, first.actions["1"][0], 0, stamp, 1)
+
+    def test_cropped_queue_claim(self):
+        view = self.view("codex", "3-next")
+        second = parse("codex", view)
+        rows = view.ansi.splitlines()
+        with tempfile.TemporaryDirectory() as tmp, patch.object(arbiter, "directory", return_value=Path(tmp)):
+            with arbiter.record("term_queue") as record:
+                record.observe("k", second)
+                record.claim("sent")
+                stamp = record.stamp()
+                for start in range(1, view.text[:view.text.index("• Queued")].count("\n") + 1):
+                    cropped = parse("codex", lab_frame(rows[start:], view.cols, view.rows))
+                    self.assertIsNotNone(cropped, start)
+                    self.assertEqual(cropped.prompt["fp"], second.prompt["fp"], start)
+                    self.assertEqual(record.observe("k", cropped), stamp, start)
 
 
 class CommandScreens(unittest.TestCase):
@@ -3209,6 +3747,10 @@ class CommandScreens(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.views = {}
+        cls.resume = {}
+        for name, data in json.loads((HERE / "prompt_screens/agy-resume.json").read_bytes()).items():
+            raw = "\n".join(data["rows"])
+            cls.resume[name] = Screen(herdr.parser_text(raw), raw, data["cols"], len(data["rows"]), False)
         for path in (HERE / "prompt_screens/menus").glob("*.json"):
             for name, rows in json.loads(path.read_text()).items():
                 raw = "\n".join(rows)
@@ -3217,6 +3759,207 @@ class CommandScreens(unittest.TestCase):
                 if path.stem == "claude":
                     raw, _ = prompts.undock(raw)
                 cls.views[path.stem, name] = Screen(herdr.parser_text(raw), raw, 148, 42, False)
+
+    def test_agy_resume(self):
+        menus = {}
+        for name, view in self.resume.items():
+            with self.subTest(name=name):
+                first = menus[name] = prompts.recognize("agy", view)
+                self.assertIsNotNone(first)
+                self.assertTrue(looks_open("agy", view))
+                self.assertEqual(first, parse("agy", replace(view, cols=180)))
+                p = first.prompt
+                self.assertEqual((p["kind"], p["title"]), ("menu", "Conversations"))
+                self.assertIn("Other" if name == "other" else "CLI", p["note"])
+                self.assertEqual(len(p["options"]), 6 if name == "typed" else 10)
+                self.assertEqual(first.state.focus, "2" if name == "page2-down" else "1")
+                self.assertEqual(first.actions["esc"], [Step(keys=["esc"])])
+                second = name.startswith("page2")
+                self.assertEqual(p["flip"], ["prev", "next"] if second else ["next"])
+                self.assertEqual(p["range"], {"typed": "1-10 / 28", "other": "1-10 / 17"}.get(
+                    name, "11-20 / 1658" if second else "1-10 / 1658"))
+                for i, row in enumerate(p["options"], 1):
+                    self.assertEqual(row["id"], str(i))
+                    self.assertEqual(row["current"], i == 1 and name in ("open", "cleared"))
+                    self.assertNotIn("[CURRENT]", row["label"])
+                    self.assertRegex(row["note"], r"\d+ steps +(?:\d+h ago|Dec +\d+)")
+        self.assertEqual(menus["open"], menus["cleared"])
+        self.assertEqual(menus["open"].prompt["options"][1]["note"].split(), ["bridge", "22", "steps", "9h", "ago"])
+        typed = menus["typed"].prompt
+        self.assertIn("penc", typed["note"])
+        self.assertTrue(typed["options"][1]["label"].endswith("…"))
+        self.assertTrue(typed["options"][1]["note"].startswith("riverriverrive…"))
+        self.assertIn("└", typed["options"][2]["note"])
+        second = menus["page2"]
+        self.assertEqual([s.keys for s in second.actions["2"]], [["down"], ["enter"]])
+        self.assertEqual([s.keys for s in second.actions["9"]], [["down"]]*8 + [["enter"]])
+        self.assertTrue(ready(second, menus["page2-down"], second.actions["2"][-1], None))
+        for other in ("open", "other", "typed", "page2"):
+            self.assertFalse(ready(second, menus[other], second.actions["2"][-1], None))
+        for old, new in (("11-20", "21-30"), ("23 steps", "24 steps"), ("letter", "letters")):
+            changed = parse("agy", repaint(self.resume["page2-down"], old, new))
+            self.assertFalse(ready(second, changed, second.actions["2"][-1], None))
+        for old, new in (("Go back", "Approve"), ("Select", "Grant"), ("11-20", "20-11"),
+                         ("11-20", "11-21"), ("11-20", "11-19"), ("1658 items", "19 items")):
+            self.assertIsNone(parse("agy", repaint(self.resume["page2"], old, new)))
+
+    def test_exact_command_override(self):
+        for agent, name in (("agy", "skills"), ("codex", "help"), ("claude", "help")):
+            shown = self.views[agent, name + "-typed"]
+            idle = input_screen(dict(inputs(agent))["idle"])
+            self.assertTrue(prompts.paste_seen(agent, idle, shown, "/" + name), agent)
+        self.assertTrue(prompts.safe_to_paste("agy", input_screen(dict(inputs("agy"))["working"])))
+        view = self.views["agy", "skills-typed"]
+        rows = view.ansi.splitlines()
+        plain = lab_frame(rows[:3] + [rows[-1]], view.cols, view.rows)
+        self.assertFalse(holds("agy", plain, "/skills"))
+        self.assertTrue(holds("agy", plain, "/skills reload"))
+
+    def test_menu_flip(self):
+        for name in ("model", "theme"):
+            for position in ("open", "down"):
+                menu = parse("codex", self.views["codex", name+"-"+position])
+                self.assertTrue(menu.prompt["more"])
+                self.assertNotIn("flip", menu.prompt)
+                for option in ("next", "prev"):
+                    with self.assertRaises(Reject):
+                        actions.steps(menu, dict(option=option), "codex")
+        for agent, name, key in (("claude", "resume", "pagedown"), ("agy", "resume", "right")):
+            first = parse(agent, self.views[agent, name+"-open"])
+            down = parse(agent, self.views[agent, name+"-down"])
+            self.assertEqual(first.prompt["flip"], ["next"])
+            self.assertEqual(first.actions["next"], [Step(keys=[key])])
+            self.assertFalse(prompts.flipped(first, down, "next"))
+            self.assertFalse(prompts.flipped(first, first, "next"))
+            if agent == "claude":
+                self.assertEqual(first.prompt["range"], "1-10 / 49")
+                self.assertEqual(first.prompt["range"], down.prompt["range"])
+        opened, second, moved, other, typed = (parse("agy", self.resume[n]) for n in
+                                               ("open", "page2", "page2-down", "other", "typed"))
+        self.assertEqual(other.actions["next"][0].keys, ["right"])
+        self.assertEqual(typed.actions["next"][0].keys, ["right"])
+        for before, after, direction, key in ((opened, second, "next", "right"), (second, opened, "prev", "left")):
+            self.assertEqual(actions.steps(before, dict(option=direction), "agy"),
+                             [("pane.send_keys", dict(keys=[key]), Step(keys=[key]))])
+            self.assertTrue(prompts.flipped(before, after, direction))
+            for unchanged in (before, other, typed, None):
+                self.assertFalse(prompts.flipped(before, unchanged, direction))
+        self.assertFalse(prompts.flipped(second, moved, "next"))
+        last = parse("agy", repaint(self.resume["page2"], "1658 items", "20 items"))
+        self.assertEqual(last.prompt["flip"], ["prev"])
+        resume = command_screen("claude", "resume")
+        self.assertIsNone(parse("claude", repaint(resume, "↓ 40 more", "↑ 40 more")))
+        middle = repaint(repaint(resume, "1 of 49", "11 of 49"), "↓ 40 more", "↓ 30 more")
+        middle = repaint(middle, "    xxxx", "    xxxx\n    ↑ 10 more")
+        parsed = parse("claude", middle)
+        self.assertEqual(parsed.prompt["range"], "11-19 / 49")
+        self.assertEqual(parsed.prompt["flip"], ["prev", "next"])
+        for menu, direction in ((opened, "prev"), (last, "next"), (other, "prev")):
+            with self.assertRaises(Reject):
+                actions.steps(menu, dict(option=direction), "agy")
+
+    @staticmethod
+    def claude_resume(start, focus, total=49):
+        footer = "  space to preview · enter to resume · ctrl+a to show all projects · ctrl+b to only show current branch · ctrl+r to rename · esc to close"
+        rows = ["▔"*140, f"  Resume session ({focus} of {total})", "", "  ⌕ type to search", ""]
+        if start > 1:
+            rows.append(f"    ↑ {start-1} more")
+        for n in range(start, start+11):
+            rows += [("  ❯ " if n == focus else "    ") + f"Example {n}", "    1 hour ago · main · 2KB", ""]
+        if start+10 < total:
+            rows.append(f"    ↓ {total-start-10} more")
+        return frame("\n".join([*rows, "", footer]), 140)
+
+    def test_claude_page_keys(self):
+        # Page Down advances the selection by eleven. The caret stays at
+        # the bottom until Page Up puts it at the top of the new window.
+        def menu(start, focus, total=49):
+            return parse("claude", self.claude_resume(start, focus, total))
+        first, second, third = menu(1, 1), menu(2, 12), menu(13, 23)
+        for before, after, direction, key in (
+                (first, second, "next", "pagedown"), (second, third, "next", "pagedown"),
+                (third, menu(24, 34, 82), "next", "pagedown"), (second, first, "prev", "pageup"),
+                (third, menu(12, 12), "prev", "pageup"), (menu(35, 45), menu(39, 49), "next", "pagedown")):
+            self.assertEqual(actions.steps(before, dict(option=direction), "claude"),
+                             [("pane.send_text", dict(text=terminal.KEYS[key].decode()), Step(keys=[key]))])
+            self.assertTrue(prompts.flipped(before, after, direction))
+        for changed in (menu(1, 2), menu(2, 11), third, menu(2, 12, 48),
+                        parse("claude", repaint(self.claude_resume(2, 12), "Example 3", "Changed"))):
+            self.assertFalse(prompts.flipped(first, changed, "next"))
+
+    def test_other_page_keys(self):
+        # With 17 conversations, the second ten overlap the first ten.
+        first = parse("agy", self.resume["other"])
+        rows = self.resume["other"].ansi.splitlines()
+        rows[29:39] = rows[36:39] + [("> " if n == 11 else "  ") + f"Old session {n}     7 steps   Dec 1"
+                                     for n in range(11, 18)]
+        rows[39] = rows[39].replace("1-10", "8-17")
+        last = parse("agy", lab_frame(rows, 120, 44))
+        self.assertEqual(last.prompt["flip"], ["prev"])
+        self.assertEqual(last.actions["prev"], [Step(keys=["left"])])
+        self.assertTrue(prompts.flipped(first, last, "next"))
+        self.assertTrue(prompts.flipped(last, first, "prev"))
+        self.assertFalse(prompts.flipped(first, replace(last, state=State("3")), "next"))
+
+    def test_resume_titles(self):
+        # Scrolling can reveal a second copy of the target just before Return.
+        first = parse("claude", self.claude_resume(1, 1))
+        shifted = self.claude_resume(2, 11)
+        duplicate = parse("claude", repaint(shifted, "Example 12", "Example 11"))
+        enter = first.actions["11"][-1]
+        self.assertTrue(ready(first, parse("claude", shifted), enter, None))
+        self.assertFalse(ready(first, duplicate, enter, None))
+        for agent, view in (("claude", self.claude_resume(1, 1)), ("agy", self.resume["page2"])):
+            with self.subTest(agent=agent):
+                rows = view.ansi.splitlines()
+                titles = [i for i, row in enumerate(rows) if ("Example " if agent == "claude" else " steps") in row]
+                rows[titles[2]] = rows[titles[1]]
+                duplicated = lab_frame(rows, view.cols, view.rows)
+                menu = parse(agent, duplicated)
+                self.assertEqual(len(menu.menu_rows), len(titles))
+                self.assertEqual([o["id"] for o in menu.prompt["options"]][:2], ["1", "4"])
+                self.assertFalse({"2", "3"} & menu.actions.keys())
+                self.assertEqual([s.keys for s in menu.actions["4"]], [["down"]]*3 + [["enter"]])
+                self.assertEqual(menu.prompt["flip"], parse(agent, view).prompt["flip"])
+                label = menu.menu_rows[1][1]
+                renamed = repaint(duplicated, label, "Can I change permissions?")
+                self.assertNotEqual(parse(agent, renamed).prompt["fp"], menu.prompt["fp"])
+                rows = renamed.ansi.splitlines()
+                if agent == "agy":
+                    rows[titles[2]] = rows[titles[2]].replace("23 steps", "33 steps")
+                else:
+                    rows[titles[2]+1] = rows[titles[2]+1].replace("1 hour", "2 hours")
+                different = parse(agent, lab_frame(rows, view.cols, view.rows))
+                self.assertEqual(len(different.prompt["options"]), len(titles))
+                self.assertEqual(different.prompt["options"][1]["label"], "Can I change permissions?")
+                self.assertIn("2", different.actions)
+                self.assertIn("3", different.actions)
+
+    def test_flip_claim(self):
+        root = self.enterContext(tempfile.TemporaryDirectory())
+        self.enterContext(patch.dict(os.environ, HERDR_LINK_SHARED=root))
+        screen = self.enterContext(patch.object(herdr, "screen", return_value=self.resume["open"]))
+        self.enterContext(patch.object(herdr, "api", side_effect=AssertionError("no controller")))
+        p = dict(terminal_id="term_list", pane_id="p", kind="agy", unsupported=False)
+        worker = SimpleNamespace(inbox=SimpleNamespace(online=True), serial=1)
+        for direction, name in (("next", "page2"), ("prev", "open")):
+            first, _, stamp, _ = herdr.inspect_dialog(p)
+            self.assertFalse(stamp[2])
+            action = Action(worker, dict(type="answer", id=p["terminal_id"], nonce="flip_once",
+                                         option=direction, fp=first.prompt["fp"]))
+            action.claim = "ours"
+            with arbiter.record(action.tid) as record:
+                record.claim(action.claim)
+            self.assertEqual(action.evidence(p, first), (None, None))
+            screen.return_value = self.resume[name]
+            signal, (after, pending, current) = action.evidence(p, first)
+            self.assertEqual(signal, "flip")
+            self.assertTrue(pending)
+            self.assertFalse(current[2])
+            self.assertEqual(after, parse("agy", self.resume[name]))
+            with arbiter.record(action.tid) as record:
+                with self.assertRaisesRegex(Reject, "prompt_changed"):
+                    action.check_answer(record, p, first, first.actions[direction][0], 0, stamp, 1)
 
     def test_every_command(self):
         self.assertEqual(len(self.views), 90)
@@ -3295,7 +4038,9 @@ class CommandScreens(unittest.TestCase):
                         rows.insert(-3, danger)
                         changed = frame("\n".join(rows))
                         self.assertIsNone(prompts.navigation(agent, None, changed))
-                        self.assertTrue(prompts.navigation(agent, None, changed, command=True))
+                        owned = prompts.navigation(agent, None, changed, command=True)
+                        self.assertEqual(bool(owned), danger != "1. Allow once")
+                        self.assertNotEqual(owned, prompts.navigation(agent, None, view, command=True))
         view = command_screen("claude", "resume")
         parsed = parse("claude", view)
         self.assertEqual(parsed.prompt["kind"], "menu")
@@ -3313,17 +4058,37 @@ class CommandScreens(unittest.TestCase):
             self.assertFalse(prompts.navigation(agent, None, frame(text)))
             self.assertTrue(nav(text))
             self.assertEqual(nav(text), nav("Garden report\n12:32  ⠼  84%\nResults"))
-            self.assertEqual(nav(text), nav("Garden report  ⠼ Loading…\nUpdates"))
+            self.assertEqual(nav(text), nav("Garden report  ⠼ Loading…\nResults"))
+            self.assertNotEqual(nav(text), nav("Garden report  ⠼ Loading…\nUpdates"))
             self.assertNotEqual(nav(text), nav("Garden tools\nResults"))
-            self.assertEqual(nav(text), nav(text.replace("Results", "Another item")))
+            self.assertNotEqual(nav(text), nav(text.replace("Results", "Another item")))
             self.assertEqual(nav(text), nav("─"*72 + "\nGarden report\n███  60%\nResults"))
             for danger in ("Payment", "Log-in", "Sign in", "Do you trust this?",
                            "Purchase credits", "Password:", "Allow edits", "Permission request",
                            "Grant access", "Confirm", "请授权", "esc to interrupt", "Folder access"):
-                self.assertEqual(nav(text), nav(text + "\n" + danger), (agent, danger))
+                self.assertNotEqual(nav(text), nav(text + "\n" + danger), (agent, danger))
             raw = trust_screen(agent)
             ask = Screen(herdr.parser_text(raw), raw, 120, 40, False)
             self.assertIsNone(prompts.navigation(agent, parse(agent, ask), ask, command=True))
+
+    def test_replaced_report(self):
+        from inbox import Inbox
+        for agent in self.menus:
+            with self.subTest(agent=agent):
+                inbox = Inbox(None)
+                inbox.live.set()
+                p = dict(terminal_id="term_report", pane_id="p", kind=agent, agent_status="idle",
+                         unsupported=False, launch_pending=False, completion_seq=None)
+                inbox.command(p, "/details")
+                stamp = ("same", 1, False)
+                inbox.observe(p, None, True, stamp, frame("Garden report\nResults"))
+                self.assertIn("term_report", inbox.pages)
+                changed = frame("Garden report\nDelete all files?\n  1. Yes\n  2. No\nenter to confirm · esc to cancel")
+                self.assertTrue(looks_open(agent, changed))
+                self.assertIsNone(prompts.navigation(agent, None, changed, command=True))
+                inbox.observe(dict(p, agent_status="blocked"), None, True, stamp, changed)
+                self.assertFalse(inbox.pages)
+                self.assertFalse(inbox.menus)
 
     def test_child_lists(self):
         text = self.views["codex", "model2-open"].text
@@ -3361,6 +4126,55 @@ class CommandScreens(unittest.TestCase):
             self.assertTrue(looks_open("claude", page))
             self.assertIsNone(parse("claude", page))
 
+    def test_picker_action_and_tab(self):
+        for agent, command, option, old, new in [
+                ("codex", "model2", "5", " session · ", " default · s session · "),
+                ("codex", "permissions", "4", "select", "remove"),
+                ("agy", "resume", "2", "Select", "Delete"),
+                ("claude", "model", "3", "xHigh", "low"),
+                ("claude", "model", "3", "save", "delete")]:
+            with self.subTest(agent=agent, command=command, new=new):
+                first = parse(agent, self.views[agent, command + "-open"])
+                down = self.views[agent, command + "-down"]
+                enter = first.actions[option][-1]
+                self.assertTrue(ready(first, parse(agent, down), enter, None))
+                self.assertFalse(ready(first, parse(agent, repaint(down, old, new)), enter, None))
+        first = parse("claude", self.views["claude", "permissions-open"])
+        down = self.views["claude", "permissions-down"]
+        active = "\x1b[0m\x1b[1m\x1b[7m"
+        moved = repaint(down, active + " Allow   \x1b[0mAsk   Deny   Auto mode",
+                        " Allow   Ask  " + active + " Deny   \x1b[0mAuto mode")
+        self.assertEqual(moved.text, down.text)
+        deny = parse("claude", moved)
+        self.assertNotEqual(deny.prompt["fp"], parse("claude", down).prompt["fp"])
+        self.assertFalse(ready(first, deny, first.actions["1"][-1], None))
+        reasoning = parse("codex", self.views["codex", "model2-open"])
+        child = parse("codex", self.views["codex", "model2-last"])
+        self.assertTrue(ready(reasoning, child, reasoning.actions["6"][-1], None))
+        cases = json.loads((HERE / "prompt_screens/engine/claude.json").read_bytes())
+        original, default = [parse("claude", lab_frame(cases[name], 147, 42))
+                             for name in ("wide-1-open", "wide-4-other-model")]
+        self.assertTrue(ready(original, default, original.actions["3"][-1], None))
+        # Antigravity also changes the slider range for a different model.
+        # An unexplained horizontal move on the same range is different.
+        source = self.views["agy", "model-open"]
+        first = parse("agy", source)
+        moved = repaint(repaint(source, "> Gemini Neon", "  Gemini Neon"), "  Gemini Carbon", "> Gemini Carbon")
+        self.assertTrue(ready(first, parse("agy", moved), first.actions["2"][-1], None))
+        changed = repaint(repaint(moved, "◉", "●"), "○", "◉")
+        self.assertFalse(ready(first, parse("agy", changed), first.actions["2"][-1], None))
+
+    def test_two_active_panels(self):
+        for agent, name, start in (("claude", "claude-bash", 14), ("agy", "agy-command", 25),
+                                   ("codex", "codex-edit", 22)):
+            lower = REAL[name].ansi.splitlines()[start:]
+            self.assertIsNotNone(parse(agent, lab_frame(lower, 120, 90)))
+            higher = self.views[agent, "model-open"].ansi.rstrip().splitlines()
+            stacked = lab_frame(higher + lower, 148, 90)
+            with self.subTest(agent=agent):
+                self.assertTrue(looks_open(agent, stacked))
+                self.assertIsNone(parse(agent, stacked))
+
     def test_command_window(self):
         from inbox import Inbox
         p = dict(terminal_id="term_demo", pane_id="p", kind="agy", agent_status="idle",
@@ -3383,9 +4197,10 @@ class CommandScreens(unittest.TestCase):
         token = show("Plugins\nLoading…")
         self.assertTrue(token)
         with patch("inbox.time.monotonic", return_value=10**12):
-            self.assertEqual(show("Plugins\nLogin? 24%"), token)
+            self.assertEqual(show("Plugins\nLoading… 24%"), token)
             for change in (dict(completion_seq=5), dict(agent_status="working"), dict(pane_id="other")):
                 self.assertFalse(inbox.command_active(dict(p, **change)))
+            self.assertIsNone(show("Plugins\nLogin? 24%"))
         inbox.command(p, "/other")
         self.assertNotEqual(show("Plugins\nLoading…"), token)
         inbox.observe(p, None, False, ("gone", 2, False), self.views["agy", "model-typed"])
@@ -3539,6 +4354,11 @@ class CommandScreens(unittest.TestCase):
             self.assertFalse(prompts.joined(agent, input_screen(data), "hello", original))
 
     def test_wrap_properties(self):
+        for agent in self.menus:
+            newline = input_screen(dict(inputs(agent))["newline"])
+            self.assertTrue(holds(agent, newline, "first\nsecond"))
+            self.assertFalse(holds(agent, newline, "firstsecond"))
+            self.assertFalse(holds(agent, newline, "first second"))
         rng = random.Random(95273061)
         units = ["微", "风", " 云", "orchard", "code/", "L-", " tree", "🌹", "🌻", "👩‍💻",
                  "!", "？", "……", "「", "」", "。", "，", ",", ".", ":", "(", ")", "想一想"]

@@ -187,6 +187,7 @@ class Segment:
     complete: bool = True
     links: tuple = ()
     fork: str = ""
+    turns: int | None = None
 
     def fork_of(self, parent):
         return self.sid != parent.sid and bool(self.fork) and self.fork in (parent.sid, parent.thread)
@@ -198,7 +199,9 @@ def claude_log(path, size, display):
         return
     titles = claude.Titles(sid, display)
     cwd = ""
-    messages = []
+    first = last = None
+    trailing = []
+    turns = 0
     bound = False
     links, fork = set(), ""
     for off, ordinal, line, full in lines(path, size):
@@ -240,12 +243,25 @@ def claude_log(path, size, display):
             if any(obj(b).get("type") == "tool_result" for b in content):
                 continue
             msg["content"] = [b for b in content if obj(b).get("type") == "text"]
+        if kind == "assistant":
+            trailing.append((off, ordinal, row))
+            continue
         event = claude.decode(row, (0, off), display, sid, workers=None)
         text = "\n".join(p.data["text"] for p in event.parts if p.data["kind"] == kind)
         if text.strip():
-            messages.append((off, ordinal, kind, text))
-    if messages:
-        return Segment(sid, cwd, titles.value, tuple(messages), complete=full, links=tuple(links), fork=fork)
+            last = off, ordinal, kind, text
+            first = first or last
+            turns += 1
+            trailing.clear()
+    if first:
+        for off, ordinal, row in reversed(trailing):
+            event = claude.decode(row, (0, off), display, sid, workers=None)
+            text = "\n".join(p.data["text"] for p in event.parts if p.data["kind"] == "assistant")
+            if text.strip():
+                last = off, ordinal, "assistant", text
+                break
+        return Segment(sid, cwd, titles.value or display.title(first[3]), (first, last), complete=full,
+                       links=tuple(links), fork=fork, turns=turns)
 
 
 def codex_log(path, size, display):
@@ -455,8 +471,9 @@ def conversation(agent, path, seg, at, display, *, chain=(), title=None, cwd=Non
             ids.update((parent.sid, parent.thread))
         child = parent
     complete = seg.complete and all(s.complete for _, s, _ in chain)
+    turns = seg.turns if seg.turns is not None else len(people)
     return Conversation(agent, seg.sid, tuple(paths), tuple(ids - {""}), cwd, title, at,
-                        len(people) if complete else None, people[0], messages[-1][3],
+                        turns if complete else None, people[0], messages[-1][3],
                         dependencies=tuple(dependencies))
 
 
@@ -474,6 +491,7 @@ class Index:
         self.rows = ()
         self.complete = False
         self.demand = 0
+        self.notify = None
 
     def pace(self):
         # Sleep on this thread alone. Measure actual CPU, not I/O or wall time.
@@ -486,7 +504,7 @@ class Index:
                 raise Cancelled
             self.cpu, self.wall = time.thread_time(), time.monotonic()
 
-    def read(self, path, reader, *args, version=None):
+    def read(self, path, reader, *args, version=None, full=False):
         self.pace()
         self.seen.add(path)
         version = version or stamp(path)
@@ -495,12 +513,16 @@ class Index:
         if path.suffix == ".db":
             version += (stamp(Path(str(path) + "-wal")),)
         cached = self.cache.get(path)
-        if cached and cached[0] == version:
+        if cached and cached[0] == version and (not full or not cached[1] or cached[1].turns is None):
             return cached[1]
         try:
             value = reader(path, version[1], *args)
         except BAD:
             return  # retry a busy database or a concurrently replaced file
+        if reader is codex_log and value and not full and not value.base and len(value.messages) > 2:
+            people = [m for m in value.messages if m[2] == "user" and m[3].strip()]
+            if people:
+                value = replace(value, messages=(people[0], value.messages[-1]), turns=len(people))
         self.cache[path] = version, value
         return value
 
@@ -591,7 +613,8 @@ class Index:
                 if row:
                     rows.append(self.checked(row))
             # Never split a millisecond tie across two partial publications.
-            if not self.complete and time.monotonic() >= publish and i + 1 < len(todo) and todo[i + 1][0] != at:
+            if (not self.complete and i + 1 < len(todo) and todo[i + 1][0] != at
+                    and (time.monotonic() >= publish or i == 39)):
                 self.publish(rows, parts, names, at)
                 publish = time.monotonic() + .12
         self.publish(rows, parts, names)
@@ -641,6 +664,13 @@ class Index:
                     if len(parents) != 1:
                         break
                     parent, prior = parents[0]
+                    if prior.turns is not None:
+                        # A later fork can cut a previously standalone log anywhere.
+                        if stamp(parent) != self.cache[parent][0]:
+                            break
+                        prior = self.read(parent, codex_log, self.display, full=True)
+                        if not prior or prior.thread != ident:
+                            break
                     seen.add(parent)
                     chain.append((parent, prior, base))
                     base = prior.base
@@ -665,7 +695,13 @@ class Index:
         ordered = sorted(filter(None, unique.values()), key=lambda r: (-r.at, r.agent, r.sid))
         # A prefetched fork source may be a distinct, much older conversation.
         # Do not let it advance a cold cursor beyond the scanned prefix.
-        self.rows = tuple(r for r in self.continuations(ordered) if cutoff is None or r.at >= cutoff)
+        snapshot = tuple(r for r in self.continuations(ordered) if cutoff is None or r.at >= cutoff)
+        if snapshot != self.rows:
+            self.rows = snapshot
+            if cutoff is not None and self.notify:
+                # A progressing cold scan needn't wait for another phone query.
+                self.demand = time.monotonic() + 12
+                self.notify()
 
     def continuations(self, ordered):
         """Collapse linked copies before paging, retaining all valid pane references.
@@ -721,11 +757,13 @@ class History:
         self.pool = ThreadPoolExecutor(1, "history")
         self.task = None
         self.stop = threading.Event()
+        self.published = asyncio.Event()
         self.refs, self.keys = {}, {}
         self.pages = OrderedDict()
 
     def disconnect(self):
         self.stop.set()
+        self.pages.clear()
 
     def close(self):
         self.disconnect()
@@ -744,12 +782,31 @@ class History:
         if key not in self.keys:
             self.keys[key] = "h_" + secrets.token_urlsafe(18)
         ref = self.keys[key]
-        self.refs[ref] = row
+        # Launch targets live as long as the worker. Transcript text needn't.
+        self.refs[ref] = replace(row, first="", last="", title="")
         return ref
 
-    def select(self, criteria, panes, by_ref, floor):
+    def labels(self):
+        panes = self.worker.inbox.panes if self.worker.inbox.online else {}
+        by_ref = {}
+        for tid, pane in panes.items():
+            if ref := herdr.session_ref(pane):
+                value = ref["value"] if ref["kind"] == "id" else Path(ref["value"]).expanduser()
+                by_ref.setdefault((pane["kind"], value), tid)
+        return by_ref, {tid: pane.get("user_title") for tid, pane in panes.items()}
+
+    async def select(self, source, start, criteria, labels, floor, limit, serial):
         agent, folder, words = criteria
-        for row in self.index.rows:
+        by_ref, titles = labels
+        selected = []
+        until = time.monotonic() + .001
+        for i in range(start, len(source)):
+            if time.monotonic() >= until:
+                await asyncio.sleep(0)
+                if self.worker.serial != serial:
+                    return [], None
+                until = time.monotonic() + .001
+            row = source[i]
             if floor and (-row.at, row.agent, row.sid) <= floor:
                 continue
             if agent and row.agent != agent:
@@ -759,12 +816,14 @@ class History:
             if folder and folder != row.cwd and folder not in herdr.project_labels({"project": row.cwd}).values():
                 continue
             if words:
-                tid = row.active(by_ref)
-                title = panes[tid].get("user_title") if tid else None
+                title = titles.get(row.active(by_ref))
                 text = "\n".join((title or row.title, self.index.display.path(row.cwd), row.first, row.last)).casefold()
                 if not all(word in text for word in words):
                     continue
-            yield row
+            if len(selected) == limit:
+                return selected, i
+            selected.append(row)
+        return selected, None
 
     async def page(self, message, serial):
         key = nonce(message.get("nonce"))
@@ -777,39 +836,56 @@ class History:
         require(isinstance(query, str) and len(query) <= 512)
         criteria = agent, folder, tuple(query.casefold().split())
         after = message.get("after")
-        rest, floor, partial = (), None, False
+        source, offset, floor, search = None, 0, None, None
         if after is not None:
             cursor = self.pages.get(token(after))
             require(cursor and cursor[0] == criteria, "gone")
-            _, rest, floor, partial = cursor
+            _, source, offset, floor, search = cursor
         if self.worker.serial != serial:
             return
         self.index.demand = time.monotonic() + 12
-        if not after or partial:
+        if source is None:
+            loop = asyncio.get_running_loop()
             if not self.task or self.task.done() or self.stop.is_set():
                 self.stop = threading.Event()
-                self.task = asyncio.get_running_loop().run_in_executor(self.pool, self.index.scan, self.stop)
+                self.index.notify = lambda: loop.call_soon_threadsafe(self.published.set)
+                self.task = loop.run_in_executor(self.pool, self.index.scan, self.stop)
+                self.task.add_done_callback(lambda _: self.published.set())
             budget = .06 if self.index.complete else (.18 if self.index.rows or after else 1.65)
-            await asyncio.wait([self.task], timeout=budget)
+            deadline = loop.time() + budget
+            if self.index.complete:
+                await asyncio.wait([self.task], timeout=budget)
+        while True:
+            if self.worker.serial != serial:
+                return
+            partial = source is None and not self.index.complete
+            if partial:
+                self.published.clear()
+            snapshot = self.index.rows if source is None else source
+            labels = self.labels()
+            rows, more = await self.select(snapshot, offset, criteria, search or labels,
+                                           floor, limit, serial)
+            if not partial or len(rows) >= limit or loop.time() >= deadline:
+                break
             if self.task.done():
-                self.task.result()
+                if self.index.complete:
+                    continue
+                break
+            if self.index.rows is not snapshot:
+                continue
+            try:
+                await asyncio.wait_for(self.published.wait(), deadline - loop.time())
+            except TimeoutError:
+                pass
         if self.worker.serial != serial:
             return
-        panes = self.worker.inbox.panes if self.worker.inbox.online else {}
-        by_ref = {}
-        for tid, pane in panes.items():
-            if ref := herdr.session_ref(pane):
-                value = ref["value"] if ref["kind"] == "id" else Path(ref["value"]).expanduser()
-                by_ref.setdefault((pane["kind"], value), tid)
-        if not after or partial:
-            partial = not self.index.complete
-            rows = tuple(self.select(criteria, panes, by_ref, floor))
-        else:
-            rows = rest
+        if source is None and self.task.done():
+            self.task.result()
+        by_ref, titles = labels
         items = []
-        for row in rows[:limit]:
+        for row in rows:
             tid = row.active(by_ref)
-            title = panes[tid].get("user_title") if tid else None
+            title = titles.get(tid)
             item = dict(ref=self.reference(row), agent=row.agent, at=row.at, open=tid,
                         title=herdr.display(title)[:96] if title else row.title,
                         last=next(iter(row.last.splitlines()), "")[:200],
@@ -821,9 +897,20 @@ class History:
             items.append(item)
             floor = -row.at, row.agent, row.sid
         cursor = None
-        if partial or len(rows) > limit:
+        if partial or more is not None:
             cursor = secrets.token_urlsafe(16)
-            self.pages[cursor] = criteria, (() if partial else rows[limit:]), floor, partial
+            if partial:
+                self.pages[cursor] = criteria, None, 0, floor, None
+            else:
+                self.pages[cursor] = criteria, snapshot, more, None, search or labels
+                # Bound old snapshots even if the archive changes on every query.
+                generations = set()
+                for page_id in reversed(list(self.pages)):
+                    if (saved := self.pages[page_id][1]) is not None and id(saved) not in generations:
+                        if len(generations) == 2:
+                            del self.pages[page_id]
+                        else:
+                            generations.add(id(saved))
             if len(self.pages) > 96:
                 self.pages.popitem(last=False)
         return dict(type="history", nonce=key, items=items, after=cursor)

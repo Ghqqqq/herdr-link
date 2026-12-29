@@ -249,6 +249,105 @@ class Resolver(unittest.TestCase):
             self.now += 2
             self.assertEqual(self.current()["agent_session"], ref("codex", "south"))
 
+    def test_late_index_and_new_candidate(self):
+        rollout(self.root, "a", name="Other")
+        self.assertIsNone(self.current()["agent_session"])
+        append(self.root / "session_index.jsonl", dict(id="a", thread_name="Find peaches"))
+        self.now += 2
+        self.assertEqual(self.current()["agent_session"], ref("codex", "a"))
+        rollout(self.root, "b")
+        self.assertEqual(self.current()["feed_reason"], "ambiguous")
+        self.screens[TID] = "• Look in section b for ripe peaches."
+        self.now += 2
+        self.assertEqual(self.current()["agent_session"], ref("codex", "b"))
+
+    def test_two_late_rollouts_without_index_change(self):
+        self.panes[OTHER] = window(tid=OTHER)
+        paths = []
+        for tid, sid in ((TID, "east"), (OTHER, "west")):
+            path = rollout(self.root, sid, f"/{sid}/grove")
+            paths.append((path, path.rename(self.home / path.name)))
+            self.screens[tid] = f"GPT-6.3 high · /{sid}/grove · Find peaches"
+        generation = sessions._generation(self.root)
+        with patch.object(sessions, "_lookup", wraps=sessions._lookup) as lookup:
+            self.assertFalse(any(p["agent_session"] for p in herdr.snapshot().values()))
+            for path, saved in paths:
+                saved.rename(path)
+            self.assertEqual(sessions._generation(self.root), generation)
+            self.now += 1
+            self.assertFalse(any(p["agent_session"] for p in herdr.snapshot().values()))
+            self.assertEqual(lookup.call_count, 1)
+            self.now += 1
+            panes = herdr.snapshot()
+            self.assertEqual(panes[TID]["agent_session"], ref("codex", "east"))
+            self.assertEqual(panes[OTHER]["agent_session"], ref("codex", "west"))
+            self.now += 10
+            self.assertEqual(herdr.snapshot(), panes)
+            self.assertEqual(lookup.call_count, 2)
+
+    def test_partial_index_retries_without_generation_change(self):
+        rollout(self.root, "north", "/north/grove")
+        path = rollout(self.root, "south", "/south/grove")
+        hidden = path.rename(self.home / path.name)
+        generation = sessions._generation(self.root)
+        self.screens[TID] = "GPT-6.3 high · /north/grove · Find peaches"
+        with patch.object(sessions, "_lookup", wraps=sessions._lookup) as lookup:
+            first = self.current()
+            self.assertIsNone(first["agent_session"])
+            self.assertEqual(first["feed_reason"], "ambiguous")
+            sessions.confirm(first, self.screens[TID])
+            hidden.rename(path)
+            self.assertEqual(sessions._generation(self.root), generation)
+            self.now += 1
+            self.screens[TID] = "GPT-6.3 high · /south/grove · Find peaches"
+            cached = self.current()
+            self.assertEqual(lookup.call_count, 1)
+            self.assertIsNone(cached["agent_session"])
+            self.assertEqual(first["codex_pending"], cached["codex_pending"])
+            self.now += 1
+            self.assertEqual(self.current()["agent_session"], ref("codex", "south"))
+            self.now += 4
+            self.assertEqual(self.current()["agent_session"], ref("codex", "south"))
+            self.assertEqual(lookup.call_count, 2)
+
+    def test_swap_inferred_reservations(self):
+        self.panes[OTHER] = window(tid=OTHER)
+        for tid, sid in ((TID, "east"), (OTHER, "west")):
+            store(self.root, sid, cwd=f"/{sid}/grove")
+            self.screens[tid] = f"GPT-6.3 high · /{sid}/grove · Find peaches"
+        first = herdr.snapshot()
+        self.assertEqual(first[TID]["agent_session"], ref("codex", "east"))
+        self.assertEqual(first[OTHER]["agent_session"], ref("codex", "west"))
+        self.screens[TID], self.screens[OTHER] = self.screens[OTHER], self.screens[TID]
+        for tid, p in herdr.snapshot().items():
+            with self.subTest(tid=tid), self.assertRaisesRegex(herdr.Reject, "changed"):
+                sessions.confirm(p, self.screens[tid])
+        self.now += 2
+        swapped = herdr.snapshot()
+        for tid, sid in ((TID, "west"), (OTHER, "east")):
+            self.assertEqual(swapped[tid]["agent_session"], ref("codex", sid))
+            self.assertEqual(set(swapped[tid]["codex_choices"]), {"east", "west"})
+            sessions.confirm(swapped[tid], self.screens[tid])
+        self.screens[OTHER] = self.screens[TID]
+        self.now += 2
+        for p in herdr.snapshot().values():
+            self.assertIsNone(p["agent_session"])
+            self.assertEqual(p["feed_reason"], "ambiguous")
+
+    def test_same_title_live_wal(self):
+        db = store(self.root, "a")
+        for sid in ("a", "b"):
+            rollout(self.root, sid)
+        with closing(sqlite3.connect(db, autocommit=True)) as writer:
+            writer.execute("pragma journal_mode=wal")
+            writer.execute("pragma wal_autocheckpoint=0")
+            writer.execute("update threads set updated_at=2")
+            self.assertEqual(self.current()["agent_session"], ref("codex", "a"))
+            writer.execute("insert into threads select 'b',name,cwd,archived,thread_source,source,"
+                           "agent_path,agent_nickname,updated_at,title from threads")
+            self.screens[TID] = "• Look in section b for ripe peaches."
+            self.assertEqual(self.current()["agent_session"], ref("codex", "b"))
+
     def test_shell_ends_argv_binding(self):
         sid = "00000000-0000-0000-0000-000000000002"
         self.argv[TID] = ["codex", "resume", sid]
@@ -259,12 +358,35 @@ class Resolver(unittest.TestCase):
         self.argv[TID] = ["codex"]
         store(self.root, "fresh")
         self.assertEqual(self.current()["agent_session"], ref("codex", "fresh"))
+        first = "00000000-0000-0000-0000-000000000001"
+        self.panes[TID] = dict(pane(TID, "agy"), agent_session=None)
+        self.argv[TID] = ["agy", "--conversation", first]
+        self.assertEqual(self.current()["agent_session"]["value"], first)
+        self.panes[TID] = pane(TID, None)
+        self.assertIsNone(self.current()["agent_session"])
+        self.panes[TID] = dict(pane(TID, "agy"), agent_session=None)
+        self.argv[TID] = ["agy", "--conversation", sid]
+        self.assertEqual(self.current()["agent_session"]["value"], sid)
 
     def test_status_path(self):
         store(self.root, "east", cwd=self.home / "east/grove")
         store(self.root, "west", cwd=self.home / "west/grove")
         self.screens[TID] = "  GPT-6.3 high · ~/we\n  st/grove · Find peaches"
         self.assertEqual(self.current()["agent_session"], ref("codex", "west"))
+
+    def test_wrapped_status_above_hint(self):
+        for sid in ("east", "west"):
+            store(self.root, sid, cwd=self.home / sid / "grove")
+        status = "  GPT-6.3 high · ~/we\n  st/grove · Find peaches"
+        self.screens[TID] = status + "\n  ? for shortcuts"
+        p = self.current()
+        self.assertEqual(p["agent_session"], ref("codex", "west"))
+        for note in ("72% context left", "2 background terminals"):
+            with self.subTest(note=note):
+                sessions.confirm(p, status + "\n  ? for shortcuts                      " + note)
+        for extra in ("\n  unknown panel", "\n  › new draft\n  ? for shortcuts"):
+            with self.assertRaisesRegex(herdr.Reject, "changed"):
+                sessions.confirm(p, status + extra)
 
     def test_cache_resume_rename_and_shell(self):
         store(self.root, "a")
@@ -312,6 +434,262 @@ class Resolver(unittest.TestCase):
 
 
 class Worker(unittest.TestCase):
+    def test_pending_window_actions(self):
+        for op in ("send", "answer", "stop", "close"):
+            for change in (None, "title", "group"):
+                with self.subTest(op=op, change=change), fixture(
+                        panes={TID: window("Find peaches… | grove")}) as (phone, server):
+                    params = {}
+                    if op == "send":
+                        params["text"] = "still here"
+                    elif op == "answer":
+                        server.change()
+                        prompt = phone.wait_card(state="needs_you")["prompt"]
+                        params.update(prompt=prompt["id"], fp=prompt["fp"], option="yes")
+                    elif op == "stop":
+                        server.change(status="working", text="running")
+                        params["turnAt"] = phone.wait_card(state="working")["stateAt"]
+                    if change == "title":
+                        server.panes[TID]["terminal_title_stripped"] = "Other… | grove"
+                    elif change == "group":
+                        server.groups[TID] = 444
+                    key = phone.issue(op, **params)
+                    result = phone.get("result", lambda m: m["nonce"] == key)
+                    if change:
+                        self.assertEqual(result["status"], "rejected")
+                        self.assertIn(result["code"], ("changed", "prompt_changed", "not_running"))
+                        self.assertFalse(server.effects)
+                    else:
+                        self.assertEqual(result["status"], "delivered", result)
+                        self.assertEqual(len(server.effects), 2 if op == "send" else 1)
+
+    def test_pending_title_gets_id(self):
+        with fixture(panes={TID: window()}) as (phone, server):
+            key = phone.cards[TID]["key"]
+            phone.act("send", key=key, text="before")
+            store(phone.base / ".custom", TID)
+            server.event()
+            phone.wait_card(feed="ready", was=key)
+            phone.act("send", key=key, text="after")
+            self.assertEqual([m["text"] for m in server.items[TID][-2:]], ["before", "after"])
+
+    def test_new_conversation_keeps_its_key_while_it_is_named(self):
+        # As a real Codex does it: the folder alone, the first message at
+        # once, its own title some seconds later, and only then an id.
+        with fixture(panes={TID: window("grove")}, items={TID: []}) as (phone, server):
+            p, key = server.panes[TID], phone.cards[TID]["key"]
+            for n, title in enumerate(("Which fruit is ripe?", "Which fruit is ri…", "Find peaches")):
+                p["terminal_title_stripped"] = title + " | grove"
+                with self.subTest(title=title, seen="by the action"):
+                    phone.act("send", key=key, text=f"first {n}")
+                p["label"] = title
+                server.event()
+                self.assertEqual(phone.wait_card(title=title)["key"], key)
+                with self.subTest(title=title, seen="by both"):
+                    phone.act("send", key=key, text=f"second {n}")
+            store(phone.base / ".custom", TID)
+            server.event()
+            bound = phone.wait_card(feed="ready", was=key)["key"]
+            phone.act("send", key=key, text="after")
+            # It has its id. From now on another title is another conversation.
+            p["terminal_title_stripped"] = "Something else | grove"
+            for old in (key, bound):
+                phone.act("send", "rejected", "changed", key=old, text="For the first one")
+
+    def test_pending_key_still_checks_title_after_binding(self):
+        with fixture(panes={TID: window()}) as (phone, server):
+            key = phone.cards[TID]["key"]
+            server.panes[TID]["agent_session"] = ref("codex", TID)
+            server.event()
+            phone.wait_card(was=key)
+            server.panes[TID]["terminal_title_stripped"] = "Changed | grove"
+            phone.act("send", "rejected", "changed", key=key, text="For the original title")
+            self.assertFalse(server.effects)
+
+    def test_cooldown_provisional_recipient(self):
+        with fixture(panes={TID: window("grove")}, items={TID: [], "b": [], "c": []}) as (phone, server):
+            for sid, title in ((TID, "First"), ("b", "Second"), ("c", "Third")):
+                store(phone.base / ".custom", sid, title)
+            p = server.panes[TID]
+            p["terminal_title_stripped"] = "First | grove"
+            server.event()
+            phone.wait_card(feed="ready", folder="grove")
+            p["terminal_title_stripped"] = "Second | grove"
+            server.event()
+            second = phone.wait_card(path="/launch/site")["key"]
+            p["terminal_title_stripped"] = "Third | grove"
+            phone.act("send", "rejected", "changed", key=second, text="For second")
+            p["label"] = "Third"
+            server.event()
+            third = phone.wait_card(title="Third", path="/launch/site")["key"]
+            self.assertNotEqual(third, second)
+            self.assertFalse(server.writes)
+            phone.act("send", key=third, text="Still resolving")
+            self.assertEqual(phone.wait_card(folder="grove")["was"], third)
+
+    def test_ambiguous_key_follows_only_the_same_title(self):
+        with fixture(panes={TID: window()}) as (phone, server):
+            p = server.panes[TID]
+            waiting = phone.cards[TID]["key"]
+            for sid in ("north", "south"):
+                store(phone.base / ".custom", sid)
+            p["label"] = "Unresolved"
+            server.event()
+            ambiguous = phone.wait_card(title="Unresolved")["key"]
+            with self.subTest(transition="missing to ambiguous"):
+                self.assertEqual(ambiguous, waiting)
+            phone.act("send", key=ambiguous, text="Same window")
+            writes = len(server.effects)
+            p["terminal_title_stripped"] = "Other | grove"
+            p["agent_session"] = ref("codex", TID)
+            server.event()
+            bound = phone.wait_card(feed="ready")
+            with self.subTest(transition="ambiguous to resolved"):
+                self.assertNotIn("was", bound)
+            phone.act("send", "rejected", "changed", key=ambiguous, text="For the old title")
+            self.assertEqual(len(server.effects), writes)
+
+    def test_clipped_title_is_not_an_unnamed_start(self):
+        with fixture(panes={TID: window("First… | grove")}) as (phone, server):
+            first = phone.cards[TID]["key"]
+            p = server.panes[TID]
+            p["terminal_title_stripped"] = "Second… | grove"
+            phone.act("send", "rejected", "changed", key=first, text="For first")
+            p["label"] = "Second"
+            server.event()
+            second = phone.wait_card(title="Second")["key"]
+            self.assertNotEqual(first, second)
+            self.assertFalse(server.writes)
+            phone.act("send", key=second, text="Unresolved")
+            self.assertEqual(server.items[TID][-1]["text"], "Unresolved")
+
+    def test_partial_index_rejects_old_address(self):
+        from daily_cases import editor
+
+        def screen(sid):
+            return editor("codex").replace("? for shortcuts", f"GPT-6.3 high · /{sid}/grove · Find peaches")
+
+        with fixture(real_worker=True, panes={TID: window("grove")}) as (phone, server):
+            root = phone.base / ".custom"
+            rollout(root, "north", "/north/grove")
+            server.panes[TID]["terminal_title_stripped"] = "Find peaches | grove"
+            server.change(status="idle", text=screen("north"))
+            key = phone.wait_card(feed="ready", path="/north/grove")["key"]
+            path = rollout(root, "south", "/north/grove")
+            hidden = path.rename(phone.base / path.name)
+            server.change(status="idle", text="• Look in section south for ripe peaches.\n" + screen("north"),
+                          notify=False)
+            nonce = phone.issue("send", key=key, text="For north")
+            result = phone.get("result", lambda m: m["nonce"] == nonce)
+            self.assertFalse(server.writes)
+            self.assertEqual((result["status"], result["code"]), ("rejected", "changed"))
+            self.assertNotEqual(phone.wait_card(path="/launch/site")["key"], key)
+            hidden.rename(path)
+            self.assertNotEqual(phone.wait_card(feed="ready", path="/north/grove")["key"], key)
+
+    def test_send_with_status_above_hints(self):
+        frames = json.loads((HERE / "prompt_screens/composers/codex.json").read_bytes())
+
+        def frame(name):
+            text = "\n".join(frames[name]["ansi"]).replace("~/Documents/demo--repo/.lab/proj", "/north/grove")
+            return text.replace("Run specified command", "Find peaches")
+
+        for hints in (True, False):
+            with self.subTest(before_paste=hints), fixture(real_worker=True, panes={TID: window("grove")}) as (phone, server):
+                for sid in ("north", "south"):
+                    store(phone.base / ".custom", sid, cwd=f"/{sid}/grove")
+                    rollout(phone.base / ".custom", sid, cwd=f"/{sid}/grove")
+                server.panes[TID]["terminal_title_stripped"] = "Find peaches | grove"
+                bare = frame("idle").rsplit("\n", 1)[0]
+                server.change(status="idle", text=bare)
+                phone.wait_card(feed="ready", path="/north/grove")
+                server.screens[TID] = frame("idle") if hints else bare
+                reply = server.reply
+
+                def paint(method, params):
+                    if method == "pane.send_text":
+                        server.screens[TID] = frame("ascii")
+                    return reply(method, params)
+
+                server.reply = paint
+                phone.act("send", text=frames["ascii"]["paste"])
+                self.assertEqual([method for method, _, _ in server.effects], ["pane.send_text", "pane.send_keys"])
+                self.assertEqual(server.effects[-1][1]["keys"], ["enter"])
+
+    def test_replaced_argv_before_send(self):
+        first = "00000000-0000-0000-0000-000000000001"
+        second = "00000000-0000-0000-0000-000000000002"
+        for kind, flag in (("agy", "--conversation"), ("codex", "resume")):
+            with self.subTest(agent=kind), fixture(
+                    panes={TID: dict(pane(TID, kind), agent_session=None)},
+                    argv={TID: [kind, flag, first]}, items={first: [], second: [], TID: []}) as (phone, server):
+                key = phone.wait_card(agent=kind, feed="ready")["key"]
+                server.groups[TID] = 444
+                server.argv[TID] = [kind, flag, second]
+                phone.act("send", "rejected", "changed", key=key, text="old")
+                self.assertFalse(server.effects)
+                server.event()
+                phone.get("inbox", lambda _: phone.cards[TID]["key"] != key)
+                phone.act("send", text="new")
+                self.assertEqual(len(server.effects), 2)
+
+    def test_new_same_title_rejects_before_refresh(self):
+        from daily_cases import editor
+
+        with fixture(real_worker=True, panes={TID: window("grove")}) as (phone, server):
+            root = phone.base / ".custom"
+            store(root, "north")
+            rollout(root, "north")
+            server.panes[TID]["terminal_title_stripped"] = "Find peaches | grove"
+            server.change(status="idle", text=editor("codex"))
+            first = phone.wait_card(feed="ready", title="Find peaches")
+            phone.send("feed.open", id=TID)
+            self.assertIn("section north", phone.get("feed.snapshot")["items"][-1]["text"])
+            rollout(root, "south")
+            store(root, "south")
+            server.change(status="idle", text="• Look in section south for ripe peaches.\n" + editor("codex"),
+                          notify=False)
+            phone.act("send", "rejected", "changed", key=first["key"], text="Old address")
+            expected = herdr.recipient(dict(window(), kind="codex", unsupported=False,
+                                            agent_session=ref("codex", "south")))
+            second = phone.wait_card(feed="ready", key=expected)
+            # Both candidates are already known. The cached probe is still cooling down.
+            server.change(status="idle", text="• Look in section north for ripe peaches.\n" + editor("codex"),
+                          notify=False)
+            phone.act("send", "rejected", "changed", key=second["key"], text="Also old")
+            self.assertFalse(server.writes)
+
+    def test_swapped_windows_reject_old_keys(self):
+        from daily_cases import editor
+
+        panes = {tid: window("grove", tid) for tid in (TID, OTHER)}
+        with fixture(real_worker=True, panes=panes) as (phone, server):
+            root = phone.base / ".custom"
+            for sid in ("east", "west"):
+                store(root, sid, cwd=f"/{sid}/grove")
+                rollout(root, sid, cwd=f"/{sid}/grove")
+
+            def show(tid, sid):
+                screen = editor("codex").replace("? for shortcuts", f"GPT-6.3 high · /{sid}/grove · Find peaches")
+                server.change(tid, "idle", screen, notify=False)
+                panes[tid]["terminal_title_stripped"] = "Find peaches | grove"
+
+            show(TID, "east")
+            show(OTHER, "west")
+            server.event()
+            keys = {tid: phone.wait_card(tid, feed="ready", path=f"/{sid}/grove")["key"]
+                    for tid, sid in ((TID, "east"), (OTHER, "west"))}
+            show(TID, "west")
+            show(OTHER, "east")
+            for tid, old in keys.items():
+                nonce = phone.issue("send", id=tid, key=old, text="Old address")
+                result = phone.get("result", lambda m: m["nonce"] == nonce)
+                self.assertFalse(server.writes)
+                self.assertEqual((result["status"], result["code"]), ("rejected", "changed"))
+            for tid, sid in ((TID, "west"), (OTHER, "east")):
+                card = phone.wait_card(tid, feed="ready", path=f"/{sid}/grove")
+                self.assertNotEqual(card["key"], keys[tid])
+
     def test_inherited_key_and_later_rejection(self):
         with fixture(panes={TID: window("grove")}) as (phone, server):
             key = phone.cards[TID]["key"]

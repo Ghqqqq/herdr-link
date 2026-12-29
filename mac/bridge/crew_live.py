@@ -4,6 +4,7 @@ from copy import deepcopy
 from pathlib import Path
 import re
 from secrets import token_hex
+import time
 
 import crew
 import crew_agy
@@ -15,6 +16,8 @@ from feed import claude
 from feed._files import Log, valid_id
 from feed._shared import Display, obj
 from history import BAD, title_index
+
+_KEPT = 2
 
 
 def _round(info):
@@ -76,6 +79,7 @@ class Live:
         self._revision = self._snapshot = self._sent = None
         for store in self.reader._stores:
             if host == "claude":
+                store.live = True
                 self.reader._claude.capture = lambda agent: Native(agent, self.display)
                 self._rooms.append(Rooms(store.root, host, conversation))
             else:
@@ -138,9 +142,12 @@ class Live:
                     data["criteria"] = items
         return data
 
-    def _job(self, files, path, store=None, wanted=None):
+    def _job(self, files, path, store=None, wanted=None, job=None):
         """Recheck private ownership, including when opening one output."""
         plugin = store is not None
+        deadline = job.expires + self.reader._clock.offset if job and job.expires is not None else None
+        question_id = job.question_id if job else ""
+        needs_input = bool(job and job.info["state"] == "waiting" and "endedAt" in job.info)
         def read(p):
             raw = files.json(p, (8 if plugin else 32) * crew._MB)
             if plugin:
@@ -154,7 +161,8 @@ class Live:
                 side = files.json(sidecar)
                 if side.get("sessionId", self.conversation) != self.conversation or side.get("jobId", p.stem) != p.stem:
                     side = {}
-            return job_view(raw, self.display, sidecar=side, wanted=wanted)
+            return job_view(raw, self.display, sidecar=side, wanted=wanted, question_id=question_id,
+                            deadline=deadline, needs_input=needs_input)
         if not path:
             return
         sidecar = path.with_suffix(".result.json")
@@ -162,7 +170,7 @@ class Live:
             return read(path)
         stamp = files.stamp(path)
         if stamp and not plugin:
-            stamp = stamp, files.stamp(sidecar)
+            stamp = stamp, files.stamp(sidecar), question_id, deadline, needs_input
         return self.cache.cached(path, stamp, read)
 
     def _chain(self, worker, chain, history):
@@ -186,7 +194,7 @@ class Live:
                                       queued=data["status"] == "queued" if "status" in data else None)
                 if index == worker["round"]:
                     _extend(worker, files.read(path, indexed) or {})
-            view = self._job(files, job.path)
+            view = self._job(files, job.path, job=job)
             if not view:
                 continue
             history.append((view, index, job.path, None))
@@ -234,9 +242,14 @@ class Live:
         view = None
         if isinstance(source, Path):
             log = self.reader._claude.logs[source]
-            view = log.capture
             path = source
             meta = source.with_suffix(".meta.json")
+            if not log.capture:
+                parent = self.reader._claude.logs[source.parents[1].with_suffix(".jsonl")]
+                tool = self.reader._claude.cache.entries[meta][1]["tool"]
+                log = crew._Transcript(self.conversation, ident, capture=Native(ident, self.display))
+                log.refresh(source, parent.notices.get(ident, []) + parent.notices.get(tool, []))
+            view = log.capture
             def metadata(p):
                 data = crew._json(p)
                 if private(data):
@@ -245,14 +258,14 @@ class Live:
                               parent=data.get("parentAgentId") if valid_id(data.get("parentAgentId")) else None)
             worker.update(self.cache.read(meta, metadata) or {})
         elif self.host == "codex" and ident in source.threads:
-            log = source.native.logs.get(ident)
+            log = source.native.expand(self._files[source.root], ident)
             if log:
                 view = log.capture
                 path = log.file
                 if log.parent != self.conversation:
                     worker["parent"] = log.parent
                 parent = source.native.logs.get(log.parent)
-                sent = parent and parent.capture.sent.get(ident)
+                sent = parent and parent.capture and parent.capture.sent.get(ident)
                 if sent and sent[2] == worker["round"] and "brief" not in view.info:
                     worker["brief"] = sent[0]
                     brief = Native(ident, self.display)
@@ -290,6 +303,35 @@ class Live:
         worker["rounds"] = [rounds[k] for k in sorted(rounds)]
         return worker
 
+    def _forget(self, ident):
+        self._cursors.pop(ident, None)
+        for _, _, path, _ in self._history.pop(ident, ()):
+            if path:
+                self.cache.entries.pop(path, None)
+
+    def _open(self, ident):
+        source = self.reader._sources.get(ident)
+        if source is None:
+            return
+        if ident in self._history:
+            self._history[ident] = self._history.pop(ident)
+            # The legacy scan rotates through finished files. Always check
+            # the selected one's own stamps for in-place corrections.
+            if not isinstance(source, list) or all(job.root for job in source):
+                return
+        else:
+            while len(self._history) >= _KEPT:
+                self._forget(next(iter(self._history)))
+        with ExitStack() as stack:
+            self._files = {s.root: crew._Files(s.root, stack, self.cache) for s in self.reader._stores}
+            index = next(i for i, w in enumerate(self.reader.workers) if w["id"] == ident)
+            worker = self._doing(self._one(self.reader.workers[index]))
+            self._files = {}
+        if worker != self._snapshot["workers"][index]:
+            workers = self._snapshot["workers"].copy()
+            workers[index] = worker
+            self._snapshot = dict(self._snapshot, workers=workers)
+
     def _update(self):
         reader = self.reader
         reader.poll()
@@ -311,19 +353,32 @@ class Live:
         revision = (reader.workers, stamps, rooms, title)
         if revision == self._revision:
             return
-        self._history = {}
+        for key in self._history.keys() - reader._sources.keys():
+            self._forget(key)
+        small = len(reader.workers) <= 8
         with ExitStack() as stack:
             roots = {store.root for store in reader._stores}
             self._files = {root: crew._Files(root, stack, self.cache) for root in roots}
-            workers = [self._doing(self._one(w)) for w in reader.workers]
+            workers = []
+            for info in reader.workers:
+                ident = info["id"]
+                if (small or ident in self._history or info["state"] == "waiting"
+                        or (info["state"] == "running" and len(self._history) < _KEPT)):
+                    worker = self._doing(self._one(info))
+                    if not small and len(self._history) > _KEPT:
+                        self._forget(ident)
+                else:
+                    worker = _worker(info)
+                workers.append(worker)
             self._files = {}
-        tokens = [w["tokens"] for w in workers if "tokens" in w]
+        collecting = self.host == "claude" and any(s.pending for s in reader._stores)
+        tokens = [] if collecting else [w["tokens"] for w in workers if "tokens" in w]
         snapshot = dict(host=self.host, conversation=self.conversation, run=self._run(),
                         workers=workers, rooms=list(rooms.values()), tokens=sum(tokens) if tokens else None)
         if title:
             snapshot["title"] = title
         self._snapshot, self._revision = snapshot, revision
-        for key in self._cursors.keys() - self._history.keys() - rooms.keys():
+        for key in self._cursors.keys() - reader._sources.keys() - rooms.keys():
             del self._cursors[key]
         if len(self.cache.entries) > 1024 + 4 * len(workers):
             self.cache.entries.clear()
@@ -349,10 +404,32 @@ class Live:
 
     def log(self, worker_id, cursor=None):
         self._update()
+        self._open(worker_id)
         rows = []
+        worker = next((w for w in self._snapshot["workers"] if w["id"] == worker_id), None)
+        now = time.time_ns() // 1_000_000
         for view, number, _, _ in self._history.get(worker_id, ()):
             for item in view.rows.values():
-                rows.append(dict(item, round=number) if number else item)
+                turn = number or item["round"]
+                row = dict(item, round=turn) if number else item
+                if number:
+                    outcome = worker["rounds"][turn - worker["round"] - 1]
+                elif turn == worker["round"]:
+                    outcome = worker
+                else:
+                    outcome = view.rounds.get(turn, {})
+                state = outcome.get("state")
+                finished = (state and state not in crew._ACTIVE) or outcome.get("endedAt") or turn < worker["round"]
+                if row["kind"] == "report":
+                    row = row | fields(state=state, verdict=outcome.get("verdict"))
+                elif row.get("state") == "running":
+                    if row["kind"] == "question" and item is view.pending_question and state == "waiting":
+                        pass
+                    elif row["kind"] == "question" and row.get("expiresAt") and now >= row["expiresAt"]:
+                        row = dict(row, state="expired")
+                    elif finished or (item is view.pending_question and state != "waiting"):
+                        row = dict(row, state="stopped")
+                rows.append(row)
         # Question history is stored separately. Merge by time within a round.
         rows = [row for _, row in sorted(_timed(rows), key=lambda pair: pair[0])]
         return self._delta(worker_id, cursor, rows[-MAX_ENTRIES:])
@@ -364,6 +441,7 @@ class Live:
 
     def output(self, worker_id, entry_id):
         self._update()
+        self._open(worker_id)
         for view, number, path, store in self._history.get(worker_id, ()):
             if entry_id not in view.refs or not path:
                 continue

@@ -15,7 +15,10 @@ KEYS = {
     "down": b"\x1b[B", "left": b"\x1b[D", "right": b"\x1b[C", "backspace": b"\x7f",
     "shift-tab": b"\x1b[Z", "delete": b"\x1b[3~", "home": b"\x1b[H", "end": b"\x1b[F",
     "pageup": b"\x1b[5~", "pagedown": b"\x1b[6~",
+    "shift-left": b"\x1b[1;2D", "shift-right": b"\x1b[1;2C", "ctrl-]": b"\x1d",
+    "f2": b"\x1bOQ", "f4": b"\x1bOS",
 }
+KEYS.update((key.replace("-", "+"), KEYS[key]) for key in ("shift-left", "shift-right", "ctrl-]"))
 KEYS.update(("ctrl-" + c, bytes([ord(c) & 31])) for c in "abcdefghijklmnopqrstuvwxyz")
 LINK = re.compile(r"""(?<![\w./@-])(?:https?://)?(?:localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1\]):"""
                   r"""([0-9]{2,5})(?![0-9a-zA-Z_@])(?:[/?#][^\s<>"'，。！？、；（）【】《》]{0,1500})?""", re.I)
@@ -330,9 +333,23 @@ class Terminal:
             # register its action while we wait for this write's reply.
             with marker, arbiter.record(self.tid) as record:
                 require(self.active() and not self.worker.writing(self.tid), "busy")
-                current = herdr.resolve(self.tid)
-                require(current["pane_id"] == self.pane["pane_id"], "gone")
-                require(batch.to in (None, (current["kind"], herdr.recipient(current))), "changed")
+                for _ in range(4):
+                    current = herdr.resolve(self.tid)
+                    require(current["pane_id"] == self.pane["pane_id"], "gone")
+                    if not batch.to:
+                        break
+                    agent, key = batch.to
+                    require(agent == current["kind"], "changed")
+                    self.worker.inbox.check_recipient(current, key)
+                    if "argv_session" in current or "binding_group" in current:
+                        herdr.foreground(current)
+                    try:
+                        herdr.confirm_recipient(current)
+                        break
+                    except herdr.ViewportChanged:
+                        continue
+                else:
+                    raise Reject("changed")
                 require(self.active() and not self.worker.writing(self.tid), "busy")
                 record.rotate()
                 yield

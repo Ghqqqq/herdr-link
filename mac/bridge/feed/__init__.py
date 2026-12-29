@@ -94,6 +94,7 @@ class Feed:
         self._limit = 60
         self._fresh = True
         self._reset = False
+        self._missing = None
         self._timeline = None
         self.bad_records = self.dropped_results = 0
         self._open()
@@ -104,6 +105,7 @@ class Feed:
             for entry in self._chain:
                 self._logs.append(Log(*entry))
             self._log = self._logs[-1]
+            self.changes = None if self._log.compressed else self._log.file
             ids = [(identity(log.stat), log.sid, log.end, log.stat.st_mtime_ns)
                    for log in self._logs[:-1]]
             self._file_id = digest(repr((ids, identity(self._log.stat), self._log.sid)).encode())
@@ -209,6 +211,11 @@ class Feed:
     def _refresh(self):
         log = self._log
         stat = log.path.stat()
+        if (identity(stat) != identity(log.stat) and not log.compressed
+                and not log.path.is_symlink() and log.path.is_file()):
+            with log.path.open("rb") as replacement:
+                if not replacement.readline(1024 * 1024).endswith(b"\n"):
+                    raise FileNotFoundError("incomplete replacement")
         if self._watch and self._watch.changed(log.path, stat.st_size > log.stat.st_size):
             chain = self._resolve()
             if chain != self._chain:
@@ -220,10 +227,12 @@ class Feed:
         parent_changed = any(parent.path.stat().st_mtime_ns != parent.stat.st_mtime_ns
                              for parent in self._logs[:-1])
         if (not parent_changed and identity(stat) == identity(log.stat) and stat.st_size == log.stat.st_size
-                and stat.st_mtime_ns == log.stat.st_mtime_ns and stat.st_ctime_ns == log.stat.st_ctime_ns):
-            return None
-        if (parent_changed or identity(stat) != identity(log.stat) or stat.st_size <= log.stat.st_size
-                or log.compressed or log.fingerprint(log.end) != self._boundary
+                and stat.st_mtime_ns == log.stat.st_mtime_ns and stat.st_ctime_ns == log.stat.st_ctime_ns
+                and log.verify()):
+            if not log.partial:
+                return None
+        elif (parent_changed or identity(stat) != identity(log.stat) or stat.st_size <= log.stat.st_size
+                or log.compressed or log.fingerprint(log.end) != self._boundary or not log.verify(stat.st_size)
                 or (log.end == 0 and log.committed(stat.st_size))):
             if stat.st_size:
                 chain = self._resolve()
@@ -234,9 +243,9 @@ class Feed:
             self._open()
             self._reset = True
             return None
-        log.stat = stat
         start = log.end
-        end = log.committed(stat.st_size, start)
+        end = log.advance(stat.st_size)
+        log.stat = stat
         if end == start:
             return None
         log.end, self._boundary = end, log.fingerprint(end)
@@ -265,7 +274,15 @@ class Feed:
     def poll(self) -> Batch | None:
         try:
             changes = self._refresh()
+            self._missing = None
         except (OSError, EOFError, zstd.ZstdError) as exc:
+            if isinstance(exc, FileNotFoundError) and self._timeline:
+                # Several wake hints can arrive during a single rotation.
+                now = time.monotonic()
+                if self._missing is None:
+                    self._missing = now
+                if now - self._missing < 1:
+                    return None
             raise FeedUnavailable("no_record") from exc
         if self._reset:
             batch = self.snapshot(self._limit)
@@ -277,7 +294,7 @@ class Feed:
             return self._batch(changes or [])
         return None
 
-    def since(self, gen: str, cursor: str) -> Batch | None:
+    def since(self, gen: str, cursor: str, *, snapshot=False) -> Batch | None:
         try:
             current = self._timeline and self._cursor() == cursor and gen == self.gen
             changes = self._refresh()
@@ -293,16 +310,22 @@ class Feed:
                     or (self._log.stat.st_size == int(size) and int(mtime) != self._log.stat.st_mtime_ns)
                     or self._log.committed(end) != end or self._log.fingerprint(end) != boundary):
                 return None
+            if snapshot and self._fresh and end == self._log.end:
+                # The snapshot will build this exact timeline immediately.
+                self.gen = gen
+                return None
             if current:
                 return self._batch(changes or [])
             # Reconstruct the state at the old newline, then play only records
             # after it. In particular a peek cursor may belong to a new reader.
             replay = Timeline(self, end)
-            replay.page(self, min(self._limit, 60))
-            replay.floor = (index, byte, part)
+            floor = (index, byte, part)
             if self._timeline and not self._fresh:
-                replay.floor = min(replay.floor, self._timeline.floor)
+                floor = min(floor, self._timeline.floor)
                 replay.pictures = self._timeline.pictures | replay.pictures
+            if not replay.restore(self, floor):
+                replay.close()
+                return None
             changes = replay.append(self, self._new_events(end))
             if changes is None:
                 replay.close()
@@ -316,10 +339,10 @@ class Feed:
         except (AttributeError, ValueError, OSError, EOFError, zstd.ZstdError, FeedUnavailable):
             return None
 
-    def before(self, item_id: str, limit: int) -> Batch:
+    def before(self, item_id: str, limit: int, *, accept=None) -> Batch:
         if self._timeline is None:
             self.snapshot(self._limit)
-        items, more = self._timeline.page(self, max(0, limit), item_id)
+        items, more = self._timeline.page(self, max(0, limit), item_id, accept=accept)
         # Pages carry no turn on the wire. Leave a pending idle delta for poll.
         return Batch(self.gen, self._cursor(), items, more, self._turn())
 
@@ -327,10 +350,15 @@ class Feed:
         return tuple((identity(s), s.st_size, s.st_mtime_ns, s.st_ctime_ns)
                      for s in (log.path.stat() for log in self._logs))
 
+    def picture_source(self, item_id):
+        if not self._timeline:
+            raise LookupError
+        return self._timeline.pictures[item_id]
+
     def picture(self, item_id, n):
         """Resolve only projected items. A rewrite must never retarget an old request."""
         from ._pictures import decode
-        source = self._timeline and self._timeline.pictures.get(item_id)
+        source = self.picture_source(item_id)
         if not source or not 0 <= n < len(source[1]):
             raise LookupError
         (index, offset, length, stamp), pictures = source

@@ -16,6 +16,7 @@ import ansi_text
 import arbiter
 import codex_sessions
 import prompts
+from ledger import elapsed
 from wire import AGENTS, TERMINAL, Reject, encode, require
 
 HOME = Path.home()
@@ -84,19 +85,43 @@ async def subscribe(ids):
         raise
 
 
-def snapshot(timeout=2.5):
+def snapshot(timeout=2.5, previous=None):
     obj = api("session.snapshot", timeout=timeout)["snapshot"]
     panes = _panes(obj)
-    # An observed exit ends the argv cache even if the next Codex process
-    # starts in the same terminal inside its two-second lifetime.
+    # A new occupant can start inside the two-second display cache.
     for key in list(_seen):
-        if key[2] == "codex" and panes.get(key[0], {}).get("kind") != "codex":
+        p = panes.get(key[0])
+        if not p or _process_key(p) != key or p["agent_session"]:
             _seen.pop(key, None)
     for p in panes.values():
         if p["kind"] in _RESUME and not p["agent_session"]:
-            p["agent_session"] = _resumed(p)
+            p["argv_group"], p["argv_session"] = _resumed(p)
+            p["agent_session"] = p["argv_session"]
     # Reserve every authoritative id (including argv) before trying titles.
     codex_sessions.repair(panes, _codex_screen)
+    if previous is not None:
+        for tid, p in panes.items():
+            old = previous.get(tid)
+            if old and old.get("provisional") and "argv_group" in old and p["agent_session"]:
+                # A direct Herdr id skips the argv lookup. Never migrate a
+                # phone key on the strength of a cached process group.
+                try:
+                    p["argv_group"] = foreground(p)
+                except (OSError, ValueError, KeyError, ApiError, Reject):
+                    p["argv_group"] = None
+            if p["kind"] != "shell" and p["agent_status"] == "working" and not p["launch_pending"]:
+                group = p.get("argv_group") or p.get("foreground_process_group_id")
+                if (not group and old and identity(old) == identity(p)
+                        and all(old[k] == p[k] for k in ("agent_name", "sequence", "completion_seq"))):
+                    group = old.get("run_group")
+                if not group and "argv_group" not in p:
+                    # Some Herdr versions omit the group. Pin it once when
+                    # the turn appears, before its card can acquire a Stop.
+                    try:
+                        group = foreground(p)
+                    except (OSError, ValueError, KeyError, ApiError, Reject):
+                        pass
+                p["run_group"] = group
     return panes
 
 
@@ -106,15 +131,24 @@ _RESUME = {"codex": ("resume", "herdr:codex"), "agy": ("--conversation", "herdr:
 _seen = {}
 
 
-def _resumed(p):
-    key = p["terminal_id"], p["pane_id"], p["kind"], p["agent_name"]
-    at, ref = _seen.get(key, (0, None))
-    if at and time.monotonic() - at < 2:
-        return ref
-    try:
-        info = process(p)
-    except (OSError, ValueError, KeyError, ApiError, Reject):
-        return ref
+def _process_key(p):
+    return p["terminal_id"], p["pane_id"], p["kind"], p["agent_name"]
+
+
+def _resumed(p, info=None):
+    key = _process_key(p)
+    if info is None:
+        at, group, ref = _seen.get(key, (0, None, None))
+        if at and time.monotonic() - at < 2 and p.get("foreground_process_group_id") in (None, group):
+            return group, ref
+        try:
+            info = process(p)
+        except (OSError, ValueError, KeyError, ApiError, Reject):
+            return group, ref
+    group = info.get("foreground_process_group_id")
+    if shell_foreground(info):
+        _seen.pop(key, None)
+        return None, None
     ref = None
     word, source = _RESUME[p["kind"]]
     for proc in info.get("foreground_processes") or ():
@@ -131,8 +165,24 @@ def _resumed(p):
         break
     if len(_seen) > 500:
         _seen.clear()
-    _seen[key] = time.monotonic(), ref
-    return ref
+    _seen[key] = time.monotonic(), group, ref
+    return group, ref
+
+
+def _live(p, agent, tokens, tid):
+    if (p.get("agent") or p.get("launch_pending") or agent.get("agent") or agent.get("launch_pending")
+            or tokens.get("hd_live") != "1" or tokens.get("hd_live_own") != tid):
+        return False
+    if "hd_live_at" not in tokens:
+        if (p.get("terminal_title_stripped") or p.get("terminal_title")) != "Fugato Live":
+            return False
+        try:
+            installed = (Path(SOCKET).parent / "desk/live.py").stat().st_ctime
+            return os.stat(SOCKET).st_birthtime < installed and 0 <= time.time()-installed < 86400
+        except OSError:
+            return False
+    stamp = tokens["hd_live_at"]
+    return isinstance(stamp, str) and bool(re.fullmatch("[0-9]{1,12}", stamp)) and 0 <= int(time.time())-int(stamp) < 75
 
 
 def _panes(obj):
@@ -145,7 +195,7 @@ def _panes(obj):
         tid = p.get("terminal_id")
         tokens = p.get("tokens") or {}
         if (not TERMINAL.fullmatch(tid or "") or tokens.get("hd_home") == "1"
-                or (tokens.get("hd_live") == "1" and tokens.get("hd_live_own") == tid)):
+                or _live(p, agents.get(p.get("pane_id"), {}), tokens, tid)):
             continue
         if p.get("label") == "Herdr · 首页" or (HOME_PANE and p["pane_id"] == HOME_PANE):
             continue
@@ -162,6 +212,8 @@ def _panes(obj):
         p["agent_session"] = agent.get("agent_session") or p.get("agent_session")
         p["sequence"] = agent.get("state_change_seq", p.get("state_change_seq"))
         p["agent_name"] = agent.get("name")
+        if agent.get("foreground_process_group_id"):
+            p["foreground_process_group_id"] = agent["foreground_process_group_id"]
         p["completion_seq"] = agent.get("completion_seq", p.get("completion_seq"))
         p["rect"] = rects.get(pid, {})
         tab = tabs.get(p.get("tab_id")) or ""
@@ -198,10 +250,15 @@ def launch_location(ref, *, desktop=False):
 
 
 def identity(p):
-    return (p["pane_id"], p["kind"], p.get("agent_session"), p["unsupported"])
+    # Answers and stops carry no card key. Include an unresolved Codex
+    # window in their identity, without inventing a session for the feed.
+    window = (p["codex_pending"], p.get("argv_group")) if p.get("codex_pending") else p["unsupported"]
+    return (p["pane_id"], p["kind"], p.get("agent_session"), window)
 
 
 def recipient(p):
+    if p.get("codex_pending"):
+        return arbiter.digest((p["terminal_id"], identity(p)))
     ref = p.get("agent_session") or {}
     if not isinstance(ref, dict):
         ref = {}
@@ -437,6 +494,15 @@ def _still_starting(record, p, parsed, pending, clear, view):
     return not (pending or clear or prompts.framed(p["kind"], view))
 
 
+def same_viewport(before, after):
+    def viewport(p):
+        scroll = p.get("scroll") or {}
+        return (bool(scroll.get("offset_from_bottom")), scroll.get("viewport_rows"),
+                p["rect"].get("width"), p["rect"].get("height"))
+
+    return viewport(before) == viewport(after)
+
+
 def screen(p, *, bottom=False):
     scroll = p.get("scroll") or {}
     rows = min(1000, max(1, scroll.get("viewport_rows") or p["rect"].get("height") or 40))
@@ -460,6 +526,25 @@ def screen(p, *, bottom=False):
                           scrolled=bool((scrolled and not bottom) or data.get("truncated")),
                           focused=p.get("focused"), codex_side=codex_side,
                           panel="\n".join(panel) if codex_side else "")
+
+
+class ViewportChanged(Reject):
+    """The visible rows may have become scrollback during the read."""
+
+
+def confirm_recipient(p, view=None):
+    """Under the observation lock, using the writing guard's live frame."""
+    if not p.get("codex_watch"):
+        return
+    if view is None and p.get("codex_choices"):
+        view = screen(p, bottom=True)
+        latest = resolve(p["terminal_id"])
+        require(identity(p) == identity(latest) and p["agent_name"] == latest["agent_name"], "changed")
+        if not same_viewport(p, latest):
+            raise ViewportChanged("changed")
+        require(not view.scrolled, "changed")
+        p = latest
+    codex_sessions.confirm(p, view)
 
 
 @lru_cache(maxsize=64)
@@ -552,24 +637,58 @@ def _read_plan(path, cache, appearance, refresh, *, elided=False):
         return None
 
 
+@lru_cache(maxsize=64)
+def _quiet_frame(tid):
+    # Bounded observations per terminal, never the draft itself.
+    return {}
+
+
+def note_enter(p, key, stamp, *looks):
+    # Arm under the observation lock. Even an empty read before the reply
+    # must retire this submission. Only the reply confirms the group.
+    # A long message is drawn as a chip and Codex drops a leading space,
+    # so every look that this text can have counts.
+    sent = dict(key=key, name=p["agent_name"], appearance=stamp[0], unnamed=not p["agent_session"],
+                texts={arbiter.digest(s) for s in looks if s}, until=elapsed() + 2000)
+    _quiet_frame(p["terminal_id"])["sent"] = sent
+    return sent
+
+
+def awaiting_clear(p, key, group, draft):
+    sent = _quiet_frame(p["terminal_id"]).get("sent")
+    return (sent and sent.get("group") == group and sent["name"] == p["agent_name"]
+            and sent["key"] == key and elapsed() < sent["until"]
+            and arbiter.digest(draft) in sent["texts"])
+
+
 def inspect_dialog(p, *, record=None, background=False, command=False):
     if record is None:
         with arbiter.record(p["terminal_id"], background=background) as locked:
-            return _inspect_dialog(p, locked, refresh=False, command=command)
+            return _inspect_dialog(p, locked, refresh=False, command=command, passive=background)
     # The caller holding the observation lock through sendall is making the
     # final check. Never rely on cached bytes for that decision.
     return _inspect_dialog(p, record, refresh=not background, command=command)
 
 
-def _inspect_dialog(p, record, refresh, command):
+def _inspect_dialog(p, record, refresh, command, passive=False):
     key = recipient(p)
     cache = None
+    quiet = _quiet_frame(p["terminal_id"])
+    previous = quiet.pop("last", None)
+    frame = None
     try:
         view = screen(p, bottom=True)
         require(not view.scrolled, "bottom")
+        if (passive and not command and p.get("agent_status") in ("idle", "done")
+                and not p.get("launch_pending") and not record.data.get("base")
+                and not record.data.keys() & {"startup", "consumed", "legacy", "damaged", "held"}):
+            frame = arbiter.digest((key, p["agent_status"], vars(view)))
+        unchanged = frame and previous == (frame, record.data.get("appearance"))
         # A screen-only parser implements parse(). The extended recognizer
         # can also return a plan awaiting evidence from its named file.
-        if p["kind"] == "claude" and hasattr(prompts, "recognize"):
+        if unchanged:
+            parsed, pending, clear = None, False, True
+        elif p["kind"] == "claude" and hasattr(prompts, "recognize"):
             parsed = prompts.recognize("claude", view)
             if isinstance(parsed, prompts.ClaudePlan):
                 cache = _plan_cache(key)
@@ -582,10 +701,11 @@ def _inspect_dialog(p, record, refresh, command):
                     parsed = plan.decline()
         else:
             parsed = prompts.parse(p["kind"], view)
-        pending = parsed is not None or (prompts.looks_open(p["kind"], view) and
-                                         (p.get("agent_status") == "blocked" or not prompts.framed(p["kind"], view)))
-        clear = (not pending and bool(view.text.strip()) and prompts.clear(p["kind"], view)
-                 and not startup_splash(p, view))
+        if not unchanged:
+            pending = parsed is not None or (prompts.looks_open(p["kind"], view) and
+                                             (p.get("agent_status") == "blocked" or not prompts.framed(p["kind"], view)))
+            clear = (not pending and bool(view.text.strip()) and prompts.clear(p["kind"], view)
+                     and not startup_splash(p, view))
         if "startup" in record.data and not _still_starting(record, p, parsed, pending, clear, view):
             record.data.pop("startup")
     except Exception:
@@ -612,9 +732,22 @@ def _inspect_dialog(p, record, refresh, command):
             record.data["held"] = parsed.base[:24]
         elif record.data.get("held") == parsed.base[:24]:
             parsed.queue_frame = ""
+    sent = quiet.get("sent")
+    before = record.stamp()[0] if sent else None
     stamp = record.observe(key, parsed, clear and not page, page)
+    if sent:
+        draft = prompts.draft(p["kind"], view)
+        if (elapsed() >= sent["until"] or sent["appearance"] != before or parsed or page
+                or sent["name"] != p.get("agent_name")
+                or before != stamp[0] and not (sent["unnamed"] and p["agent_session"])
+                or draft is not None and arbiter.digest(draft) not in sent["texts"]):
+            quiet.pop("sent")
+        elif before != stamp[0]:
+            sent.update(appearance=stamp[0], unnamed=False)
     if cache is not None:
         cache["appearance"] = stamp[0]
+    elif frame and clear and not page:
+        quiet["last"] = frame, stamp[0]
     return parsed, pending or (stamp[2] and p["kind"] != "shell"), stamp, view
 
 
@@ -634,10 +767,15 @@ def foreground(p, info=None):
         info = process(p)
     group = info.get("foreground_process_group_id")
     require(type(group) is int and group > 1, "changed")
+    require(p.get("binding_group", group) == group, "changed")
     if p["kind"] == "shell":
         require(shell_foreground(info) and not p["unsupported"], "changed")
         return group
     require(not shell_foreground(info), "changed")
+    if "argv_session" in p:
+        # Authorize with the same live process list as the foreground
+        # check. The cached conversation alone is only for display.
+        require(_resumed(p, info) == (p["argv_group"], p["argv_session"]), "changed")
     for proc in info.get("foreground_processes") or ():
         names = [proc.get("name"), proc.get("argv0")]
         argv = proc.get("argv") or []
@@ -682,14 +820,25 @@ def stopped(p):
     if re.fullmatch("s[0-9]+", dev):
         dev = "tty" + dev
     if re.fullmatch("ttys?[0-9A-Za-z]+", dev):
-        ps = subprocess.run(["/bin/ps", "-t", dev, "-o", "ppid=,stat=,comm="],
+        ps = subprocess.run(["/bin/ps", "-t", dev, "-o", "ppid=,stat=,pid=,comm="],
                             capture_output=True, timeout=.4, text=True)
         for line in ps.stdout.splitlines():
-            parts = line.split(None, 2)
-            if len(parts) != 3 or parts[0] != sh:
+            parts = line.split(None, 3)
+            if len(parts) != 4 or parts[0] != sh:
                 continue
-            name = Path(parts[2]).name.lower()
+            name = Path(parts[3]).name.lower()
             if name in (p["kind"], p["kind"] + ".exe") or (p["kind"] == "codex" and name == "node"):
-                return parts[1].startswith("T")
+                return (int(sh), int(parts[2]), name) if parts[1].startswith("T") else False
     return False
+
+
+def stopped_child(shell, pid, name):
+    """Recheck the scanned child at close without starting ps on the input path."""
+    import ctypes
+    # Darwin proc_bsdshortinfo starts with pid, ppid, pgid, status and comm.
+    info = (ctypes.c_uint32 * 16)()
+    size = ctypes.sizeof(info)
+    read = ctypes.CDLL(None).proc_pidinfo(pid, 13, ctypes.c_uint64(0), info, size)  # PROC_PIDT_SHORTBSDINFO
+    return (read == size and info[0] == pid and info[1] == shell and info[3] == 4  # SSTOP
+            and bytes(info)[16:32].split(b"\0")[0].lower() == name.encode())
 

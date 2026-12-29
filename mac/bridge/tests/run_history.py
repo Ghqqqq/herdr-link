@@ -1,4 +1,5 @@
 """Invented stores, simulated Herdr. Run with python3 -I -B."""
+import asyncio
 from compression import zstd
 from contextlib import closing
 import json
@@ -99,7 +100,10 @@ class Listing(unittest.IsolatedAsyncioTestCase):
         self.cwd.mkdir()
 
     async def page(self, **args):
-        return await self.view.page(dict(nonce="page_test", **args), 1)
+        message = {"nonce": "page_test", **args}
+        reply = await self.view.page(message, 1)
+        self.assertEqual(reply["nonce"], message["nonce"])
+        return reply
 
     def claude(self, sid, *rows):
         return put(self.dirs.claude[0] / f"projects/album/{sid}.jsonl", *rows)
@@ -324,6 +328,23 @@ class Listing(unittest.IsolatedAsyncioTestCase):
         codex(self.dirs, "abc", self.cwd, response("assistant", "Other"), suffix="_side", history_base=link)
         self.assertFalse((await self.page())["items"])
 
+    async def test_page_nonces(self):
+        for sid in ("a", "b", "c", "d", "e"):
+            path = self.claude(sid, user(sid, self.cwd, "Pear " + sid))
+            os.utime(path, (1, 1))
+        await self.page()
+        await self.view.task
+        for i, filters in enumerate(({}, dict(agent="claude", folder="My Garden", query="pear"))):
+            after = None
+            for page, expected in enumerate(("ab", "cd", "e")):
+                nonce = f"history_{i}_{page}"
+                reply = await self.view.page(dict(nonce=nonce, after=after, limit=2, **filters), 1)
+                with self.subTest(filters=filters, page=page):
+                    self.assertEqual(reply["nonce"], nonce)
+                self.assertEqual([r["title"] for r in reply["items"]], ["Pear " + s for s in expected])
+                after = reply["after"]
+                self.assertEqual(after is None, page == 2)
+
     async def test_cursors(self):
         for sid in ("a", "b", "c"):
             path = self.claude(sid, user(sid, self.cwd, sid))
@@ -341,6 +362,108 @@ class Listing(unittest.IsolatedAsyncioTestCase):
             await self.page(limit=True)
         with self.assertRaises(Reject):
             await self.page(after="madeup")
+
+    async def test_large_claude_history(self):
+        for i in range(3000):
+            sid = f"thread-{i:04d}"
+            entries = []
+            for turn in range(12):
+                entries.extend((user(sid, self.cwd, f"Question {i} " + "garden " * 20),
+                                dict(type="assistant", sessionId=sid,
+                                     message=dict(content=f"Answer {i} / {turn}. " + "explanation " * 340))))
+            entries.append(dict(type="assistant", sessionId=sid, message=dict(content=[])))
+            path = self.claude(sid, *entries)
+            os.utime(path, (i, i))
+        start = time.monotonic()
+        first = await self.page()
+        delay = time.monotonic() - start
+        self.assertEqual(len(first["items"]), 40)
+        self.assertLess(delay, .4)
+        self.assertIsNotNone(first["after"])
+        await self.view.task
+        index = self.view.index
+        self.assertTrue(index.complete)
+        self.assertEqual(len(index.rows), 3000)
+        for i, row in enumerate(reversed(index.rows)):
+            self.assertTrue(row.title.startswith(f"Question {i} "))
+            self.assertTrue(row.last.startswith(f"Answer {i} / 11. "))
+            self.assertEqual(row.turns, 12)
+        self.assertLess(sum(len(m[3]) for _, seg in index.cache.values() for m in seg.messages), 20_000_000)
+        match, = (await self.page(query="garden ANSWER 2108"))["items"]
+        self.assertEqual(match["at"], 2108000)
+
+    async def test_search_yields(self):
+        index = self.view.index
+        index.rows = tuple(history.Conversation("claude", str(i), (self.cwd / str(i),), (str(i),),
+                           str(self.cwd), "标题", 3000-i, 1, "问题 " + str(i), "风景和水面" * 1200)
+                           for i in range(3000))
+        index.complete = True
+        self.view.task = asyncio.get_running_loop().create_future()
+        self.addCleanup(self.view.task.cancel)
+        gaps = []
+
+        async def heartbeat():
+            # Measure how long the search owns the loop, excluding time the
+            # entire test process was descheduled by other suites.
+            last = time.thread_time()
+            while True:
+                await asyncio.sleep(0)
+                current = time.thread_time()
+                gaps.append(current - last)
+                last = current
+
+        tick = asyncio.create_task(heartbeat())
+        try:
+            found, = (await self.page(query="问题 水面 2567"))["items"]
+            self.assertEqual(found["at"], 433)
+            await asyncio.sleep(.005)
+            self.assertLess(max(gaps), .015)
+        finally:
+            tick.cancel()
+            await asyncio.gather(tick, return_exceptions=True)
+
+    async def test_shared_pages_and_launch_targets(self):
+        for i in range(400):
+            path = codex(self.dirs, f"thread{i}", self.cwd, *[
+                item("UserMessage", str(n), content=f"question {i} {n} " + "x" * 1000) for n in range(20)])
+            os.utime(path, (i, i))
+        await self.page()
+        await self.view.task
+        index = self.view.index
+        self.assertLess(sum(len(m[3]) for _, seg in index.cache.values() for m in seg.messages), 900_000)
+        for _ in range(96):
+            first = await self.page()
+            await self.view.task
+        self.assertEqual(len(self.view.pages), 96)
+        self.assertEqual(len({id(cursor[1]) for cursor in self.view.pages.values()}), 1)
+        ref = first["items"][0]["ref"]
+        self.assertEqual(self.view.lookup(ref, "codex").launch_folder(), str(self.cwd))
+        folder = self.dirs.codex[0] / "sessions"
+        folder.rename(folder.with_name("archived"))
+        await self.page()
+        await self.view.task
+        self.view.disconnect()
+        self.assertFalse(index.cache or index.rows or self.view.pages)
+        self.assertFalse(any(r.first or r.last or r.title for r in self.view.refs.values()))
+        row = self.view.lookup(ref, "codex")
+        self.assertEqual(row.sid, "thread399")
+        with self.assertRaisesRegex(Reject, "gone"):
+            row.launch_folder()
+        folder.with_name("archived").rename(folder)
+        self.assertEqual(row.launch_folder(), str(self.cwd))
+
+    async def test_late_codex_cut(self):
+        path = codex(self.dirs, "base", self.cwd, response("user", "Start"),
+                     response("assistant", "Middle"), response("user", "Cut here"))
+        offset = path.stat().st_size
+        with path.open("ab") as out:
+            out.write(line(response("user", "Not in fork")))
+        await self.page()
+        codex(self.dirs, "fork", self.cwd, forked_from_id="base",
+              history_base=dict(thread_id="base", end_byte_offset=offset))
+        for _ in range(2):
+            matches = (await self.page(query="cut"))["items"]
+            self.assertEqual([(r["title"], r["last"], r["turns"]) for r in matches], [("Start", "Cut here", 2)])
 
     async def test_cancel(self):
         self.claude("a", user("a", self.cwd, "sample"))

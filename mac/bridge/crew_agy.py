@@ -5,7 +5,7 @@ import re
 import sqlite3
 import time
 
-from crew import (_ACTIVE, _Cache, _Files, _MB, _QUIET, _command, _gone, _label,
+from crew import (_ACTIVE, _Cache, _Files, _MB, _QUIET, _answered, _command, _gone, _label,
                   _line, _ms, _number, _report, _text)
 from feed import FeedUnavailable, Roots, agy
 from feed._files import valid_id
@@ -36,7 +36,7 @@ def _owned(row, sid):
 def _index(data, sid):
     if type(data.get("version")) is not int or data["version"] != 1:
         return ()
-    return tuple(row["id"] for row in map(obj, array(data.get("jobs"))[:200])
+    return tuple(row["id"] for row in map(obj, array(data.get("jobs")))
                  if valid_id(row.get("id")) and _owned(row, sid)
                  and string(row.get("status")) in _STATES)
 
@@ -120,7 +120,7 @@ def _turn_data(job, start, number):
         # A continued job retains the original prompt and cumulative evidence.
         # Only the current turn has a provable owner after cross-root adoption.
         pos = next((i for i, e in enumerate(events) if e.get("type") == "continued"
-                    and e.get("turnNumber") == number), None)
+                    and e.get("turnNumber") == number and _ms(e.get("ts")) >= start), None)
         prompt = events[pos].get("prompt") if pos is not None else None
         events = events[pos:] if pos is not None else []
         commands = [e for e in events if e.get("type") == "command"]
@@ -132,12 +132,29 @@ def _turn_data(job, start, number):
     return events, first, prompt, commands, files
 
 
+def _current(job, events, start):
+    if len(array(job.get("conversationRoots"))) <= 1:
+        return job
+    # The owner changes before the continuation is published. Old fields
+    # can survive either write, even after the activity window rolls over.
+    job = job.copy()
+    for key in ("currentItem", "pendingQuestion", "question"):
+        item = obj(job.get(key))
+        at = _ms(item.get("at") or item.get("ts") or item.get("createdAt") or item.get("askedAt"))
+        if not events or at < start:
+            job.pop(key, None)
+    if not events or _ms(job.get("completedAt")) < start:
+        for key in ("summary", "result", "report", "completedAt", "usage"):
+            job.pop(key, None)
+    return job
+
+
 def _job(job, ident, sid, display, detail, host="antigravity"):
     # Only old Anti-Fugato records predate host and backend. Never turn an
     # unknown provider into a Codex worker, or a child session into an owner.
-    backend = {"codex": "codex", "claude": "claude", "antigravity": "gemini"}.get(
-        string(job.get("backend", "codex")))
-    if not backend or job.get("host", "antigravity") != host:
+    provider = job.get("backend", "codex" if "host" not in job else None)
+    backend = {"codex": "codex", "claude": "claude", "antigravity": "gemini"}.get(string(provider))
+    if not backend or provider == host or job.get("host", "antigravity") != host:
         return
     start = _ms(job.get("startedAt"))
     state = _STATES.get(string(job.get("status")))
@@ -148,6 +165,7 @@ def _job(job, ident, sid, display, detail, host="antigravity"):
         return
     number = _number(job.get("turnCount")) or 1
     events, first, prompt, commands, files = _turn_data(job, start, number)
+    job = _current(job, events, start)
     log = _events(events, start, detail)
     if detail:
         report = None
@@ -172,8 +190,12 @@ def _job(job, ident, sid, display, detail, host="antigravity"):
             info[key] = value
     if (tokens := _number(obj(job.get("usage")).get("totalTokens"))) is not None:
         info["tokens"] = tokens
+    pending = obj(job.get("pendingQuestion"))
     if state == "waiting":
-        if question := _text(obj(job.get("pendingQuestion")).get("question"), 500):
+        if (_answered(pending, array(job.get("answeredQuestions"))[-100:], events)
+                or (not pending and len(array(job.get("conversationRoots"))) > 1)):
+            info["state"] = "running"
+        elif question := _text(pending.get("question"), 500):
             info["question"] = question
     if state not in _ACTIVE:
         if ended := _ms(job.get("completedAt")):
@@ -185,7 +207,7 @@ def _job(job, ident, sid, display, detail, host="antigravity"):
     ident = string(owner.get("instanceId"))
     if not re.fullmatch("[a-f0-9]{8,32}", ident):
         ident = ""
-    return info, (ident, _number(owner.get("pid")), _ms(owner.get("startedAt")))
+    return info, (ident, _number(owner.get("pid")), _ms(owner.get("startedAt"))), _ms(pending.get("expiresAt"))
 
 
 def _alive(files, folder, owner, stale):
@@ -385,7 +407,10 @@ class _Store:
                 job = self._job(files, ident)
                 if not job:
                     continue
-                info, owner = job
+                info, owner, expires = job
+                if info["state"] == "waiting" and expires and time.time_ns() // 1_000_000 >= expires:
+                    info = dict(info, state="running")
+                    info.pop("question", None)
                 if info["state"] in _ACTIVE:
                     if owner not in owners:
                         owners[owner] = _alive(files, self.folder, owner, self.stale)

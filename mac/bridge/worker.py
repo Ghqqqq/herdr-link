@@ -150,6 +150,15 @@ class Worker:
             return False
         queue = self.bulk if kind in BULK else self.high
         tid = message.get("id")
+        if kind == "feed.delta" and self.bulk:
+            # Send the page that introduced an item before its first upsert.
+            for _ in range(len(self.bulk)):
+                entry = self.bulk.popleft()
+                if (entry[0] == self.serial and entry[1] is owner and entry[2:4] == ("feed.page", tid)
+                        and entry[4] in (None, self.feeds.page_version)):
+                    self.high.append(entry)
+                else:
+                    self.bulk.append(entry)
         if self.queued > 262144 and kind in ("inbox", "crew", "live", "links"):
             # Replace obsolete complete views, never a result or delta.
             for entry in reversed(queue):
@@ -194,7 +203,7 @@ class Worker:
                     self.output.clear()
                 if (serial != self.serial
                         or (owner is not None and owner is not self.term and owner is not self.feeds.active)
-                        or (version is not None and not self.feeds.current(tid, version))):
+                        or (version is not None and not self.feeds.current(tid, version, page=kind == "feed.page"))):
                     self.flow()
                     continue
                 buf = memoryview(data)
@@ -267,7 +276,7 @@ class Worker:
             self.phone = bool(self.files.device)  # the phone host binds a paired device
             self.route = metrics
             features = ["feed", "prompt", "live", "term", "preview"]
-            features.extend(("history", "commands", "send2", "menu", "engine", "feed.picture"))
+            features.extend(("history", "commands", "send2", "menu", "engine", "feed.picture", "usage.refresh"))
             if self.look:
                 features.extend(("look", "look.picture"))
             if self.files.device:
@@ -385,9 +394,11 @@ class Worker:
             ident, known = token(message.get("id")), message.get("stamp")
             require(known is None or isinstance(known, str) and known.isalnum() and len(known) <= 64)
             return self.spawn(serial, self.get_picture(key, ident, known), key)
-        if kind in ("history.list", "commands.list", "engine.list", "look.get"):
+        if kind in ("history.list", "commands.list", "engine.list", "look.get", "usage.refresh"):
             key = nonce(message.get("nonce"))
             require(len(self.pending) < 256, "busy")
+            if kind == "usage.refresh":
+                return self.spawn(serial, self.inbox.refresh_usage(key, serial), key)
             if kind == "look.get":
                 return self.spawn(serial, self.get_look(key), key)
             if kind == "engine.list":
@@ -402,7 +413,10 @@ class Worker:
                 self.commands = Commands(self)
             return self.spawn(serial, self.commands.list(terminal_id(message.get("id")), key, serial), key)
         if kind == "hello":
-            self.phone = token(message.get("client")) == "ios-2"
+            phone = token(message.get("client")) == "ios-2"
+            if phone != self.phone:
+                self.phone = phone
+                self.inbox.account_refresh.set()
             if "open" not in message:
                 return
             require(isinstance(message["open"], dict))
@@ -443,7 +457,7 @@ class Worker:
                 if kind == "feed.picture":
                     return self.spawn(serial, self.pictures.request(self, request, active), key)
                 if kind == "feed.before":
-                    request["version"] = self.feeds.versions.get(request["id"], 0)
+                    request["version"] = self.feeds.page_version
                 self.spawn(serial, self.produce(self.feeds.more, request, active), key)
         elif kind in TERM:
             tid = terminal_id(message.get("id"))

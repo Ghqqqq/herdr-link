@@ -206,6 +206,37 @@ class Requests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(self.answers[-1]["code"], "gone")
             self.assertEqual(convert.call_count, 1)
 
+    async def test_source_cache(self):
+        handle = self.reader.handle
+        with patch.object(handle, "picture", wraps=handle.picture) as read:
+            for _ in range(3):
+                self.send()
+                await self.wait()
+            self.assertEqual(read.call_count, 1)
+            sources = handle._timeline.pictures
+            marker = sources.pop(self.req["item"])
+            self.send()
+            await self.wait()
+            self.assertEqual(self.answers[-1]["code"], "gone")
+            sources[self.req["item"]] = tuple(list(marker))
+            self.send()
+            await self.wait()
+            self.assertEqual(self.answers[-1], self.answers[0])
+            before = read.call_count
+            append(self.path, event("task_complete"))
+            self.send()
+            await self.wait()
+            self.assertEqual(read.call_count, before + 1)
+            self.assertEqual(self.answers[-1], self.answers[0])
+            self.worker.pictures.cache.clear()
+            self.send()
+            await self.wait()
+            self.assertEqual(read.call_count, before + 2)
+            self.path.write_bytes(self.path.read_bytes().replace(b"snapshot", b"replaced"))
+            self.send()
+            await self.wait()
+            self.assertEqual(self.answers[-1]["code"], "gone")
+
     async def test_by_path(self):
         """What a reply names. The rules are those of a page of the Mac."""
         folder = Path(self.path).parent / "garden"

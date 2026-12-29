@@ -48,6 +48,15 @@ class TestLive(unittest.TestCase):
         write(path, data | changes)
         return path
 
+    def test_deadline_does_not_tremble(self):
+        clock, seen = crew._Clock(), []
+        with patch.object(crew, "_elapsed", side_effect=[1000, 2000, 3000, 4000]), \
+                patch.object(crew.time, "time_ns", side_effect=[n * 1_000_000 for n in (T+1000, T+2001, T+2999, T+64000)]):
+            for _ in range(4):
+                clock.tick()
+                seen.append(clock.offset)
+        self.assertEqual(seen, [T, T, T, T+60000])
+
     def test_followups_criteria_output_and_private_fields(self):
         self.job("first", status="completed", completedAt=T+10, runId="run", threadId="one",
                  request=dict(prompt="Check fruit.", developerInstructions="NO_DEV", env=dict(PATH="NO_ENV")),
@@ -81,7 +90,8 @@ class TestLive(unittest.TestCase):
         w = worker(snap, "job-first")
         self.assertEqual(w["rounds"][0]["verdict"], "rework")
         self.assertEqual(w["rounds"][1]["state"], "waiting")
-        self.assertEqual(w["question"], dict(text="Apples too?", options=["Yes", "No"], expiresAt=T+60000))
+        self.assertEqual(w["question"], dict(text="Apples too?", options=["Yes", "No"], expiresAt=T+60000,
+                                             state="running"))
         self.assertEqual(w["files"], [{"path": "a", "add": 2, "del": 1}])
         self.assertEqual((w["role"], w["tokensIn"], w["tokensOut"], w["failedCommands"]), ("counter", 8, 2, 1))
         rows = live.log(w["id"])["entries"]
@@ -130,6 +140,188 @@ class TestLive(unittest.TestCase):
         self.job("oak", activity=events+[dict(type="agentMessage", text="They pass.", at=T+9)])
         worker, = self.live().poll()["workers"]
         self.assertNotIn("npm", worker["activity"])
+
+    def test_indexed_question_identity_deadline_and_ended_request(self):
+        question = dict(id="q", text="Choose\n" + "detail " * 320 + "last word", askedAt=T+1,
+                        options=["One", dict(label="Two")], expiresAt=T+9000)
+        path = self.job("oak", pendingQuestion=question,
+                        activity=[dict(type="question", questionId="q", text="Choose", at=T+1)]*2)
+        root = self.duet / "crew/orchard"
+        entry = dict(v=1, sessionId="orchard", jobId="oak", jobFile=str(path), backend="codex",
+                     state="waiting", createdAt=T, question=dict(id="q", expiresAt=T+4000))
+        write(root / "jobs/oak.json", entry)
+        live = self.live()
+        with patch("crew.time.time_ns", return_value=T*10**6), patch("crew._elapsed", return_value=0):
+            w = worker(live.poll(), "job-oak")
+            first = live.log("job-oak")
+            row, = first["entries"]
+            for q in (row, w["question"]):
+                self.assertEqual(q["text"], question["text"])
+                self.assertEqual(q["options"], ["One", "Two"])
+                self.assertEqual((q["state"], q["expiresAt"]), ("running", T+4000))
+        with patch("crew.time.time_ns", return_value=(T+4000)*10**6), patch("crew._elapsed", return_value=4000):
+            self.assertEqual(worker(live.poll(), "job-oak")["state"], "running")
+            row, = live.log("job-oak", first["cursor"])["entries"]
+            self.assertEqual(row["state"], "expired")
+            write(root / "jobs/oak.json", dict(entry, question=dict(id="other", expiresAt=T+8000)))
+            self.assertNotIn("question", worker(live.poll(), "job-oak"))
+            self.assertNotIn("last word", str(live.log("job-oak")))
+            self.job("oak", status="needs_input", completedAt=T+100,
+                     result=dict(structured=dict(summary="Need input", question=question["text"], options=["Go"])))
+            write(root / "jobs/oak.json", dict(entry, status="needs_input", endedAt=T+100))
+            self.assertEqual(worker(live.poll(), "job-oak")["state"], "waiting")
+            q, = [r for r in live.log("job-oak")["entries"] if r["kind"] == "question"]
+            self.assertEqual((q["state"], q["text"], q["options"]), ("running", question["text"], ["Go"]))
+            self.assertNotIn("expiresAt", q)
+            self.job("oak", status="completed", completedAt=T+100,
+                     result=dict(structured=dict(summary="Decision", question="Choose now?")))
+            q, = [r for r in live.log("job-oak")["entries"] if r["kind"] == "question"]
+            self.assertEqual((q["state"], q["text"]), ("running", "Choose now?"))
+
+    def test_question_history_keeps_its_round_and_options(self):
+        for evicted in (False, True):
+            job = deepcopy(SAMPLE["job"])
+            if evicted:
+                del job["activity"][2:4]
+            else:
+                job["activity"][2].pop("options")
+            save(self.folder, job)
+            rows = self.live("agy").log("job-" + job["id"])["entries"]
+            q, a = [r for r in rows if r["kind"] in ("question", "answer")]
+            self.assertEqual((q["round"], a["round"], q["state"]), (1, 1, "answered"))
+            self.assertEqual(q["options"], ["Pear", "Apple"])
+            self.assertEqual(q["expiresAt"], T+43000)
+            self.assertNotIn("hidden context", str(q))
+
+    def test_native_options_and_answer(self):
+        base = self.cc / "projects/x/orchard/subagents"
+        write(base / "agent-elm.meta.json", dict(agentType="Explore", name="Elm"))
+        path = base / "agent-elm.jsonl"
+        args = dict(questions=[dict(question="Where?", options=[dict(label="Here"), dict(label="There")])])
+        append(path, dict(type="assistant", timestamp=T, message=dict(content=[
+            dict(type="tool_use", name="AskUserQuestion", id="q", input=args)])))
+        live = self.live()
+        first = live.log("elm")
+        q, = first["entries"]
+        self.assertEqual((q["text"], q["options"], q["state"]), ("Where?", ["Here", "There"], "running"))
+        append(path, dict(type="user", timestamp=T+1, message=dict(content=[
+            dict(type="tool_result", tool_use_id="q", content="Here")]), toolUseResult=dict(answers={"Where?": "Here"})))
+        q, a = live.log("elm", first["cursor"])["entries"]
+        self.assertEqual((q["state"], a["text"]), ("answered", "Here"))
+
+    def test_answer_replaces_the_same_pending_question(self):
+        question = dict(id="q", callId="call", text="Which?", askedAt=T+2, expiresAt=T+40000)
+        activity = [dict(type="mcpToolCall", tool="ask_parent", callId="call", at=T+1),
+                    dict(type="question", questionId="q", text="Which?", options=["First"], at=T+2)]
+        self.job("ask", pendingQuestion=question, activity=activity)
+        live = self.live()
+        first = live.log("job-ask")
+        self.assertEqual(worker(live.poll(), "job-ask")["question"]["options"], ["First"])
+        self.job("ask", pendingQuestion=question, activity=activity, questionHistory=[
+            dict(question, resolution="answered", answer="First", answeredAt=T+3)])
+        self.assertEqual(worker(live.poll(), "job-ask")["state"], "running")
+        fresh = live.log("job-ask", first["cursor"])
+        self.assertEqual([(r["kind"], r["text"]) for r in fresh["entries"]],
+                         [("question", "Which?"), ("answer", "First")])
+        self.assertEqual(fresh["entries"][0]["state"], "answered")
+
+    def test_native_replacement_with_unchanged_command_and_metadata(self):
+        root = self.cc / "projects/x/orchard/subagents"
+        write(root / "agent-bird.meta.json", dict(agentType="Explore", name="Bird"))
+        path = root / "agent-bird.jsonl"
+        append(path, dict(type="assistant", timestamp=T, message=dict(content=[
+            dict(type="tool_use", name="Bash", id="c", input=dict(command="ls"))])),
+            dict(type="user", timestamp=T+1, toolUseResult=dict(exitCode=0), message=dict(content=[
+                dict(type="tool_result", tool_use_id="c", content="old")])))
+        live = self.live()
+        first = live.log("bird")
+        path.write_bytes(path.read_bytes().replace(b'"old"', b'"new"'))
+        update = live.log("bird", first["cursor"])
+        changed, = update["entries"]
+        self.assertNotEqual(changed["revision"], first["entries"][0]["revision"])
+        self.assertEqual(live.output("bird", changed["id"])["text"], "new")
+        path.write_bytes(path.read_bytes().replace(b'"new"', b'"longer replacement"'))
+        replacement, = live.log("bird", update["cursor"])["entries"]
+        self.assertNotEqual(replacement["revision"], changed["revision"])
+        self.assertEqual(live.output("bird", changed["id"])["text"], "longer replacement")
+
+    def test_native_output_includes_separate_error(self):
+        rollout(self.codex, "orchard", meta("orchard"), activity(1, "bird"))
+        rollout(self.codex, "bird", spawn("bird"), event(2, "task_started"),
+                at(3, item("CommandExecution", "c", command="make", exit_code=1,
+                           aggregated_output="log\n"*18000, stderr="final error")))
+        live = self.live("codex")
+        cmd, = live.log("bird")["entries"]
+        body = live.output("bird", cmd["id"])
+        self.assertTrue(body["truncated"])
+        self.assertTrue(body["text"].endswith("log\nfinal error"))
+
+    def test_activity_answer_and_pending_question_share_the_call(self):
+        pending = dict(id="q", callId="call", text="Which fruit?", askedAt=T+2)
+        events = [dict(type="question", callId="call", text="Which", options=["Pear"], at=T+2)]
+        self.job("ask", pendingQuestion=pending, activity=events)
+        live = self.live()
+        q, = live.log("job-ask")["entries"]
+        self.assertEqual((q["text"], q["options"]), ("Which fruit?", ["Pear"]))
+        events.append(dict(type="answer", questionId="q", text="Pear", at=T+3))
+        self.job("ask", pendingQuestion=pending, activity=events)
+        self.assertEqual(live.poll()["workers"][0]["state"], "running")
+        question, answer = live.log("job-ask")["entries"]
+        self.assertEqual((question["id"], question["state"], answer["text"]), (q["id"], "answered", "Pear"))
+
+    def test_native_multiple_questions_keep_their_options(self):
+        base = self.cc / "projects/x/orchard/subagents"
+        write(base / "agent-elm.meta.json", dict(agentType="Explore", name="Elm"))
+        args = dict(questions=[dict(question="Which?\n" + "x"*1100 + "end", options=["One"]),
+                               dict(question="Next?", options=["More", dict(label="NO_PRIVATE", encrypted=True)])])
+        append(base / "agent-elm.jsonl", dict(type="assistant", timestamp=T, message=dict(content=[
+            dict(type="tool_use", name="AskUserQuestion", id="q", input=args)])))
+        a, b = self.live().log("elm")["entries"]
+        self.assertTrue(a["text"].endswith("end"))
+        self.assertEqual((a["options"], b["options"]), (["One"], ["More"]))
+
+    def test_round_outcome_and_unfinished_command(self):
+        self.job("oak", status="failed", runId="run", completedAt=T+5,
+                 activity=[dict(type="commandExecution", lifecycle="started", at=T+1, command="make")],
+                 result=dict(summary="Could not finish."))
+        journal = self.duet / "state/garden/runs/run/journal.jsonl"
+        append(journal, dict(type="run_started", recordedAt=T, sessionId="orchard", goal="Garden"),
+               dict(type="verdict", jobId="oak", verdict="REWORK"))
+        live = self.live()
+        cmd, report = live.log("job-oak")["entries"]
+        self.assertEqual(cmd["state"], "stopped")
+        self.assertNotIn("exit", cmd)
+        self.assertEqual((report["state"], report["verdict"]), ("failed", "rework"))
+        self.job("next", createdAt=T+10, followUpOf="oak", runId="run", status="completed",
+                 completedAt=T+11, result=dict(summary="Fixed."))
+        append(journal, dict(type="verdict", jobId="next", verdict="ACCEPT"))
+        rows = live.log("job-oak")["entries"]
+        self.assertEqual([(r["round"], r["state"], r["verdict"]) for r in rows if r["kind"] == "report"],
+                         [(1, "failed", "rework"), (2, "done", "accepted")])
+
+    def test_corrected_output_and_long_error_tail(self):
+        cmd = dict(type="commandExecution", command="make", callId="c", at=T, exitCode=1)
+        self.job("oak", activity=[dict(cmd, stdout="ok\n"*24000, stderr="last error")])
+        live = self.live()
+        first = live.log("job-oak")
+        old, = first["entries"]
+        body = live.output("job-oak", old["id"])
+        self.assertTrue(body["truncated"])
+        self.assertLessEqual(len(body["text"]), 65536)
+        self.assertTrue(body["text"].endswith("ok\nlast error"))
+        self.job("oak", activity=[dict(cmd, stdout="ok", stderr="new error")])
+        delta = live.log("job-oak", first["cursor"])
+        new, = delta["entries"]
+        self.assertEqual(old["id"], new["id"])
+        self.assertIsInstance(new["revision"], str)
+        self.assertNotEqual(old["revision"], new["revision"])
+        self.assertEqual(live.output("job-oak", old["id"])["text"], "ok\nnew error")
+        self.job("oak", activity=[dict(cmd, stdout="password=hidden\n"+"a"*70000)])
+        self.assertFalse(live.output("job-oak", old["id"])["text"])
+        self.job("oak", activity=[cmd])
+        gone, = live.log("job-oak", delta["cursor"])["entries"]
+        self.assertFalse(gone["more"])
+        self.assertNotIn("revision", gone)
 
     def test_plugin_role_display(self):
         for i, role in enumerate(("fugato:codex-implementer", "fugato:codex-native",
@@ -436,6 +628,117 @@ class TestLive(unittest.TestCase):
         self.assertEqual(len(live.room(folder.name)["posts"]), 2)
         append(path, dict(post, seq=4), dict(post, seq=5))
         self.assertEqual([p["number"] for p in live.room(folder.name)["posts"]], [2, 3, 5])
+
+    def test_gemini_after_other_drivers_and_adoption(self):
+        folder = self.codex / "plugin_data/codex-fugato"
+        job = dict(active("elm", status="needs_answer"), host="codex", backend="antigravity")
+        job["pendingQuestion"] = dict(id="q", question="New?", options=["Go"], createdAt=T+3, expiresAt=T+100)
+        job["activity"] = []
+        save(folder, job)
+        index = json.loads((folder / "index.json").read_text())
+        index["jobs"][:0] = [dict(id=str(i), status="running", conversation=dict(rootId="other")) for i in range(200)]
+        write(folder / "index.json", index)
+        live = self.live("codex")
+        with patch("crew_agy.time.time_ns", return_value=T*10**6):
+            heartbeat(folder, job)
+            w, = live.poll()["workers"]
+            self.assertEqual((w["backend"], w["name"], w["state"]), ("gemini", "Elm", "waiting"))
+            self.assertEqual(live.reader._last["workers"][0]["question"], "New?")
+            self.assertEqual(live.log("job-elm")["entries"][-1]["options"], ["Go"])
+        with patch("crew_agy.time.time_ns", return_value=(T+100)*10**6):
+            self.assertEqual(live.poll()["workers"][0]["state"], "running")
+            self.assertEqual(live.log("job-elm")["entries"][-1]["state"], "expired")
+        job.update(conversation=dict(rootId="next"), conversationRoots=["next", "orchard"], turnCount=2,
+                   startedAt=T+500, currentItem=dict(type="agentMessage", text="OLD current", at=T+1),
+                   question="OLD question", summary="OLD report", result=dict(summary="OLD result"), completedAt=T+2)
+        save(folder, job)
+        self.assertFalse(live.log("job-elm")["entries"])
+        other = self.live("codex", "next")
+        for status in ("needs_answer", "completed"):
+            job.update(status=status)
+            save(folder, job)
+            self.assertNotIn("OLD", str((other.poll(), other.reader._last, other.reader.detail("job-elm"))))
+            self.assertNotIn("New?", str(other.reader._last))
+            self.assertFalse(other.log("job-elm")["entries"])
+        job.update(status="running", completedAt=None, activity=[
+            dict(type="continued", turnNumber=2, ts=T+500, prompt="Only this"),
+            dict(type="message", ts=T+501, text="Progress")])
+        save(folder, job)
+        self.assertEqual([r["text"] for r in other.log("job-elm")["entries"]], ["Only this", "Progress"])
+        self.assertNotIn("OLD", str(other.poll()))
+        self.job("leaf", request=dict(backend="antigravity"), agentName="Leaf")
+        w, = self.live().poll()["workers"]
+        self.assertEqual((w["name"], w["backend"]), ("Leaf", "gemini"))
+
+    def test_large_rosters_bound_histories_and_reopen(self):
+        parent = [meta("orchard")]
+        for i in range(72):
+            key = "w" + str(i)
+            messages = [str(n) + " line " + key for n in range(20)]
+            self.job(key, agentName=key, status="completed", completedAt=T+i+50,
+                     activity=[dict(type="agentMessage", text=text) for text in messages])
+            parent.extend([activity(i, key), activity(i+50, key, "completed")])
+            rollout(self.codex, key, spawn(key), event(i, "task_started"),
+                    *(event(i+n, "agent_message", phase="commentary", message=text) for n, text in enumerate(messages)),
+                    event(i+49, "task_complete"))
+        rollout(self.codex, "orchard", *parent)
+        for host, prefix in (("claude", "job-"), ("codex", "")):
+            with self.subTest(host=host):
+                live = self.live(host)
+                self.assertEqual(len(live.poll()["workers"]), 72)
+                self.assertEqual(len(live.reader._last["workers"]), 60)
+                self.assertLessEqual(sum(len(h) for h in live._history.values()), 8)
+                first = live.log(prefix+"w0")
+                for i in range(1, 12):
+                    self.assertEqual(len(live.log(prefix+"w"+str(i))["entries"]), 20)
+                self.assertLessEqual(len(live._cursors), 8)
+                back = live.log(prefix+"w0", first["cursor"])
+                self.assertTrue(back["reset"])
+                self.assertEqual(back["entries"], first["entries"])
+                if host == "codex":
+                    append(self.codex / "sessions/2030/01/01/rollout-0001-w20.jsonl",
+                           event(120, "task_started"), event(121, "error"))
+                    w = worker(live.poll(), "w20")
+                    self.assertEqual((w["round"], w["state"]), (2, "failed"))
+
+    def test_deferred_index_totals_and_replacement(self):
+        folder = self.duet / "crew/orchard"
+        write(folder / "session.json", dict(v=1, sessionId="orchard", complete=True))
+        for i in range(70):
+            key = "w" + str(i)
+            path = self.job(key, status="completed", completedAt=T+i, result=dict(summary="Done"))
+            write(path.with_suffix(".result.json"), dict(jobId=key, sessionId="orchard", usage=dict(totalTokens=i)))
+            write(folder / "jobs" / path.name, dict(v=1, sessionId="orchard", jobId=key, name=key,
+                  jobFile=str(path), state="done", backend="codex", createdAt=T, endedAt=T+i))
+        live = self.live()
+        with patch("crew._job", side_effect=AssertionError("eager private projection")):
+            snap = live.poll()
+            self.assertEqual(len(snap["workers"]), 70)
+            self.assertIsNone(snap["tokens"])
+        first = live.log("job-w0")
+        self.assertEqual(first["entries"][-1]["text"], "Done")
+        self.job("w0", status="completed", completedAt=T, result=dict(summary="Corrected"))
+        changed = live.log("job-w0", first["cursor"])
+        self.assertEqual(changed["entries"][-1]["text"], "Corrected")
+        for _ in range(20):
+            if (snap := live.poll()) and snap["tokens"] is not None:
+                break
+        self.assertEqual(snap["tokens"], sum(range(70)))
+        self.assertIsNone(live.poll())
+
+    def test_selected_legacy_output_correction_does_not_wait_for_rotation(self):
+        for i in range(70):
+            self.job(str(i), status="completed", completedAt=T+i, activity=[
+                dict(type="commandExecution", command="make", callId="cmd", stdout="old")])
+        live = self.live()
+        live.poll()
+        folder = live.reader._stores[0].discovery.folders[self.duet / "state/garden"]
+        path = folder.finished[40]
+        key = "job-" + path.stem
+        first = live.log(key)
+        path.write_bytes(path.read_bytes().replace(b'"old"', b'"new"'))
+        row, = live.log(key, first["cursor"])["entries"]
+        self.assertEqual(live.output(key, row["id"])["text"], "new")
 
     def test_costs(self):
         for i in range(60):

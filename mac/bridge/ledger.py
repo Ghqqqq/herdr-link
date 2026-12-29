@@ -213,6 +213,9 @@ class Ledger:
                 self.prune()
             return [self.lookup(n) or result(n, "rejected", "gone") for n in nonces]
 
+    def files(self, store, operation, *args):
+        return store.run(self.db, operation, *args)
+
     def maintain(self):
         for record, code, _ in list(self.unflushed.values()):
             self.flush(record, code)

@@ -1,7 +1,9 @@
 """Retained feed views with separate foreground and background reads."""
 import asyncio
 from collections import OrderedDict
+import os
 import secrets
+import select
 import time
 
 import feed
@@ -9,6 +11,10 @@ import herdr
 import prompts
 from readers import BUDGET, Reader, digest, same_launch, source
 from wire import error, integer, nonce, now, require, terminal_id, token
+
+
+class _Retry(Exception):
+    pass
 
 
 def validate(message):
@@ -38,6 +44,68 @@ def validate(message):
     return request
 
 
+class RecordWatch:
+    """One wake hint for the open feed. Only the reader decides what changed."""
+    def __init__(self, refresh):
+        self.refresh = refresh
+        self.source = self.queue = self.timer = self.wal = None
+        self.next = 0
+
+    def bind(self, source):
+        if source is self.source or not hasattr(select, "kqueue"):
+            return
+        self.close()
+        self.source = source
+        if source is None:
+            return
+        self.loop = asyncio.get_running_loop()
+        try:
+            if hasattr(source, "fileno"):
+                fd = source.fileno()
+            else:
+                # SQLite owns the database and shared-memory locks. Only
+                # observe the WAL, never open or close the database here.
+                self.wal = fd = os.open(source, os.O_EVTONLY | os.O_NOFOLLOW)
+            self.queue = select.kqueue()
+            change = select.kevent(fd, filter=select.KQ_FILTER_VNODE,
+                                   flags=select.KQ_EV_ADD | select.KQ_EV_CLEAR,
+                                   fflags=select.KQ_NOTE_WRITE | select.KQ_NOTE_RENAME | select.KQ_NOTE_DELETE)
+            self.queue.control([change], 0)
+            self.loop.add_reader(self.queue, self.ready)
+        except (OSError, ValueError, AttributeError):
+            self.close()  # polling still covers unsupported filesystems
+
+    def ready(self):
+        # Let the kernel collect the rest of this burst. Never postpone
+        # a scheduled read when more bytes arrive.
+        self.loop.remove_reader(self.queue)
+        self.timer = self.loop.call_at(max(self.loop.time() + .005, self.next), self.wake)
+
+    def wake(self):
+        self.timer = None
+        try:
+            events = self.queue.control([], 1, 0)
+            if events and events[0].fflags & (select.KQ_NOTE_DELETE | select.KQ_NOTE_RENAME):
+                self.close()
+            else:
+                self.loop.add_reader(self.queue, self.ready)
+            if events:
+                self.next = self.loop.time() + .02
+                self.refresh.set()
+        except OSError:
+            self.close()
+
+    def close(self):
+        if self.timer:
+            self.timer.cancel()
+        if self.queue is not None:
+            self.loop.remove_reader(self.queue)
+            self.queue.close()
+        if self.wal is not None:
+            os.close(self.wal)
+        self.source = self.queue = self.timer = self.wal = None
+
+
 class Feeds:
     def __init__(self, worker):
         self.worker = worker
@@ -47,12 +115,14 @@ class Feeds:
         self.loading = 0
         self.background_wake = asyncio.Event()
         self.versions = {}
+        self.page_version = 0
         self.lines = None
         self.live_at = 0
         self.clear_timer = None
         self.opened = asyncio.Event()
         self.opened.set()
         self.refresh = asyncio.Event()
+        self.watch = RecordWatch(self.refresh)
         self.expected = OrderedDict()
         self.labels = OrderedDict()
 
@@ -60,9 +130,11 @@ class Feeds:
         reader = self.cache.get(p["terminal_id"])
         return reader.card if reader and reader.source == source(p) else {}
 
-    def expect(self, p, key, text, at, *, first=False):
+    def expect(self, p, key, text, at, *, first=False, unpadded=None):
         # Only in memory, never put a message or a text digest in the ledger.
-        self.expected[key] = (p["terminal_id"], source(p), at, digest(text), first)
+        # Anchor the start so digest's usual trim cannot hide extra spaces.
+        expected = (digest(">" + text), digest(">" + unpadded)) if unpadded else (digest(text),)
+        self.expected[key] = (p["terminal_id"], source(p), at, expected, first, bool(unpadded))
         if len(self.expected) > 256:
             self.expected.popitem(last=False)
 
@@ -87,11 +159,15 @@ class Feeds:
             ident = (tid, gen, item["id"])
             if item["kind"] == "user":
                 if self.expected and not historical and ident[1:] not in reader.seen and ident not in self.labels:
-                    hashed = digest(item.get("text", ""))
-                    for key, (target, src, start, expected, first) in list(self.expected.items()):
+                    text = item.get("text", "")
+                    hashed = digest(text)
+                    anchored = None
+                    for key, (target, src, start, expected, first, padded) in list(self.expected.items()):
+                        if padded and anchored is None:
+                            anchored = digest(">" + text)
                         if now() - start > 600_000:
                             self.forget(key)
-                        elif (tid == target and expected == hashed and
+                        elif (tid == target and (anchored if padded else hashed) in expected and
                               (reader.source == src or (first and same_launch(src, reader.source))) and
                               type(item.get("at")) is int and item["at"] >= start):
                             self.labels[ident] = key
@@ -101,6 +177,10 @@ class Feeds:
                             break
                 if ident in self.labels:
                     item = dict(item, nonce=self.labels[ident])
+                if item.get("pictures") and not item.get("text", "").strip():
+                    # Older phones count inline marks. Match echoes first.
+                    marks = " ".join(f"[Image #{i+1}]" for i in range(len(item["pictures"])))
+                    item = dict(item, text=marks)
             result.append(item)
             if not historical:
                 reader.seen[ident[1:]] = True
@@ -148,16 +228,20 @@ class Feeds:
     def bump(self, tid):
         self.versions[tid] = self.versions.get(tid, 0) + 1
 
-    def current(self, tid, version):
+    def current(self, tid, version, *, page=False):
+        if page:
+            return self.page_version == version
         return self.versions.get(tid, 0) == version
 
     def close(self):
+        self.watch.close()
         self.clear_live()
         self.active = None
         self.opened.set()
         self.refresh.set()
 
     def open(self, message):
+        self.watch.close()
         self.clear_live()
         self.bump(message["id"])
         self.active = message
@@ -175,6 +259,7 @@ class Feeds:
                        gen=batch.gen, cursor=batch.cursor, items=items, turn=batch.turn)
         if snapshot:
             message["hasMore"] = batch.has_more
+            self.page_version += 1
         self.bump(request["id"])
         return self.worker.send(message, owner=request)
 
@@ -206,6 +291,7 @@ class Feeds:
         message = dict(cached, type="feed.snapshot", id=active["id"], items=cached["items"][-limit:],
                        hasMore=cached["hasMore"] or len(cached["items"]) > limit)
         if self.worker.send(message, owner=active):
+            self.page_version += 1
             return dict(active, gen=cached["gen"], cursor=cached["cursor"], turn=cached["turn"])
 
     def waiting(self, p, reader, active, opening):
@@ -229,6 +315,8 @@ class Feeds:
             if not opening or (active.get("gen") == reader.empty_gen and active.get("cursor") == "0"):
                 message["type"] = "feed.delta"
                 del message["hasMore"]
+            else:
+                self.page_version += 1
             self.bump(tid)
             self.worker.send(message, owner=active)
         return True
@@ -274,6 +362,10 @@ class Feeds:
                     await self.worker.inbox.live.wait()
                 if self.cache.get(tid) is not reader:
                     return
+                if getattr(exc, "transient", False):
+                    if active:
+                        raise _Retry from exc
+                    return
                 reader.run(reader.close)
                 if (isinstance(exc, feed.FeedUnavailable) and exc.reason == "no_record"
                         and self.waiting(p, reader, active, opening)):
@@ -298,6 +390,8 @@ class Feeds:
                 await self.worker.inbox.live.wait()
             if self.cache.get(tid) is not reader:
                 return
+            if active and self.active is active:
+                self.watch.bind(getattr(reader.handle, "changes", None))
             previous_urls = reader.urls
             items = self.project(tid, reader, *data)
             batch, snapshot = data[:2]
@@ -330,7 +424,7 @@ class Feeds:
         require(reader, "gone")
         async with reader.lock:
             if (self.active is not active or self.cache.get(tid) is not reader
-                    or ("version" in request and not self.current(tid, request["version"]))):
+                    or ("version" in request and not self.current(tid, request["version"], page=True))):
                 return
             require(reader and reader.gen == request["gen"], "gone")
             message = dict(id=tid, gen=reader.gen, nonce=request["nonce"])
@@ -338,17 +432,18 @@ class Feeds:
                 batch = await reader.run(reader.page, request["before"], request["limit"])
                 require(batch.gen == reader.gen, "gone")
                 items = self.mark(tid, reader, batch.gen, batch.items, historical=True)
-                message.update(type="feed.page", items=items, hasMore=batch.has_more)
+                message.update(type="feed.page", cursor=batch.cursor, items=items, hasMore=batch.has_more)
             else:
                 detail = await reader.run(reader.handle.detail, request["item"])
                 raw = detail.body.encode()
                 message.update(type="feed.detail", item=request["item"], diff=detail.diff,
                                body=raw[:262144].decode("utf-8", "ignore"),
                                truncated=bool(detail.truncated or len(raw) > 262144))
-            if self.active is active:
+            if self.active is active and self.cache.get(tid) is reader:
                 await self.worker.bulk_send(message, active, request.get("version"))
 
     async def poll(self):
+        retrying = None
         while True:
             self.refresh.clear()
             active = self.active
@@ -359,7 +454,12 @@ class Feeds:
                     opening = not self.opened.is_set()
                     p = self.worker.inbox.panes.get(tid)
                     if opening or not p:
-                        p = await self.worker.io(herdr.resolve, tid)
+                        try:
+                            p = await self.worker.io(herdr.resolve, tid)
+                        except (OSError, ValueError, herdr.ApiError) as exc:
+                            raise _Retry from exc
+                        if self.active is not active or not self.worker.inbox.online:
+                            continue
                     reader = self.cache.get(tid)
                     if not reader or reader.source != source(p):
                         # A different session can take over the same terminal.
@@ -370,10 +470,24 @@ class Feeds:
                             active = self.active
                         opening = True
                     await self.update(p, active, opening)
+                    retrying = None
                     if self.active is active:
                         self.opened.set()
                         if opening:
                             self.worker.crews.refresh.set()
+                except _Retry:
+                    # Keep the owner and cursor. Only a confirmed missing
+                    # pane or record ends the subscription.
+                    delay = min(1, 2 * delay) if retrying is active else .1
+                    retrying = active
+                    try:
+                        async with asyncio.timeout(delay):
+                            while self.active is active and self.worker.inbox.online:
+                                self.refresh.clear()
+                                await self.refresh.wait()
+                    except TimeoutError:
+                        pass
+                    continue
                 except Exception:
                     if self.active is active and self.worker.inbox.online:
                         self.worker.send(dict(type="feed.none", id=active["id"], reason="no_record"))
@@ -385,6 +499,7 @@ class Feeds:
 
     async def background(self):
         while True:
+            self.background_wake.clear()
             if self.worker.conn is not None and self.worker.inbox.online:
                 panes = self.worker.inbox.panes
                 for tid in list(self.cache):
@@ -400,7 +515,6 @@ class Feeds:
                         continue
                     if not reader or reader.source != source(p) or reader.due <= time.monotonic():
                         await self.update(p)
-            self.background_wake.clear()
             try:
                 await asyncio.wait_for(self.background_wake.wait(), .35)
             except TimeoutError:

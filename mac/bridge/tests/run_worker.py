@@ -1215,9 +1215,65 @@ def aside_stop():
             assert [p["keys"] for m, p, _ in server.effects if m == "pane.send_keys"] == [["esc"]] * count, server.effects
 
 
+def simultaneous_stop():
+    with pair(behavior="stay") as (phone, desk, server):
+        server.change(status="working", text="running")
+        turn = max(client.wait_card(state="working")["stateAt"] for client in (phone, desk))
+        first = phone.issue("stop", turnAt=turn, nonce="phone_stop")
+        second = desk.issue("stop", turnAt=turn, nonce="desk_stop")
+        eventually(lambda: server.effects)
+        # Confirmation owns the turn, not the terminal.
+        another = phone.issue("rename", title="not waiting for confirmation")
+        eventually(lambda: any(m == "pane.rename" for m, _, _ in server.effects), .5)
+        time.sleep(.18)
+        server.change(status="idle", text="done")
+        own = {r["nonce"]: r for r in (phone.get("result"), phone.get("result"))}
+        assert own[another]["status"] == "delivered"
+        replies = [own[first], desk.get("result", lambda m: m["nonce"] == second)]
+        assert [p["keys"] for m, p, _ in server.effects if m == "pane.send_keys"] == [["esc"]], server.effects
+        assert sorted(r["status"] for r in replies) == ["delivered", "rejected"]
+        assert next(r["code"] for r in replies if r["status"] == "rejected") in ("busy", "not_running")
+        # If the desk won, the phone can still have the first working
+        # card cached, with the idle transition waiting behind its results.
+        phone.wait_card(state="idle")
+        server.behavior = "dismiss"
+        server.change(status="working", text="running")
+        following = phone.wait_card(state="working")["stateAt"]
+        assert following > turn
+        phone.act("stop", turnAt=following)
+        assert len(server.effects) == 3
+
+
 def close_session():
     def closed(server):
         return [p["pane_id"] for m, p, _ in server.effects if m == "pane.close"]
+
+    from trust_screens import trust_screen
+    with fixture(real_worker=True) as (phone, server):
+        phone.wait_card(state="idle")
+        server.change(status="idle", text=trust_screen("codex"))
+        assert phone.wait_card(state="needs_you")["prompt"]
+        phone.act("close", "rejected", "busy")
+        assert not closed(server)
+    with fixture() as (phone, server):
+        phone.wait_card(state="idle")
+        server.screens[TID] = "repainting"
+        server.reads.clear()
+        n = phone.issue("close")
+        eventually(lambda: len(server.reads) >= 2)
+        assert not closed(server)
+        server.screens[TID] = "ready"
+        phone.outcome(n)
+        assert len(closed(server)) == 1
+    with fixture() as (phone, server):
+        phone.wait_card(state="idle")
+        server.pause_read = TID
+        n = phone.issue("close")
+        assert server.slow_entered.wait(1)
+        server.change(status="working", text="running", notify=False)
+        server.slow_allow.set()
+        phone.outcome(n, "rejected", "busy")
+        assert not closed(server)
 
     with fixture() as (phone, server):
         phone.wait_card(OTHER, state="idle")
@@ -1313,6 +1369,38 @@ def odd_editor():
 
 
 def scrolled_send():
+    sample = json.loads((HERE / "prompt_screens/real/codex-cmd.json").read_bytes())
+    old = sample["ansi"]
+    with fixture(real_worker=True, panes={TID: dict(pane(TID, status="blocked"), scroll=sample["scroll"])},
+                 screens={TID: old}) as (phone, server):
+        prompt = phone.wait_card(state="needs_you")["prompt"]
+        eventually(lambda: "pane.process_info" in server.calls)
+        reply = server.reply
+
+        def scroll(method, params):
+            result = reply(method, params)
+            if method == "pane.process_info":
+                server.panes[TID]["scroll"]["offset_from_bottom"] = 48
+                server.screens[TID] = old.replace("notes_a.txt", "notes_b.txt")
+            if method == "pane.read" and params["source"] == "visible":
+                result["read"]["text"] = old
+            return result
+
+        server.reply = scroll
+        answer(phone, prompt, option=prompt["options"][0]["id"])
+        assert "detection" in server.sources and not server.effects
+
+    with fixture() as (phone, server):
+        phone.wait_card(state="idle")
+        eventually(lambda: "pane.process_info" in server.calls)
+        server.pause_foreground = 3
+        key = phone.issue("send", text="never")
+        assert server.entered.wait(1)
+        server.panes[TID]["scroll"]["offset_from_bottom"] = 48
+        server.change(status="idle", text="approve:live", notify=False)
+        server.allow.set()
+        phone.outcome(key, "rejected", "prompt_pending")
+        assert "detection" in server.sources and not server.effects
     with fixture() as (phone, server):
         server.change(status="working", text="working")
         server.panes[TID]["scroll"]["offset_from_bottom"] = 5
@@ -1800,7 +1888,9 @@ def sends():
         assert delta["items"][-1]["nonce"] == submitted["nonce"]
         assert server.effects[0][:2] == ("pane.send_text", dict(pane_id="w1:pa", text="\x1b[200~question\x1b[201~"))
         assert server.effects[1][:2] == ("pane.send_keys", dict(pane_id="w1:pa", keys=["enter"]))
-        assert server.effects[1][2] - server.effects[0][2] >= .3
+        pasted, entered = server.effects[0][2], server.effects[1][2]
+        samples = [t for tid, t in server.read_at if tid == TID and pasted <= t <= entered]
+        assert len(samples) >= 2 and samples[-1] - samples[0] >= .04, samples
         phone.act("send", text="draft", mode="fill")
         assert server.effects[-1][1]["text"] == "\x1b[200~draft\x1b[201~"
         server.change()
@@ -1942,6 +2032,200 @@ def concealed_live():
         server.ansi_prefix = ""
         server.screens[TID] = "plain\n\x1b[0m\x1b[8mhide\n\x1b[38;5;28;0mvisible"
         assert phone.get("live")["lines"] == ["plain", "    ", "visible"]
+
+
+def turn_previews():
+    for agent in ("codex", "claude", "agy"):
+        with fixture(panes={TID: pane(TID, agent)}) as (phone, server):
+            phone.wait_card(feed="ready", preview="Hello")
+            for i, status in enumerate(("working", "done")):
+                key = f"new{i}"
+                server.items[TID].append(dict(id=key, kind="assistant", text=key))
+                start = clock()
+                server.change(status=status, text="ready")
+                phone.wait_card(state=status, preview=key, lastItem=key)
+                assert phone.last_time - start < .6, (agent, status, phone.last_time - start)
+
+
+def picture_only():
+    pictures = [dict(w=5, h=3), dict(w=3, h=2)]
+    items = [dict(id="a", kind="user", text="", pictures=pictures),
+             dict(id="b", kind="user", text="described", pictures=pictures)]
+    with fixture(items={TID: items, OTHER: []}) as (phone, server):
+        phone.send("feed.open", id=TID)
+        first, second = phone.get("feed.snapshot")["items"]
+        assert first["text"] == "[Image #1] [Image #2]" and first["pictures"] == pictures
+        assert second == items[1]
+
+
+def active_record():
+    import run_feed as logs
+    with fixture(real_worker=True) as (phone, server):
+        path = phone.base / ".custom/sessions/2026/01/01/rollout-0001-garden.jsonl"
+        path.parent.mkdir(parents=True)
+        logs.append(path, logs.meta(), logs.msg(0))
+        server.panes[TID]["agent_session"] = logs.ref("codex")
+        server.change(status="working", text="ready")
+        phone.wait_card(feed="ready", preview="0")
+        phone.send("feed.open", id=TID)
+        snap = phone.get("feed.snapshot")
+        row = logs.line(logs.msg(1))
+        logs.append(path, row[:-1])
+        time.sleep(.065)
+        start = clock()
+        logs.append(path, b"\n")
+        assert [x["text"] for x in phone.get("feed.delta")["items"]] == ["1"]
+        assert 0 <= phone.last_time - start < .06, phone.last_time - start
+        for i in range(2, 52):
+            logs.append(path, logs.msg(i))
+        rows = []
+        batches = 0
+        while len(rows) < 50:
+            rows.extend(x["text"] for x in phone.get("feed.delta")["items"])
+            batches += 1
+        assert rows == list(map(str, range(2, 52))) and batches < 5, batches
+        other = path.with_suffix(".new")
+        logs.append(other, logs.meta(), logs.msg(52))
+        other.replace(path)
+        reset = phone.get("feed.snapshot")
+        assert reset["gen"] != snap["gen"] and reset["items"][0]["text"] == "52"
+        time.sleep(.04)
+        start = clock()
+        logs.append(path, logs.msg(53))
+        assert phone.get("feed.delta")["items"][0]["text"] == "53"
+        assert phone.last_time - start < .06
+        # A non-atomic rotation can leave a short gap. Creating the
+        # replacement sends no further event on the retired file.
+        path.rename(other)
+        time.sleep(.08)
+        logs.append(path, logs.meta(), logs.msg(54))
+        rotated = phone.get("feed.snapshot", timeout=.7)
+        assert rotated["gen"] != reset["gen"] and rotated["items"][0]["text"] == "54"
+
+
+def active_wal():
+    import run_feed as logs
+    with fixture(real_worker=True, panes={TID: pane(TID, "agy")}) as (phone, server):
+        db = logs.AntigravityTests()
+        try:
+            db.writer = db.database(phone.base / ".gemini/antigravity-cli/conversations/garden.db")
+            db.writer.execute("pragma journal_mode=wal")
+            db.step(0, 15, logs.pb((1, "before")))
+            server.panes[TID]["agent_session"] = logs.ref("agy")
+            server.change(status="working", text="ready")
+            phone.wait_card(feed="ready", preview="before")
+            phone.send("feed.open", id=TID)
+            phone.get("feed.snapshot")
+            start = clock()
+            db.step(1, 15, logs.pb((1, "after")))
+            assert phone.get("feed.delta")["items"][0]["text"] == "after"
+            assert phone.last_time - start < .06, phone.last_time - start
+        finally:
+            db.doCleanups()
+
+
+def busy_open():
+    import run_feed as logs
+    with fixture(real_worker=True, panes={TID: pane(TID, "agy")}) as (phone, server):
+        db = logs.AntigravityTests()
+        try:
+            db.writer = db.database(phone.base / ".gemini/antigravity-cli/conversations/garden.db")
+            db.step(0, 15, logs.pb((1, "before")))
+            server.panes[TID]["agent_session"] = logs.ref("agy")
+            server.change(status="working", text="ready")
+            phone.wait_card(feed="ready", preview="before")
+            db.writer.execute("begin exclusive")
+            phone.send("feed.open", id=TID)
+            time.sleep(.35)
+            db.step(1, 15, logs.pb((1, "after")))
+            db.writer.execute("commit")
+            assert phone.get("feed.snapshot", timeout=2)["items"][-1]["text"] == "after"
+            assert not any(m["type"] == "feed.none" for _, m in phone.received)
+        finally:
+            db.doCleanups()
+
+
+def lost_open():
+    with fixture() as (phone, server):
+        phone.wait_card(feed="ready", preview="Hello")
+        phone.send("feed.open", id=TID)
+        snap = phone.get("feed.snapshot")
+        phone.send("feed.close", id=TID)
+        phone.ping(.2)
+        original = server.reply
+        def drop(method, params):
+            if method == "session.snapshot":
+                server.reply = original
+                server.items[TID].append(dict(id="next", kind="assistant", text="new"))
+                return None
+            return original(method, params)
+        server.reply = drop
+        phone.send("feed.open", id=TID, gen=snap["gen"], cursor=snap["cursor"])
+        delta = phone.get("feed.delta", timeout=1)
+        assert delta["gen"] == snap["gen"] and [i["id"] for i in delta["items"]] == ["next"]
+        assert not any(m["type"] == "feed.none" for _, m in phone.received)
+        phone.send("feed.open", id="term_missing")
+        assert phone.get("feed.none")["reason"] == "no_record"
+
+
+def retry_open():
+    with fixture() as (phone, server):
+        phone.wait_card(feed="ready", preview="Hello")
+        phone.send("feed.open", id=TID)
+        snap = phone.get("feed.snapshot")
+        phone.send("feed.close", id=TID)
+        phone.ping(.2)
+        original = server.reply
+        attempts = []
+        def drop(method, params):
+            if method == "session.snapshot":
+                attempts.append(clock())
+                if len(attempts) <= 5:
+                    return None
+                server.reply = original
+                server.items[TID].append(dict(id="next", kind="assistant", text="new"))
+            return original(method, params)
+        server.reply = drop
+        phone.send("feed.open", id=TID, gen=snap["gen"], cursor=snap["cursor"])
+        delta = phone.get("feed.delta", timeout=4)
+        assert delta["gen"] == snap["gen"] and [i["id"] for i in delta["items"]] == ["next"]
+        assert attempts[-1] - attempts[0] >= .8
+        assert not any(m["type"] == "feed.none" for _, m in phone.received)
+
+
+def live_page():
+    with fixture() as (phone, server):
+        phone.send("feed.open", id=TID)
+        gen = phone.get("feed.snapshot")["gen"]
+        original = server.reply
+        def hold(method, params):
+            if method == "test.feed" and params["tid"] == TID and not params.get("background"):
+                server.entered.set()
+                server.allow.wait(2)
+            return original(method, params)
+        server.reply = hold
+        assert server.entered.wait(1)
+        phone.send("feed.before", id=TID, gen=gen, before="msg1", nonce="before_02")
+        phone.ping(.2)
+        server.items[TID].append(dict(kind="assistant", id="new", text="writing"))
+        server.allow.set()
+        assert phone.get("feed.delta")["gen"] == gen
+        assert phone.get("feed.page", timeout=.5)["nonce"] == "before_02"
+        for replace in (False, True):
+            server.allow.clear()
+            server.entered.clear()
+            assert server.entered.wait(1)
+            phone.send("feed.before", id=TID, gen=gen, before="msg1", nonce="obsolete1")
+            if replace:
+                server.large[TID] = 12  # a delta over budget replaces the view
+                server.items[TID].append(dict(kind="assistant", id="newer", text="writing"))
+            else:
+                phone.send("feed.open", id=TID)
+            phone.ping(.2)
+            server.allow.set()
+            gen = phone.get("feed.snapshot")["gen"]
+        phone.ping(.2)
+        assert [m["nonce"] for _, m in phone.received if m["type"] == "feed.page"] == ["before_02"]
 
 
 def pages():
@@ -2643,12 +2927,32 @@ def arbiter():
         phone.start()
 
 
+def quick_confirmation():
+    with fixture() as (phone, server):
+        for kind in ("answer", "stop"):
+            times = []
+            for i in range(3):
+                if kind == "answer":
+                    server.change(text=f"approve:quick{i}")
+                    prompt = phone.prompt(f"quick{i}")
+                    request = dict(prompt=prompt["id"], fp=prompt["fp"], option="yes")
+                else:
+                    phone.wait_card(state="idle")
+                    server.change(status="working", text="busy")
+                    request = dict(turnAt=phone.wait_card(state="working")["stateAt"])
+                phone.act(kind, **request)
+                times.append(phone.last_time - server.effects[-1][2])
+            assert min(times) >= .15 and sorted(times)[1] < .21, (kind, times)
+
+
 def confirmation():
     with fixture(behavior="stay") as (phone, server):
         server.change()
         p = phone.prompt()
         key = phone.issue("answer", prompt=p["id"], fp=p["fp"], option="yes")
         eventually(lambda: bool(server.effects))
+        server.change(status="idle", text="ready")
+        time.sleep(.1)  # a short-lived positive sample is not confirmation
         server.change(status="idle", text="   ")
         time.sleep(.3)
         server.change(status="idle", text="incomplete")
@@ -2664,6 +2968,10 @@ def confirmation():
         phone.wait_card(state="working")
         key = phone.issue("stop")
         eventually(lambda: len(server.effects) == 2)
+        server.change(status="idle", text="ready")
+        time.sleep(.1)
+        server.change(status="working", text="busy")
+        time.sleep(.2)
         server.change(status="unknown", text="repainting")
         time.sleep(.32)
         server.change(status="done", text="")
@@ -3036,12 +3344,14 @@ def main():
     from load_cases import cases as load
     from daily_cases import cases as daily
     cases = [launch_timeout, randomized, open_dialog, scrolled_send, record_timeout, busy_timeout, busy_with_draft,
-             interrupted_choices, confirmation, timeout, launch_redraw, dialog_race, launch_dialog, between_steps,
+             interrupted_choices, confirmation, quick_confirmation, timeout, launch_redraw, dialog_race, launch_dialog, between_steps,
              *load, arbiter, launch_crash,
              latency, shell_redraw, blank_timeout, redraw_checks, picker_redraw, launch_settled,
              crew_background, crew_cards, crew_messages, events,
              reconnect, safety, recheck, sends, ledger, crash,
-             terminal, concealed_history, concealed_live, pages, validation, ordering, privacy,
+             terminal, concealed_history, concealed_live, pages, live_page, lost_open, retry_open, turn_previews, active_record,
+             picture_only, active_wal, busy_open,
+             validation, ordering, privacy,
              immediate_close, close_in_resolve, close_after_paste, terminate_reserved, launch_without_ref, launch_path,
              session_folder,
              reopen_ledger, match_whitespace, outcome_scope, peek, peek_scope, fidelity,
@@ -3050,7 +3360,7 @@ def main():
              launch_text, launch_disconnect, launch_retry, launch_uncertain,
              recipient, appearance, status_transition, newborn, goes_on,
              toggles, several_choices, echo_time, ledger_limit, pending,
-             terminal_views, remote_keys, one_line, aside_stop, odd_editor, vanished_pane, other_editor, addressed_paste,
+             terminal_views, remote_keys, one_line, aside_stop, simultaneous_stop, odd_editor, vanished_pane, other_editor, addressed_paste,
              close_session, *daily, *launches, *settings]
     start = clock()
     with ThreadPoolExecutor(max_workers=16) as pool:
@@ -3079,6 +3389,8 @@ if __name__ == "__main__":
                                                  startup_echo=lambda agent, rows: False,
                                                  codex_splash=lambda view: False,
                                                  selections=selections, composer=composer, draft=composer, clear=clear,
+                                                 placeholder=lambda text: text.startswith("[Pasted"),
+                                                 agy_media=lambda view, **kw: 0,
                                                  navigation=lambda agent, parsed, view, **kw: None,
                                                  command_echo=lambda agent, view, text: composer(agent, view) == text,
                                                  holds=lambda agent, view, text: composer(agent, view) == text,
@@ -3092,12 +3404,21 @@ if __name__ == "__main__":
             import arbiter
             import ledger
             home = Path(os.environ["HOME"])
+            if (home / "stopped").exists():
+                import herdr
+                def stopped(p):
+                    if (home / "slow_scan").exists():
+                        time.sleep(.6)
+                    return 222, 333, p["kind"]
+                herdr.stopped = stopped
+                herdr.stopped_child = lambda *args: not (home / "stopped").read_text()
             if (home / "provisional").exists():
                 import inbox
                 apply_snapshot = inbox.Inbox.apply
 
                 def behind(self, panes, hints):
-                    panes[TID]["agent_session"] = None
+                    if not (home / "caught_up").exists():
+                        panes[TID]["agent_session"] = None
                     apply_snapshot(self, panes, hints)
                 inbox.Inbox.apply = behind
             if (home / "pause_claim").exists():

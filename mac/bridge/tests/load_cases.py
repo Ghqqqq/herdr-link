@@ -229,6 +229,16 @@ def newly_blocked():
         assert all(c.get("prompt") for _,m in phone.received for c in m.get("sessions", [])
                    if c["id"] == TID and c["state"] == "needs_you")
 
+    with fixture() as (phone, server):
+        phone.wait_card(feed="ready", state="idle")
+        server.truncated = server.bad_detection = True
+        server.change(text="approve:later")
+        card = phone.wait_card(state="needs_you")
+        assert "prompt" not in card and "menu" not in card
+        assert server.reads.count("approve:later") >= 4
+        server.truncated = server.bad_detection = False
+        phone.prompt("later")  # no new status event
+
 
 def short_loss():
     with fixture() as (phone, server):
@@ -391,7 +401,8 @@ def late_page():
         phone.get("feed.delta")
         time.sleep(.2)
         phone.ping()
-        assert not any(m.get("nonce") == "late_page" for _, m in phone.received)
+        assert [(m["type"], m.get("gen")) for _, m in phone.received
+                if m.get("nonce") == "late_page"] == [("feed.page", gen)]
         phone.send("feed.before", id=TID, gen=gen, before="msg1", nonce="current_page")
         assert phone.get("feed.page")["nonce"] == "current_page"
 
@@ -900,7 +911,7 @@ def aged_answer():
         prompt = phone.prompt()
         # Initial resolve is fast, then two final snapshots take 300 ms
         # each. The successful third observation is fresh.
-        server.snapshot_delays = [0, .3, .3]
+        server.snapshot_delays = [0] + [0, .3] * 2  # viewport, then post-read snapshot
         start = clock()
         answer(phone, prompt, "delivered", "")
         assert len(server.effects) == 1 and server.effects[0][1]["keys"] == ["enter"]
@@ -930,7 +941,7 @@ def aged_limit():
     with fixture() as (phone, server):
         server.change()
         prompt = phone.prompt()
-        server.snapshot_delays = [0] + [.3]*6
+        server.snapshot_delays = [0] + [0, .3] * 6
         start = clock()
         answer(phone, prompt, "rejected", "busy")
         assert not server.effects and .9 <= clock()-start < 2
@@ -1186,6 +1197,10 @@ def provisional_race():
         (phone.base / "provisional").touch()
         phone.start()
         key = phone.cards[TID]["key"]
+        phone.send("term.open", id=TID, cols=48, rows=30)
+        phone.get("term.ready")
+        phone.send("term.text", id=TID, n=1, text="early", agent="codex", to=key)
+        early = phone.get("term.echo")
         # Only action snapshots see the new session until the inbox catches up.
         server.panes[TID]["agent_session"] = pane(TID)["agent_session"]
         phone.act("send", key=key, text="first")
@@ -1193,7 +1208,18 @@ def provisional_race():
         server.items["second"] = []
         phone.act("send", "rejected", "changed", key=key, text="wrong")
         assert phone.cards[TID]["key"] == key
-        assert [m for m,_,_ in server.effects] == ["pane.send_text", "pane.send_keys"]
+        (phone.base / "caught_up").touch()
+        server.event()
+        phone.get("inbox", lambda _: phone.cards[TID]["key"] != key)
+        card = phone.cards[TID]
+        # The client rewrites queued drafts only when was matches.
+        migrated = card["key"] if card.get("was") == key else key
+        phone.act("send", "rejected", "changed", key=migrated, text="still wrong")
+        assert "was" not in card and not early.get("dropped")
+        phone.send("term.text", id=TID, n=2, text="late", agent="codex", to=key)
+        assert phone.get("term.echo")["dropped"]
+        assert server.effects[0][1]["text"] == "early"
+        assert [m for m,_,_ in server.effects[1:]] == ["pane.send_text", "pane.send_keys"]
 
 
 def launch_identity():

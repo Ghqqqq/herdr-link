@@ -149,6 +149,18 @@ async def hold(worker, tid, *, immediate=False, generation=None, newborn=False):
 
 
 @asynccontextmanager
+async def stop_claim(worker, tid, turn):
+    # Share the turn across workers. The ordinary lock sweep also collects
+    # these keys, which cannot collide with a string terminal id.
+    with await worker.io(open_file, (tid, turn), ".lock") as file:
+        try:
+            lock(file)
+        except BlockingIOError:
+            raise Reject("busy")
+        yield
+
+
+@asynccontextmanager
 async def active(worker, tid):
     """Shared presence marker. Other actions can proceed during confirmation."""
     with await worker.io(open_file, tid, ".active") as file:

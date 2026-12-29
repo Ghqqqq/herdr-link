@@ -1,15 +1,20 @@
 """Event-driven snapshots and independently refreshed, cached enrichments."""
 import asyncio
+from contextlib import nullcontext
+from dataclasses import dataclass
 import json
 import re
 import secrets
+import threading
 import time
 
 import arbiter
+import codex_sessions
 import herdr
 import engine
 import prompts
 import usage
+import usage_live
 from actions import Action, turn
 from crews import activity
 from wire import AGENTS, Reject, now, require
@@ -17,6 +22,21 @@ from wire import AGENTS, Reject, now, require
 
 def binding(p):
     return (herdr.identity(p), p["agent_status"], p["launch_pending"])
+
+
+def same_occupant(old, p):
+    title = old.get("codex_pending") or old.get("binding_title")
+    if title and p.get("agent_session"):
+        if codex_sessions.observed_title(p) != title:
+            return False
+    elif title != p.get("codex_pending") or (title and old.get("argv_group") != p.get("argv_group")):
+        return False
+    if old.get("provisional") and "argv_group" in old and p.get("agent_session"):
+        group = old["argv_group"]
+        if not group or p.get("argv_group", p.get("binding_group")) != group:
+            return False
+    return (all(old.get(k) == p.get(k) for k in ("pane_id", "kind", "agent_name"))
+            and (not old.get("argv_group") or "argv_group" not in p or p["argv_group"] == old["argv_group"]))
 
 
 def command_binding(p):
@@ -28,11 +48,32 @@ def same_command(sent, now):
     return sent[:2] == now[:2] and now[2] in (None, sent[2])
 
 
+@dataclass
+class Menu:
+    state: str
+    navigation: str | tuple
+    appearance: str
+    cut: bool = False
+
+    def matches(self, stamp, navigation):
+        return not self.cut and self.appearance == stamp[0] and self.navigation == navigation
+
+
+@dataclass
+class Launch:
+    owner: tuple
+    deadline: float
+    group: int | None = None
+    pending: bool = True
+
+
 class Inbox:
     def __init__(self, worker):
         self.worker = worker
         self.panes = {}
         self.resolved = {}
+        self.launches = {}
+        self.binding_lock = threading.Lock()
         self.usage = []
         self.process_cache = {}
         self.prompts = {}
@@ -58,12 +99,16 @@ class Inbox:
         self.resync = asyncio.Event()
         self.check_screens = asyncio.Event()
         self.due = {}
-        self.unread = set()
+        self.unread = {}
         self.first_timer = None
         self.connected = asyncio.Event()
         self.restart = asyncio.Event()
         self.scanning = asyncio.Event()
         self.account_refresh = asyncio.Event()
+        self.usage_schedule = usage_live.Schedule()
+        self.usage_jobs = {}
+        self.usage_lock = asyncio.Lock()
+        self.usage_requested = False
         self.stream = None
         self.stale_timer = None
         self.need_current = True
@@ -90,6 +135,8 @@ class Inbox:
 
     def connect(self):
         self.connected.set()
+        if self.worker.phone:
+            self.account_refresh.set()
         self.restart.set()
         self.resync.set()
         self.need_current = True
@@ -123,6 +170,8 @@ class Inbox:
             self.stale_timer = None
         self.pause_screens()
         self.connected.clear()
+        self.usage_schedule = usage_live.Schedule()
+        self.usage_requested = False
         self.restart.set()
         self.resync.set()
         if self.stream:
@@ -139,9 +188,88 @@ class Inbox:
         request = self.prompts.get(tid)
         current = self.panes.get(tid)
         require(self.online and current and herdr.identity(current) == herdr.identity(p) and request and
-                current["agent_name"] == p["agent_name"] and request["id"] == data["prompt"] and request["fp"] == data["fp"], "prompt_changed")
+                same_occupant(current, p) and request["id"] == data["prompt"] and request["fp"] == data["fp"], "prompt_changed")
 
-    def command(self, p, text):
+    def first_binding(self, p, key):
+        # Under binding_lock. An action may see the first id before apply.
+        tid = p["terminal_id"]
+        token, bound = self.resolved.get(tid, (None, None))
+        if not key or token != key:
+            return False
+        if not p["agent_session"]:
+            return bound is None
+        current = herdr.recipient(p)
+        if bound is None:
+            self.resolved[tid] = key, current
+        return bound is None or bound == current
+
+    def submission_key(self, p):
+        # A first message can name its own conversation before the editor
+        # clears. Only a verified first binding keeps the provisional key.
+        key = herdr.recipient(p)
+        token, bound = self.resolved.get(p["terminal_id"], (None, None))
+        return token if token and bound == (key if p["agent_session"] else None) else key
+
+    def begin_launch(self, tid, pane, kind, name, deadline):
+        self.launches[tid] = Launch((pane, kind, name), deadline)
+
+    def end_launch(self, tid, agent):
+        # The first id may already have arrived. Don't publish its old
+        # key until the start reply agrees with the observed foreground.
+        with self.binding_lock:
+            launch = self.launches.get(tid)
+            if not launch:
+                return
+            p = self.panes.get(tid, {})
+            group = (agent or {}).get("foreground_process_group_id")
+            session = (agent or {}).get("agent_session")
+            observed = launch.group or p.get("binding_group") or p.get("argv_group")
+            if agent is None or (group and observed and group != observed) or (
+                    session and p.get("agent_session") and session != p["agent_session"]):
+                self.launches.pop(tid)
+                if p.get("agent_name") == launch.owner[2] and p.pop("previous_key", None):
+                    p.pop("binding_group", None)
+                    p.pop("binding_title", None)
+                    self.resolved.pop(tid, None)
+            elif p.get("agent_session"):
+                self.launches.pop(tid)
+                self.changed.set()
+            else:
+                launch.pending = False
+                launch.group = group or launch.group
+
+    def launch_binding(self, old, p):
+        # A card can precede the shell handing the foreground to the
+        # assistant. Only our own agent.start can bridge that gap.
+        tid = p["terminal_id"]
+        launch = self.launches.get(tid)
+        if (not launch or not old or not old.get("provisional") or old.get("argv_group")
+                or not p["agent_session"] or (p["pane_id"], p["kind"], p["agent_name"]) != launch.owner
+                or time.monotonic() >= launch.deadline):
+            return old
+        group = p.get("argv_group")
+        if group and launch.group in (None, group):
+            launch.group = group
+            return dict(old, argv_group=group)
+        return old
+
+    def check_recipient(self, p, key):
+        if (p["kind"] == "shell" or p["agent_session"]) and key == herdr.recipient(p):
+            return
+        # An action may have beaten the launch's first inbox snapshot.
+        # Keep the foreground RPC outside the event loop's binding lock.
+        if p["agent_session"] and p["terminal_id"] in self.launches and "argv_group" not in p:
+            p["argv_group"] = herdr.foreground(p)
+        with self.binding_lock:
+            seen = self.launch_binding(self.panes.get(p["terminal_id"]), p)
+            require(seen, "changed")
+            if group := seen.get("binding_group") or seen.get("argv_group"):
+                # The action can see the permanent id before the inbox.
+                # Check the original group in the final foreground RPC.
+                p["binding_group"] = group
+            require(same_occupant(seen, p) and self.first_binding(p, key), "changed")
+
+    def command(self, p, text, made_at=0):
         """Only a submitted slash command proves who opened the next page.
         A key typed outside this worker, or a first look after a restart,
         has no such provenance and must not silence a request."""
@@ -153,7 +281,7 @@ class Inbox:
             self.changed.set()
         state = herdr.state(p)
         if state in ("working", "done", "idle") and re.fullmatch(r"/[\w:-]+(?: .*)?", text):
-            self.commands[tid] = command_binding(p), state, text, time.monotonic()
+            self.commands[tid] = command_binding(p), state, text, time.monotonic(), made_at
             self.versions[tid] = object()  # discard any pre-Enter read
             self.request_screen(tid)
 
@@ -183,6 +311,23 @@ class Inbox:
         if command and navigation and not stamp[2] and tid in self.menus:
             return arbiter.digest((stamp[0], command[2], navigation))[:32]
 
+    def inspect_command(self, p, record=None, *, background=False):
+        tid = p["terminal_id"]
+        with nullcontext(record) if record else arbiter.record(tid, background=background) as locked:
+            menu = self.menus.get(tid)
+            before = locked.stamp()[0]
+            cut = True
+            try:
+                dialog = herdr.inspect_dialog(p, record=locked, background=background, command=True)
+                require(not menu or dialog[3].text.strip(), "bottom")
+                cut = False
+                return dialog
+            finally:
+                # Only Esc can follow our own unreadable frames back to the
+                # same panel. A key or another appearance breaks the chain.
+                if menu and menu.appearance == before and (cut or menu.cut):
+                    menu.appearance, menu.cut = locked.stamp()[0], cut
+
     def observe(self, p, parsed, pending, stamp, view=None):
         if not self.online:
             return
@@ -192,7 +337,7 @@ class Inbox:
         command = self.commands.get(tid)
         navigation = None
         if command:
-            _, state, text, at = command
+            _, state, text, at, _ = command
             during = (p["kind"] == "claude" and state == "working" and turn(p)
                       and view and prompts.claude_modal(view))
             if p["agent_status"] == "working" and not during and self.starting(tid):
@@ -203,10 +348,17 @@ class Inbox:
                 # question. A page only ever takes Esc.
                 if not (parsed and tid in self.turned):
                     navigation = prompts.navigation(p["kind"], parsed, view, command=True)
+                previous = self.menus.get(tid)
+                if navigation and previous and not previous.matches(stamp, navigation) and not any(
+                        op.tid == tid and (op.follows_escape(p, parsed, stamp, view, navigation)
+                                           or op.kind == "answer" and not op.page and op.issued)
+                        for op in (self.worker.acting if self.worker else ())):
+                    # A different panel appeared without a navigation key.
+                    navigation = None
                 if navigation:
                     pending = True
-                    if tid not in self.menus:
-                        self.menus[tid] = state
+                    if not previous or not previous.matches(stamp, navigation):
+                        self.menus[tid] = Menu(state, navigation, stamp[0])
                         self.changed.set()
                 elif parsed or tid in self.menus:
                     self.commands.pop(tid, None)
@@ -342,7 +494,7 @@ class Inbox:
     def state(self, p):
         tid = p["terminal_id"]
         if tid in self.dialogs:
-            return self.menus.get(tid, "needs_you")
+            return self.menus[tid].state if tid in self.menus else "needs_you"
         if self.process_cache.get(tid, (0, False))[1]:
             return "stopped"
         state = herdr.state(p)
@@ -373,7 +525,7 @@ class Inbox:
             card["turn"] = turn
             if value := self.engine(p):
                 card["engine"] = value
-            if p.get("previous_key"):
+            if p.get("previous_key") and tid not in self.launches:
                 card["was"] = p["previous_key"]
         if counts:
             card["crew"] = counts
@@ -440,7 +592,6 @@ class Inbox:
             self.publish()
 
     def apply(self, panes, hints):
-        self.unread.intersection_update(panes)
         for tid, new in panes.items():
             # A page before the first conversation (the trust of a folder or a hook) counts as done
             # once it is answered, after a second of work for the start itself. Nothing has been said
@@ -469,6 +620,8 @@ class Inbox:
                 completed = ((new["completion_seq"] is not None and new["completion_seq"] != old["completion_seq"])
                              or (new["agent_status"] == "done" and old["agent_status"] != "done")
                              or (new["agent_status"] == "idle" and old["agent_status"] == "working"))
+                if completed and self.worker.phone:
+                    self.usage_schedule.ended(new["kind"], time.monotonic())
                 if started and (completed or old["agent_status"] in ("idle", "done")) and tid in self.footers:
                     # Some Claude records omit turnId. Wait for a new engine
                     # row, not just a status transition or a question closing.
@@ -489,7 +642,7 @@ class Inbox:
                     new["finished_at"] = old["finished_at"]
                 elif completed and tid not in self.newborn:
                     new["finished_at"] = time.monotonic()
-            if not new or herdr.identity(old) != herdr.identity(new) or old["agent_name"] != new["agent_name"]:
+            if not new or herdr.identity(old) != herdr.identity(new) or not same_occupant(old, new):
                 self.invalidate(tid)
                 self.footers.pop(tid, None)
                 self.old_notices.pop(tid, None)
@@ -497,8 +650,12 @@ class Inbox:
                 self.worker.feeds.replaced(tid)
             if not new or binding(old) != binding(new):
                 self.process_cache.pop(tid, None)
+            if not new or new["kind"] == "shell":
+                with self.binding_lock:
+                    self.resolved.pop(tid, None)
             if not new:
-                self.resolved.pop(tid, None)
+                self.launches.pop(tid, None)
+                self.unread.pop(tid, None)
                 self.due.pop(tid, None)
                 self.versions.pop(tid, None)
         fresh = not self.online
@@ -507,35 +664,56 @@ class Inbox:
             # Some snapshots omit sequence numbers. An observed exit and
             # restart still fences an Esc queued during the previous turn.
             if p["agent_status"] == "working":
-                if (old and binding(old) == binding(p)
-                        and all(old[k] == p[k] for k in ("agent_name", "sequence", "completion_seq"))):
+                if (old and binding(old) == binding(p) and same_occupant(old, p)
+                        and old.get("run_group") == p.get("run_group")
+                        and all(old[k] == p[k] for k in ("sequence", "completion_seq"))):
                     p["run"], p["run_at"] = old["run"], old["run_at"]
                 else:
                     p["run"], p["run_at"] = time.monotonic_ns(), now()
                     self.states.pop(tid, None)
             if p["kind"] == "shell":
                 self.due.pop(tid, None)
-                self.unread.discard(tid)
+                self.unread.pop(tid, None)
                 continue
-            same = old and all(old.get(k) == p.get(k) for k in ("pane_id", "kind", "agent_name"))
+            with self.binding_lock:
+                old = self.launch_binding(old, p)
+                launch = self.launches.get(tid)
+                if launch and not launch.pending and (p["agent_session"] or p.get("argv_group")):
+                    self.launches.pop(tid, None)
+            same = old and same_occupant(old, p)
             same_session = same and herdr.identity(old) == herdr.identity(p)
-            if not p["agent_session"]:
-                p["provisional"] = (same and old.get("provisional")) or secrets.token_urlsafe(24)
-            elif same and old.get("provisional"):
-                p["previous_key"] = old["provisional"]
-            elif same_session and old.get("previous_key"):
-                p["previous_key"] = old["previous_key"]
+            if not same_session or binding(old) != binding(p) or p["completion_seq"] != old["completion_seq"]:
+                feeds = self.worker.feeds
+                if reader := feeds.cache.get(tid):
+                    reader.due = 0
+                feeds.background_wake.set()
+            with self.binding_lock:
+                key = same and (old.get("provisional") or old.get("previous_key"))
+                if not p["agent_session"]:
+                    if not same or not old.get("provisional"):
+                        key = secrets.token_urlsafe(24)
+                        self.resolved[tid] = key, None
+                    p["provisional"] = key
+                elif self.first_binding(p, key):
+                    p["previous_key"] = key
+                    if title := old.get("codex_pending") or old.get("binding_title"):
+                        p["binding_title"] = title
+                    if group := old.get("binding_group") or old.get("argv_group"):
+                        p["binding_group"] = group
+                else:
+                    self.resolved.pop(tid, None)
             # A status event can be the only hint of a prompt while idle.
             # A busy agent routinely sends identical status events.
             if (fresh or not same_session
                     or (herdr.state(p) == "needs_you" and herdr.state(old) != "needs_you")):
-                self.unread.add(tid)
+                self.unread[tid] = time.monotonic() + .4
                 self.versions[tid] = object()
                 self.request_screen(tid)
             elif binding(old) != binding(p) or (p["pane_id"] in hints and p["agent_status"] != "working"):
                 self.request_screen(tid)
         changed = fresh or panes != self.panes
         if changed:
+            self.worker.engines.wake(self.panes, panes)
             self.panes = panes
         self.live.set()
         if fresh:
@@ -604,7 +782,7 @@ class Inbox:
                     hints.clear()
                     # A slow first reply can still recover a stale inbox.
                     # The shorter timeout for action checks is independent.
-                    panes = await self.worker.io(herdr.snapshot, timeout=5)
+                    panes = await self.worker.io(herdr.snapshot, timeout=5, previous=self.panes)
                     if reader.done() or self.worker.serial != serial:
                         break
                     new_ids = {p["pane_id"] for p in panes.values()}
@@ -677,21 +855,27 @@ class Inbox:
     async def check(self, p, version):
         tid = p["terminal_id"]
         try:
-            parsed, pending, stamp, view = await self.worker.io(
-                herdr.inspect_dialog, p, background=True, command=self.command_active(p))
+            inspect = self.inspect_command if self.command_active(p) else herdr.inspect_dialog
+            parsed, pending, stamp, view = await self.worker.io(inspect, p, background=True)
         except Exception as exc:
             if not self.online or version != self.versions.get(tid):
                 return
-            if isinstance(exc, Reject) and str(exc) == "busy":
+            busy = isinstance(exc, Reject) and str(exc) == "busy"
+            if busy:
                 self.due[tid] = time.monotonic() + .1
-            elif tid not in self.unread:
+            if tid in self.unread and time.monotonic() >= self.unread[tid] and herdr.state(p) == "needs_you":
+                # Don't hide a blocked pane indefinitely behind a broken read.
+                del self.unread[tid]
+                self.invalidate(tid)
+                self.changed.set()
+            elif not busy and tid not in self.unread:
                 self.invalidate(tid, keep_dialog=True)
             return
         current = self.panes.get(tid)
         if (self.online and current and herdr.identity(current) == herdr.identity(p)
                 and version == self.versions.get(tid)):
             if tid in self.unread:
-                self.unread.remove(tid)
+                del self.unread[tid]
                 self.changed.set()
             self.observe(current, parsed, pending, stamp, view)
             if self.first_timer and not self.unread:
@@ -758,17 +942,60 @@ class Inbox:
             except TimeoutError:
                 pass
 
+    def read_usage(self, kind, age):
+        def finished(job):
+            if self.usage_jobs.get(kind) != (age, job):
+                return
+            del self.usage_jobs[kind]
+            if not job.cancelled() and not job.exception():
+                self.usage_schedule.observed(kind, job.result())
+            self.account_refresh.set()
+
+        # A manual request must not settle for a just-started, less strict cache check.
+        if kind not in self.usage_jobs or self.usage_jobs[kind][0] > age:
+            # A slow CLI must not occupy a session scanner or the control pool.
+            job = self.worker.loop.run_in_executor(None, usage_live.refresh, kind, age)
+            self.usage_jobs[kind] = age, job
+            job.add_done_callback(finished)
+        return self.usage_jobs[kind][1]
+
+    async def usage_rows(self):
+        async with self.usage_lock:
+            rows = await self.worker.slow(usage.rows)
+            if not self.worker.phone and not self.usage_requested:
+                # Keep the old snapshot shape for the local bridge client.
+                rows = [{k: v for k, v in row.items() if k not in ("kind", "at", "weekAt", "fiveHourAt")}
+                        for row in rows]
+            if rows != self.usage:
+                self.usage = rows
+                self.changed.set()
+
+    async def refresh_usage(self, key, serial):
+        if self.worker.serial != serial:
+            return
+        self.usage_requested = True
+        jobs = [self.read_usage(kind, 10) for kind in usage_live.PERIOD]
+        try:
+            async with asyncio.timeout(15.8):
+                await asyncio.wait(jobs, timeout=15.3)
+                await self.usage_rows()
+        except TimeoutError:
+            pass
+        result = dict(type="usage", nonce=key, usage=self.usage)
+        if not any(job.done() and not job.cancelled() and not job.exception() and job.result() for job in jobs):
+            result["code"] = "failed"
+        return result
+
     async def accounts(self):
         while True:
             self.account_refresh.clear()
-            if not self.online:
+            if not self.online and not self.worker.phone:
                 await self.account_refresh.wait()
                 continue
+            for kind, age in self.usage_schedule.due(self.worker.phone, time.monotonic()).items():
+                self.read_usage(kind, age)
             try:
-                rows = await self.worker.slow(usage.rows)
-                if rows != self.usage:
-                    self.usage = rows
-                    self.changed.set()
+                await self.usage_rows()
             except Exception:
                 pass
             try:

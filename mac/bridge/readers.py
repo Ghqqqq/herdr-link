@@ -19,18 +19,32 @@ BUDGET = 512 * 1024
 EngineSource = namedtuple("EngineSource", "offset turn command at")
 
 
-def bounded(batch, sizes=None):
+def window(sizes=None):
     space = BUDGET
     count = 0
-    for item in reversed(batch.items):
+
+    def accept(item):
+        nonlocal space, count
         size = len(encode(item)) + 96
         if sizes is not None:
             sizes[item["id"]] = size
         space -= size
         if space < 0 or count == 512:
+            require(count, "too_long")
+            return False
+        count += 1
+        return True
+
+    return accept
+
+
+def bounded(batch, sizes=None):
+    accept = window(sizes)
+    count = 0
+    for item in reversed(batch.items):
+        if not accept(item):
             break
         count += 1
-    require(count or not batch.items, "too_long")
     if count == len(batch.items):
         return batch
     tail = copy(batch)
@@ -126,18 +140,32 @@ class Reader:
                 # Dropping the beginning of a delta would skip upserts.
                 # Replace it with a complete tail at a valid cursor.
                 sizes.clear()
-                limited = bounded(self.handle.snapshot(40), sizes)
+                batch = self.handle.snapshot(40)
+                limited = bounded(batch, sizes)
                 snapshot = True
+            while limited is not batch and isinstance(self.handle, getattr(feed, "Feed", ())):
+                # The cursor must start at the first item actually sent.
+                # Each retry strictly reduces the requested item count.
+                sizes.clear()
+                batch = self.handle.snapshot(len(limited.items))
+                batch.reset = limited.reset
+                limited = bounded(batch, sizes)
             batch = limited
-        title = getattr(self.handle, "title", None)
-        return batch, snapshot, title() if title else None, self.summary(batch, snapshot), sizes
+        if p["kind"] == "agy" and hasattr(self.handle, "_title"):
+            title = self.handle._title  # same SQLite snapshot as the items
+        else:
+            lookup = getattr(self.handle, "title", None)
+            title = lookup() if lookup else None
+        return batch, snapshot, title, self.summary(batch, snapshot), sizes
 
-    def picture(self, request, previous=None):
+    def picture(self, request, previous=None, cached=None):
         require(self.handle and self.handle.gen == request["gen"], "gone")
         try:
             version = self.handle.picture_version()
-            if previous and previous[0] == version:
-                return
+            source = self.handle.picture_source(request["item"])
+            known = previous or cached
+            if known and known[0] == version and known[2] is source:
+                return None, known
             data = self.handle.picture(request["item"], request["n"])
         except (LookupError, FileNotFoundError):
             raise Reject("gone") from None
@@ -146,9 +174,11 @@ class Reader:
             # An append is fine. A rewritten source during conversion is not.
             require(previous[1] == stamp, "gone")
         else:
-            return data, (version, stamp)
+            return data, (version, stamp, source)
 
     def page(self, before, limit):
+        if isinstance(self.handle, getattr(feed, "Feed", ())):
+            return self.handle.before(before, limit, accept=window())
         return bounded(self.handle.before(before, limit))
 
     def summary(self, batch, snapshot):
@@ -206,7 +236,10 @@ class Reader:
             if self.recent and request and "gen" not in request:
                 # Keep the original generation (including echo labels) when
                 # a snapshot is requested just after a thread handover.
-                self.handle.since(self.gen, self.recent["cursor"])
+                if type(self.handle) is getattr(feed, "Feed", None):
+                    self.handle.since(self.gen, self.recent["cursor"], snapshot=True)
+                else:
+                    self.handle.since(self.gen, self.recent["cursor"])
             if not request:
                 if self.recent:
                     request = dict(gen=self.gen, cursor=self.recent["cursor"], limit=40)

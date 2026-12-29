@@ -43,7 +43,9 @@ def active(ident="pear", sid="orchard", status="running"):
                summary=None, completedAt=None, usage=None, startedAt=T, updatedAt=T+2000)
     job["owner"]["pid"] = os.getpid()
     if status == "needs_answer":
-        job["pendingQuestion"] = job["answeredQuestions"][0]
+        job["pendingQuestion"] = {k: v for k, v in job["answeredQuestions"][0].items()
+                                  if k not in ("answer", "answeredAt")}
+        job["pendingQuestion"]["expiresAt"] = T+600_000
         job["activity"].append(SAMPLE["job"]["activity"][2])
     job["answeredQuestions"] = []
     return job

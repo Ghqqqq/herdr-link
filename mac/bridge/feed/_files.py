@@ -1,15 +1,19 @@
 """Resolve only the requested session. All offsets are uncompressed byte offsets."""
-from collections import deque
+from collections import OrderedDict, deque
 from compression import zstd
 from dataclasses import dataclass
+from functools import lru_cache
 from glob import escape
-from hashlib import blake2s
+from hashlib import blake2s, sha256
 import json
+import os
 from pathlib import Path
 import re
 import time
+from zlib import crc32
 
 BLOCK = 64 * 1024
+_prefixes = OrderedDict()
 
 
 class FeedUnavailable(Exception):
@@ -77,6 +81,16 @@ def valid_id(s):
     return isinstance(s, str) and re.fullmatch(r"[a-zA-Z0-9_-]{1,160}", s)
 
 
+@lru_cache(maxsize=1024)
+def _listing(path, stamp, depth, epoch):
+    # Share names for this directory generation, never a header or a match.
+    with os.scandir(path) as entries:
+        if depth:
+            return tuple(path / e.name for e in entries if e.is_dir() or e.is_symlink())
+        return tuple(e.name for e in entries if e.name.startswith("rollout-")
+                     and e.name.endswith((".jsonl", ".jsonl.zst")))
+
+
 class RolloutWatch:
     """Check the active folder on every poll and rotate through archived dates."""
     def __init__(self, roots):
@@ -85,20 +99,40 @@ class RolloutWatch:
         self.roots = set()
         self.stamps = {}
         self.next_scan = 0
+        self.epoch = time.monotonic() // 60
+        self.recent = time.time_ns() - 1_000_000
+        self.inventory = []
         for root in roots.codex:
             sessions = Path(root).resolve() / "sessions"
             self.roots.add(sessions)
-            self.stamps[sessions] = self._stamp(sessions)
-            for day in sessions.glob("*/*/*"):
-                for parent in day.parents[:2] + (day,):
-                    if parent not in self.stamps:
-                        self.stamps[parent] = self._stamp(parent)
-                        self.dates.append(parent)
+            self._visit(sessions, 3)
+
+    def _visit(self, path, depth):
+        if depth < 3:
+            self.dates.append(path)
+        stamp = self.stamps[path] = self._stamp(path)
+        if stamp is None:
+            return
+        try:
+            # Recent candidate days are enumerated again at resolution.
+            mtime = stamp[2]
+            scan = (_listing.__wrapped__ if mtime <= stamp[4] or (depth and mtime >= self.recent)
+                    or (mtime % 1000 == 0 and (depth or mtime < time.time_ns() - 2_000_000_000)) else _listing)
+            names = scan(path, stamp, depth, self.epoch)
+        except NotADirectoryError:
+            return
+        if depth:
+            for child in names:
+                self._visit(child, depth - 1)
+        else:
+            self.inventory.append((path, names))
 
     @staticmethod
     def _stamp(path):
         try:
-            return path.stat().st_mtime_ns
+            s = os.stat(path)
+            return (s.st_dev, s.st_ino, s.st_mtime_ns, s.st_ctime_ns,
+                    getattr(s, "st_birthtime_ns", 0), s.st_size)
         except FileNotFoundError:
             return None
 
@@ -114,6 +148,8 @@ class RolloutWatch:
         if growing and now < self.next_scan:
             return False
         self.next_scan = now + .25
+        if now // 60 != self.epoch:
+            return True
         paths = set(leaf.parents[1:4]) | self.roots
         for _ in range(min(len(self.dates), 8)):
             paths.add(self.dates[0])
@@ -173,6 +209,11 @@ def resolve(agent, ref, roots, watch=None):
     def candidates(sid):
         if not valid_id(sid):
             raise FeedUnavailable("no_record")
+        if watch and not claude:
+            return {p for day, names in watch.inventory if any(sid in n for n in names)
+                    for name in (os.listdir(day) if watch.stamps[day][2] >= time.time_ns() - 2_000_000_000 else names)
+                    if sid in name and sid in name[8:name.rfind(".jsonl")]
+                    and (p := check(day / name)) and sid in (cache[p][0], thread(p))}
         pattern = f"*/{escape(sid)}.jsonl" if claude else f"*/*/*/rollout-*{escape(sid)}*.jsonl*"
         return {p for d in dirs for f in d.glob(pattern) if (p := check(f))
                 and sid in (cache[p][0], thread(p))}
@@ -225,6 +266,8 @@ def resolve(agent, ref, roots, watch=None):
         if type(end) is int:
             chain[i] = path, sid, dict(base, end_ordinal_exclusive=end - ordinal)
             ordinal = end
+    if watch:
+        watch.inventory.clear()
     return chain
 
 
@@ -235,6 +278,13 @@ class Log:
         self.file = stream(path)
         try:
             self.compressed = path.suffix == ".zst"
+            self._width = 1
+            self._blocks = bytearray()
+            self._sealed = 0
+            self._sweep = None
+            self._pending = False
+            self._due = 0
+            self.partial = self._again = 0
             self._window = b""
             self._start = 0
             if self.compressed and cut is None:
@@ -305,8 +355,7 @@ class Log:
                 if len(self._window) != end - self._start:
                     raise FeedUnavailable("no_record")
             return self._window[start - self._start:end - self._start]
-        self.file.seek(start)
-        return self.file.read(end - start)
+        return os.pread(self.file.fileno(), end - start, start)
 
     def committed(self, end, floor=0):
         while end > floor:
@@ -317,10 +366,138 @@ class Log:
             end = start
         return floor
 
+    def advance(self, size):
+        # Look at the newest bytes first. A long unfinished line may also
+        # have been rewritten, so walk the rest a block at a time.
+        if size > self.stat.st_size:
+            floor = max(self.end, size - BLOCK)
+            end = self.committed(size, floor)
+            if end > floor or floor == self.end:
+                self.partial = self._again = 0
+                return end
+            if self.partial:
+                self._again = floor
+            else:
+                self.partial = floor
+        floor = max(self.end, self.partial - BLOCK)
+        end = self.committed(self.partial, floor)
+        if end > floor or floor == self.end:
+            self.partial, self._again = self._again, 0
+            return end
+        self.partial = floor
+        return self.end
+
     def fingerprint(self, end):
         # Include the header to catch in-place rewrites with a repeated last line.
-        head = self._header[:end] if self.compressed else self.read(0, min(end, 512))
-        return digest(head + self.read(max(0, end - 4096), end))
+        if self.compressed:
+            return digest(self._header[:end] + self.read(max(0, end - 4096), end))
+        # Seal full blocks once. The cursor also covers every byte of the
+        # unfinished block, including on a cold resume after a regrowth.
+        count = end // BLOCK
+        if count > self._sealed:
+            self._extend(count)
+        if count == self._sealed:
+            prefix = sha256(self._blocks).digest()
+        else:
+            # Reconstruct only the last, possibly incomplete group of
+            # an older cursor. A changed grouping safely forces a snapshot.
+            start = count - count % self._width
+            blocks = self._blocks[:4 * (start // self._width)]
+            for i in range(start, count):
+                self._seal(blocks, i - start + 1, self._checksum(i * BLOCK, (i+1) * BLOCK))
+            prefix = sha256(blocks).digest()
+        tail = self._checksum(count * BLOCK, end)
+        return digest(self.read(0, min(end, 512)) + self.read(max(0, end - 4096), end) + prefix + tail)
+
+    @staticmethod
+    def _seal(blocks, n, checksum):
+        # Keep a binary tree's unfinished right edge. Each pair folds
+        # into the same checksum whether read together or on later polls.
+        while not n & 1:
+            checksum = crc32(blocks[-4:] + checksum).to_bytes(4)
+            del blocks[-4:]
+            n >>= 1
+        blocks.extend(checksum)
+
+    def _extend(self, count):
+        # A second reader opening the exact same file generation can
+        # reuse immutable checksums. Never publish a partially verified sweep.
+        key = None
+        if not self._blocks and count >= 16:
+            s = os.fstat(self.file.fileno())
+            key = identity(s), s.st_size, s.st_mtime_ns, s.st_ctime_ns, count
+            if cached := _prefixes.get(key):
+                self._width, blocks = cached
+                self._blocks.extend(blocks)
+                self._sealed = count
+                return
+        for i in range(self._sealed, count):
+            if i == 4096 * self._width:
+                # Coalesce old proofs in memory, only on committed growth.
+                old = self._blocks
+                self._blocks = bytearray().join(crc32(old[j:j+8]).to_bytes(4)
+                                                for j in range(0, len(old), 8))
+                self._width *= 2
+            self._seal(self._blocks, i % self._width + 1, self._checksum(i * BLOCK, (i+1) * BLOCK))
+        self._sealed = count
+        if key:
+            s = os.fstat(self.file.fileno())
+            if key[:4] == (identity(s), s.st_size, s.st_mtime_ns, s.st_ctime_ns):
+                _prefixes[key] = self._width, bytes(self._blocks)
+                if len(_prefixes) > 32:
+                    _prefixes.popitem(last=False)
+
+    def _checksum(self, start, end):
+        value = 0
+        while start < end:
+            stop = min(end, start + 1024 * 1024)
+            block = self.read(start, stop)
+            if len(block) != stop - start:
+                raise FeedUnavailable("no_record")
+            value = crc32(block, value)
+            start = stop
+        return value.to_bytes(4)
+
+    def _verify_blocks(self, count, width, blocks):
+        partial = bytearray()
+        for i in range(count):
+            checksum = self._checksum(i * BLOCK, (i+1) * BLOCK)
+            if width == 1:
+                yield checksum == blocks[4*i:4*i+4]
+                continue
+            self._seal(partial, i % width + 1, checksum)
+            if (i+1) % width and i+1 < count:
+                yield True
+            else:
+                start = 4 * (i // width)
+                yield partial == blocks[start:start + len(partial)]
+                partial.clear()
+
+    def verify(self, growth=0):
+        # A truncate and regrowth can preserve both ends. Freeze each
+        # sweep, including its final partial group. Further writes require
+        # another pass, never a moving end that can skip the beginning.
+        if not self._sealed or not (growth or self._sweep or self._pending):
+            return True
+        now = time.monotonic()
+        if growth:
+            self._pending = True
+        elif now < self._due:
+            return True
+        if self._sealed * BLOCK > 4 * 1024 * 1024:
+            self._due = now + 1
+        for _ in range(256 * 1024 // BLOCK):
+            if self._sweep is None:
+                if not self._pending:
+                    break
+                self._pending = False
+                self._sweep = self._verify_blocks(self._sealed, self._width, bytes(self._blocks))
+            ok = next(self._sweep, None)
+            if ok is None:
+                self._sweep = None
+            elif not ok:
+                return False
+        return True
 
     def matching(self, end, needle, floor):
         """Grow a backwards byte search geometrically. Decode candidate lines only."""
@@ -352,6 +529,9 @@ class Log:
         while end:
             start = max(0, end - BLOCK)
             block = self.read(start, end)
+            if start and b"\n" not in block:
+                end = start
+                continue
             hi = len(block)
             if boundary > end and block.endswith(b"\n"):
                 yield end, None

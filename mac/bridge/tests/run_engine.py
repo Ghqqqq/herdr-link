@@ -25,7 +25,7 @@ from feed.agy import generation_model
 from feeds import Feeds
 from inbox import Inbox
 from readers import Reader
-from run_worker import Phone, TID, eventually, fixture, pair, pane
+from run_worker import Phone, TID, eventually, fixture, pair, pane, stamp
 from trust_screens import trust_screen
 from wire import Reject, action
 
@@ -124,6 +124,13 @@ def done(agent, note):
     if agent == "agy":
         return editor(agent).replace("Gemini Neon · high", note)
     return "  ⎿  " + note + "\n\n" + editor(agent)
+
+
+def answer_and_send(phone, prompt, send):
+    # The queued send can finish during the answer's confirmation window.
+    answer = phone.issue("answer", prompt=prompt["id"], fp=prompt["fp"], option="1")
+    replies = {r["nonce"]: (r["status"], r["code"]) for r in (phone.get("result"), phone.get("result"))}
+    assert replies == {answer: ("delivered", ""), send: ("delivered", "")}, replies
 
 
 class Evidence(unittest.TestCase):
@@ -273,8 +280,12 @@ class Evidence(unittest.TestCase):
             self.assertEqual(len(parsed.menu_rows), count, name)
             self.assertTrue(parsed.prompt["more"])
             self.assertEqual([step.keys for step in parsed.actions["2"][:2]], [["down"], ["enter"]])
-            # Two that read the same cannot be told apart, so none is offered.
-            self.assertIsNone(prompts.parse("claude", solid_view(SOLID[name])), name)
+            # Only the two sessions with identical titles and notes are withheld.
+            duplicate = prompts.parse("claude", solid_view(SOLID[name]))
+            visible = [str(i) for i in range(1, count + 1) if i not in (7, 8)]
+            self.assertEqual([o["id"] for o in duplicate.prompt["options"]], visible, name)
+            self.assertEqual(set(duplicate.actions), {*visible, "esc", "next"}, name)
+            self.assertEqual(duplicate.prompt["flip"], ["next"], name)
 
     def test_midturn_notice_position(self):
         text = mid_screen("mid-set").text
@@ -707,6 +718,43 @@ class Worker(unittest.TestCase):
                 phone.outcome(result["nonce"], "rejected", "gone")
                 phone.outcome(send, "rejected", "gone")
 
+    def test_expiry_behind_change(self):
+        with scripted("codex") as (phone, server, effects, frames):
+            sources(phone)
+            server.change(status="working", text=editor("codex"))
+            change = phone.act("engine.set", "queued", **request(phone, effort="low"))
+            for left in (-1, 180):
+                made = stamp() - 43_200_000 + left
+                send = phone.issue("send", text="later", madeAt=made)
+                expired = phone.outcome(send, "rejected", "expired", timeout=.8)
+                self.assertGreater(stamp() - made, 43_200_000)
+                phone.send("outcome", nonces=[send, change["nonce"]])
+                self.assertEqual(phone.outcome(send, "rejected", "expired"), expired)
+                self.assertEqual(phone.outcome(change["nonce"], "queued"), change)
+            self.assertFalse(effects)
+
+    def test_queued_turn_end(self):
+        with scripted("codex") as (phone, server, effects, frames):
+            sources(phone)
+            server.change(status="working", text=editor("codex"))
+            phone.wait_card(state="working")
+            old = phone.act("engine.set", "queued", **request(phone, effort="high"))
+            change = phone.act("engine.set", "queued",
+                               **request(phone, model="gpt-6.2-astra", effort="low"))
+            frames.extend(second_model() + [("blocked", lab("codex", "effort-of-second")),
+                                            ("idle", done("codex", "GPT-6.2 Astra low"))])
+            time.sleep(.01)
+            self.assertFalse(effects)
+            start = time.monotonic()
+            server.change(status="idle", text=editor("codex"))
+            eventually(lambda: effects)
+            delay = time.monotonic() - start
+            phone.outcome(change["nonce"])
+            self.assertEqual(effects, [MODEL, ["enter"], ["down"], ["enter"], "s"])
+            self.assertLess(delay, .1)
+            self.assertTrue(any(m.get("nonce") == old["nonce"] and m.get("code") == "replaced"
+                                for _, m in phone.received))
+
     def test_queued_unreadable(self):
         with scripted("claude") as (phone, server, effects, frames):
             server.change(status="working", text="")
@@ -739,8 +787,7 @@ class Worker(unittest.TestCase):
             prompt = phone.wait_card(state="needs_you")["prompt"]
             frames.extend([MID["midturn-typed"], MID["unread-1"],
                            ("working", editor("claude", "after")), MID["unread-1"], *EFFORT])
-            phone.act("answer", prompt=prompt["id"], fp=prompt["fp"], option="1")
-            phone.outcome(send)
+            answer_and_send(phone, prompt, send)
             self.assertEqual(phone.outcome(change["nonce"])["engine"], HIGH)
             self.assertEqual(effects, [MODEL, "1", ["ctrl+u"], "\x1b[200~after\x1b[201~", ["enter"],
                                        MODEL, ["enter"], ["right"], "s"])
@@ -1107,7 +1154,8 @@ class Worker(unittest.TestCase):
             sources(phone)
             frames.extend(opened("agy") + [("blocked", captured("agy", "model-down")),
                           ("idle", editor("agy"))])
-            no = phone.act("engine.set", "unknown", "unavailable", **request(phone, model="gemini-4-carbon"))
+            # It looks for evidence for more than two seconds. The usual three are too close to that.
+            no = phone.outcome(phone.issue("engine.set", **request(phone, model="gemini-4-carbon")), "unknown", "unavailable", 6)
             self.assertTrue(no["screen"])
             self.assertEqual(effects[-1], ["enter"])
 
@@ -1857,8 +1905,7 @@ class ClaudeTransitions(unittest.TestCase):
                 prompt = phone.cards[TID]["prompt"]
                 frames.extend(("working", raw) for raw in (typed, SOLID["editor"], editor("claude", "after"),
                               SOLID["editor"], typed, picker, high, MID["mid-set"][1]))
-                phone.act("answer", prompt=prompt["id"], fp=prompt["fp"], option="1")
-                phone.outcome(send)
+                answer_and_send(phone, prompt, send)
                 self.assertEqual(phone.outcome(change["nonce"])["engine"], HIGH)
                 self.assertEqual(effects, [MODEL, "1", ["ctrl+u"], "\x1b[200~after\x1b[201~", ["enter"],
                                            MODEL, ["enter"], ["right"], "s"])

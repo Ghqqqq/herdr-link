@@ -71,6 +71,89 @@ def scripted(agent, *, notify=True):
         assert not frames, frames
 
 
+def paste_repaints():
+    for agent in ("claude", "codex", "agy"):
+        with scripted(agent, notify=False) as (phone, server, effects, frames):
+            reply = server.reply
+
+            def painted(method, params):
+                nonlocal pasted
+                if method == "pane.send_text":
+                    pasted = clock()
+                if pasted and method == "pane.read" and clock() - pasted >= delay:
+                    looks.append(clock())
+                    server.screens[TID] = editor(agent, "same message")
+                if method == "pane.send_keys":
+                    assert server.screens[TID] == editor(agent, "same message")
+                    entered.append(clock())
+                    pasted = None
+                return reply(method, params)
+
+            pasted = None
+            server.reply = painted
+            for delay in (0, .05, .12, .25, .4):
+                looks, entered = [], []
+                frames.extend([("idle", editor(agent))] * 2)
+                start = clock()
+                phone.act("send", text="same message")
+                assert effects == ["\x1b[200~same message\x1b[201~", ["enter"]]
+                effects.clear()
+                assert len(entered) == 1 and looks[-1] - looks[0] >= .04, (agent, delay, looks)
+                if not delay:
+                    assert entered[0] - start < .15, (agent, entered[0] - start)
+
+
+def paste_changes():
+    with scripted("codex", notify=False) as (phone, server, effects, frames):
+        reply = server.reply
+
+        def repaint(method, params):
+            result = reply(method, params)
+            if method == "pane.read" and len(effects) == 1:
+                # An inbox read may intervene. Give every sample distinct ANSI.
+                server.screens[TID] = changed if code else "\x1b[0m" + server.screens[TID]
+            return result
+
+        server.reply = repaint
+        draft = editor("codex", "mine")
+        for code, changed in (("", None), ("draft", editor("codex", "edited")),
+                              ("prompt_pending", trust_screen("codex"))):
+            server.screens[TID] = editor("codex")
+            frames.append(("idle", draft))
+            if not code:
+                frames.append(("idle", editor("codex")))
+                start = clock()
+                phone.act("send", text="mine")
+                assert clock() - start >= .3 and effects[-1] == ["enter"]
+            else:
+                phone.act("send", "unknown", code, text="mine")
+                assert effects == ["\x1b[200~mine\x1b[201~"]
+            effects.clear()
+
+    with scripted("claude", notify=False) as (phone, server, effects, frames):
+        for text, shown in (("/help", captured("claude", "help-typed")),
+                            ("two\nlines", editor("claude", "two\nlines")),
+                            ("[Pasted text #3]", editor("claude", "[Pasted text #3]"))):
+            frames.extend([("idle", shown), ("idle", editor("claude"))])
+            start = clock()
+            phone.act("send", text=text)
+            assert clock() - start >= .3 and effects[-1] == ["enter"]
+
+    with fixture() as (phone, server):
+        reply = server.reply
+
+        def lost_enter(method, params):
+            result = reply(method, params)
+            if method != "pane.send_keys":
+                return result
+
+        server.reply = lost_enter
+        request = dict(text="once", nonce="enter_once", madeAt=stamp())
+        for _ in range(2):
+            phone.act("send", "unknown", "unavailable", **request)
+        assert [m for m, _, _ in server.effects] == ["pane.send_text", "pane.send_keys"]
+
+
 def send_drafts():
     for agent in ("claude", "codex", "agy"):
         with scripted(agent) as (phone, server, effects, frames):
@@ -646,9 +729,10 @@ def unfamiliar_pages():
                 phone.act("send", text="next", close=True)
                 assert effects[2:] == [["esc"], "\x1b[200~next\x1b[201~", ["enter"]]
                 continue
-            frames.append(("idle", "Garden summary\nMore information"))
+            # A search can eat the first Esc while leaving this page open.
+            frames.append(("idle", raw.replace("41%", "55%")))
             if end == "limit":
-                frames.extend(("idle", "Details " + str(n)) for n in range(3))
+                frames.extend([("idle", raw.replace("41%", "55%"))] * 3)
                 phone.act("answer", "unknown", "prompt_pending", **answer)
             elif end == "trust":
                 frames.append(("blocked", trust_screen("claude")))
@@ -769,13 +853,22 @@ def delayed_menu():
             assert phone.cards[TID]["state"] == "needs_you" and "menu" not in phone.cards[TID]
 
 
+def open_panel(phone, effects, frames, agent, command, panel):
+    frames.extend([("idle", editor(agent, command)), ("blocked", panel)])
+    phone.act("send", text=command)
+    phone.wait_card(menu=True)
+    assert effects == ["\x1b[200~" + command + "\x1b[201~", ["enter"]]
+    effects.clear()
+
+
 def close_navigation():
     for agent, pages in (
             ("claude", ["▔"*80 + "\n  Rewind\n\n  enter to continue · esc to cancel"]),
             ("agy", [captured("agy", "usage-open")]),
             ("codex", [captured("codex", name+"-open") for name in ("model2", "model")])):
         with scripted(agent) as (phone, server, effects, frames):
-            server.change(text=pages[0])
+            command = {"claude": "/rewind", "agy": "/usage", "codex": "/model"}[agent]
+            open_panel(phone, effects, frames, agent, command, pages[0])
             refused = phone.act("send", "rejected", "prompt_pending", text="next")
             assert refused["canClose"] and 0 < len(refused["screen"]) <= 14
             phone.send("outcome", nonces=[refused["nonce"]])
@@ -799,12 +892,14 @@ def close_navigation():
 
 def close_limits():
     with scripted("claude") as (phone, server, effects, frames):
-        server.change(text=captured("claude", "config-open"))
-        frames.extend(("blocked", captured("claude", name+"-open"))
-                      for name in ("model", "memory", "mcp", "help"))
+        open_panel(phone, effects, frames, "claude", "/config", captured("claude", "config-open"))
+        frames.extend([("blocked", captured("claude", "config-open"))] * 4)
         refused = phone.act("send", "rejected", "prompt_pending", close=True, text="next")
         assert refused["canClose"] and effects == [["esc"]]*4
         effects.clear()
+        server.change(status="idle", text=editor("claude"))
+        phone.wait_card(menu=None)
+        open_panel(phone, effects, frames, "claude", "/help", captured("claude", "help-open"))
         # The same page is painted for several reads after Esc. Wait for
         # the actual next frame instead of sending another key.
         nonce = phone.issue("send", close=True, text="next")
@@ -815,7 +910,9 @@ def close_limits():
         draft = phone.outcome(nonce, "rejected", "draft")
         assert draft["draft"] == "local" and effects == [["esc"]]
         effects.clear()
-        server.change(text=captured("claude", "model-open"))
+        server.change(status="idle", text=editor("claude"))
+        phone.wait_card(menu=None)
+        open_panel(phone, effects, frames, "claude", "/model", captured("claude", "model-open"))
         frames.append(("blocked", trust_screen("claude")))
         refused = phone.act("send", "rejected", "prompt_pending", close=True, text="next")
         assert "canClose" not in refused and effects == [["esc"]]
@@ -833,8 +930,44 @@ def close_questions():
             assert not effects
 
 
+def close_replaced():
+    for transition in ("editor", "unseen", "direct"):
+        with scripted("claude") as (phone, server, effects, frames):
+            open_panel(phone, effects, frames, "claude", "/help", captured("claude", "help-open"))
+            if transition == "editor":
+                server.change(status="idle", text=editor("claude"))
+                phone.wait_card(menu=None)
+            server.change(text=captured("claude", "model-open"), notify=transition != "unseen")
+            if transition != "unseen":
+                assert phone.wait_card(state="needs_you")["prompt"]["kind"] == "menu"
+            refused = phone.act("send", "rejected", "prompt_pending", close=True, text="next")
+            assert "canClose" not in refused and not effects
+
+
+def close_redraw():
+    for name in ("help", "model"):
+        with scripted("claude") as (phone, server, effects, frames):
+            before = captured("claude", name + "-open")
+            open_panel(phone, effects, frames, "claude", "/" + name, before)
+            server.truncated = server.bad_detection = True
+            server.sources.clear()
+            if name == "model":
+                # The inbox can see the cut before the request even arrives.
+                server.reads.clear()
+                server.event()
+                eventually(lambda: len(server.reads) >= 2)
+                server.sources.clear()
+            n = phone.issue("send", close=True, text="next")
+            eventually(lambda: "detection" in server.sources)
+            assert not effects
+            frames.extend(("idle", editor("claude", text)) for text in ("", "next", ""))
+            server.truncated = server.bad_detection = False
+            phone.outcome(n)
+            assert effects == [["esc"], "\x1b[200~next\x1b[201~", ["enter"]]
+
+
 cases = [timed_queue, queue_quiet, queue_disconnected, more_command_pages, unknown_command, agy_questions, agy_write_in,
-         long_questions, answer_inbox, queued_questions, queued_other, queued_guards,
+         long_questions, answer_inbox, queued_questions, queued_other, queued_guards, paste_repaints, paste_changes,
          plan_and_transcript, narrow_plan, command_pages, unfamiliar_pages,
          menu_answers, drawer_page, answer_pages, page_replaced, scrolling_menu, send_drafts, send_sure, child_menus,
-         delayed_menu, close_navigation, close_limits, close_questions]
+         delayed_menu, close_navigation, close_limits, close_questions, close_replaced, close_redraw]

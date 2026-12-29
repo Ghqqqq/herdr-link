@@ -236,6 +236,37 @@ class CrewTests(unittest.TestCase):
             self.job("dead", pid=13, leaseExpiresAt=3500)
             self.assertEqual(worker(self.poll_at(reader, 1700), "job-dead")["state"], "running")
 
+    def test_complete_crew_rechecks_every_source_without_projection(self):
+        self.manifest()
+        for i in range(500):
+            ident = str(i)
+            path = self.job(ident, status="completed", completedAt=1200+i)
+            self.entry(ident, state="done", endedAt=1200+i)
+        reader = self.reader()
+        self.assertEqual(len(self.poll_at(reader, 1800)["workers"]), 60)
+        with patch.object(crew._Entry, "project", side_effect=AssertionError("projected again")):
+            self.assertIsNone(self.poll_at(reader, 1850))
+        write(path.with_suffix(".result.json"), dict(jobId=ident, sessionId="orchard", summary="Late report"))
+        self.assertEqual(worker(self.poll_at(reader, 1900), "job-499")["summary"], "Late report")
+        self.entry(ident, state="running", expiresAt=2100)
+        self.assertEqual(worker(self.poll_at(reader, 2000), "job-499")["state"], "running")
+        self.assertEqual(worker(self.poll_at(reader, 2100), "job-499")["state"], "done")
+        self.job(ident, pid=os.getpid(), leaseExpiresAt=5000)
+        self.assertEqual(worker(self.poll_at(reader, 2200), "job-499")["state"], "running")
+        self.entry(ident, state="done")
+        self.assertTrue(self.poll_at(reader, 2300))
+        self.job(ident, status="completed", completedAt=1699)
+        self.entry(ident, state="waiting", endedAt=1699, expiresAt=1)
+        with patch("crew._QUIET", 2000):
+            self.poll_at(reader, 4000)
+            self.assertEqual(reader.counts()["done"], 500)
+            self.entry(ident, state="running", endedAt=1699)
+            running = worker(self.poll_at(reader, 4100), "job-499")
+            self.assertEqual(running["state"], "running")
+            self.assertNotIn("endedAt", running)
+        self.entry("new", state="running")
+        self.assertEqual(worker(self.poll_at(reader, 4200), "job-new")["state"], "running")
+
     def test_index_partial_overlay_and_downgrade(self):
         self.job("legacy", "west", status="completed")
         self.job("both", status="failed", agentName="Legacy", activityTotals=dict(toolUses=3))
@@ -485,6 +516,38 @@ class CrewTests(unittest.TestCase):
         with patch("crew.time.time_ns", return_value=2200_000_000), patch("crew._elapsed", return_value=2200):
             self.assertEqual(worker(reader.poll(), "job-dead")["state"], "stopped")
 
+    def test_quiet_jobs_wake_on_new_proof(self):
+        self.job("legacy", leaseExpiresAt=1400)
+        self.job("alive", pid=os.getpid(), leaseExpiresAt=1400)
+        self.job("ended", status="needs_input", completedAt=1300, result=dict(question="Which?"),
+                 pendingQuestion=dict(text="Old?", expiresAt=1400))
+        self.entry("indexed")
+        self.entry("owner", pid=os.getpid())
+        self.entry("waiting", state="waiting", status="needs_input", endedAt=1300, expiresAt=1400)
+        self.job("indexed", updatedAt=1100)
+        with patch("crew._QUIET", 2000):
+            reader = self.reader()
+            first = self.poll_at(reader, 1500)
+            self.assertEqual(worker(first, "job-legacy")["state"], "running")
+            self.assertEqual(worker(first, "job-indexed")["state"], "running")
+            self.assertIsNone(self.poll_at(reader, 2999))
+            later = self.poll_at(reader, 3201)
+            for name in ("legacy", "indexed"):
+                self.assertEqual(worker(later, "job-" + name)["state"], "stopped")
+            for name in ("alive", "owner"):
+                self.assertEqual(worker(later, "job-" + name)["state"], "running")
+            for name in ("ended", "waiting"):
+                self.assertEqual(worker(later, "job-" + name)["state"], "waiting")
+            self.assertEqual(worker(later, "job-ended")["question"], "Which?")
+            for name in ("legacy", "indexed"):
+                self.job(name, activity=[dict(type="agentMessage", at=3300, text="Back.")])
+            renewed = self.poll_at(reader, 3300)
+            self.assertEqual(reader.counts()["running"], 4)
+            self.assertEqual(worker(renewed, "job-indexed")["activity"], "Back.")
+            self.assertIsNone(self.poll_at(reader, 20000))  # grace after waking
+            self.assertIsNone(self.poll_at(reader, 24999))
+            self.assertEqual(worker(self.poll_at(reader, 25000), "job-legacy")["state"], "stopped")
+
     def test_silent_agents_are_not_running(self):
         """Cut off without an end. It stops by the clock alone, and a new line starts it again."""
         now = time.time_ns() // 10**6
@@ -507,6 +570,28 @@ class CrewTests(unittest.TestCase):
             self.assertEqual(reader.counts()["running"], 1)
             append(self.sub / "agent-old.jsonl", call(now + 600))
             self.assertEqual(worker(reader.poll(), "old")["state"], "running")
+
+    def test_parent_ignores_stdout_and_finds_escaped_and_torn_notifications(self):
+        row = dict(type="user", sessionId="orchard", timestamp=1200)
+        ordinary = dict(row, toolUseResult=dict(stdout="x"*8192))
+        notice = dict(row, toolUseResult=dict(agentId="sprout", status="failed"))
+        text = "<task-notification><task-id>other</task-id><status>completed</status></task-notification>"
+        escaped = json.dumps(dict(row, message=dict(content=text))).replace("<", r"\u003c").encode()+b"\n"
+        encoded = json.dumps(notice).replace("agentId", r"agent\u0049d").encode()+b"\n"
+        append(self.main, *([ordinary]*100), encoded, escaped[:-3])
+        parent = crew._Transcript("orchard")
+        with patch("crew._decode", wraps=crew._decode) as decode:
+            parent.refresh(self.main)
+            self.assertEqual(decode.call_count, 1)
+        self.assertEqual(dict(parent.notices), {"sprout": [(1200, "failed")]})
+        append(self.main, escaped[-3:], dict(row, toolUseResult=dict(agentId="new", status="failed")))
+        parent.refresh(self.main)
+        self.assertEqual(parent.notices["other"], [(1200, "done")])
+        self.assertEqual(parent.notices["new"], [(1200, "failed")])
+        self.main.rename(self.home / "rotated")
+        append(self.main, dict(row, message=dict(content=text)))
+        parent.refresh(self.main)
+        self.assertEqual(dict(parent.notices), {"other": [(1200, "done")]})
 
     def test_parent_notifications_and_appends(self):
         self.populate()
@@ -730,6 +815,79 @@ class CrewTests(unittest.TestCase):
         self.job("west", "west", status="completed", sessionId="cherry")
         self.assertEqual(worker(cherry.poll(), "job-west")["state"], "done")
         self.assertIsNone(orchard.poll())
+
+    def test_unindexed_ownership_before_decode(self):
+        foreign = set()
+        for i in range(850):
+            path = self.job(f"old{i}", f"field{i % 250}", sessionId=f"past{i}",
+                            request=dict(prompt="orchard"), activity=[dict(text="foreign activity")])
+            foreign.add(path)
+            write(path.with_suffix(".result.json"), dict(summary="foreign result"))
+        for i in range(3):
+            path = self.job(f"mine{i}", f"field{i}", status="completed")
+            write(path.with_suffix(".result.json"), dict(summary="Owned report"))
+        append(self.state / "field7/runs/winter/journal.jsonl",
+               dict(type="run_started", sessionId="past7", goal="Winter", recordedAt=1000),
+               dict(type="criteria", criteria=["foreign criterion"]))
+        append(self.journal, *self.sample["journal"])
+        opened, decoded = [], []
+        original, decode = Path.open, crew._decode
+
+        def track(path, *args, **kwargs):
+            opened.append(path)
+            return original(path, *args, **kwargs)
+
+        def checked(data):
+            decoded.append(data)
+            return decode(data)
+
+        with patch.object(Path, "open", track), patch.object(crew, "_decode", checked):
+            reader = self.reader()
+            start = perf_counter_ns()
+            message = reader.poll()
+            print(f"unindexed / 250 workspaces / 850 foreign / 3 owned   {(perf_counter_ns()-start)/1e6:.3f} ms")
+            self.assertEqual([w["summary"] for w in message["workers"]], ["Owned report"]*3)
+            self.assertEqual(message["run"]["goal"], self.sample["expected"]["run"]["goal"])
+            self.assertFalse(any(b"foreign" in data or b"past7" in data for data in decoded))
+            self.assertFalse({p.with_suffix(".result.json") for p in foreign}.intersection(opened))
+            opened.clear()
+            self.assertFalse(self.reader("none").poll()["workers"])
+            self.assertFalse(opened)
+            other = self.reader("past7")
+            chosen = other.poll()
+            self.assertEqual(worker(chosen, "job-old7")["summary"], "foreign result")
+            self.assertEqual(chosen["run"]["goal"], "Winter")
+            self.assertEqual(len(foreign.intersection(opened)), 1)
+            self.assertIsNone(reader.poll())
+
+    def test_unindexed_adoption_in_a_previously_unrelated_folder(self):
+        for i in range(24):
+            self.job(f"old{i}", f"field{i}", sessionId="another", status="completed")
+        reader = self.reader()
+        self.assertFalse(reader.poll()["workers"])
+        for i in range(24):
+            path = self.state / f"field{i}/jobs/old{i}.json"
+            stamp = path.stat()
+            path.write_bytes(path.read_bytes().replace(b'"another"', b'"orchard"'))
+            os.utime(path, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+        self.assertEqual(len(reader.poll()["workers"]), 24)
+        self.job("old7", "field7", sessionId="another", status="completed")
+        self.assertEqual(len(reader.poll()["workers"]), 23)
+        self.assertEqual(len(self.reader("another").poll()["workers"]), 1)
+
+    def test_unindexed_escaped_and_nested_session_ids(self):
+        path = self.job("leaf", request=dict(sessionId="winter"))
+        path.write_bytes(path.read_bytes().replace(b'"sessionId": "orchard"', br'"sess\u0069onId": "orch\u0061rd"'))
+        self.job("snow", sessionId="winter", request=dict(sessionId="orchard"))
+        self.job("many", activity=[dict(sessionId=f"other{n}") for n in range(20)])
+        self.job("wrong", id="other")
+        row = json.dumps(self.sample["journal"][0]).replace("orchard", r"orch\u0061rd")
+        append(self.journal, row.encode()+b"\n")
+        self.assertFalse(self.reader("absent").poll()["workers"])
+        message = self.reader().poll()
+        self.assertCountEqual([w["id"] for w in message["workers"]], ["job-leaf", "job-many"])
+        self.assertEqual(message["run"]["goal"], self.sample["expected"]["run"]["goal"])
+        self.assertEqual([w["id"] for w in self.reader("winter").poll()["workers"]], ["job-snow"])
 
     def test_only_detail_expands_logs_and_reports(self):
         self.populate()

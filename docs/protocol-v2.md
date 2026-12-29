@@ -52,7 +52,7 @@ On `conn.open` the worker sends `welcome` and `inbox` **without waiting for the 
 
 Heartbeat: the phone sends `{"type":"ping","t":123}` and the **worker** answers `{"type":"pong","t":123}`, so a hung worker is noticed. The host also keeps its WebSocket ping and its periodic authorization check.
 
-Priority in the Go host: messages of type `term.frame`, `term.history`, `feed.page`, `feed.peek`, `feed.detail` and `crew.detail` are bulk. Everything else is sent before queued bulk messages. Order is kept inside each class. If more than 4 MiB of bulk is queued, the host closes the connection.
+Priority in the Go host: messages of type `term.frame`, `term.history`, `feed.page`, `feed.peek`, `feed.detail`, `feed.picture`, `look.picture` and `crew.detail` are bulk. Everything else is sent before queued bulk messages. Order is kept inside each class, except that a queued page moves immediately before the next `feed.delta` for the same conversation. If more than 4 MiB is queued in either class, the host closes the connection.
 
 ## 4. Inbox
 
@@ -76,7 +76,17 @@ SessionCard {
   prompt?: Prompt       // only when state is needs_you and it was parsed safely
   crew?: {running: int, waiting: int, done: int, failed: int}   // section 11, left out when all are 0
 }
-Usage { label: string, active: bool, week?: number, fiveHour?: number, stale: bool }  // percent left
+Usage {
+  label: string
+  active: bool
+  week?: number         // percent left, 0 through 100
+  fiveHour?: number     // percent left, 0 through 100
+  stale: bool           // older than 15 minutes, or time unknown
+  kind?: "codex"|"agy"
+  at?: int              // time of the reading, milliseconds since 1970
+  weekAt?: int          // weekly reset, milliseconds since 1970
+  fiveHourAt?: int      // five-hour reset, milliseconds since 1970
+}
 ```
 
 `needs_you` without `prompt` means that something waits but could not be described safely. The phone then offers “在终端里查看”.
@@ -85,6 +95,23 @@ Usage { label: string, active: bool, week?: number, fiveHour?: number, stale: bo
 **An empty list means that there is no session, never that the worker does not know.** The first `inbox` after `conn.open` waits for the first successful snapshot of Herdr. When Herdr cannot be reached (no snapshot within 1 s after `conn.open`, or a lost subscription that is not back within 1 s), the worker sends one `inbox` with `"stale":true`: the sessions are the last known ones without any `prompt`, or an empty list when it has never seen any. As soon as Herdr answers again a normal `inbox` without the field follows.
 
 A client that receives `stale` keeps the sessions it already shows, offers no prompt for answering, treats stop, launch and answer as offline, and says that Herdr on the Mac does not answer. It never leaves an open session and never says that all work is done because of it. A short loss under 1 s is not visible at all; answers are refused with `prompt_changed` during that time.
+
+### Usage
+
+The Mac reads the current login through each assistant's own CLI. The newest reading wins for the active profile. Other saved Codex profiles keep their cached readings and times. Labels are anonymous, with `Codex` for a login without a saved profile. A weekly limit can be the only window. Each percentage disappears when its own reset time passes. An absent reset time means the service did not give one.
+
+Antigravity reports two active rows, `Antigravity · Gemini` and `Antigravity · Claude 和 GPT`. Older phones can display these like other rows. An older CLI without the usage command supplies no rows.
+
+When `welcome.features` includes `usage.refresh`, the phone can ask for both services at once.
+
+```json
+→ {"type":"usage.refresh","nonce":"refresh_1"}
+← {"type":"usage","nonce":"refresh_1","usage":[{"label":"Codex","active":true,"kind":"codex","week":72,"at":1790000000000,"weekAt":1790604800000,"stale":false}]}
+```
+
+The worker replies within 16 seconds, even when the values have stayed the same. If neither service could be read, the reply also carries `"code":"failed"` and any readings still available. The next changed `inbox` includes the complete list as usual. Only the requesting connection gets the nonce reply. Concurrent reads share a result, with at least 10 seconds between manual reads of the same service.
+
+On opening the home or connecting a phone the Mac refreshes readings older than five minutes. While the home is visible or a phone is connected, Codex refreshes every five minutes and Antigravity every ten. About 20 seconds after a turn ends, the Mac checks that service again if its reading is over two minutes old. With neither viewer present no reads start. On the Mac, clicking 本周额度 or pressing F refreshes both services. F on the accounts page refreshes the selected service.
 
 ## 5. Feed
 
@@ -114,7 +141,7 @@ Item {
 ← {"type":"feed.snapshot","id":"term_a","gen":"g2","cursor":"c50","items":[…],"hasMore":true,"turn":"working"}
 ← {"type":"feed.delta","id":"term_a","gen":"g2","cursor":"c51","items":[…],"turn":"idle"}
 → {"type":"feed.before","id":"term_a","gen":"g2","before":"<item id>","limit":60,"nonce":"…"}
-← {"type":"feed.page","id":"term_a","gen":"g2","nonce":"…","items":[…],"hasMore":false}
+← {"type":"feed.page","id":"term_a","gen":"g2","nonce":"…","cursor":"…","items":[…],"hasMore":false}
 → {"type":"feed.detail","id":"term_a","gen":"g2","item":"<item id>","nonce":"…"}
 ← {"type":"feed.detail","id":"term_a","gen":"g2","item":"…","nonce":"…","body":"…","diff":true,"truncated":false}
 → {"type":"feed.picture","id":"term_a","gen":"g2","item":"<item id>","n":0,"size":"small"|"full","nonce":"…"}
@@ -127,6 +154,7 @@ Item {
 
 - If `gen` and `cursor` are still valid, the worker answers with `feed.delta` from that cursor, even when it is empty. Otherwise it sends `feed.snapshot` with a new `gen`.
 - `items` in a delta are upserts by `id`, in order. New items go to the end; an existing item keeps its place.
+- Only when applying a page for the pending nonce, current subscription and generation, save its optional `cursor` with the expanded view. Keep the current cursor if absent. For an item already received in a delta, keep its latest value at its position in the page.
 - **Peek.** So that a session opens with content on the very first tap, the phone may ask for the latest items of sessions that are not open. The answer never opens a feed, and it is bulk traffic. The returned `gen` and `cursor` are valid in a later `feed.open`.
 
 ```json
@@ -161,7 +189,7 @@ Live strip, sent only while a feed is open and `turn` is `working`, at most ever
 Prompt {
   id: string            // new for every appearance on screen
   fp: string            // fingerprint, opaque
-  kind: "approval"|"choice"|"plan"|"text"
+  kind: "approval"|"choice"|"plan"|"text"|"menu"
   title: string         // ≤ 160
   detail?: string       // command or path alone, ≤ 4 KiB. For kind "plan", up to 24 KiB of Markdown
   note?: string         // what the agent says about it, for example its description of a command or a reason, ≤ 1 KiB
@@ -186,7 +214,22 @@ For Claude Code plans the Mac uses the Markdown file named in the dialog footer 
 → {"type":"answer","id":"term_a","nonce":"…","prompt":"p9","fp":"…","options":["1","3"]}
 ```
 
-**Several choices.** A question that allows several answers has `"multi":true`, and each of its options that can be ticked has `checked`. `options` in an answer means: tick exactly these, untick the others, then submit (or go on to the next question). The worker does it as one action under one nonce, and looks at the screen again after every key; if the screen is not what it must be at some point, it stops there and says so. Every id must belong to an option with `checked`. An empty list is only valid when the agent accepts an empty answer. A single `option` still toggles or submits one step, for clients that work step by step.
+**Several choices.** A question that allows several answers has `"multi":true`, and each of its options that can be ticked has `checked`. With `options` in an answer the worker ticks exactly these, unticks the others, adds the write-in if `text` is also present and `freeText` is true, then submits or goes on to the next question. The worker does it as one action under one nonce, and looks at the screen again after every key; if the screen is not what it must be at some point, it stops there and says so. Every id must belong to an option with `checked`. An empty list without a write-in is only valid when the agent accepts an empty answer. A single `option` still toggles or submits one step, for clients that work step by step.
+
+## 6a. Lists
+
+A prompt of kind `menu` shows the rows of a list on the Mac. For example, in Antigravity's `/resume` the note names the open tab (CLI or Other) and any search. A row has the conversation title as `label`, its folder or kind, steps and age in `note`, and `current: true` only where the assistant marks it `[CURRENT]`. A matching passage under a title belongs to that row. Choosing a row moves the cursor there and presses Return. `"option":"esc"` goes back or clears the search.
+
+Two conversations with the same title can still be chosen when their notes differ. If both title and note are the same, the worker leaves those rows out of `options` and counts their places when moving to another row. The list can still be paged and closed.
+
+When there are page keys, `flip` lists only the directions available now. Where the screen gives the position and total, `range` says which part is in view. Both fields are optional. No row has the id `prev` or `next`. A list that only scrolls by row, such as a Codex model list, keeps `more` and opens in the terminal for further scrolling.
+
+```json
+← {"kind":"menu","title":"Conversations","note":"CLI","more":true,"flip":["prev","next"],"range":"11-20 / 1658",…}
+→ {"type":"answer","id":"term_a","nonce":"…","prompt":"p9","fp":"…","option":"next"}
+```
+
+An answer with `next` or `prev` has the same checks as choosing a row. The worker presses one page key, Right or Left in either Antigravity tab and Page Down or Page Up in Claude Code. It reports `delivered` when new rows appear in that direction. A list that changed before the key gives `prompt_changed`. The next answer uses the new prompt.
 
 ## 7. Actions and results
 
@@ -222,7 +265,7 @@ The phone may resend `send` with the same nonce after a reconnect. It never rese
 
 **Not final.** An `error` with code `busy` and a nonce is not a result: the phone keeps the entry and sends it again later with the same nonce. A nonce that the ledger knows is always answered from the ledger, before any limit is checked.
 
-**Paste, look, then Enter.** Before the paste the agent's input field must be on the screen and empty; suggestions in grey do not count as text. Something in it (the user began to type on the Mac, or an earlier message was left there): `rejected`, `draft`, nothing is written. An input field that cannot be recognised for 2 seconds: `rejected`, `unavailable`. After the paste and the agent's usual 300 ms the worker reads the screen again and presses Enter only when it is still the same agent, no dialog is open and the field holds this text (or the agent's placeholder for a long paste). Otherwise the result is `unknown` with a message that the text may be in the input field; the next `send` then finds the field not empty and is refused with `draft`, so two texts are never joined.
+**Paste, look, then Enter.** Before the paste the agent's input field must be on the screen and empty; suggestions in grey do not count as text. When the editor still shows exactly what this worker just submitted to the same recipient and foreground process group, the worker waits for it to clear for up to 2 seconds from Enter. Seeing the editor empty once ends that wait, even if the same text is typed again. If the text stays or a different draft is there, the worker returns `rejected`, `draft` without writing anything. An input field that cannot be recognised for 2 seconds: `rejected`, `unavailable`. After the paste the worker reads the screen again and presses Enter only when it is still the same agent, no dialog is open and the field holds this text (or the agent's placeholder for a long paste). For a short, plain message it may press Enter before the usual 300 ms only if two identical views at least 40 ms apart show the exact, complete text in the editor. Other pastes keep the usual wait and a fresh check. Otherwise the result is `unknown` with a message that the text may be in the input field; the next `send` then finds the field not empty and is refused with `draft`, so two texts are never joined.
 
 **One arbiter for all clients.** The phone and the Mac home run separate workers. Every write to a terminal happens under a lock file shared by all workers of one Herdr, and answered prompts are noted there, so that an answer to a prompt that another client has just handled is `rejected`, `prompt_changed`, even when an identical prompt follows. Screens are read one after the other under this lock. For an answer the last look at the screen, the check of the foreground program, the note and the key press happen under one lock without a pause; when more than 250 ms lie between the look and the key press (measured with a clock that goes on during sleep), nothing is pressed.
 
@@ -274,7 +317,7 @@ Used only while the terminal view is visible.
 ← {"type":"term.closed","id":"term_a","code":"closed"}
 ```
 
-Keys: `enter`, `esc`, `tab`, `shift-tab`, `space`, `backspace`, `delete`, `up`, `down`, `left`, `right`, `home`, `end`, `pageup`, `pagedown`, and `ctrl-a` to `ctrl-z`. Anything else is refused.
+Keys: `enter`, `esc`, `tab`, `shift-tab`, `space`, `backspace`, `delete`, `up`, `down`, `left`, `right`, `shift-left`, `shift-right`, `home`, `end`, `pageup`, `pagedown`, `f2`, `f4`, `ctrl-]`, and `ctrl-a` to `ctrl-z`. The worker also accepts the queue shortcuts as `shift+left`, `shift+right` and `ctrl+]`. Anything else is refused.
 
 - The terminal controller is released as soon as the phone closes the view or the connection ends, so the Mac window returns to its own size.
 - `view` is a number the phone chooses for each `term.open` and adds to every `term.*` message; the worker returns it in every `term.*` message, and both sides ignore messages of another view.
@@ -362,14 +405,16 @@ A session of any of the three assistants can direct many workers. The main conve
 
 `crews.Reader` picks one by the assistant and the id of its conversation, never by a folder. A job counts only when its own `host`, conversation root and backend fit. The conversations of Codex and Antigravity show the same `worker` items as Claude's (`feed/_fugato.py`, `feed/_rollout.py`), also from the records alone. The rest of this section describes Claude Code.
 
-**Fugato Live on the Mac.** `crew_live.Live` uses the same session, worker, lease and verdict decisions locally. It can show a parent’s assignment, recorded rounds, command results on demand and posts in rooms chaired by the session. It filters terminal controls, secrets and private instructions. The phone receives only the existing `crew` and `crew.detail` messages. Panes marked `hd_live=1` have no card, feed or input target. In the local log, merge updates by entry id and room posts by number. Replace the displayed window when `reset` is true, including when an earlier question arrives after later activity.
+**Fugato Live on the Mac.** `crew_live.Live` uses the same session, worker, lease and verdict decisions locally. It can show a parent’s assignment, recorded rounds, command results on demand and posts in rooms chaired by the session. It filters terminal controls, secrets and private instructions. The phone receives only the existing `crew` and `crew.detail` messages. Panes marked `hd_live=1` have no card, feed or input target. In the local log, merge updates by entry id and room posts by number. Replace the displayed window when `reset` is true, including when an earlier question arrives after later activity or the reader has dropped an old window.
+
+In Live, a question has `text`, `options` (a list of strings), `state` (`running`, `answered`, `expired` or `stopped`) and, when known, `expiresAt` in milliseconds. Only a running question has time left. Reports carry their round’s `state` and any `verdict`. An unfinished command in a finished round becomes `stopped` without an exit code. Entries with `more: true` have an opaque string `revision`. Drop cached output when that changes or the output disappears. Truncated output keeps its last lines, including standard error.
 
 The bridge reads Claude's `<session>/subagents/agent-*.{meta.json,jsonl}` and Fugato's files for the same Claude session. All sources are read-only.
 
 - With a v1 `<fugato data>/crew/<sessionId>/session.json` marked `complete: true`, only `jobs/<jobId>.json` entries in that index identify workers. The bridge reads the journals named by those entries and the active run pointer in `state/run-sessions/<sessionId>.json`. Removing an entry removes that job from the session.
 - If the manifest is missing, unreadable, incomplete or unsupported, the bridge also scans `state/*/jobs/` and `state/*/runs/` for this session. A marker in `sessions/<sessionId>/` for an existing job without an index entry also enables this fallback after a downgrade. Valid v1 entries take precedence over scanned jobs.
 - An entry supplies identity, state, times and round even when the private job record is unavailable. Private records and result files add activity, question text, tools, tokens and report details. The bridge checks ownership and only follows references to the matching job or run under `state/<workspace>/`, without following symlinks.
-- A dead process or an expired lease stops an active indexed worker. After wake, Fugato has five seconds to renew leases. Older Fugato versions can finish or renew a job without updating the index. In that case the bridge uses the private record if it shows a finished turn or a live process with a valid lease. An expired pending question returns the worker to running. A turn that ended needing input stays waiting.
+- A dead process or an expired lease stops an active indexed worker. After wake, Fugato has five seconds to renew leases. Older Fugato versions can finish or renew a job without updating the index. In that case the bridge uses the private record if it shows a finished turn or a live process with a valid lease. Without a process or a current lease, two hours of silence stop a worker. Fresh activity brings it back. An expired pending question returns the worker to running. A turn that ended needing input stays waiting.
 
 ```ts
 Worker {
@@ -451,7 +496,7 @@ class Crew:                                        # one per Claude session, use
 
 ### Lists on the Mac's screen
 
-A `prompt` may have `kind` `menu`: a list with a cursor that the assistant shows after a command or by itself (models, permissions, sessions, themes). `options` are its rows, at most 40, with `label`, `note` and `current`, which is true only for the row that the screen itself marks as the value in force; `keys` is a list of what else the screen offers (`←/→`, `s`, `tab`). The card of a list or page that the user's own command opened has `menu: true` and keeps its state; one that came by itself, or where this is uncertain, is `needs_you`. When it cannot be shown as a list the card may carry `screen`, the last 14 cleaned lines. An `answer` moves the cursor to the row and presses Return, by the same guarded steps as every other answer; `{"option":"esc"}` closes it. Rows that are not on the screen are not invented: `more` is `true`, and the phone offers the drawer.
+A `prompt` may have `kind` `menu`: a list with a cursor that the assistant shows after a command or by itself (models, permissions, sessions, themes). `options` are its rows, at most 40, with `label`, `note` and `current`, which is true only for the row that the screen itself marks as the value in force; `keys` is a list of what else the screen offers (`←/→`, `s`, `tab`). The card of a list or page that the user's own command opened has `menu: true` and keeps its state; one that came by itself, or where this is uncertain, is `needs_you`. When it cannot be shown as a list the card may carry `screen`, the last 14 cleaned lines. For a partial list `more` is `true`. The phone offers the directions in `flip` (section 6a) and keeps the drawer available.
 A page without rows (`/status`, `/usage`) that Esc closes carries `page`, an id for exactly this page, beside `screen`. `{"type":"answer",…,"prompt":"<page>","fp":"<page>","option":"esc"}` closes it by the same guarded steps: Esc only while this page is still there, `delivered` when the empty editor or the text that was in it is seen again. Without `page` the phone offers only the terminal.
 It is recognised by its form (one cursor, rows of one shape, a last line that names Return and Esc), not by a list of known titles, and never when the same screen could be a question for permission, a sign-in, a payment or a trust question.
 
@@ -465,8 +510,8 @@ It is recognised by its form (one cursor, rows of one shape, a last line that na
 ```
 
 - A refusal because the editor was not recognised carries `screen`: the last 14 lines of what is there, cleaned like `live`. A refusal because something is written there carries `draft`, the text as far as it can be read.
-- `sure`: the user has seen that screen and wants to send. The worker still checks recipient, foreground program and that no known request, trust question or password line is open. It does not demand to recognise the editor. It pastes, waits, and presses Return when the paste can be seen anywhere in the lower half of the screen or the screen has changed at the cursor; otherwise it presses nothing and says `unknown`.
-- `close`: a page or list that the user's command has opened is still there. The worker presses Esc until the empty editor is seen, at most four times, and then sends. A refusal with `prompt_pending` carries `screen`, and `canClose: true` where this helps. A question that the assistant asked by itself is never closed this way.
+- `sure`: the user has seen that screen and wants to send. The worker still checks recipient, foreground program and that no known request, trust question or password line is open. It does not demand to recognise the editor. For an Antigravity text message it still checks for local attachments before and after the paste. It pastes, waits, and presses Return when the paste can be seen anywhere in the lower half of the screen or the screen has changed at the cursor; otherwise it presses nothing and says `unknown`.
+- `close`: a page or list that the user's command has opened is still there. The worker presses Esc at most four times and sends only after seeing the empty editor. Each further Esc requires the same page or a recognised parent in the same model picker. A refusal with `prompt_pending` carries `screen`, and `canClose: true` where this helps. A question that the assistant asked by itself is never closed this way.
 - `mac`: only valid when `text` is what is still in the editor. `join`: the message is put behind it with a line break and all is sent. `aside`: the editor is emptied first, seen to be empty, then the message is sent; the phone keeps the old text as a draft of this session, so it is not lost.
 - A long or wrapped text is compared by its characters. The place of a line break is only a hint.
 

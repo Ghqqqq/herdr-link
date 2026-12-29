@@ -173,6 +173,7 @@ class Pictures:
         self.files = asyncio.Semaphore(3)
         self.stuck = 0
         self.cache = OrderedDict()
+        self.sources = OrderedDict()
         self.used = 0
 
     async def open(self, path, folder):
@@ -257,11 +258,20 @@ class Pictures:
                     if feeds.active is not active:
                         return
                     require(feeds.cache.get(tid) is reader and reader.gen == request["gen"], "gone")
-                    data, source = await reader.run(reader.picture, request)
+                    slot = tid, request["gen"], request["item"], request["n"], request["size"]
+                    cached = self.sources.get(slot)
+                    # Hold the rendered result through the version check,
+                    # even if another request evicts it meanwhile.
+                    saved = cached and self.cache.get((cached[1], request["size"]))
+                    data, source = await reader.run(reader.picture, request, None, cached if saved else None)
                 if feeds.active is not active:
                     return
                 key = source[1], request["size"]
-                if key in self.cache:
+                if data is None:
+                    jpeg, dimensions = saved
+                    if key in self.cache:
+                        self.cache.move_to_end(key)
+                elif key in self.cache:
                     self.cache.move_to_end(key)
                     jpeg, dimensions = self.cache[key]
                 else:
@@ -276,6 +286,11 @@ class Pictures:
                 if feeds.active is not active:
                     return
                 await reader.run(reader.picture, request, source)
+                require(feeds.cache.get(tid) is reader and reader.gen == request["gen"], "gone")
+                self.sources[slot] = source
+                self.sources.move_to_end(slot)
+                if len(self.sources) > 32:
+                    self.sources.popitem(last=False)
                 message = dict(type="feed.picture", id=tid, nonce=request["nonce"], jpeg=encoded, **dimensions)
             except Exception as exc:
                 code = str(exc) if isinstance(exc, Reject) else "unavailable"

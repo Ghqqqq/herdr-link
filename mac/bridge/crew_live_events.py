@@ -2,8 +2,8 @@
 from collections import defaultdict, deque
 import re
 
-from crew import _command, _ms, _number, _text
-from crew_agy import _turn_data
+from crew import _answered, _command, _ms, _number, _question_id, _text
+from crew_agy import _current, _turn_data
 from crew_codex import _PRIVATE
 from feed._files import digest, valid_id
 from feed._shared import array, command, obj, string
@@ -50,8 +50,14 @@ def clean(value, limit=20000):
     return "" if _PRIVATE.search(text) or _SECRET.search(text) else text
 
 
-def result(text="", truncated=False):
-    return dict(text=clean(text, 65536), truncated=bool(truncated or len(text) > 65536))
+def result(text=None, truncated=False):
+    if text is None:        # no matching record
+        return dict(text="", truncated=False)
+    # Filter before taking a suffix. A cut can lose a secret's prefix.
+    out = dict(text=clean(text, len(text))[-65536:], truncated=bool(truncated or len(text) > 65536))
+    if not out["text"]:
+        out["available"] = True
+    return out
 
 
 def fields(**values):
@@ -66,12 +72,11 @@ def usage(data):
 def question(q):
     if private(q):
         return {}
-    text = clean(q.get("question") or q.get("text"), 2000)
+    text = clean(q.get("question") or q.get("text"), 65536)
     if not text:
         return {}
     options = [clean(obj(o).get("label", o), 500) for o in array(q.get("options"))[:32] if not private(obj(o))]
-    return fields(text=text, options=list(filter(None, options)) if options else None,
-                  expiresAt=_ms(q.get("expiresAt")) or None)
+    return fields(text=text, options=list(filter(None, options)), expiresAt=_ms(q.get("expiresAt")) or None)
 
 
 def paths(display, values, cwd=""):
@@ -129,11 +134,12 @@ class Events:
 
     def reset(self):
         self.info, self.rows, self.refs, self.rounds = {}, {}, {}, {}
+        self.pending_question = None
         self.current = None
         self.length = 0
 
     def emit(self, key, kind, text, at, turn, *, ref=None, **extra):
-        text = clean(text, 65536 if kind == "report" else 20000)
+        text = clean(text, 65536 if kind in ("report", "question") else 20000)
         if kind in ("answer", "steer"):
             text = re.sub(r"^Answer question-[A-Za-z0-9_.-]+:\s*", "", text)
         if not text:
@@ -148,6 +154,7 @@ class Events:
             self.refs[ident] = ref
         else:
             self.refs.pop(ident, None)
+            extra.pop("revision", None)
         entry = fields(id=ident, kind=kind, text=text, at=at or None, round=turn, more=ref is not None, **extra)
         self.rows[ident] = entry
         self.length += len(text)
@@ -159,10 +166,13 @@ class Events:
 
 
 def _body(event):
-    for key in ("aggregatedOutput", "outputSnippet", "output", "stdout", "stderr", "resultSnippet", "body"):
+    stderr = string(event.get("stderr"))
+    for key in ("aggregatedOutput", "output", "stdout", "outputSnippet", "resultSnippet", "body"):
         if text := string(event.get(key)):
+            if stderr and not text.endswith(stderr):
+                text += ("" if text.endswith("\n") else "\n") + stderr
             return text, key.endswith("Snippet") or event.get("truncated") is True
-    return "", False
+    return stderr, event.get("truncated") is True
 
 
 def _activity(e, display, cwd):
@@ -190,13 +200,82 @@ def _activity(e, display, cwd):
     return "", "", {}
 
 
-def job_view(raw, display, *, sidecar=None, plugin=False, wanted=None):
+def _questions(view, raw, plugin, adopted, turn, calls, posted, question_id, deadline, needs_input):
+    # Match by turn as well as id. A continued job may reuse a call id.
+    for (number, kind, key), row in posted.items():
+        if kind == "question" and (number, "answer", key) in posted:
+            row["state"] = "answered"
+    history = [] if adopted else array(raw.get("answeredQuestions" if plugin else "questionHistory"))[-100:]
+    pending = None if needs_input else raw.get("pendingQuestion") or raw.get("question")
+    if question_id and not pending and not needs_input:
+        pending = dict(id=question_id)
+    for i, item in enumerate([*history, pending]):
+        current = i == len(history)
+        item = dict(text=item) if isinstance(item, str) else obj(item)
+        if not item or private(item):
+            continue
+        key = _question_id(item)
+        if current and question_id and key and question_id != key:
+            continue
+        at = _ms(item.get("askedAt") or item.get("createdAt"))
+        number = _number(item.get("turnNumber")) or turn
+        if not current:
+            if not valid_id(key):
+                continue
+            if not plugin:
+                call = string(item.get("callId"))
+                if call not in calls and (turn, "question", key) not in posted:
+                    continue
+                if (turn, "question", call) in posted:
+                    key = call
+            elif not item.get("turnNumber") and turn > 1:
+                matches = [n for n, kind, k in posted if kind == "question" and key == k]
+                if len(matches) == 1:
+                    number = matches[0]
+                elif at:
+                    number = max((n for n, r in view.rounds.items() if 0 < r.get("startedAt", 0) <= at),
+                                 default=0)
+                    if not number and turn == 2 and at < _ms(raw.get("startedAt")):
+                        number = 1
+                else:
+                    continue
+        if not 1 <= number <= turn or (current and number != turn):
+            continue
+        row = posted.get((number, "question", key))
+        info = question(item)
+        if row:
+            info["text"] = info.get("text") or row["text"]
+            info["options"] = info.get("options") or row.get("options", [])
+            if "expiresAt" in row:
+                info.setdefault("expiresAt", row["expiresAt"])
+            at = at or row.get("at")
+        answered = _answered(item, history if current else ()) or (number, "answer", key) in posted
+        if info:
+            info["state"] = "answered" if answered else "running" if current else "expired"
+            if current and deadline is not None:
+                info["expiresAt"] = deadline
+            row = view.emit((number, "question", key), "question", at=at, turn=number, **info)
+            if row and current and not answered:
+                view.pending_question = row
+                view.info["question"] = info
+        if (answered and (number, "answer", key) not in posted
+                and (plugin or item.get("resolution") == "answered")):
+            view.emit((number, "answer", key), "answer", item.get("answer"), _ms(item.get("answeredAt")), number)
+
+
+def job_view(raw, display, *, sidecar=None, plugin=False, wanted=None, question_id="", deadline=None,
+             needs_input=False):
     """A plugin replaces a single JSON document. Project only on a new stamp.
     When asked for output, replay the same join against the owned document.
     """
     view = Events(raw["id"], display)
     if private(raw):
         return result() if wanted else view
+    start = _ms(raw.get("startedAt")) or _ms(raw.get("createdAt"))
+    if plugin:
+        latest = _number(raw.get("turnCount")) or 1
+        events, first_at, brief, commands, files = _turn_data(raw, start, latest)
+        raw = _current(raw, events, start)
     req = obj(raw.get("request"))
     if private(req):
         req = {}
@@ -212,12 +291,9 @@ def job_view(raw, display, *, sidecar=None, plugin=False, wanted=None):
     view.info = fields(role=clean(role, 120), sandbox=clean(first("sandbox") or req.get("sandbox"), 100),
                        folder=clean(display.path(cwd), 1024), queued=raw.get("status") == "queued",
                        **usage(obj(first("usage"))))
-    start = _ms(raw.get("startedAt")) or _ms(raw.get("createdAt"))
     turn = 1
     adopted = plugin and len(array(raw.get("conversationRoots"))) > 1
     if plugin:
-        latest = _number(raw.get("turnCount")) or 1
-        events, first_at, brief, commands, files = _turn_data(raw, start, latest)
         if adopted:
             turn = latest
             if events and private(events[0]):
@@ -234,9 +310,6 @@ def job_view(raw, display, *, sidecar=None, plugin=False, wanted=None):
     if prompt := clean(brief):
         view.info["brief"] = prompt
         view.emit("brief", "brief", prompt, first_at, turn)
-    pending = raw.get("pendingQuestion") or raw.get("question")
-    if q := question(pending if isinstance(pending, dict) else dict(text=pending)):
-        view.info["question"] = q
     current = obj(raw.get("currentItem"))
     if current and not private(current):
         kind, text, _ = _activity(current, display, cwd)
@@ -251,7 +324,13 @@ def job_view(raw, display, *, sidecar=None, plugin=False, wanted=None):
     evidence = {string(c.get("id") or c.get("itemId") or c.get("callId")): c for c in commands}
     evidence.pop("", None)
     paired, occurrences = defaultdict(deque), defaultdict(int)
-    calls, posted, observed = set(), set(), []
+    calls, posted, observed = set(), {}, []
+    aliases = {}
+    if not plugin:
+        for q in map(obj, [*array(raw.get("questionHistory"))[-100:], raw.get("pendingQuestion")]):
+            if not private(q) and valid_id(q.get("callId")) and valid_id(_question_id(q)):
+                aliases[q["callId"]] = _question_id(q)
+    selected = ("", False)
     for i, e in enumerate(events):
         if private(e):
             continue
@@ -280,10 +359,14 @@ def job_view(raw, display, *, sidecar=None, plugin=False, wanted=None):
             occurrences[key] += 1
             key += (occurrences[key],)
         if kind in ("answer", "question"):
-            qid = string(e.get("questionId") or e.get("callId"))
+            qid = string(e.get("questionId") or e.get("callId") or e.get("id"))
+            qid = aliases.get(qid, qid)
             if kind == "answer" and not valid_id(qid):
                 continue
-            posted.add((kind, qid))
+            if valid_id(qid):
+                key = (turn, kind, qid)
+            if kind == "question":
+                extra.update(state="stopped", options=extra.get("options", []))
         if kind == "edit":
             observed.extend(extra.get("files", []))
         ref = None
@@ -304,8 +387,12 @@ def job_view(raw, display, *, sidecar=None, plugin=False, wanted=None):
                     masked |= hidden
                     extra.update(fields(endedAt=at or None))
                     at = began or at
-                if _body(e)[0] or _body(cmd)[0]:
+                body, truncated = _body(e)
+                if not body:
+                    body, truncated = _body(cmd)
+                if body:
                     ref = i
+                    extra["revision"] = fingerprint(body) + ("+" if truncated else "")
                 if kind == "command" and not extra.get("state") and plugin:
                     extra["state"] = "ok" if e.get("status") == "completed" else None
             if kind == "command":
@@ -313,33 +400,23 @@ def job_view(raw, display, *, sidecar=None, plugin=False, wanted=None):
                 if text == "Bash":
                     ref = None
         row = view.emit(key, kind, text, at, turn, ref=ref, **extra)
-        if wanted and row and row["id"] == wanted and row["more"]:
-            return result(*(_body(e) if _body(e)[0] else _body(cmd)))
+        if wanted and row and row["id"] == wanted:
+            selected = (body, truncated) if row["more"] else ("", False)
+        if row and kind in ("question", "answer") and valid_id(qid):
+            posted[turn, kind, qid] = row
+    if wanted:
+        return result(*selected) if wanted in view.refs else result()
 
+    turn = latest if plugin else turn
+    ended = _ms(raw.get("completedAt") or raw.get("endedAt") or raw.get("finishedAt"))
+    needs_input = needs_input or raw.get("status") == "needs_input" or (ended and any(
+        s.get("status") == "needs_input" or s.get("workerStatus") == "needs_input" for s in sources))
+    _questions(view, raw, plugin, adopted, turn, calls, posted, question_id, deadline, needs_input)
     if not adopted:
-        history = array(raw.get("answeredQuestions" if plugin else "questionHistory"))[-100:]
-        for i, item in enumerate([*history, raw.get("pendingQuestion")]):
-            item = obj(item)
-            if private(item):
-                continue
-            key = string(item.get("id") if plugin else item.get("callId"))
-            pending = i == len(history)
-            if not pending and (not valid_id(key) or (not plugin and key not in calls)):
-                continue
-            info = question(item)
-            if info and ("question", key) not in posted:
-                text = info.pop("text")
-                view.emit(("question", key), "question", text, _ms(item.get("askedAt") or item.get("createdAt")),
-                          turn, **info)
-            if (not pending and ("answer", key) not in posted
-                    and (plugin or item.get("resolution") == "answered")):
-                view.emit(("answer", key), "answer", item.get("answer"), _ms(item.get("answeredAt")), turn)
         for i, steer in enumerate(map(obj, array(raw.get("steers"))[-100:])):
             if not private(steer) and not any(e.get("type") in ("steer", "steered") for e in events):
                 view.emit(("steer", i), "steer", steer.get("message") or steer.get("text"),
                           _ms(steer.get("createdAt")), turn)
-    if wanted:
-        return result()
     if "commands" not in view.info:
         checks = [r for r in view.rows.values() if r["kind"] == "command" and r.get("state") in ("ok", "failed")]
         if checks:
@@ -351,11 +428,6 @@ def job_view(raw, display, *, sidecar=None, plugin=False, wanted=None):
     reports = [obj(s.get("structured")) or s for s in (sources if plugin else sources[:-1])]
     reports = [s for s in reports if not private(s)]
     summary = next((s for source in reports if (s := clean(source.get("summary"), 65536))), "")
-    for source in reports:
-        if source.get("question") and (q := question(source)):
-            view.info.setdefault("question", q)
-            break
-    ended = _ms(raw.get("completedAt") or raw.get("endedAt") or raw.get("finishedAt"))
     if summary and (ended or raw.get("status") in ("completed", "done", "failed", "blocked", "needs_input")):
         view.info["summary"] = summary[:300]
         last = next(reversed(view.rows.values()), {})
@@ -363,4 +435,12 @@ def job_view(raw, display, *, sidecar=None, plugin=False, wanted=None):
             last["kind"] = "report"
         else:
             view.emit(("report", turn), "report", summary, ended, turn)
+    if needs_input:
+        for source in reports:
+            if source.get("question") and (q := question(source)):
+                q.pop("expiresAt", None)
+                q["state"] = "running"
+                view.info["question"] = q
+                view.pending_question = view.emit(("request", turn), "question", at=ended, turn=turn, **q)
+                break
     return view

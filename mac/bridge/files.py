@@ -121,6 +121,60 @@ def digest(key):
     return hashlib.sha256(key.encode("ascii")).digest()
 
 
+def move_exclusive(src, name, dst, target):
+    # os.rename would overwrite a new arrival on the way back.
+    import ctypes
+    rename = ctypes.CDLL(None, use_errno=True).renameatx_np
+    if rename(src, os.fsencode(name), dst, os.fsencode(target), 4):  # Darwin RENAME_EXCL
+        code = ctypes.get_errno()
+        raise OSError(code, os.strerror(code))
+
+
+def content(fd, name, st):
+    def unchanged(current):
+        return (regular(current) and identity(current) == identity(st) and current.st_size == st.st_size
+                and current.st_mtime_ns == st.st_mtime_ns and current.st_ctime_ns == st.st_ctime_ns)
+
+    with open(name, "rb", opener=lambda p, f: os.open(
+            p, f | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd)) as stream:
+        if unchanged(os.fstat(stream.fileno())):
+            proof = hashlib.file_digest(stream, "sha256").digest()
+            if unchanged(entry(fd, name)):
+                return proof
+
+
+def quarantine(key):
+    return ".discard-" + key[:16].hex(), key[16:].hex()
+
+
+def discard(fd, name, st, expected=None, key=None):
+    """Never delete at a name another writer may have just reused."""
+    proof = content(fd, name, st)
+    if not proof or expected is not None and proof != expected:
+        return False
+    box, target = quarantine(key or secrets.token_bytes(32))
+    with directory(fd, box, True) as (child, created):
+        if not created or not private(os.fstat(child)):
+            return False
+        try:
+            move_exclusive(fd, name, child, target)
+            removed = False
+            try:
+                # Rename changes ctime. Check the bytes across the move.
+                moved = entry(child, target)
+                if (regular(moved) and identity(moved) == identity(st) and moved.st_size == st.st_size
+                        and moved.st_mtime_ns == st.st_mtime_ns and content(child, target, moved) == proof):
+                    os.unlink(target, dir_fd=child)
+                    removed = True
+                return removed
+            finally:
+                if not removed:
+                    move_exclusive(child, target, fd, name)
+        finally:
+            if identity(entry(fd, box)) == identity(os.fstat(child)):
+                os.rmdir(box, dir_fd=fd)
+
+
 class Files:
     def __init__(self, worker):
         self.worker = worker
@@ -146,14 +200,16 @@ class Files:
                     day TEXT PRIMARY KEY, dev INTEGER, ino INTEGER)""")
                 db.execute("""CREATE TABLE IF NOT EXISTS attachment_sweep (
                     id INTEGER PRIMARY KEY, checked INTEGER)""")
+                db.execute("""CREATE TABLE IF NOT EXISTS attachment_puts (
+                    token BLOB PRIMARY KEY, created INTEGER, day TEXT, name TEXT,
+                    parent_dev INTEGER, parent_ino INTEGER, dev INTEGER, ino INTEGER,
+                    size INTEGER, modified INTEGER, changed INTEGER, upto INTEGER, proof BLOB)""")
             self.db = db
         return operation(*args)
 
     async def call(self, operation, *args):
         require(self.device, "unavailable")
-        ledger = await asyncio.shield(self.worker.ledger)
-        return await self.worker.loop.run_in_executor(self.worker.storage, self.run, ledger.db,
-                                                      operation, *args)
+        return await self.worker.persist("files", self, operation, *args)
 
     async def maintain(self):
         if self.device and now() >= self.sweep:
@@ -186,10 +242,13 @@ class Files:
 
     def transfer(self, key, m, reply):
         if m["type"] == "file.finish":
-            item = self.pending.pop(key, None)
+            item = self.pending.get(key)
             if not item or item["conn"] != m["conn"]:
                 return
             reply["nonce"] = item["nonce"]
+            if m.get("code") == "stage":
+                return self.stage(key, item, m)
+            del self.pending[key]
             if m.get("code") != "":
                 if m.get("code") in ("too_large", "full"):
                     reply["code"] = m["code"]
@@ -215,15 +274,37 @@ class Files:
                     with self.db:
                         self.db.execute("INSERT OR REPLACE INTO attachment_days VALUES (?,?,?)",
                                         (day, *identity(st)))
-                self.pending[key] = dict(name=name, kind=kind, size=size, day=day, conn=m["conn"],
+                self.pending[key] = dict(name=name, kind=kind, size=size, day=day, conn=m["conn"], created=now(),
                                          nonce=nonce(m.get("nonce")), directory=identity(st))
                 return dict(type="file.ready", token=key, nonce=m["nonce"], name=name,
-                            dir=str(self.root / day), dev=st.st_dev, ino=st.st_ino)
+                            dir=str(self.root / day), dev=st.st_dev, ino=st.st_ino, stage=True)
 
     def total(self, root):
         reserved = {(a["directory"], n) for k, a in self.pending.items()
-                    for n in (".put-" + k, a["name"])}
+                    for n in (".put-" + k, ".put-" + digest(k).hex(), a["name"])}
         return sum(a["size"] for a in self.pending.values()) + usage(root, reserved)
+
+    def stage(self, key, item, m):
+        # A crash can leave either the current prefix or the next one.
+        # Commit both proofs before letting the host append anything.
+        token = digest(key)
+        upto = integer(m.get("upto"), 0, item["size"])
+        proof = bytes.fromhex(m["sha256"])
+        require(len(proof) == 32)
+        with folder(self.root) as root, directory(root, item["day"]) as (fd, _):
+            d = os.fstat(fd)
+            require(private(d) and identity(d) == item["directory"])
+            st = entry(fd, ".put-" + token.hex())
+            require(regular(st) and identity(st) == (m.get("dev"), m.get("ino")))
+            require((st.st_mtime_ns, st.st_ctime_ns) == (m.get("modified"), m.get("changed")))
+            require(item.get("staged", (identity(st), 0)) == (identity(st), st.st_size)
+                    and st.st_size <= upto)
+            with self.db:
+                self.db.execute("INSERT OR REPLACE INTO attachment_puts VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                                (token, item["created"], item["day"], item["name"], *identity(d),
+                                 *identity(st), st.st_size, st.st_mtime_ns, st.st_ctime_ns, upto, proof))
+            item["staged"] = identity(st), upto
+        return dict(type="file.ready", token=key, upto=upto)
 
     def complete(self, key, item, m, reply):
         day, name = item["day"], item["name"]
@@ -232,19 +313,17 @@ class Files:
             require(private(d) and identity(d) == item["directory"])
             st = entry(fd, name)
             require(regular(st) and identity(st) == (m.get("dev"), m.get("ino")))
-            try:
-                require(st.st_size == item["size"])
-                if self.total(root) > FOLDER_LIMIT:
-                    reply["code"] = "full"
-                    raise Reject("full")
-                with self.db:
-                    self.db.execute("INSERT INTO attachments VALUES (?,?,?,NULL,?,?,?,?,?,?,?,?)",
-                                    (digest(key), self.device, now(), day, name, item["kind"],
-                                     st.st_size, *identity(st), st.st_mtime_ns, st.st_ctime_ns))
-            except Exception:
-                if identity(entry(fd, name)) == identity(st):
-                    os.unlink(name, dir_fd=fd)
-                raise
+            require(st.st_size == item["size"])
+            if "staged" in item:
+                require(item["staged"] == (identity(st), st.st_size)
+                        and (st.st_mtime_ns, st.st_ctime_ns) == (m.get("modified"), m.get("changed")))
+            if self.total(root) > FOLDER_LIMIT:
+                return dict(reply, code="full")
+            with self.db:
+                self.db.execute("INSERT INTO attachments VALUES (?,?,?,NULL,?,?,?,?,?,?,?,?)",
+                                (digest(key), self.device, now(), day, name, item["kind"],
+                                 st.st_size, *identity(st), st.st_mtime_ns, st.st_ctime_ns))
+                self.db.execute("DELETE FROM attachment_puts WHERE token=?", (digest(key),))
         return dict(type="file.done", token=key)
 
     @staticmethod
@@ -252,8 +331,9 @@ class Files:
         day, name, kind, size, dev, ino, modified, changed = row
         require(DAY_NAME.fullmatch(day) and name and not name.startswith(".") and "/" not in name)
         st = entry(fd, name)
-        return (regular(st) and identity(st) == (dev, ino) and st.st_size == size
-                and st.st_mtime_ns == modified and st.st_ctime_ns == changed)
+        if (regular(st) and identity(st) == (dev, ino) and st.st_size == size
+                and st.st_mtime_ns == modified and st.st_ctime_ns == changed):
+            return st
 
     def claim(self, keys, operation):
         # Validate the whole message, then consume all its tokens together.
@@ -284,22 +364,77 @@ class Files:
             self.db.execute("UPDATE attachments SET used=NULL WHERE used=? AND device=?",
                             (operation, self.device))
 
+    @staticmethod
+    def interrupted(fd, name, row, key=None):
+        dev, ino, size, modified, changed, upto, proof = row
+        try:
+            st = entry(fd, name)
+        except FileNotFoundError:
+            return True
+        if identity(st) != (dev, ino):
+            return True
+        if not regular(st):
+            return False
+        if (st.st_size, st.st_mtime_ns, st.st_ctime_ns) == (size, modified, changed):
+            return discard(fd, name, st, key=key)
+        # A short write between the two checkpoints proves neither prefix.
+        # Keep its ledger row for the next daily sweep.
+        return (st.st_size == upto and 0 <= upto <= FILE_LIMIT and isinstance(proof, bytes)
+                and discard(fd, name, st, proof, key))
+
+    def rollback(self, fd, key, row):
+        # Either process can stop between the exclusive move and deletion.
+        # The upload token names both components. Only the ledger proves the bytes.
+        box, target = quarantine(key)
+        try:
+            with directory(fd, box) as (child, _):
+                d = os.fstat(child)
+                if not private(d) or not self.interrupted(child, target, row):
+                    return False
+                if identity(entry(fd, box)) == identity(d):
+                    os.rmdir(box, dir_fd=fd)
+        except FileNotFoundError:
+            pass
+        return True
+
     def clean(self, at):
         """Only ledger-proven files, still private and unchanged at this name."""
         with self.db:
+            self.pending = {k: a for k, a in self.pending.items() if a["created"] >= at - 14 * DAY}
+            puts = self.db.execute("""SELECT token,day,name,parent_dev,parent_ino,dev,ino,size,
+                modified,changed,upto,proof FROM attachment_puts WHERE created < ?""",
+                                   (at - 14 * DAY,)).fetchall()
             rows = self.db.execute("""SELECT token,day,name,kind,size,dev,ino,modified,changed
                 FROM attachments WHERE created < ?""", (at - 14 * DAY,)).fetchall()
             days = self.db.execute("SELECT day,dev,ino FROM attachment_days").fetchall()
-            if not rows and not days:
+            if not rows and not days and not puts:
                 return
             with folder(self.root) as root:
+                for key, day, name, dev, ino, *row in puts:
+                    if not DAY_NAME.fullmatch(day) or not name or name.startswith(".") or "/" in name:
+                        continue
+                    try:
+                        with directory(root, day) as (fd, _):
+                            d = os.fstat(fd)
+                            if not private(d) or identity(d) != (dev, ino):
+                                continue
+                            if not (self.rollback(fd, key, row)
+                                    and self.interrupted(fd, ".put-" + key.hex(), row, key)
+                                    and self.interrupted(fd, name, row, key)):
+                                continue
+                    except FileNotFoundError:
+                        pass
+                    except OSError:
+                        continue
+                    self.db.execute("DELETE FROM attachment_puts WHERE token=?", (key,))
                 for key, *row in rows:
                     if not DAY_NAME.fullmatch(row[0]):
                         continue
                     try:
                         with directory(root, row[0]) as (fd, _):
-                            if private(os.fstat(fd)) and self.same(fd, row):
-                                os.unlink(row[1], dir_fd=fd)
+                            if private(os.fstat(fd)) and (st := self.same(fd, row)):
+                                if not discard(fd, row[1], st):
+                                    continue
                     except FileNotFoundError:
                         pass
                     except OSError:
@@ -352,9 +487,10 @@ class Editor:
         self.proven = ""
         self.media = 0
 
-    def expect(self, part, picture, *, gap=False):
+    def expect(self, part, picture, *, gap=False, unpadded=None):
         self.prefix = self.visible
         self.part, self.picture, self.gap = part, picture, gap
+        self.unpadded = unpadded
         self.serial = None
         if self.agent == "agy" and picture:
             self.media += 1
@@ -387,6 +523,8 @@ class Editor:
             addition = match[0]
 
         visible = self.joined(view, addition)
+        if not visible and self.unpadded:
+            visible = self.joined(view, self.unpadded)
         if not visible and self.gap:
             visible = self.joined(view, addition.removesuffix(" "))
         require(visible, "bottom")
@@ -404,7 +542,7 @@ class Editor:
             await action.worker.io(action.no_prompt, p)
             action.message = (f"📎 {self.media} media attached" if self.agent == "agy"
                               else f"[Image #{self.serial}]")
-        await action.sure_look(p)
+        await action.sure_look(p, self.unpadded)
         if pictures:
             # Keep the count/chips through the final guard. A new caption
             # on its own could otherwise cover up a vanished attachment.
@@ -469,7 +607,7 @@ async def remove_media(action, p, expected):
         action.check_editor = None
 
 
-async def send(action, p, mark):
+async def send(action, p, mark, text):
     from actions import paste
 
     action.check_recipient(p)
@@ -484,7 +622,6 @@ async def send(action, p, mark):
     editor = Editor(agent, mac["text"] if join else "")
     submitting = False
     try:
-        text = action.data["text"]
         sure = action.data.get("sure")
         parts = list(plan(paths, text))
         pictures = any(picture for _, picture in parts)
@@ -510,6 +647,7 @@ async def send(action, p, mark):
             else:
                 parts.insert(0, ("\n", False))
         for i, (part, picture) in enumerate(parts):
+            unpadded = action.data["text"] if action.unpadded and i + 1 == len(parts) else None
             gap = i + 1 < len(parts) and part.endswith(" ")
             previous = getattr(action, "pasted_at", None)
             try:
@@ -518,9 +656,9 @@ async def send(action, p, mark):
                 # before_send ran but the reply may have been lost. A
                 # fresh read can still identify this exact partial draft.
                 if getattr(action, "pasted_at", None) != previous:
-                    editor.expect(part, picture, gap=gap)
+                    editor.expect(part, picture, gap=gap, unpadded=unpadded)
                 raise
-            editor.expect(part, picture, gap=gap)
+            editor.expect(part, picture, gap=gap, unpadded=unpadded)
             await asyncio.sleep(.3)
             if sure:
                 await editor.override(action, p, pictures)
