@@ -3390,6 +3390,7 @@ if __name__ == "__main__":
                                                  codex_splash=lambda view: False,
                                                  selections=selections, composer=composer, draft=composer, clear=clear,
                                                  placeholder=lambda text: text.startswith("[Pasted"),
+                                                 widest=lambda text: 0, has_queue=lambda view: False,
                                                  agy_media=lambda view, **kw: 0,
                                                  navigation=lambda agent, parsed, view, **kw: None,
                                                  command_echo=lambda agent, view, text: composer(agent, view) == text,

@@ -976,10 +976,11 @@ class Action:
             return await self.answer_steps(p, moved.parsed, stamp)
 
     @classmethod
-    async def open_queue(cls, worker, p, first, stamp):
-        """Hold a timed question open. No answer reservation or claim."""
+    async def open_queue(cls, worker, p, first, stamp, frame):
+        """Hold a timed question open, or open one whose words are out of
+        sight (`first` is None). No answer reservation or claim."""
         tid = p["terminal_id"]
-        prompt = worker.inbox.prompts[tid]
+        prompt = worker.inbox.prompts[tid] if first else dict(id="", fp="")
         op = cls(worker, dict(type="answer", id=tid, nonce="", prompt=prompt["id"], fp=prompt["fp"]))
         step = prompts.Step(keys=["shift+left"], commits=False)
 
@@ -988,10 +989,14 @@ class Action:
             with arbiter.record(tid) as record:
                 shown = op.answer_view(p)
                 started = elapsed()
-                current, latest = op.check_answer(record, shown, first, step, 0, stamp, group)
-                require(current.queue_frame and current.queue_frame == first.queue_frame
-                        and turn(latest) == turn(p) and not (latest.get("scroll") or {}).get("offset_from_bottom")
-                        and worker.inbox.panes.get(tid, {}).get("run") == p["run"]
+                if first:
+                    current, latest = op.check_answer(record, shown, first, step, 0, stamp, group)
+                    require(current.queue_frame and current.queue_frame == frame, "prompt_changed")
+                else:
+                    latest = op.check_hidden(record, shown, stamp, frame, group)
+                require(turn(latest) == turn(p) and latest["agent_status"] == p["agent_status"]
+                        and not (latest.get("scroll") or {}).get("offset_from_bottom")
+                        and worker.inbox.panes.get(tid, {}).get("run") == p.get("run")
                         and worker.phone and not worker.writing(tid), "prompt_changed")
                 # Shared across workers. Even an uncertain write must
                 # never lead to a second Shift+Left on this question.
@@ -1004,8 +1009,19 @@ class Action:
             group = await worker.io(herdr.foreground, p)
             await op.write("pane.send_text", pane_id=p["pane_id"], text=QUEUE_KEYS["shift+left"],
                            guard=guard, commits=False)
-            opened = prompts.Step(before=replace(first.state, mode="queued"))
-            await op.wait_ready(p, first, opened, stamp)
+            if first:
+                opened = prompts.Step(before=replace(first.state, mode="queued"))
+                await op.wait_ready(p, first, opened, stamp)
+
+    def check_hidden(self, record, p, stamp, frame, group):
+        parsed, _, current, view = herdr.inspect_dialog(p, record=record)
+        require(not parsed and current == stamp and not record.data.get("opened")
+                and prompts.hidden_question(view) == frame and herdr.foreground(p) == group, "prompt_changed")
+        latest = herdr.resolve(self.tid)
+        require(herdr.identity(latest) == herdr.identity(p) and latest["agent_name"] == p["agent_name"]
+                and herdr.same_viewport(p, latest), "prompt_changed")
+        herdr.confirm_recipient(latest, view)
+        return latest
 
     async def answer_steps(self, p, first, stamp, *, menu_step=None):
         if menu_step:

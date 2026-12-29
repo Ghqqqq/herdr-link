@@ -300,5 +300,7 @@ class Record:
 
     def hold_queue(self, parsed):
         # A pending or lost Shift+Left still counts, without consuming the answer.
-        self.data["held"] = parsed.base[:24]
+        self.data["opened"] = True
+        if parsed:
+            self.data["held"] = parsed.base[:24]
         self.save(sync=True)

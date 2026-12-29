@@ -421,6 +421,10 @@ def _cells(s):
                for c in s if not unicodedata.combining(c))
 
 
+def widest(text):
+    return max(map(_cells, text.splitlines()), default=0)
+
+
 def _lines(screen, *, editor=False, dialog=False):
     _require(not screen.scrolled and screen.rows > 0 and screen.cols > 0)
     text = screen.text.replace("\r\n", "\n")
@@ -1304,25 +1308,60 @@ def _queued_question(lines, start, width, editor=None):
     return result
 
 
+def _folded_queue(lines, width, screen):
+    """Where a folded queue of questions stands above the editor, what is written in
+    the editor, and the frame if its key may be pressed for the user."""
+    if _QUEUE not in lines:
+        return
+    start = _start(lines, _QUEUE + "$")
+    if not (start+2 < len(lines) and lines[start+2] in _ANSWER and _folded(lines)):
+        return
+    tail = _trim(lines[start+3:])
+    if not (tail and _RULE.fullmatch(tail[0]) and len(tail) >= 4 and tail[1].startswith("›")):
+        return
+    editor = composer("codex", screen)
+    _require(editor is not None and any(_WORK["codex"].fullmatch(s) for s in lines[:start]))
+    frame = ""
+    if (not editor and not screen.codex_side and not screen.panel and tail[2] == tail[0]
+            and lines.count(_QUEUE) == 1 and not _dialog_controls("codex", lines)):
+        # Compare the whole frame across the quiet period.
+        # Only the working clock and countdown may advance.
+        stable = ["Working" if _WORK["codex"].fullmatch(s) else s for s in lines]
+        stable[start+1] = stable[start+1].partition(" · ")[0]
+        frame = _digest((width, stable))
+    return start, editor, frame
+
+
+def hidden_question(screen):
+    """The frame of a folded question whose words have left a small window, or "".
+    Codex keeps no scrollback, but its key opens a panel that has all of them."""
+    try:
+        lines, _ = _unbox(_lines(screen, dialog=True))
+        folded = _folded_queue(lines, screen.cols, screen)
+        if not folded or not _QUEUE_NOTE.fullmatch(lines[folded[0]+1]):
+            return ""
+    except _Unsafe:
+        return ""
+    return folded[2] if parse("codex", screen) is None else ""
+
+
+def has_queue(screen):
+    return _QUEUE in screen.text
+
+
 def _codex(lines, width, screen):
     if lines[-1].strip().startswith("enter submit"):
-        return _queued_question(lines, _start(lines, _QUEUE + "$") if _QUEUE in lines else -1, width)
-    if _QUEUE in lines:
-        start = _start(lines, _QUEUE + "$")
-        if start+2 < len(lines) and lines[start+2] in _ANSWER and _folded(lines):
-            tail = _trim(lines[start+3:])
-            if tail and _RULE.fullmatch(tail[0]) and len(tail) >= 4 and tail[1].startswith("›"):
-                editor = composer("codex", screen)
-                _require(editor is not None and any(_WORK["codex"].fullmatch(s) for s in lines[:start]))
-                result = _queued_question(lines, start, width, editor)
-                if (not editor and not screen.codex_side and not screen.panel and tail[2] == tail[0]
-                        and lines.count(_QUEUE) == 1 and not _dialog_controls("codex", lines)):
-                    # Compare the whole frame across the quiet period.
-                    # Only the working clock and countdown may advance.
-                    stable = ["Working" if _WORK["codex"].fullmatch(s) else s for s in lines]
-                    stable[start+1] = stable[start+1].partition(" · ")[0]
-                    result.queue_frame = _digest((width, stable))
-                return result
+        if _QUEUE in lines:
+            return _queued_question(lines, _start(lines, _QUEUE + "$"), width)
+        # A small window has no room for the heading. Then the panel begins
+        # below the working line, and what stands there is still all of it.
+        work = [i for i, row in enumerate(lines) if _WORK["codex"].fullmatch(row)]
+        return _queued_question(lines, work[-1] if work else -1, width)
+    if folded := _folded_queue(lines, width, screen):
+        start, editor, frame = folded
+        result = _queued_question(lines, start, width, editor)
+        result.queue_frame = frame
+        return result
     i = _start(lines, r"(?:Would you like to (?:run|make) the|Do you want to approve network access to\b|"
                       r"Implement this plan\?$|Question \d+/)")
     _before(lines[:i])
@@ -3505,7 +3544,9 @@ _PASTE = re.compile(r"\[Pasted text #[1-9]\d*(?: \+(\d+) lines?| (\d+) chars?)?\
 _CONTENT = re.compile(r"\[Pasted Content (\d+) chars?\]")
 _AGY_MEDIA = re.compile(r"▸ 📎 ([1-9][0-9]{0,5}) media attached(?: \([^()]+\))? +\(ctrl\+o to expand\)")
 _WORK = {
-    "codex": re.compile(r"• (?:Working|Thinking) \([\dhms .]+[•·] esc to interrupt\)"),
+    # Commands that go on behind it are counted at the end, cut where the window ends.
+    "codex": re.compile(r"• (?:Working|Thinking) \([\dhms .]+[•·] esc to interrupt\)"
+                        r"(?: · [1-9]\d* b(?:[a-z ·/]*…|ackground terminals?[a-z ·/]*))?"),
     "agy": re.compile(r"[⠁-⣿] (?:Working|Thinking|Loading|Generating|Running)(?:…|\.\.\.)"),
     "claude": re.compile(r"[✢✳✶✻✽✦✧✷✸✹✺✼✾✿❋·] [A-Za-z]+ing…(?: \([^()]*\))?"),
 }

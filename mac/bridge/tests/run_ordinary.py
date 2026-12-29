@@ -200,6 +200,42 @@ class OrdinaryUse(unittest.TestCase):
                 phone.act("answer", prompt=prompt["id"], fp=prompt["fp"], option=prompt["options"][0]["id"])
                 self.assertEqual(keys, [["esc"], "y"])
 
+    def test_question_out_of_sight(self):
+        """A window as small as the phone makes it: the words of a queued question have left it."""
+        frames = json.loads((HERE / "prompt_screens/small-queue.json").read_text())
+        folded, opened = frames["folded"], frames["opened"]
+        for status in ("working", "blocked"):
+            for later in ("answer", "folded again"):
+                with self.subTest(status=status, later=later), scripted("codex") as (phone, server, effects, frames):
+                    phone.send("hello", client="ios-2")
+                    server.panes[TID]["scroll"]["viewport_rows"] = 18
+                    start = time.monotonic()
+                    frames.append((status, "\n".join(opened)))
+                    server.change(status=status, text="\n".join(folded))
+                    phone.get("inbox", lambda _: phone.cards[TID].get("prompt"), timeout=8)
+                    self.assertGreaterEqual(time.monotonic() - start, 2.9)
+                    self.assertEqual(effects, ["\x1b[1;2D"])
+                    prompt = phone.cards[TID]["prompt"]
+                    self.assertEqual([o["label"] for o in prompt["options"]], ["复用浏览器会话", "第三方中转", "只写提示词", "跳过"])
+                    self.assertTrue((prompt.get("note", "") + prompt["title"]).endswith("你希望我按哪一种来做？"))
+                    if later == "folded again":
+                        # Somebody at the Mac has closed it. It stays as it was left.
+                        server.change(status=status, text="\n".join(folded))
+                        time.sleep(4)
+                        self.assertEqual(effects, ["\x1b[1;2D"])
+                        continue
+                    frames.extend([(status, "\n".join(opened).replace("› 1.", "  1.").replace("  2. 第", "› 2. 第")), ("working", editor("codex"))])
+                    phone.act("answer", prompt=prompt["id"], fp=prompt["fp"], option=prompt["options"][1]["id"])
+                    self.assertEqual(effects, ["\x1b[1;2D", ["down"], ["enter"]])
+
+    def test_working_line_with_commands_behind_it(self):
+        from prompts import _WORK
+        row = "• Working (20s • esc to interrupt)"
+        for tail in ("", " · 1 backgr…", " · 2 background terminals running · /ps to view"):
+            self.assertTrue(_WORK["codex"].fullmatch(row + tail), tail)
+        for tail in (" · anything", " · 1 background terminal\n› 1. Yes", " extra"):
+            self.assertFalse(_WORK["codex"].fullmatch(row + tail), tail)
+
     def test_after_join_and_command(self):
         for old, text in (("local", "added"), ("", "/help")):
             with self.subTest(text=text), scripted("claude") as (phone, server, _, _):

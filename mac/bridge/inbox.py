@@ -828,16 +828,21 @@ class Inbox:
                 except TimeoutError:
                     delay = min(5, delay * 2)
 
-    async def hold_question(self, p, parsed, stamp):
+    async def hold_question(self, p, parsed, stamp, view):
         # Use the normal pane samples for the three quiet seconds. No
         # terminal lock, extra polls or sleeping tasks during that time.
         tid = p["terminal_id"]
-        frame = getattr(parsed, "queue_frame", "")
-        if (not frame or stamp[2] or not turn(p) or not self.worker.phone
+        frame, hidden = getattr(parsed, "queue_frame", ""), False
+        if not parsed and p["kind"] == "codex" and prompts.has_queue(view):
+            # Nobody can answer what stands above a small window. Herdr may
+            # already count this one as blocked.
+            frame = prompts.hidden_question(view)
+            hidden = bool(frame) and p["agent_status"] == "blocked"
+        if (not frame or stamp[2] or not (turn(p) or hidden) or not self.worker.phone
                 or self.worker.writing(tid) or (p.get("scroll") or {}).get("offset_from_bottom")):
             self.folded.pop(tid, None)
             return
-        sample = p["run"], stamp, frame
+        sample = p.get("run"), stamp, frame
         previous, since = self.folded.get(tid, (None, 0))
         now = time.monotonic()
         if sample != previous:
@@ -845,7 +850,7 @@ class Inbox:
         elif now - since >= 3:
             self.folded[tid] = sample, float("inf")
             try:
-                await Action.open_queue(self.worker, p, parsed, stamp)
+                await Action.open_queue(self.worker, p, parsed, stamp, frame)
             except Exception:
                 pass  # No retry or phone response. Keep observing the real screen.
             self.request_screen(tid)
@@ -881,7 +886,7 @@ class Inbox:
             if self.first_timer and not self.unread:
                 self.first_inbox()
             self.worker.feeds.live_view(current, view)
-            await self.hold_question(current, parsed, stamp)
+            await self.hold_question(current, parsed, stamp, view)
 
     async def screens(self):
         running = set()

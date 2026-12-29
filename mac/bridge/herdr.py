@@ -522,6 +522,11 @@ def screen(p, *, bottom=False):
         ansi = prompts.unfill(ansi)
     text = parser_text(ansi)
     cols = width or p["rect"].get("width") or max((len(s) for s in text.splitlines()), default=0)
+    if not width and scroll.get("viewport_rows", rows) != p["rect"].get("height"):
+        # The phone holds the window at its own size, and the layout of the Mac
+        # does not know. The rails of every editor are as wide as the window.
+        longest = prompts.widest(text)
+        cols = longest if 20 <= longest < cols else cols
     return prompts.Screen(text=text, ansi=ansi, cols=cols, rows=rows,
                           scrolled=bool((scrolled and not bottom) or data.get("truncated")),
                           focused=p.get("focused"), codex_side=codex_side,
@@ -681,7 +686,7 @@ def _inspect_dialog(p, record, refresh, command, passive=False):
         require(not view.scrolled, "bottom")
         if (passive and not command and p.get("agent_status") in ("idle", "done")
                 and not p.get("launch_pending") and not record.data.get("base")
-                and not record.data.keys() & {"startup", "consumed", "legacy", "damaged", "held"}):
+                and not record.data.keys() & {"startup", "consumed", "legacy", "damaged", "held", "opened"}):
             frame = arbiter.digest((key, p["agent_status"], vars(view)))
         unchanged = frame and previous == (frame, record.data.get("appearance"))
         # A screen-only parser implements parse(). The extended recognizer
@@ -727,9 +732,14 @@ def _inspect_dialog(p, record, refresh, command, passive=False):
     # main prompt and across unreadable repaints, independently of answers.
     if record.data.get("key") != key or (clear and p.get("agent_status") != "working"):
         record.data.pop("held", None)
+        record.data.pop("opened", None)
+    if (p["kind"] == "codex" and "opened" in record.data and not prompts.has_queue(view)
+            and prompts.composer("codex", view) is not None):
+        record.data.pop("opened")
     if p["kind"] == "codex" and getattr(parsed, "question", False):
         if parsed.state.mode == "queued" and "⇧→ main prompt" in view.text.rstrip().splitlines()[-1]:
             record.data["held"] = parsed.base[:24]
+            record.data["opened"] = True  # whoever folds it again wants it folded
         elif record.data.get("held") == parsed.base[:24]:
             parsed.queue_frame = ""
     sent = quiet.get("sent")
