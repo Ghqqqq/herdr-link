@@ -149,6 +149,8 @@ class Double:
         panel(self.out, "new panel")
         for name in DESK_FILES:
             put(self.out / "desk" / name)
+            if name.startswith("bridge/") and name != "bridge/worker.py":
+                put(self.out / APP / "Contents/Resources/Bridge" / name.removeprefix("bridge/"))
         put(self.out / "desk/VERSION", DESK_VERSION)
         put(self.out / "desk/desk.py", "new code")
         put(self.out / "desk/bridge/worker.py", WORKER)

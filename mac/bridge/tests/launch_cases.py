@@ -341,6 +341,47 @@ def launch_codex_alone():
                     assert server.attempts[0][1].get("args", []) == wanted, (kind, access, server.attempts[0][1])
 
 
+def launch_codex_remote():
+    from run_engine import sources
+    from run_history import listing, record
+
+    sid = "00000000-0000-4000-8000-000000000005"
+    model = "gpt-6.3-astra"
+    for host_mode in ("remote", "fallback"):
+        for resume in (False, True):
+            for access in ("ask", "full"):
+                with fixture(real_worker=True, start_status="unknown", start_screen="",
+                             codex_host=host_mode) as (phone, server):
+                    sources(phone)
+                    program = phone.base / "codex"
+                    program.write_text("#!/bin/sh\n[ \"$*\" = --help ] && printf '%s\\n' '  --no-daemon'\n")
+                    program.chmod(0o700)
+                    fields = dict(kind="codex", access=access, model=model, effort="high")
+                    expected = []
+                    cwd = phone.base
+                    if resume:
+                        cwd = phone.base / "project"
+                        cwd.mkdir()
+                        record(phone.base, "codex", cwd, sid=sid)
+                        row, = listing(phone, query="project")
+                        fields["resume"] = row["ref"]
+                        expected += ["resume", sid]
+                    if host_mode == "remote":
+                        expected += ["--remote", f"unix://{phone.base}/codex-link/123456abcdef.sock"]
+                    else:
+                        expected.append("--no-daemon")
+                    if access == "full" and (host_mode == "fallback" or not resume):
+                        expected.append(SWITCHES["codex"])
+                    expected += ["-m", model, "-c", 'model_reasoning_effort="high"']
+
+                    assert phone.act("launch", **fields)["id"] == NEW
+                    (_, attempt), = server.attempts
+                    assert attempt["args"] == expected, (host_mode, resume, access, attempt["args"])
+                    calls = [json.loads(row) for row in (phone.base / "host-starts").read_text().splitlines()]
+                    assert calls == [[str(cwd), attempt["pane_id"], str(server.server_address), access == "full"]], (
+                        host_mode, resume, access, calls, attempt["pane_id"])
+
+
 def launch_engine():
     from run_engine import sources
     for kind, model, expected in (
@@ -430,6 +471,6 @@ def desktop_engine():
         assert launch()["pane_id"] and "args" not in server.attempts[2][1]
 
 
-cases = [launch_defaults, launch_precedence, launch_engine, desktop_engine, launch_codex_alone, launch_access,
+cases = [launch_defaults, launch_precedence, launch_engine, desktop_engine, launch_codex_alone, launch_codex_remote, launch_access,
          launch_trust, launch_scope, launch_changes, launch_timelines, launch_pending_cards,
          launch_races, launch_lock]

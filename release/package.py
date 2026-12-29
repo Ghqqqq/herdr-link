@@ -25,7 +25,8 @@ DESK_FILES = ("VERSION", ".zshenv", "desk.py", "bridge_client.py", "asks.py", "f
               "layout.py", "runtime.py", "paint.py", "accounts.py", "mobile.py", "remote.py",
               "look.py", "settings_page.py", "wallpaper/Ghostty.icns", "wallpaper/herdr-pasture.png",
               "wallpaper/herdr-pasture-dusk.png", "wallpaper/herdr-pasture-dawn.png",
-              "bridge/worker.py", "assets/scene.json")
+              "bridge/worker.py", "bridge/codex_host.py", "bridge/claude-link/.claude-plugin/plugin.json",
+              "bridge/claude-link/hooks/register.js", "assets/scene.json")
 EXCLUDE = ("__pycache__", "*.pyc", ".DS_Store", "bin", "_build", "build", "SwiftCache",
            ".git", "DerivedData", "xcuserdata", ".pytest_cache")
 RUNTIME = EXCLUDE + ("tests", "test", "test_*.py", "*_test.py", "run_test*.py", "*.sock", "lock",

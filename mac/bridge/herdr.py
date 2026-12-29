@@ -88,6 +88,11 @@ async def subscribe(ids):
 def snapshot(timeout=2.5, previous=None):
     obj = api("session.snapshot", timeout=timeout)["snapshot"]
     panes = _panes(obj)
+    for tid, (kind, look) in list(shown.items()):
+        if (p := panes.get(tid)) and p["kind"] == kind and (sid := look()):
+            ref = session_ref(p) or dict(source=_RESUME[kind][1], agent=kind)
+            p["agent_session"] = dict(ref, kind="id", value=sid)
+            p["shown"] = True
     # A new occupant can start inside the two-second display cache.
     for key in list(_seen):
         p = panes.get(key[0])
@@ -129,6 +134,9 @@ def snapshot(timeout=2.5, previous=None):
 # with an old conversation has it in its own arguments from the start.
 _RESUME = {"codex": ("resume", "herdr:codex"), "agy": ("--conversation", "herdr:antigravity_cli")}
 _seen = {}
+# What the process of a terminal itself says it shows: terminal -> (kind, a quick look).
+# Herdr's own record follows only with the next message after /clear or /resume.
+shown = {}
 
 
 def _process_key(p):
@@ -541,6 +549,8 @@ def confirm_recipient(p, view=None):
     """Under the observation lock, using the writing guard's live frame."""
     if not p.get("codex_watch"):
         return
+    if p.get("codex_moving"):
+        raise ViewportChanged("changed")
     if view is None and p.get("codex_choices"):
         view = screen(p, bottom=True)
         latest = resolve(p["terminal_id"])
@@ -676,6 +686,7 @@ def inspect_dialog(p, *, record=None, background=False, command=False):
 
 
 def _inspect_dialog(p, record, refresh, command, passive=False):
+    require(not record.backend_waiting(), "prompt_pending")
     key = recipient(p)
     cache = None
     quiet = _quiet_frame(p["terminal_id"])

@@ -2,7 +2,7 @@
 from collections import Counter
 from compression import zstd
 from contextlib import closing
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import lru_cache
 import json
 import os
@@ -18,10 +18,13 @@ def _nfc(text):
     return normalize("NFC", text) if isinstance(text, str) else ""
 
 
+def caption(title):
+    # The spinner while it works, and the two marks that alternate while it asks.
+    return re.sub(r"^(?:[\u2800-\u28ff] )?(?:\[ [.!] \] Action Required(?: \| |$))?", "", _nfc(title))
+
+
 def _title(p, *, exact=True):
-    title = _nfc(p.get("terminal_title_stripped"))
-    if not title:
-        title = re.sub(r"^[\u2800-\u28ff] ", "", _nfc(p.get("terminal_title")))
+    title = caption(p.get("terminal_title_stripped") or p.get("terminal_title"))
     name, _, folder = title.rpartition(" | ")
     if name.strip() and not exact:
         return name, folder
@@ -280,6 +283,48 @@ class Window:
 
 _lock = threading.Lock()
 _windows = {}
+# What Codex's own server says a window shows, by terminal.
+_claims = {}
+
+
+@dataclass(frozen=True)
+class Claim:
+    group: int  # the foreground process it was said of
+    sid: str | None  # None: no longer the one in its arguments
+    cwd: str = ""
+    title: str = ""
+    until: float | None = None  # None while the server follows this window
+
+
+def claim(tid, group, sid, cwd, title):
+    if group and sid:
+        _claims[tid] = Claim(group, sid, cwd, caption(title))
+
+
+def release(tid):
+    """The connection is gone. Give it time to come back, then ask the title."""
+    if (old := _claims.get(tid)) and old.sid and old.until is None:
+        _claims[tid] = replace(old, until=monotonic() + 20)
+
+
+def leave(tid, group, sid):
+    """The window shows another conversation than sid, or there are two like it."""
+    old = _claims.get(tid)
+    if group and (not old or old.group != group or old.sid == sid):
+        _claims[tid] = Claim(group, None)
+
+
+def _claimed(p):
+    """None: nobody said. False: it has left the conversation it was started with."""
+    known = _claims.get(p["terminal_id"])
+    if known and p.get("argv_group") == known.group:
+        same = caption(p.get("terminal_title_stripped") or p.get("terminal_title")) == known.title
+        if not known.sid or known.until is not None and not same:
+            return False
+        if known.until is None or monotonic() < known.until:
+            # A new title while the server still looks into it: nobody types meanwhile.
+            p["codex_moving"] = not same
+            return known
 
 
 @lru_cache(maxsize=1)
@@ -290,7 +335,19 @@ def _stores(roots, home, codex, override):
 def repair(panes, screen):
     # Inbox, feed.open and the last action checks can take overlapping
     # snapshots. Share both the cooldown and ownership of an inferred id.
-    unknown = {tid: p for tid, p in panes.items() if p["kind"] == "codex" and not p["agent_session"]}
+    unknown = {}
+    for tid in _claims.keys() - panes.keys():
+        _claims.pop(tid, None)
+    for tid, p in panes.items():
+        if p["kind"] != "codex" or p["agent_session"] and not p.get("argv_session"):
+            continue
+        if known := _claimed(p):
+            p["codex_watch"] = p["codex_claimed"] = True
+            p["agent_session"] = dict(source="herdr:codex", agent="codex", kind="id", value=known.sid)
+            p["project"] = known.cwd or p["project"]
+        elif not p["agent_session"] or known is False:
+            p["agent_session"] = None
+            unknown[tid] = p
     with _lock:
         if not unknown:
             _windows.clear()

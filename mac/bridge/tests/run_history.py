@@ -551,6 +551,10 @@ class Launch(unittest.TestCase):
                     folder = phone.base / "start"
                     folder.mkdir()
                     record(phone.base, agent, folder)
+                    if agent == "claude" and access == "full":
+                        cli = phone.base / "claude"
+                        cli.write_text("#!/bin/sh\necho '2.1.354 (Claude Code)'\n")
+                        cli.chmod(0o755)
                     row, = listing(phone)
                     self.assertEqual(row["path"], "~/start")
                     request = dict(kind=agent, access=access, resume=row["ref"], nonce="old_thread")
@@ -559,6 +563,9 @@ class Launch(unittest.TestCase):
                     phone.act("launch", "rejected", "mismatch", **(request | dict(resume="h_missing")))
                     self.assertEqual(server.effects[0][1]["cwd"], str(folder))
                     args = [switch, NEW]
+                    if agent == "claude" and access == "full":
+                        mod, = (phone.base / ".config/herdr/claude-link").glob("mod-*")
+                        args += ["--plugin-dir", str(mod)]
                     if access == "full":
                         args.append("--dangerously-bypass-approvals-and-sandbox" if agent == "codex"
                                     else "--dangerously-skip-permissions")

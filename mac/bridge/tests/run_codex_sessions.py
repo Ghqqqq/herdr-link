@@ -63,6 +63,7 @@ class Resolver(unittest.TestCase):
         self.enterContext(patch.object(herdr, "HOME", self.home))
         self.enterContext(patch.object(herdr, "_seen", {}))
         self.enterContext(patch.object(sessions, "_windows", {}))
+        self.enterContext(patch.object(sessions, "_claims", {}))
         self.now = 100
         self.enterContext(patch.object(sessions, "monotonic", lambda: self.now))
         self.enterContext(patch.object(herdr, "api", self.api))
@@ -119,6 +120,45 @@ class Resolver(unittest.TestCase):
                       "Find peaches | Grove", "grove", "Find peaches", " | grove"):
             self.now += 3
             self.assertIsNone(self.current(title)["agent_session"])
+
+    def test_the_word_of_the_server(self):
+        store(self.root, "older", name="Find pears")
+        self.argv[TID] = ["codex", "resume", "00000000-0000-0000-0000-000000000001"]
+        def info(method, **kwargs):
+            got = self.api(method, **kwargs)
+            if method == "pane.process_info":
+                got["process_info"].update(foreground_process_group_id=7, shell_pid=3)
+            return got
+        with patch.object(herdr, "api", info):
+            def value(title):
+                p = self.current(title)
+                return (p["agent_session"] or {}).get("value"), p.get("codex_moving"), p["project"]
+            started = value("Find peaches | grove")[0]
+            self.assertTrue(started.endswith("1"))
+            sessions.claim(TID, 7, "new", "/garden/shed", "⠋ Find plums | shed")
+            self.assertEqual(value("[ ! ] Action Required | Find plums | shed"), ("new", False, "/garden/shed"))
+            # A new title: still the same card, and nothing may be typed.
+            self.assertEqual(value("shed")[:2], ("new", True))
+            with self.assertRaises(herdr.ViewportChanged):
+                herdr.confirm_recipient(self.current("shed"), "")
+            # A lost connection has twenty seconds to come back.
+            sessions.release(TID)
+            self.assertEqual(value("Find plums | shed")[0], "new")
+            self.assertIsNone(value("shed")[0])
+            self.now += 21
+            self.assertEqual(value("Find plums | shed")[0], started)
+            # It left. Its arguments count no more, a title search does.
+            sessions.claim(TID, 7, started, "/garden/grove", "Find peaches | grove")
+            sessions.leave(TID, 7, started)
+            self.assertIsNone(value("grove")[0])
+            self.now += 3
+            self.assertEqual(value("Find pears | grove")[0], "older")
+            sessions.claim(TID, 8, "other", "/", "Find pears | grove")  # another process
+            self.now += 3
+            self.assertEqual(value("Find pears | grove")[0], started)
+            self.panes.pop(TID)
+            herdr.snapshot()
+            self.assertFalse(sessions._claims)
 
     def test_precedence_and_reservations(self):
         sid = "00000000-0000-0000-0000-000000000001"

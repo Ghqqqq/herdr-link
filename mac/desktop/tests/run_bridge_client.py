@@ -70,6 +70,7 @@ def fixture(*, override=False):
         thread = threading.Thread(target=server.serve_forever, args=(.025,), daemon=True)
         thread.start()
         env = dict(PATH="/usr/bin:/bin", HOME=str(home), LANG="en_US.UTF-8",
+                   HERDR_LINK_CLAUDE=str(home / "no-claude"), HERDR_LINK_CODEX=str(home / "no-codex"),
                    HERDR_BIN=str(home / "no-cli"), HERDR_SOCKET_PATH=server.server_address,
                    HERDR_PANE_ID="w1:pboot", HERDR_LINK_STATE=str(home / "state"))
         if override:

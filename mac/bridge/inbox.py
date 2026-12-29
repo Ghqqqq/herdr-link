@@ -1,23 +1,20 @@
 """Event-driven snapshots and independently refreshed, cached enrichments."""
 import asyncio
-from contextlib import nullcontext
 from dataclasses import dataclass
 import json
-import re
 import secrets
 import threading
 import time
 
-import arbiter
 import codex_sessions
 import herdr
 import engine
-import prompts
 import usage
 import usage_live
-from actions import Action, turn
+from screen_inbox import ScreenInbox, command_binding, same_command, turn
+from sessions import Sessions
 from crews import activity
-from wire import AGENTS, Reject, now, require
+from wire import AGENTS, now, require
 
 
 def binding(p):
@@ -39,26 +36,6 @@ def same_occupant(old, p):
             and (not old.get("argv_group") or "argv_group" not in p or p["argv_group"] == old["argv_group"]))
 
 
-def command_binding(p):
-    return herdr.identity(p), p.get("agent_name"), p.get("completion_seq")
-
-
-def same_command(sent, now):
-    # Herdr leaves the number out while a page counts as blocked.
-    return sent[:2] == now[:2] and now[2] in (None, sent[2])
-
-
-@dataclass
-class Menu:
-    state: str
-    navigation: str | tuple
-    appearance: str
-    cut: bool = False
-
-    def matches(self, stamp, navigation):
-        return not self.cut and self.appearance == stamp[0] and self.navigation == navigation
-
-
 @dataclass
 class Launch:
     owner: tuple
@@ -67,10 +44,11 @@ class Launch:
     pending: bool = True
 
 
-class Inbox:
+class Inbox(ScreenInbox):
     def __init__(self, worker):
         self.worker = worker
         self.panes = {}
+        self.sessions = Sessions(self)
         self.resolved = {}
         self.launches = {}
         self.binding_lock = threading.Lock()
@@ -269,151 +247,8 @@ class Inbox:
                 p["binding_group"] = group
             require(same_occupant(seen, p) and self.first_binding(p, key), "changed")
 
-    def command(self, p, text, made_at=0):
-        """Only a submitted slash command proves who opened the next page.
-        A key typed outside this worker, or a first look after a restart,
-        has no such provenance and must not silence a request."""
-        tid = p["terminal_id"]
-        self.commands.pop(tid, None)
-        self.turned.discard(tid)
-        if self.menus.pop(tid, None):
-            self.pages.pop(tid, None)
-            self.changed.set()
-        state = herdr.state(p)
-        if state in ("working", "done", "idle") and re.fullmatch(r"/[\w:-]+(?: .*)?", text):
-            self.commands[tid] = command_binding(p), state, text, time.monotonic(), made_at
-            self.versions[tid] = object()  # discard any pre-Enter read
-            self.request_screen(tid)
-
-    def command_active(self, p):
-        tid = p["terminal_id"]
-        command = self.commands.get(tid)
-        during = p["kind"] == "claude" and turn(p) and command and command[1] == "working"
-        if (not during and p["agent_status"] not in ("idle", "done", "blocked")) or p.get("launch_pending"):
-            return False
-        shown = self.panes.get(tid)
-        # Only the wait for the first panel expires. Loading and scrolling
-        # can change an open page long after its command was submitted.
-        return bool(command and same_command(command[0], command_binding(p))
-                    and (not shown or same_command(command[0], command_binding(shown)))
-                    and (tid in self.menus or time.monotonic() - command[3] <= 8))
-
-    def starting(self, tid):
-        """A command that has just been sent and hasn't opened anything yet.
-        Claude counts some as a short turn of their own."""
-        command = self.commands.get(tid)
-        return bool(command and tid not in self.menus and time.monotonic() - command[3] < 3)
-
-    def page_token(self, tid, stamp, navigation):
-        # The appearance is shared with passive observers. Only this
-        # worker knows which command opened it.
-        command = self.commands.get(tid)
-        if command and navigation and not stamp[2] and tid in self.menus:
-            return arbiter.digest((stamp[0], command[2], navigation))[:32]
-
-    def inspect_command(self, p, record=None, *, background=False):
-        tid = p["terminal_id"]
-        with nullcontext(record) if record else arbiter.record(tid, background=background) as locked:
-            menu = self.menus.get(tid)
-            before = locked.stamp()[0]
-            cut = True
-            try:
-                dialog = herdr.inspect_dialog(p, record=locked, background=background, command=True)
-                require(not menu or dialog[3].text.strip(), "bottom")
-                cut = False
-                return dialog
-            finally:
-                # Only Esc can follow our own unreadable frames back to the
-                # same panel. A key or another appearance breaks the chain.
-                if menu and menu.appearance == before and (cut or menu.cut):
-                    menu.appearance, menu.cut = locked.stamp()[0], cut
-
     def observe(self, p, parsed, pending, stamp, view=None):
-        if not self.online:
-            return
-        tid = p["terminal_id"]
-        if view:
-            self.screen_engine(p, view)
-        command = self.commands.get(tid)
-        navigation = None
-        if command:
-            _, state, text, at, _ = command
-            during = (p["kind"] == "claude" and state == "working" and turn(p)
-                      and view and prompts.claude_modal(view))
-            if p["agent_status"] == "working" and not during and self.starting(tid):
-                self.turned.add(tid)
-                self.due[tid] = time.monotonic() + .2
-            elif self.command_active(p) and (p["agent_status"] != "working" or during):
-                # After a turn, however short, a list can be the assistant's
-                # question. A page only ever takes Esc.
-                if not (parsed and tid in self.turned):
-                    navigation = prompts.navigation(p["kind"], parsed, view, command=True)
-                previous = self.menus.get(tid)
-                if navigation and previous and not previous.matches(stamp, navigation) and not any(
-                        op.tid == tid and (op.follows_escape(p, parsed, stamp, view, navigation)
-                                           or op.kind == "answer" and not op.page and op.issued)
-                        for op in (self.worker.acting if self.worker else ())):
-                    # A different panel appeared without a navigation key.
-                    navigation = None
-                if navigation:
-                    pending = True
-                    if not previous or not previous.matches(stamp, navigation):
-                        self.menus[tid] = Menu(state, navigation, stamp[0])
-                        self.changed.set()
-                elif parsed or tid in self.menus:
-                    self.commands.pop(tid, None)
-                elif time.monotonic() - at < 2 and not pending and view and (
-                        prompts.command_redraw(p["kind"], view) or prompts.draft(p["kind"], view) is None):
-                    # Between Return and the page stand half-painted frames,
-                    # some without an editor.
-                    self.due[tid] = time.monotonic() + .12
-                elif (pending or (view and view.text.strip())) and not (
-                        view and prompts.command_echo(p["kind"], view, text)):
-                    self.commands.pop(tid, None)
-            else:
-                self.commands.pop(tid, None)
-            if not navigation and self.menus.pop(tid, None):
-                self.changed.set()
-        token = None if parsed else self.page_token(tid, stamp, navigation)
-        page = (token, navigation) if token else None
-        if self.pages.get(tid) != page:
-            if page:
-                self.pages[tid] = page
-            else:
-                self.pages.pop(tid, None)
-            self.changed.set()
-        preview = None
-        if view and (pending or herdr.state(p) == "needs_you") and (
-                not parsed or stamp[2] or getattr(parsed, "preview", False)):
-            preview = herdr.screen_lines(view)
-        if self.previews.get(tid) != preview:
-            if preview is None:
-                self.previews.pop(tid, None)
-            else:
-                self.previews[tid] = preview
-            self.changed.set()
-        if pending != (tid in self.dialogs):
-            if pending:
-                self.dialogs.add(tid)
-            else:
-                self.dialogs.discard(tid)
-            # Timestamp the observation, not the next rate-limited publish.
-            self.track(tid, self.state(p))
-            self.changed.set()
-        fp = parsed.prompt["fp"] if parsed else None
-        previous = self.prompts.get(tid)
-        if not parsed or stamp[2]:
-            if previous:
-                self.invalidate(tid, keep_dialog=pending)
-            return
-        same = previous and previous["fp"] == fp and self.appearances.get(tid) == stamp
-        ident = previous["id"] if same else secrets.token_urlsafe(16)
-        self.appearances[tid] = stamp
-        self.parsed[tid] = parsed
-        prompt = dict(parsed.prompt, id=ident, assurance="checked")
-        if prompt != previous:
-            self.prompts[tid] = prompt
-            self.changed.set()
+        self.sessions.for_pane(p).observe(p, parsed, pending, stamp, view)
 
     def engine_evidence(self, p):
         tid = p["terminal_id"]
@@ -443,19 +278,6 @@ class Inbox:
         elif baseline != recorded:
             seen = {}
         return seen, recorded, source
-
-    def screen_engine(self, p, view):
-        value = engine.screen(p["kind"], view)
-        tid = p["terminal_id"]
-        if tid in self.old_notices:
-            # A verified mark or newer command can precede the matching
-            # notice by several seconds. A covered screen says nothing.
-            if value and any(engine.meets(old, value) for old in self.old_notices[tid]):
-                return {}
-            if value or (view and prompts.composer("claude", view) == ""):
-                self.old_notices.pop(tid)
-        self.note_engine(p, value)
-        return value
 
     def note_engine(self, p, value, *, verified_at=None):
         tid = p["terminal_id"]
@@ -492,16 +314,7 @@ class Inbox:
         return data
 
     def state(self, p):
-        tid = p["terminal_id"]
-        if tid in self.dialogs:
-            return self.menus[tid].state if tid in self.menus else "needs_you"
-        if self.process_cache.get(tid, (0, False))[1]:
-            return "stopped"
-        state = herdr.state(p)
-        if state == "needs_you" and tid in self.unread:
-            # A status event alone doesn't tell us whether to offer buttons.
-            return self.states.get(tid, ("working",))[0]
-        return state
+        return self.sessions.for_pane(p).state(p)
 
     def track(self, tid, state):
         if self.states.get(tid, (None,))[0] != state:
@@ -509,8 +322,8 @@ class Inbox:
 
     def card(self, tid, p):
         state = self.state(p)
-        followup = p["kind"] == "codex" and getattr(self.parsed.get(tid), "question", False)
-        turn = "working" if state == "working" or (followup and herdr.state(p) == "working") else "idle"
+        session = self.sessions.for_pane(p)
+        turn = session.turn(p, state)
         counts = self.worker.crews.counts(p)
         running = activity(counts) if counts and state in ("idle", "done") else None
         if running:
@@ -534,14 +347,7 @@ class Inbox:
         title = p["user_title"] or card.get("title") or AGENTS[p["kind"]]
         card["title"] = herdr.display(title)[:96]
         if self.online:
-            if tid in self.menus:
-                card["menu"] = True
-            if tid in self.prompts:
-                card["prompt"] = self.prompts[tid]
-            if tid in self.previews and (state == "needs_you" or tid in self.menus):
-                card["screen"] = self.previews[tid]
-                if tid in self.menus and tid in self.pages:
-                    card["page"] = self.pages[tid][0]
+            session.present(card, state)
         return card
 
     def first_inbox(self):
@@ -715,6 +521,7 @@ class Inbox:
         if changed:
             self.worker.engines.wake(self.panes, panes)
             self.panes = panes
+            self.sessions.update(panes)
         self.live.set()
         if fresh:
             if self.stale_timer:
@@ -797,7 +604,7 @@ class Inbox:
                         # agent_status. Revisit a throttled title when due.
                         wait = 8
                         for p in panes.values():
-                            if p.get("codex_watch"):
+                            if p.get("codex_watch") and not p.get("codex_claimed"):
                                 wait = min(wait, 2)
                             if "codex_retry" in p:
                                 wait = min(wait, max(0, p["codex_retry"] - time.monotonic()))
@@ -828,65 +635,8 @@ class Inbox:
                 except TimeoutError:
                     delay = min(5, delay * 2)
 
-    async def hold_question(self, p, parsed, stamp, view):
-        # Use the normal pane samples for the three quiet seconds. No
-        # terminal lock, extra polls or sleeping tasks during that time.
-        tid = p["terminal_id"]
-        frame, hidden = getattr(parsed, "queue_frame", ""), False
-        if not parsed and p["kind"] == "codex" and prompts.has_queue(view):
-            # Nobody can answer what stands above a small window. Herdr may
-            # already count this one as blocked.
-            frame = prompts.hidden_question(view)
-            hidden = bool(frame) and p["agent_status"] == "blocked"
-        if (not frame or stamp[2] or not (turn(p) or hidden) or not self.worker.phone
-                or self.worker.writing(tid) or (p.get("scroll") or {}).get("offset_from_bottom")):
-            self.folded.pop(tid, None)
-            return
-        sample = p.get("run"), stamp, frame
-        previous, since = self.folded.get(tid, (None, 0))
-        now = time.monotonic()
-        if sample != previous:
-            self.folded[tid] = sample, now
-        elif now - since >= 3:
-            self.folded[tid] = sample, float("inf")
-            try:
-                await Action.open_queue(self.worker, p, parsed, stamp, frame)
-            except Exception:
-                pass  # No retry or phone response. Keep observing the real screen.
-            self.request_screen(tid)
-        else:
-            self.due[tid] = min(self.due[tid], since + 3)
-
     async def check(self, p, version):
-        tid = p["terminal_id"]
-        try:
-            inspect = self.inspect_command if self.command_active(p) else herdr.inspect_dialog
-            parsed, pending, stamp, view = await self.worker.io(inspect, p, background=True)
-        except Exception as exc:
-            if not self.online or version != self.versions.get(tid):
-                return
-            busy = isinstance(exc, Reject) and str(exc) == "busy"
-            if busy:
-                self.due[tid] = time.monotonic() + .1
-            if tid in self.unread and time.monotonic() >= self.unread[tid] and herdr.state(p) == "needs_you":
-                # Don't hide a blocked pane indefinitely behind a broken read.
-                del self.unread[tid]
-                self.invalidate(tid)
-                self.changed.set()
-            elif not busy and tid not in self.unread:
-                self.invalidate(tid, keep_dialog=True)
-            return
-        current = self.panes.get(tid)
-        if (self.online and current and herdr.identity(current) == herdr.identity(p)
-                and version == self.versions.get(tid)):
-            if tid in self.unread:
-                del self.unread[tid]
-                self.changed.set()
-            self.observe(current, parsed, pending, stamp, view)
-            if self.first_timer and not self.unread:
-                self.first_inbox()
-            self.worker.feeds.live_view(current, view)
-            await self.hold_question(current, parsed, stamp, view)
+        await self.sessions.for_pane(p).check(p, version)
 
     async def screens(self):
         running = set()
@@ -1007,4 +757,3 @@ class Inbox:
                 await asyncio.wait_for(self.account_refresh.wait(), 5)
             except TimeoutError:
                 pass
-

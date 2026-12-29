@@ -206,7 +206,7 @@ Prompt {
 
 For Claude Code plans the Mac uses the Markdown file named in the dialog footer when it can verify the visible passage against that file. The fingerprint covers the full file, which the Mac reads again before answering. If verification fails, a complete preview uses its screen text. A partial preview stays in `needs_you` without a prompt.
 
-`checked` means: the Mac reads the screen again and compares the fingerprint immediately before it presses a key. This leaves a window of a few milliseconds. `bound` means that the answer travels on the request's own reply channel. The first round only implements `checked`.
+`checked` means: the Mac reads the screen again and compares the fingerprint immediately before it presses a key. This leaves a window of a few milliseconds. `bound` means that the answer travels on the request's own reply channel, see 6b.
 
 ```json
 → {"type":"answer","id":"term_a","nonce":"…","prompt":"p9","fp":"…","option":"yes"}
@@ -230,6 +230,22 @@ When there are page keys, `flip` lists only the directions available now. Where 
 ```
 
 An answer with `next` or `prev` has the same checks as choosing a row. The worker presses one page key, Right or Left in either Antigravity tab and Page Down or Page Up in Claude Code. It reports `delivered` when new rows appear in that direction. A list that changed before the key gives `prompt_changed`. The next answer uses the new prompt.
+
+## 6b. Backends
+
+The bridge talks to an assistant itself wherever it can, and to its screen where it cannot. The choice is made per session and per ability, so the messages above are the same for both.
+
+| | How | Stays on the screen |
+|---|---|---|
+| Codex | a server of its own for every window started here (`bridge/codex_host.py`), or the shared one of a window started by hand (`bridge/CODEX_SERVER.md`) | the first message of a new window, its plan dialog, slash commands |
+| Claude Code | a module that a session started here loads (`bridge/claude-link/README.md`) | plan approval, files, slash commands, sessions started without the module |
+| Antigravity | the local server of its own process (`bridge/AGY_LINK.md`) | the first message of a new window, model and effort, slash commands |
+
+- **Never into a conversation the window does not show.** Codex names it in its title, Claude's module is part of the process, Antigravity holds a lock for it. This is checked again before every write. While it changes, messages wait; if it is not certain, the text is typed into the window, where the user sees it.
+- One action has one driver. What may have been written is `unknown` and is never tried again in the other way.
+- A request that the backend cannot show whole, or announced without sending it, is read from the screen like before. A question that does not hold up the assistant locks nothing, and one that does comes first.
+- A draft in the input field of the Mac does not stop a message through a backend. It stays where it is.
+- `delivered` for a message into a running turn means that the assistant has it in its queue.
 
 ## 7. Actions and results
 

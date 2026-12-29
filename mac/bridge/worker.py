@@ -532,7 +532,7 @@ class Worker:
         for sig in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
             self.loop.add_signal_handler(sig, self.stop.set)
         tasks = [asyncio.create_task(op()) for op in (
-            self.writer, self.maintain, self.inbox.watch, self.inbox.publisher, self.inbox.screens,
+            self.writer, self.maintain, self.inbox.sessions.run, self.inbox.watch, self.inbox.publisher, self.inbox.screens,
             self.inbox.scans, self.inbox.accounts, self.feeds.poll, self.feeds.background,
             self.crews.watch, partial(looks.watch, self))]
         for task in tasks:

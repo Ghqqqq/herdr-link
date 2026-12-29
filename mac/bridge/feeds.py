@@ -8,9 +8,8 @@ import time
 
 import feed
 import herdr
-import prompts
 from readers import BUDGET, Reader, digest, same_launch, source
-from wire import error, integer, nonce, now, require, terminal_id, token
+from wire import NONCE, error, integer, nonce, now, require, terminal_id, token
 
 
 class _Retry(Exception):
@@ -152,13 +151,44 @@ class Feeds:
                         if item.get("nonce") == key:
                             item.pop("nonce")
 
+    def session(self, tid, reader):
+        inbox = self.worker.inbox
+        pane = inbox.panes.get(tid)
+        if pane and source(pane) == reader.source:
+            return inbox.sessions.panes.get(tid)
+
+    def turn(self, tid, reader, fallback):
+        session = self.session(tid, reader)
+        return session.feed_turn(fallback) if session else fallback
+
+    def label(self, ident, key):
+        self.labels[ident] = key
+        self.forget(key)
+        if len(self.labels) > 512:
+            self.labels.popitem(last=False)
+
     def mark(self, tid, reader, gen, items, historical=False):
+        session = self.session(tid, reader)
+        echoes = session.echoes if session else {}
+        exact_nonces = set(echoes.values())
+        reserved = exact_nonces.copy()
+        if session:
+            reserved.update(q.nonce for q in session.queued if q.nonce)
+        reserved.update(i["nonce"] for i in items if i["kind"] == "user"
+                        and isinstance(i.get("nonce"), str) and NONCE.fullmatch(i["nonce"]))
         result = []
         for original in items:
             item = original
             ident = (tid, gen, item["id"])
             if item["kind"] == "user":
-                if self.expected and not historical and ident[1:] not in reader.seen and ident not in self.labels:
+                exact = (session and session.echo(item["id"])) or item.get("nonce")
+                if isinstance(exact, str) and NONCE.fullmatch(exact):
+                    self.label(ident, exact)
+                elif self.labels.get(ident) in exact_nonces:
+                    # A late record id can disprove an earlier text match,
+                    # including on a page that has left the cached tail.
+                    del self.labels[ident]
+                elif self.expected and not historical and ident[1:] not in reader.seen and ident not in self.labels:
                     text = item.get("text", "")
                     hashed = digest(text)
                     anchored = None
@@ -167,13 +197,10 @@ class Feeds:
                             anchored = digest(">" + text)
                         if now() - start > 600_000:
                             self.forget(key)
-                        elif (tid == target and (anchored if padded else hashed) in expected and
+                        elif (key not in reserved and tid == target and (anchored if padded else hashed) in expected and
                               (reader.source == src or (first and same_launch(src, reader.source))) and
                               type(item.get("at")) is int and item["at"] >= start):
-                            self.labels[ident] = key
-                            self.forget(key)
-                            if len(self.labels) > 512:
-                                self.labels.popitem(last=False)
+                            self.label(ident, key)
                             break
                 if ident in self.labels:
                     item = dict(item, nonce=self.labels[ident])
@@ -200,7 +227,8 @@ class Feeds:
         if batch is None:
             return
         reader.gen = batch.gen
-        reader.turn = batch.turn
+        reader.record_turn = batch.turn
+        reader.turn = self.turn(tid, reader, batch.turn)
         reader.empty_gen = None
         cached = reader.recent if not snapshot else None
         tail = {i["id"]: i for i in cached["items"]} if cached else {}
@@ -221,7 +249,7 @@ class Feeds:
             recent.append(item)
         reader.sizes = {i["id"]: sizes[i["id"]] for i in recent}
         more = batch.has_more or len(tail) > len(recent) or (cached and cached["hasMore"])
-        reader.recent = dict(gen=batch.gen, cursor=batch.cursor, turn=batch.turn,
+        reader.recent = dict(gen=batch.gen, cursor=batch.cursor, turn=reader.turn,
                              hasMore=bool(more), items=recent[::-1])
         return items
 
@@ -254,9 +282,9 @@ class Feeds:
         else:
             self.bump(tid)
 
-    def send_batch(self, request, batch, items, snapshot):
+    def send_batch(self, request, batch, items, snapshot, turn=None):
         message = dict(type="feed.snapshot" if snapshot else "feed.delta", id=request["id"],
-                       gen=batch.gen, cursor=batch.cursor, items=items, turn=batch.turn)
+                       gen=batch.gen, cursor=batch.cursor, items=items, turn=turn or batch.turn)
         if snapshot:
             message["hasMore"] = batch.has_more
             self.page_version += 1
@@ -290,9 +318,10 @@ class Feeds:
         limit = active["limit"]
         message = dict(cached, type="feed.snapshot", id=active["id"], items=cached["items"][-limit:],
                        hasMore=cached["hasMore"] or len(cached["items"]) > limit)
+        message["turn"] = self.turn(active["id"], reader, reader.record_turn)
         if self.worker.send(message, owner=active):
             self.page_version += 1
-            return dict(active, gen=cached["gen"], cursor=cached["cursor"], turn=cached["turn"])
+            return dict(active, gen=cached["gen"], cursor=cached["cursor"], turn=message["turn"])
 
     def waiting(self, p, reader, active, opening):
         tid = p["terminal_id"]
@@ -304,7 +333,7 @@ class Feeds:
             return False
         reader.due = time.monotonic() + .5
         old_turn = reader.turn
-        reader.turn = "working" if herdr.state(p) == "working" else "idle"
+        reader.turn = self.turn(tid, reader, "working" if herdr.state(p) == "working" else "idle")
         if reader.empty_gen is None:
             reader.empty_gen = secrets.token_hex(12)
             reader.card = dict(feed="ready")
@@ -347,7 +376,7 @@ class Feeds:
         async with reader.lock:
             if self.cache.get(tid) is not reader:
                 return
-            reader.due = time.monotonic() + (1.5 if herdr.state(p) == "working" else 6)
+            reader.due = time.monotonic() + (1.5 if self.turn(tid, reader, herdr.state(p)) == "working" else 6)
             if not active:
                 self.loading += 1
             try:
@@ -396,26 +425,59 @@ class Feeds:
             items = self.project(tid, reader, *data)
             batch, snapshot = data[:2]
             if batch is None:
+                # A provider can report a new turn or exact echo before the
+                # next record append. Reuse the existing cursor for upserts.
+                if reader.recent:
+                    self.refresh_session(tid, reader, active)
                 return
             if peek:
                 version = peek["versions"][tid]
                 if serial == self.worker.serial and self.worker.inbox.online and self.current(tid, version):
                     message = dict(type="feed.peek", id=tid, nonce=peek["nonce"], items=items,
-                                   gen=batch.gen, cursor=batch.cursor, turn=batch.turn, hasMore=batch.has_more)
+                                   gen=batch.gen, cursor=batch.cursor, turn=reader.turn, hasMore=batch.has_more)
                     await self.worker.bulk_send(message, version=version)
                 return
             if active is None or self.active is not active or not self.worker.inbox.online:
                 return
             if (resume and not snapshot and not items and batch.cursor == resume["cursor"]
-                    and batch.turn == resume["turn"]):
+                    and reader.turn == resume["turn"]):
                 return
             if reader.urls != previous_urls or (opening and reader.urls):
                 self.worker.send(dict(type="links", id=tid, urls=reader.urls), owner=active)
-            if batch.turn != "working":
+            if reader.turn != "working":
                 self.clear_live()
-            if not self.send_batch(active, batch, items, snapshot):
+            if not self.send_batch(active, batch, items, snapshot, reader.turn):
                 self.worker.send(error("too_long"))
                 self.close()
+
+    def refresh_session(self, tid, reader, active):
+        session = self.session(tid, reader)
+        turn = self.turn(tid, reader, reader.record_turn)
+        changed = []
+        if session and session.echoes:
+            reserved = set(session.echoes.values())
+            for item in reader.recent["items"]:
+                if item["kind"] != "user":
+                    continue
+                exact = session.echo(item["id"])
+                ident = tid, reader.gen, item["id"]
+                if exact and item.get("nonce") != exact:
+                    item["nonce"] = exact
+                    self.label(ident, exact)
+                    changed.append(item)
+                elif not exact and item.get("nonce") in reserved:
+                    self.labels.pop(ident, None)
+                    item.pop("nonce")
+                    changed.append(item)
+        if not changed and reader.turn == turn:
+            return
+        reader.turn = reader.recent["turn"] = turn
+        if active and self.active is active and self.worker.inbox.online:
+            if turn != "working":
+                self.clear_live()
+            self.bump(tid)
+            self.worker.send(dict(type="feed.delta", id=tid, gen=reader.gen, cursor=reader.recent["cursor"],
+                                  items=changed, turn=turn), owner=active)
 
     async def more(self, request, active):
         tid = request["id"]
@@ -535,13 +597,8 @@ class Feeds:
         if (not active or active["id"] != tid or not self.opened.is_set() or not reader
                 or reader.turn != "working" or reader.source != source(p)):
             return
-        try:
-            text = herdr.plain(view.ansi)
-            if text != view.text:
-                view = prompts.Screen(text=text, ansi="", cols=view.cols, rows=view.rows, scrolled=view.scrolled)
-            lines = prompts.live_lines(p["kind"], view)[:3]
-            lines = [line[:512] for line in herdr.display("\n".join(lines)).splitlines()[:3]]
-        except Exception:
+        lines = self.worker.inbox.sessions.for_pane(p).live(p, view)
+        if lines is None:
             return
         if self.clear_timer:
             self.clear_timer.cancel()

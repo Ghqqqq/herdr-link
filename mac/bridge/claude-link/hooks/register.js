@@ -1,0 +1,392 @@
+// The terminal owns every dialog. Never re-run the requested tool or change a
+// tool.check verdict. The only permission answer goes through PermissionRequest.
+let child, pane, session, directory, cwd, turn = null, engine = false
+let state = {status: 'idle'}
+let line = '', visible
+// Submitted and not yet part of the conversation, by nonce.
+const waiting = new Map()
+const routes = new Set()
+const permissions = new Set()
+const questions = new Map()
+const echoes = new Map()
+const sentNonces = new Set()
+
+function write($, packet) {
+  if (!child) return
+  const token = child
+  void $.process.send({token, text: JSON.stringify(packet) + '\n'}).catch(() => {
+    if (child === token) disconnect($)
+  })
+}
+
+// A whole file in one request does not fit the pipe. The terminal shows it.
+const fits = raw => JSON.stringify(raw).length < 1500000
+
+function publish($, route) {
+  if (!routes.size) return
+  write($, {
+    type: 'state', route, pane, session, cwd, turn, engine, ...state,
+    requests: visible && !visible.claimed && fits(visible.raw) ? [visible.raw] : [],
+    queued: [...waiting.values()].map(({id, text, nonce}) => ({id, text, nonce})),
+    echoes: Object.fromEntries(echoes),
+  })
+}
+
+function reply($, msg, code = '') {
+  if (routes.has(msg.route)) write($, {type: 'result', route: msg.route, id: msg.id, code})
+}
+
+// The native dialog leaving is a separate event from the hook returning.
+// In particular PermissionRequest's signal need not abort on a local Yes.
+function dismiss($, code = '') {
+  const old = visible
+  visible = undefined
+  if (old?.permission) old.permission.finish()
+  if (old) publish($)
+  if (old?.claimed) reply($, old.claimed, code)
+}
+
+function disconnect($) {
+  const token = child
+  child = undefined
+  routes.clear()
+  dismiss($)
+  for (const p of permissions) p.finish()
+  permissions.clear()
+  questions.clear()
+  line = ''
+  waiting.clear()
+  turn = null
+  echoes.clear()
+  sentNonces.clear()
+  if (token) void $.process.close({token}).catch(() => {})
+}
+
+function show($, id, raw, question) {
+  if (visible?.id === id && visible.raw.tool === raw.tool &&
+      visible.raw.reason === raw.reason && JSON.stringify(raw.input) === JSON.stringify(visible.raw.input)) return
+  dismiss($)
+  visible = {id, raw: {...raw, id: crypto.randomUUID()}, question}
+  bindPermission()
+  publish($)
+}
+
+function bindPermission() {
+  if (!visible || visible.claimed || visible.raw.kind !== 'approval') return
+  const raw = visible.raw
+  // PermissionRequest carries no tool_use_id. Only attach to the matching
+  // rendered call, and never choose among identical concurrent calls.
+  const matches = [...permissions].filter(p => p.tool === raw.tool &&
+    JSON.stringify(p.input) === JSON.stringify(raw.input))
+  if (matches.length !== 1) {
+    visible.permission = undefined
+    raw.via = 'keys'
+    return
+  }
+  const p = visible.permission = matches[0]
+  Object.assign(raw, {via: 'hook', suggestions: p.suggestions, agent: p.agent, cwd: p.cwd})
+}
+
+async function permission($, e, next) {
+  const verdict = await next(e)
+  if (!child || verdict.decision || verdict.block || verdict.preventContinuation ||
+      next.signal.aborted || e.tool_name === 'AskUserQuestion') return verdict
+  if (e.tool_name === 'ExitPlanMode') {
+    // An allow from a mod has no effect on this dialog. The screen driver
+    // verifies the plan and the exact modes Claude offers at that moment.
+    show($, crypto.randomUUID(), {kind: 'plan', via: 'keys', tool: e.tool_name,
+      agent: e.agent_id, cwd: e.cwd, input: e.tool_input})
+    return verdict
+  }
+  const suggestions = e.permission_suggestions
+  // The terminal may offer a directory grant where the SDK additionally
+  // suggests an entire mode switch. Such a bundle stays on the terminal.
+  const single = suggestions?.length === 1 && suggestions[0]
+  const safe = (single?.type === 'setMode' && single.mode === 'acceptEdits' &&
+    single.destination === 'session' && Object.keys(single).length === 3) ||
+    suggestions?.every(s => s.type === 'addDirectories' ||
+      (s.type === 'addRules' && s.behavior === 'allow'))
+  const p = {tool: e.tool_name, input: e.tool_input, agent: e.agent_id,
+             cwd: e.cwd, suggestions: safe ? suggestions : undefined}
+  const settled = new Promise(resolve => { p.finish = resolve })
+  permissions.add(p)
+  bindPermission()
+  publish($)
+  const abort = () => p.finish()
+  next.signal.addEventListener('abort', abort, {once: true})
+  try {
+    // Participate in reading the actual transport while waiting. The hook
+    // clock excludes an outstanding process.read, unlike a timer or a bare
+    // JS promise (which times out after 10 or 40 seconds). Reads are FIFO.
+    while (child) {
+      const result = await Promise.race([settled, read($)])
+      if (result !== 'read') return result ? {decision: result} : verdict
+    }
+    return verdict
+  } finally {
+    permissions.delete(p)
+    next.signal.removeEventListener('abort', abort)
+    if (visible?.permission === p && !visible.claimed) dismiss($)
+    // Release the extra pending pipe read even if the user stays idle.
+    write($, {type: 'wake'})
+  }
+}
+
+async function ask($, e, next) {
+  if (!child) return next(e)
+  const id = e.tool_use_id
+  const pending = {agent: e.agentId}
+  const phone = new Promise(resolve => { pending.answer = resolve })
+  questions.set(id, pending)
+  try {
+    // Returning with next still pending aborts the native question. A Mac
+    // answer returns the engine object intact, including its result metadata.
+    return await Promise.race([next(e), phone])
+  } finally {
+    questions.delete(id)
+    if (visible?.id === id && !visible.claimed) dismiss($)
+  }
+}
+
+function resolveAnswer($, m) {
+  const v = visible
+  if (!v || v.raw.id !== m.request || v.claimed || v.raw.via !== 'hook')
+    return reply($, m, 'prompt_changed')
+  const raw = v.raw
+  if (raw.kind === 'approval' && permissions.has(v.permission)) {
+    const a = m.answers[0]
+    const option = a.options[0]
+    let decision
+    if (option === 'once' && !a.text) decision = {behavior: 'allow'}
+    else if (option === 'always' && !a.text && v.permission.suggestions?.length)
+      decision = {behavior: 'allow', updatedPermissions: v.permission.suggestions}
+    else if (option === 'no' || (!option && a.text))
+      decision = {behavior: 'deny', message: a.text || undefined}
+    else return reply($, m, 'invalid')
+    v.claimed = m
+    v.permission.finish(decision)
+  } else if (raw.kind === 'choice' && questions.get(v.id) === v.question) {
+    const qs = raw.input.questions
+    const answers = [], annotations = []
+    for (const [i, q] of qs.entries()) {
+      const a = m.answers[i]
+      const selected = a.options.map(id => q.options[Number(id) - 1])
+      const words = selected.map(o => o.label)
+      if (a.text) words.push(a.text)
+      answers.push([q.question, words.join(', ')])
+      if (selected.length === 1 && selected[0].preview)
+        annotations.push([q.question, {preview: selected[0].preview}])
+    }
+    v.claimed = m
+    v.question.answer({result: {questions: qs, answers: Object.fromEntries(answers),
+      ...(annotations.length ? {annotations: Object.fromEntries(annotations)} : {})}})
+  } else return reply($, m, 'prompt_changed')
+  publish($)
+}
+
+async function changeEngine($, m) {
+  if (!engine || turn || state.status !== 'idle') return reply($, m, 'busy')
+  if (m.model) {
+    if (!/^(opus|haiku|sonnet|fable)$/.test(m.model)) return reply($, m, 'engine')
+    await $.command.run({command: 'model', args: m.model})
+    const current = await $.session.model()
+    if (current !== m.model && !current.startsWith('claude-' + m.model + '-'))
+      return reply($, m, 'unknown')
+  }
+  if (m.effort) {
+    if (await $.session.id() !== m.session || !routes.has(m.route))
+      return reply($, m, m.model ? 'unknown' : 'changed')
+    if (!/^(low|medium|high|xhigh|max)$/.test(m.effort)) return reply($, m, 'engine')
+    const result = await $.command.run({command: 'effort', args: m.effort})
+    const match = /^Set effort level to (\w+)/i.exec(result.text || '')
+    if (match?.[1].toLowerCase() !== m.effort) return reply($, m, 'unknown')
+  }
+  reply($, m)
+}
+
+async function command($, m) {
+  if (m.session !== session || await $.session.id() !== session) return reply($, m, 'changed')
+  if (!routes.has(m.route)) return
+  if (m.type === 'answer') {
+    const info = await $.session.info()
+    if (info.state?.status !== 'waiting') return reply($, m, 'prompt_changed')
+    return resolveAnswer($, m)
+  }
+  if (m.type === 'stop') {
+    if (!turn || turn !== m.turn) return reply($, m, 'not_running')
+    await $.turn.abort({turnId: m.turn})
+    return reply($, m)
+  }
+  if (m.type !== 'send' && m.type !== 'engine') return reply($, m, 'invalid')
+  // A submitted prompt leaves the box alone. A command would not.
+  if (m.type === 'engine' && (await $.prompt.read()).text) return reply($, m, 'draft')
+  if (session !== m.session || !routes.has(m.route)) return reply($, m, 'changed')
+  if (visible || state.status === 'waiting') return reply($, m, 'prompt_pending')
+  if (m.type === 'engine') return changeEngine($, m)
+  if (waiting.size > 31 || [...waiting.values()].some(s => !s.told)) return reply($, m, 'busy')
+  if (sentNonces.has(m.nonce)) return reply($, m, 'unknown')
+  sentNonces.add(m.nonce)
+  if (sentNonces.size > 128) sentNonces.delete(sentNonces.values().next().value)
+  const sent = {id: m.id, text: m.text, nonce: m.nonce}
+  const running = turn || state.status === 'busy'
+  waiting.set(m.nonce, sent)
+  publish($)
+  void enter($, m, sent)
+  if (running) {
+    // It joins the running turn at its next step, which can be minutes away.
+    // A refusal comes at once, so by now Claude has it in its queue.
+    await $.clock.sleep(400)
+    confirm($, m, sent)
+  }
+}
+
+function confirm($, m, sent, code = '') {
+  if (sent.told) return
+  sent.told = true
+  reply($, m, code)
+}
+
+async function enter($, m, sent) {
+  try {
+    const result = await $.prompt.submit({text: m.text, asUser: true, wait: false})
+    confirm($, m, sent, result.drop !== undefined ? 'unavailable' : result.text === m.text ? '' : 'unknown')
+  } catch { confirm($, m, sent, 'unknown') }
+  if (waiting.get(m.nonce) === sent) waiting.delete(m.nonce)
+  publish($)
+}
+
+// Several can wait at once, and the row carries no nonce.
+function entering(message) {
+  const text = message.content.map(b => b.type === 'text' ? b.text : '').join('\n')
+  const open = [...waiting.values()].filter(s => !echoes.has(s.nonce))
+  return open.find(s => s.text === text) || open.find(s => text.includes(s.text)) ||
+    (open.length === 1 ? open[0] : undefined)
+}
+
+async function read($) {
+  const token = child
+  try {
+    const part = await $.process.read({token})
+    if (child !== token) return 'read'
+    if ('exit' in part) disconnect($)
+    else if (part.stream === 'stdout') {
+      line += part.text
+      if (line.length > 4194304) throw new Error()
+      let end
+      while ((end = line.indexOf('\n')) >= 0) {
+        const m = JSON.parse(line.slice(0, end))
+        line = line.slice(end + 1)
+        if (m.type === 'sync') {
+          routes.add(m.route)
+          publish($, m.route)
+        } else if (m.type === 'lost') routes.delete(m.route)
+        else if (m.type !== 'wake' && routes.has(m.route))
+          void command($, m).catch(() => reply($, m, 'unknown'))
+      }
+    }
+  } catch { if (child === token) disconnect($) }
+  return 'read'
+}
+
+async function listen($) {
+  const token = child
+  while (child === token) await read($)
+}
+
+async function connect($, folder) {
+  session = await $.session.id()
+  cwd = folder
+  state = (await $.session.info()).state || {status: 'idle'}
+  const commands = (await $.command.list()).filter(x => x.source === 'builtin')
+  engine = ['model', 'effort'].every(name => commands.some(c => c.name === name))
+  // The helper canonicalizes the socket path before accepting a bridge.
+  const server = await $.env.get('HERDR_SOCKET_PATH') || ''
+  child = (await $.process.open({argv: ['/opt/homebrew/bin/python3', '-IBu',
+    $.plugin.root + '/relay.py', directory], env: {HERDR_SOCKET_PATH: server}})).token
+  void listen($)
+}
+
+export const register = on => {
+  on('session.start', async ($, e, next) => {
+    const result = await next(e)
+    if (!e.isInteractive || e.surface !== 'terminal') return result
+    try {
+      pane = await $.env.get('HERDR_PANE_ID')
+      if (!pane) return result
+      // The copy of a session started by Herdr Link lies beside its sockets.
+      directory = await $.env.get('HERDR_LINK_CLAUDE_DIR') ||
+        /^(.*)\/mod-[a-f0-9]{12}$/.exec($.plugin.root)?.[1] ||
+        (await $.env.get('HOME')) + '/.config/herdr/claude-link'
+      await $.fs.list(directory) // throws when there is no Herdr Link here
+      await connect($, e.cwd)
+    } catch { return result }
+
+    // No hooks on ordinary tool calls. The helper waits for a bridge, also one
+    // that starts later. A reload tears down both pipes automatically.
+    on('classic.PermissionRequest', permission)
+    on('tool.call', {tool: 'AskUserQuestion'}, ask)
+    on('ui.render', {component: 'Ask'}, ($, e, next) => {
+      const p = e.props
+      if (child && p.tool !== 'ExitPlanMode' && p.tool !== 'AskUserQuestion')
+        show($, p.tool_use_id, {kind: 'approval', via: 'keys', tool: p.tool, input: p.input, reason: p.reason})
+      return next(e)
+    })
+    on('ui.render', {component: 'AskUserQuestion'}, ($, e, next) => {
+      const p = e.props, q = questions.get(p.tool_use_id)
+      if (child && q && p.questions.every(x => !x.kind || x.kind === 'choice' || x.kind === 'text'))
+        show($, p.tool_use_id, {kind: 'choice', via: 'hook', tool: 'AskUserQuestion',
+          agent: q.agent, input: {questions: p.questions}}, q)
+      return next(e)
+    })
+    on('session.state', ($, e, next) => {
+      state = e
+      if (e.status !== 'waiting') {
+        dismiss($)
+        for (const p of permissions) p.finish()
+      }
+      publish($)
+      return next(e)
+    })
+    on('turn.start', ($, e, next) => {
+      if (!e.agentId) {
+        turn = e.turnId
+        publish($)
+      }
+      return next(e)
+    })
+    on('turn.complete', ($, e, next) => {
+      if (!e.agentId && turn === e.turnId) turn = null
+      if (visible && visible.raw.agent === e.agentId) dismiss($, e.isAborted ? 'unknown' : '')
+      for (const p of permissions) if (p.agent === e.agentId) p.finish()
+      publish($)
+      return next(e)
+    })
+    on('classic.CwdChanged', ($, e, next) => {
+      if (!e.agent_id) { cwd = e.new_cwd; publish($) }
+      return next(e)
+    })
+    on('session.append', {door: ['prompt', 'attachment'], origin: {kind: 'plugin', name: 'herdr-link'}},
+      async ($, e, next) => {
+        const sent = entering(e.message)
+        const kept = await next(e)
+        if (sent && !e.agentId && e.origin.asUser && !kept.deny && !echoes.has(sent.nonce)) {
+          echoes.set(sent.nonce, e.uuid)
+          if (echoes.size > 64) echoes.delete(echoes.keys().next().value)
+          publish($)
+        }
+        return kept
+      })
+    on('session.end', ($, e, next) => {
+      disconnect($)
+      return next(e)
+    })
+    // /clear and /resume replace the conversation without a session.start.
+    // End the old connection first. A target with the old id cannot match.
+    on('classic.SessionStart', async ($, e, next) => {
+      if (!e.agent_id && e.session_id !== session && !child)
+        await connect($, e.cwd).catch(() => {})
+      return next(e)
+    })
+    return result
+  })
+}

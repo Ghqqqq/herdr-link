@@ -351,6 +351,7 @@ class Terminal:
                 else:
                     raise Reject("changed")
                 require(self.active() and not self.worker.writing(self.tid), "busy")
+                require(not record.backend_waiting(), "changed")
                 record.rotate()
                 yield
 

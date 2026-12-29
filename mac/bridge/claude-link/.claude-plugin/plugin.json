@@ -1,0 +1,8 @@
+{
+  "name": "herdr-link",
+  "version": "0.1.0",
+  "description": "Share live Claude Code dialogs and turn controls with the local Herdr Link bridge.",
+  "author": {"name": "Herdr Link"},
+  "engines": {"claude-code": ">=2.1.354"},
+  "network": {"hosts": []}
+}

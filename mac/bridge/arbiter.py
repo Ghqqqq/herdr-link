@@ -49,7 +49,7 @@ def prune(tids):
     root = directory()
     live = {digest(tid) for tid in tids}
     names = {p.stem for p in root.iterdir()
-             if re.fullmatch(r"[0-9a-f]{64}\.(lock|active|prompt|engine)", p.name)}
+             if re.fullmatch(r"[0-9a-f]{64}\.(lock|active|prompt|engine|bound|answers)", p.name)}
     for name in names:
         path = root / (name + ".lock")
         try:
@@ -73,7 +73,7 @@ def prune(tids):
                     continue
                 if now() - int(since) < 7 * 86400_000:
                     continue
-                files = [root / (name + suffix) for suffix in (".active", ".prompt", ".engine")]
+                files = [root / (name + suffix) for suffix in (".active", ".prompt", ".engine", ".bound", ".answers")]
                 for other in files:
                     acquire(other)
                 for old in [*files, path]:
@@ -218,7 +218,9 @@ def record(tid, *, background=False):
                 require(not background and elapsed() < deadline, "busy")
                 time.sleep(.002)
         require(elapsed() <= deadline, "busy")
-        yield Record(file, fresh)
+        observed = Record(file, fresh)
+        observed.bound = path.with_suffix(".bound")
+        yield observed
 
 
 class Record:
@@ -247,6 +249,18 @@ class Record:
             # different parsed base cannot establish what was answered.
             self.data = {"damaged": True}
             self.save(sync=True)
+
+    def backend_waiting(self):
+        # Shared locks are released by the kernel on a crashed worker.
+        # No extra descriptor on the ordinary screen-only path.
+        if not self.bound.exists():
+            return False
+        with os.fdopen(private_file(self.bound), "r+b", buffering=0) as marker:
+            try:
+                lock(marker)
+            except BlockingIOError:
+                return True
+        return False
 
     def save(self, *, sync=False):
         raw = encode(self.data).ljust(512)
@@ -282,7 +296,10 @@ class Record:
         if parsed and "legacy" in d:
             if d.pop("legacy") == digest((key, parsed.base)):
                 d["consumed"] = base
-        if clear or (base and d.get("consumed") != base):
+        # An answer through the backend names no frame. Once it has had time to
+        # leave the screen, what is there is another question.
+        over = d.get("consumed") == "bound" and now() - d.get("answeredAt", 0) > 3000
+        if clear or (base and (over or d.get("consumed") not in (base, "bound"))):
             self.release()
         if clear:
             d.pop("damaged", None)
@@ -304,3 +321,34 @@ class Record:
         if parsed:
             self.data["held"] = parsed.base[:24]
         self.save(sync=True)
+
+
+def claim_request(tid, identity):
+    """Under hold(). The other worker may still have a stale provider view.
+    Retain only opaque request digests and fence a lingering terminal repaint."""
+    with record(tid) as observed, open_file(tid, ".answers") as claims:
+        data = observed.data
+        # Keys may just have answered this very question on the screen.
+        require(not observed.stamp()[2] or data.get("consumed") == "bound"
+                or now() - data.get("answeredAt", 0) > 3000, "busy")
+        key = bytes.fromhex(identity)
+        old = claims.read()
+        require(len(old) % 32 == 0 and all(old[i:i+32] != key for i in range(0, len(old), 32)), "prompt_changed")
+        require(claims.write(key) == len(key), "unavailable")
+        os.fsync(claims.fileno())
+        previous = data.get("consumed")
+        data.update(consumed="bound", answeredAt=now())
+        observed.rotate()
+        observed.save(sync=True)
+        return len(old), previous
+
+
+def release_request(tid, claim):
+    """Only a definite pre-write refusal may undo a reservation."""
+    size, previous = claim
+    with record(tid) as observed, open_file(tid, ".answers") as claims:
+        claims.truncate(size)
+        os.fsync(claims.fileno())
+        if previous is None and observed.data.get("consumed") == "bound":
+            observed.release()
+            observed.save(sync=True)

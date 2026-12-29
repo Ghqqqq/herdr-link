@@ -1,0 +1,902 @@
+"""Local Antigravity CLI. A stream observes a conversation, never a terminal image.
+
+Only cli_<port>.json may supply a credential. Pin the accepted TCP connection
+to its listener *before* reading that file. No proxy, redirect or HTTP retry.
+"""
+import asyncio
+import base64
+from contextlib import aclosing, asynccontextmanager
+import ctypes
+from dataclasses import dataclass, replace
+from hashlib import sha256
+import json
+import mimetypes
+import os
+from pathlib import Path
+import re
+import secrets
+import stat
+import struct
+import subprocess
+import time
+
+from backend import Option, Provider, Question, Queued, Request, Uncertain
+from feed._files import FeedUnavailable
+from feed._proto import Message
+from feed._shared import Display
+import files as attachments
+from wire import Reject, encode, integer, nonce as check_nonce, require, token, typed
+
+
+_SERVICE = "/exa.language_server_pb.LanguageServerService/"
+_MAX = 64 << 20
+_STATUS = "CASCADE_RUN_STATUS_"
+_WAIT = "CORTEX_STEP_STATUS_WAITING"
+_SOURCE = "CORTEX_STEP_SOURCE_USER_EXPLICIT"
+_SCOPE = "PERMISSION_SCOPE_"
+_DISPLAY = Display("")
+_AGY = {"agy", "antigravity-cli"}
+_ERRORS = (OSError, ValueError, TypeError, LookupError, AttributeError, RecursionError, OverflowError,
+           asyncio.IncompleteReadError, subprocess.SubprocessError, FeedUnavailable, Reject)
+
+
+def _check(ok):
+    if not ok:
+        raise ValueError()
+
+
+def _lsof(*args):
+    result = subprocess.run(["/usr/sbin/lsof", "-nP", *args, "-Fpcn"], timeout=2,
+                            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    _check(result.returncode in (0, 1))
+    pid = name = None
+    for line in result.stdout.decode("utf8", "replace").splitlines():
+        if line.startswith("p"):
+            pid, name = int(line[1:]), None
+        elif line.startswith("c"):
+            name = line[1:]
+        elif line.startswith("n") and pid and name:
+            yield pid, name, line[1:]
+
+
+_libproc = ctypes.CDLL("/usr/lib/libproc.dylib")
+
+
+def _path(pid, fd):
+    info = ctypes.create_string_buffer(1200)  # vnode_fdinfowithpath, the path is last
+    if _libproc.proc_pidfdinfo(pid, fd, 2, info, 1200) == 1200:
+        return info.raw[176:].split(b"\0")[0]
+    return b""
+
+
+def _held(pid, folder):
+    """The conversations this very process has open. It holds one lock per
+    conversation it shows, and changes it at once on /clear and /resume. What
+    Herdr knows follows with the next message. No file is opened or read."""
+    size = _libproc.proc_pidinfo(pid, 1, ctypes.c_uint64(0), None, 0)  # PROC_PIDLISTFDS
+    if size <= 0:
+        return {}
+    rows = ctypes.create_string_buffer(size + 256)
+    size = _libproc.proc_pidinfo(pid, 1, ctypes.c_uint64(0), rows, len(rows))
+    prefix = os.fsencode(folder) + b"/"
+    held = {}
+    for fd, kind in struct.iter_unpack("iI", rows.raw[:max(0, size) // 8 * 8]):
+        if kind == 1:  # PROX_FDTYPE_VNODE
+            path = _path(pid, fd)
+            if path.startswith(prefix) and path.endswith(b".lock"):
+                held[path[len(prefix):-5].decode("ascii", "replace")] = fd
+    return held
+
+
+def _stamp(st):
+    _check(stat.S_ISREG(st.st_mode) and st.st_uid == os.getuid() and st.st_nlink == 1
+           and not st.st_mode & 0o077 and 0 < st.st_size < 65536)
+    return st.st_dev, st.st_ino, st.st_mtime_ns
+
+
+@dataclass(frozen=True)
+class _Endpoint:
+    path: Path
+    port: int
+    pid: int
+    stamp: tuple
+
+
+def _listeners(root, only_pid):
+    if not root.is_dir() or root.is_symlink():
+        return []
+    ports = {int(m[1]): p for p in root.iterdir() if (m := re.fullmatch(r"cli_([1-9]\d{0,4})\.json", p.name))
+             and int(m[1]) <= 65535}
+    if not ports:
+        return []
+    args = ("-a", "-p", str(only_pid)) if only_pid else ()
+    listeners = {}
+    for pid, name, address in _lsof(*args, "-iTCP:" + ",".join(map(str, ports)), "-sTCP:LISTEN"):
+        if address.startswith("127.0.0.1:"):
+            port = int(address.split(":")[1])
+            if port in ports and name in _AGY:
+                listeners[pid, port] = ports[port]
+    return [_Endpoint(path, port, pid, _stamp(path.lstat())) for (pid, port), path in listeners.items()]
+
+
+def _credential(endpoint, local):
+    address = f"127.0.0.1:{endpoint.port}"
+    # A listening socket alone is vulnerable to a port changing owners between
+    # lookup and connect. Require this exact accepted peer in the same PID.
+    owned = {addr for pid, name, addr in _lsof("-a", "-p", str(endpoint.pid), "-iTCP:" + str(endpoint.port))
+             if pid == endpoint.pid and name in _AGY}
+    _check(address in owned and f"{address}->127.0.0.1:{local}" in owned)
+    fd = os.open(endpoint.path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as stream:
+        _check(_stamp(os.fstat(fd)) == endpoint.stamp)
+        record = json.loads(stream.read(65536))
+        _check(_stamp(os.fstat(fd)) == endpoint.stamp)
+    _check(record["pid"] == endpoint.pid and record["httpPort"] == endpoint.port)
+    value = record["csrfToken"]
+    _check(isinstance(value, str) and re.fullmatch(r"[!-~]{1,4096}", value))
+    return value.encode("ascii")
+
+
+async def _body(reader, headers):
+    # Both Go's chunked responses and ordinary Content-Length bodies. HTTP
+    # chunks do not necessarily end on Connect envelope boundaries.
+    if b"transfer-encoding" in headers:
+        _check(headers[b"transfer-encoding"] == b"chunked" and b"content-length" not in headers)
+        while True:
+            size = int((await reader.readuntil(b"\r\n")).split(b";")[0], 16)
+            _check(0 <= size <= _MAX)
+            if not size:
+                return
+            yield await reader.readexactly(size)
+            _check(await reader.readexactly(2) == b"\r\n")
+    elif b"content-length" in headers:
+        size = int(headers[b"content-length"])
+        _check(0 <= size <= _MAX)
+        yield await reader.readexactly(size)
+    else:
+        while chunk := await reader.read(65536):
+            yield chunk
+
+
+class _NoStream(Exception):
+    pass
+
+
+@asynccontextmanager
+async def _post(endpoint, method, data, *, stream=False, before_write=None):
+    raw = await asyncio.to_thread(encode, data) if data.get("media") else encode(data)
+    content = "application/connect+json" if stream else "application/json"
+    if stream:
+        raw = b"\x00" + len(raw).to_bytes(4, "big") + raw
+    header = (f"POST {_SERVICE}{method} HTTP/1.1\r\nHost: 127.0.0.1:{endpoint.port}\r\n"
+              f"Content-Type: {content}\r\nConnect-Protocol-Version: 1\r\n"
+              f"Content-Length: {len(raw)}\r\nx-codeium-csrf-token: ").encode()
+    reader, writer = await asyncio.wait_for(asyncio.open_connection("127.0.0.1", endpoint.port), 2)
+    try:
+        async with asyncio.timeout(5):
+            key = await asyncio.to_thread(_credential, endpoint, writer.get_extra_info("sockname")[1])
+            try:
+                if before_write:
+                    before_write()
+                writer.write(header + key + b"\r\n\r\n")
+            finally:
+                del key
+            writer.write(raw)
+            await writer.drain()
+            lines = (await reader.readuntil(b"\r\n\r\n")).split(b"\r\n")
+            code = int(lines[0].split()[1])
+            if stream and code in (404, 405, 501):
+                raise _NoStream
+            _check(code == 200)
+            headers = {k.lower(): v.strip().lower() for k, _, v in
+                       (line.partition(b":") for line in lines[1:] if line)}
+            _check(headers.get(b"content-type", b"").split(b";")[0] == content.encode())
+        yield _body(reader, headers)
+    finally:
+        writer.close()
+
+
+async def _rpc(endpoint, method, data, before_write=None):
+    async with _post(endpoint, method, data, before_write=before_write) as chunks:
+        raw = bytearray()
+        async with asyncio.timeout(5):
+            async for part in chunks:
+                _check(len(raw) + len(part) <= _MAX)
+                raw.extend(part)
+        result = await asyncio.to_thread(json.loads, raw)
+        _check(isinstance(result, dict) and "error" not in result)
+        return result
+
+
+async def _updates(endpoint, sid):
+    params = dict(conversationId=sid, subscriberId=secrets.token_hex(16))
+    async with _post(endpoint, "StreamAgentStateUpdates", params, stream=True) as chunks:
+        buf = bytearray()
+        async for part in chunks:
+            buf.extend(part)
+            while len(buf) >= 5:
+                size = int.from_bytes(buf[1:5], "big")
+                _check(buf[0] == 0 and 0 < size <= _MAX)
+                if len(buf) < size + 5:
+                    break
+                message = await asyncio.to_thread(json.loads, buf[5:5+size])
+                del buf[:5+size]
+                yield message["update"]
+    raise ConnectionError()
+
+
+def _status(value):
+    _check(isinstance(value, str) and value.startswith(_STATUS))
+    status = value[len(_STATUS):]
+    _check(status in ("IDLE", "RUNNING", "BUSY", "CANCELING"))
+    return status
+
+
+def _text(value):
+    _check(isinstance(value, str) and value.strip())
+    value.encode()
+    return _DISPLAY.clean(value)
+
+
+def _question(i, q):
+    title = _text(q["question"])
+    multi = q.get("isMultiSelect", False)
+    options = q["options"]
+    _check(type(multi) is bool and isinstance(options, list) and 2 <= len(options) <= 64)
+    rows = tuple(Option(token(o["id"]), _text(o["text"])) for o in options)
+    _check(len({o.id for o in rows}) == len(rows))
+    return Question(str(i), title, rows, multi=multi, free_text=True)
+
+
+def _permission(value, step):
+    resource = value["resource"]
+    action, target = resource["action"], resource["target"]
+    detail = _text(target)
+    _check(detail == target and len(detail.encode()) <= 4096)
+    args = step["generic"]["args"]
+    note = _DISPLAY.clean(args.get("toolSummary") or value.get("actionDescription"))
+    warning = _DISPLAY.clean(value.get("warning"))
+    _check(len(note.encode()) <= 1024 and len(warning.encode()) <= 1024)
+    diff = ""
+    options = []
+    if action == "command":
+        _check(args["CommandLine"] == target)
+        title = "Run this command?"
+        options.append(Option("once", "Yes, run command", "accept", _SCOPE + "ONCE"))
+        pattern = value.get("suggestedPersistPattern")
+        if (value.get("persistSuggestionType") == "PERSIST_SUGGESTION_TYPE_SUGGESTED"
+                and value.get("triggerSource", {}).get("type") == "TYPE_DEFAULT_FALLBACK"
+                and isinstance(pattern, str) and re.fullmatch(r"[a-zA-Z0-9_./+-]+", pattern)
+                and (target == pattern or target.startswith(pattern + " "))):
+            hint = f"commands that start with '{pattern}'"
+            options += [
+                Option("conversation", "Yes, and always allow in this conversation", "accept_more",
+                       _SCOPE + "CONVERSATION · " + hint),
+                Option("global", "Yes, and always allow (Persist to settings.json)", "accept_more",
+                       _SCOPE + "GLOBAL · " + hint),
+            ]
+        no = "No, cancel"
+    elif action in ("write_file", "edit_file"):
+        _check(args["Path"] == target)
+        create = action == "write_file" and not (args.get("Overwrite") or args.get("Append"))
+        title = "Allow creation of this file?" if create else "Accept this file edit?"
+        yes, no = (("Yes, allow creation", "No, deny creation") if create else
+                   ("Yes, accept this change", "No, reject this change"))
+        options.append(Option("once", yes, "accept", _SCOPE + "ONCE"))
+        if create:
+            before, after = "", args["Content"]
+        else:
+            _check(action == "edit_file")
+            before, after = args["Target"], args["Replacement"]
+        _check(isinstance(before, str) and isinstance(after, str))
+        # The CLI gives a replacement fragment, not the original file.
+        # Number within that fragment. Never read a proposed target from disk.
+        removed, added = _DISPLAY.clean(before).splitlines(), _DISPLAY.clean(after).splitlines()
+        diff = (f"@@ -{int(bool(removed))},{len(removed)} +{int(bool(added))},{len(added)} @@\n"
+                + "".join("-" + line + "\n" for line in removed)
+                + "".join("+" + line + "\n" for line in added))
+        _check(len(diff.encode()) <= 32 * 1024)
+    else:
+        raise ValueError()
+    options.append(Option("deny", no, "reject", _SCOPE + "ONCE"))
+    return Question("1", title, tuple(options), detail=detail, free_text=True, note=note, warning=warning, diff=diff)
+
+
+def _request(step, index, trajectory, cwd):
+    interaction = step["requestedInteraction"]
+    _check(step["status"] == _WAIT and isinstance(interaction, dict) and len(interaction) == 1)
+    previous = step.get("completedInteractions", [])
+    # A permission check can precede a question on the same step. Never
+    # re-offer a completed interaction just because WAITING still shows.
+    _check(isinstance(previous, list) and all(c["request"] != interaction for c in previous))
+    if "askQuestion" in interaction:
+        _check(step["type"] == "CORTEX_STEP_TYPE_ASK_QUESTION")
+        rows = interaction["askQuestion"]["questions"]
+        _check(isinstance(rows, list) and 1 <= len(rows) <= 64)
+        kind = "choice"
+        questions = tuple(_question(i, q) for i, q in enumerate(rows, 1))
+    elif "permission" in interaction:
+        _check(step["type"] == "CORTEX_STEP_TYPE_GENERIC")
+        kind = "approval"
+        questions = (_permission(interaction["permission"], step),)
+    else:
+        # FilePermission, MCP, elicitation, runCommand and artifact review
+        # are different protocols. Never guess their response oneofs.
+        raise ValueError()
+    execution = token(step["metadata"]["executionId"])
+    completed = len(previous)
+    fingerprint = json.dumps([trajectory, execution, index, completed, interaction, step.get("generic", {}).get("args")],
+                             sort_keys=True, ensure_ascii=False).encode()
+    rid = sha256(fingerprint).hexdigest()[:32]
+    return Request(rid, kind, questions, turn=execution, cwd=cwd, raw=(index, completed))
+
+
+def _interaction(request, answers):
+    require(len(answers) == len(request.questions))
+    by_id = {a.question_id: a for a in answers}
+    require(set(by_id) == {q.id for q in request.questions})
+    responses = []
+    for q in request.questions:
+        a = by_id[q.id]
+        require(isinstance(a.text, str) and len(set(a.options)) == len(a.options))
+        require(set(a.options) <= {o.id for o in q.options})
+        if a.text:
+            typed(a.text, newline=False)
+        if request.kind == "approval":
+            require(len(a.options) == 1 or not a.options and a.text)
+            chosen = a.options[0] if a.options else "deny"
+            allow = chosen != "deny"
+            require(not allow or not a.text)
+            data = dict(allow=allow, scope=_SCOPE + (chosen.upper() if allow else "ONCE"))
+            if a.text:
+                data["userDenyInstruction"] = a.text
+            return {"permission": data}
+        require(q.multi or len(a.options) + bool(a.text) == 1)
+        response = dict(selectedOptionIds=[o.id for o in q.options if o.id in a.options])
+        if a.text:
+            response["writeInResponse"] = a.text
+        responses.append(response)
+    return {"askQuestion": dict(responses=responses)}
+
+
+def _matches(expected, recorded):
+    if "permission" in expected:
+        want, got = expected["permission"], recorded.get("permission")
+        # Proto3 omits false. In particular {} is a denial, even if an
+        # unrecognized field was silently discarded by the RPC decoder.
+        return (isinstance(got, dict) and got.get("allow", False) is want["allow"]
+                and got.get("scope") == want["scope"]
+                and got.get("userDenyInstruction", "") == want.get("userDenyInstruction", ""))
+    want = expected["askQuestion"]["responses"]
+    got = recorded.get("askQuestion", {}).get("responses", [])
+    return len(want) == len(got) and all(
+        not y.get("skipped") and sorted(x["selectedOptionIds"]) == sorted(y.get("selectedOptionIds", []))
+        and x.get("writeInResponse", "") == y.get("writeInResponse", "") for x, y in zip(want, got))
+
+
+def _pending(item):
+    key = token(item["id"])
+    step = Message(base64.b64decode(item["stepPayload"], validate=True))
+    _check(step.number(1) == 14)
+    user = step.child(19)
+    return Queued(key, _DISPLAY.clean(user.text(2)), user.text(19) or None)
+
+
+def _media(paths):
+    # Only consume phone uploads already claimed by Files. Never follow an
+    # arbitrary path, a symlink or a hard link provided in a message.
+    shared = os.getenv("HERDR_LINK_SHARED")
+    root = (Path(shared).parent if shared else Path.home() / ".config/herdr") / "link-files"
+    media, hashes, total = [], [], 0
+    require(len(paths) <= 10)
+    for path in map(Path, paths):
+        require(path.parent.parent == root and attachments.DAY_NAME.fullmatch(path.parent.name), "gone")
+        with attachments.folder(root) as parent, attachments.directory(parent, path.parent.name) as (fd, _):
+            require(attachments.private(os.fstat(fd)), "gone")
+            file = os.open(path.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd)
+            with os.fdopen(file, "rb") as stream:
+                st = os.fstat(file)
+                require(attachments.regular(st), "gone")
+                total += st.st_size
+                require(0 < st.st_size <= attachments.FILE_LIMIT and total <= attachments.MESSAGE_LIMIT, "full")
+                raw = stream.read(attachments.FILE_LIMIT + 1)
+                require(len(raw) == st.st_size, "gone")
+        hashes.append(sha256(raw).hexdigest())
+        mime = mimetypes.guess_file_type(path)[0] or "application/octet-stream"
+        media.append(dict(mimeType=mime, inlineData=base64.b64encode(raw).decode("ascii")))
+    return media, hashes
+
+
+def _delta(data, field):
+    indices, values = data.get("indices", []), data.get(field, [])
+    size = integer(data.get("totalLength", 0))
+    _check(isinstance(indices, list) and isinstance(values, list) and len(indices) == len(values)
+           and len(set(indices)) == len(indices))
+    _check(all(type(n) is int and 0 <= n < size for n in indices))
+    return size, sorted(zip(indices, values))
+
+
+class _Conversation:
+    def __init__(self, link, target, server, trajectory):
+        self.link, self.target, self.server = link, target, server
+        self.conversation = target.session_id
+        self.trajectory = trajectory
+        self.can = frozenset()
+        self.state = "idle"
+        self.turn = None
+        self.requests = {}
+        self.queued = ()
+        self.echoes = {}
+        self._waiting = {}
+        self._pending = {}
+        self._seen = {}
+        self._size = 0
+        self._execution = None
+        self.doubt = 0
+        self._lock = asyncio.Lock()
+        self._signal = asyncio.Event()
+
+    def _notify(self):
+        self._signal.set()
+        self._signal = asyncio.Event()
+        self.link.changed(self.target.terminal_id)
+
+    def _step(self, index, step):
+        _check(isinstance(step, dict) and isinstance(step.get("type"), str)
+               and step["type"].startswith("CORTEX_STEP_TYPE_")
+               and isinstance(step.get("status"), str) and step["status"].startswith("CORTEX_STEP_STATUS_"))
+        meta = step.get("metadata", {})
+        if meta.get("executionId") and index == self._size - 1:
+            self._execution = token(meta["executionId"])
+        self._waiting.pop(index, None)
+        self._seen.pop(index, None)
+        if step["status"] == _WAIT:
+            self._waiting[index] = _request(step, index, self.trajectory, self.target.cwd)
+        if step["type"] == "CORTEX_STEP_TYPE_USER_INPUT" and meta.get("source") == _SOURCE:
+            user = step["userInput"]
+            key = user.get("clientMessageId")
+            if key:
+                self._seen[index] = token(key)
+                if len(self._seen) > 64:
+                    del self._seen[min(self._seen)]
+
+    def apply(self, update, streaming=True):
+        _check(update["conversationId"] == self.conversation and update["trajectoryId"] == self.trajectory)
+        status = _status(update["status"])
+        chunk = update.get("mainTrajectoryUpdate", {}).get("stepsUpdate")
+        if not self.can:
+            _check(chunk and "totalLength" in chunk)
+        if chunk is not None:
+            size, rows = _delta(chunk, "steps")
+            # A gap or rewind invalidates pending indices and message echoes.
+            _check(size >= self._size and sum(i >= self._size for i, _ in rows) == size - self._size)
+            self._size = size
+            for i, step in rows:
+                self._step(i, step)
+        if "pendingAgentMessagesUpdate" in update:
+            size, rows = _delta(update["pendingAgentMessagesUpdate"], "pendingAgentMessages")
+            self._pending = {i: item for i, item in self._pending.items() if i < size}
+            for i, item in rows:
+                self._pending[i] = _pending(item)
+            _check(len(self._pending) == size)
+        queued = tuple(item for _, item in sorted(self._pending.items()))
+        requests = {r.id: r for _, r in sorted(self._waiting.items())}
+        echoes = {key: f"{i}:user" for i, key in sorted(self._seen.items())}
+        if update.get("executorMetadata", {}).get("executionId"):
+            self._execution = token(update["executorMetadata"]["executionId"])
+        if status == "IDLE":
+            self._execution = None
+        turn = self._execution
+        state = "needs_you" if requests else "idle" if status == "IDLE" else "working"
+        can = {"turn", "requests", "answer", "send", "files"}
+        if streaming:
+            can.add("queue")
+        if turn and status in ("RUNNING", "BUSY"):
+            can.add("stop")
+        new = (frozenset(can), state, turn, requests, queued, echoes)
+        if new != (self.can, self.state, self.turn, self.requests, self.queued, self.echoes):
+            self.can, self.state, self.turn, self.requests, self.queued, self.echoes = new
+            self.link._attach(self)
+            self._notify()
+
+    def _guard(self):
+        require(self.link.backends.get(self.target.terminal_id) is self, "changed")
+
+    def _retire(self, request):
+        if self.requests.pop(request.id, None):
+            self._waiting.pop(request.raw[0], None)
+            self.state = "needs_you" if self.requests else "working" if self.turn else "idle"
+            self._notify()
+
+    def _shown(self):
+        # Never write into a conversation the terminal has left.
+        if self.link._look(self.target.terminal_id, self.target.pid) != self.conversation:
+            self.link.follow()
+            raise Reject("changed")
+
+    async def _fresh(self):
+        self._guard()
+        self._shown()
+        try:
+            match = await self.link._find(self.conversation)
+        except _ERRORS:
+            self._guard()
+            self.link._lose(self.target.terminal_id, "local server unavailable")
+            raise Reject("unavailable") from None
+        self._guard()
+        if not match or match[0] != self.server or match[1]["trajectoryId"] != self.trajectory:
+            self.link._lose(self.target.terminal_id, "server changed")
+            raise Reject("changed")
+        return match[1]
+
+    async def _steps(self, index):
+        result = await _rpc(self.server, "GetCascadeTrajectorySteps",
+                            dict(cascadeId=self.conversation, stepOffset=index))
+        steps = result.get("steps", [])
+        _check(isinstance(steps, list))
+        for n, step in enumerate(steps, index):
+            info = step.get("metadata", {}).get("sourceTrajectoryStepInfo")
+            if info:
+                _check(info.get("stepIndex", 0) == n and info.get("trajectoryId") == self.trajectory
+                       and info.get("cascadeId") == self.conversation)
+        return steps
+
+    async def _write(self, method, data, key, check, confirm):
+        issued = False
+
+        def reserve():
+            nonlocal issued
+            self._guard()
+            self._shown()
+            check()
+            self.link._reserve((self.conversation, method, key))
+            issued = True
+
+        try:
+            await _rpc(self.server, method, dict(cascadeId=self.conversation, **data), reserve)
+            async with asyncio.timeout(8):
+                await confirm()
+        except Reject as exc:
+            if issued and str(exc) != "prompt_changed":
+                raise Uncertain() from None
+            raise
+        except _ERRORS:
+            if issued:
+                raise Uncertain() from None
+            raise Reject("unavailable") from None
+
+    async def _until(self, predicate):
+        while not predicate():
+            self._guard()
+            await self._signal.wait()
+
+    async def send(self, text, files, nonce):
+        require(isinstance(text, str) and (text or files))
+        check_nonce(nonce)
+        if text:
+            typed(text)
+        async with self._lock:
+            try:
+                media, hashes = await asyncio.to_thread(_media, files) if files else ([], [])
+                summary = await self._fresh()
+                offset = integer(summary["stepCount"])
+            except Reject:
+                raise
+            except _ERRORS:
+                raise Reject("unavailable") from None
+            require(not summary.get("waitingSteps"), "prompt_pending")
+            data = dict(items=[dict(text=text)] if text else [], clientMessageId=nonce)
+            if media:
+                data["media"] = media
+            if _status(summary["status"]) != "IDLE":
+                data["deliveryStrategy"] = "MESSAGE_DELIVERY_STRATEGY_NEXT_INVOCATION"
+
+            def check():
+                require(not self.requests, "prompt_pending")
+                require(nonce not in self.echoes and not any(q.nonce == nonce for q in self.queued), "mismatch")
+
+            async def confirm():
+                await self._until(lambda: nonce in self.echoes or
+                                  not media and any(q.nonce == nonce and q.text == _DISPLAY.clean(text)
+                                                    for q in self.queued))
+                if media:
+                    index = int(self.echoes[nonce].split(":")[0])
+                    _check(index >= offset)
+                    user = (await self._steps(index))[0]["userInput"]
+                    _check(user.get("clientMessageId") == nonce and
+                           [m["intrinsicMetadata"]["sha256"] for m in user["media"]] == hashes)
+
+            await self._write("SendUserCascadeMessage", data, nonce, check, confirm)
+
+    async def answer(self, request_id, answers):
+        async with self._lock:
+            request = self.requests.get(request_id)
+            require(request, "prompt_changed")
+            index, count = request.raw
+            expected = _interaction(request, answers)
+            try:
+                await self._fresh()
+                rows = await self._steps(index)
+                require(rows and rows[0].get("status") == _WAIT, "prompt_changed")
+                current = _request(rows[0], index, self.trajectory, self.target.cwd)
+                require(current == request, "prompt_changed")
+            except Reject as exc:
+                if str(exc) == "prompt_changed":
+                    self._retire(request)
+                raise
+            except _ERRORS:
+                raise Reject("unavailable") from None
+
+            def check():
+                require(self.requests.get(request_id) == request, "prompt_changed")
+
+            async def confirm():
+                while True:
+                    rows = await self._steps(index)
+                    if rows:
+                        completed = rows[0].get("completedInteractions", [])
+                        if len(completed) > count:
+                            record = completed[count]
+                            reply = record["response"]
+                            self._retire(request)
+                            require(record["request"] == current_raw and reply.get("trajectoryId") == self.trajectory
+                                    and reply.get("stepIndex", 0) == index and _matches(expected, reply),
+                                    "prompt_changed")
+                            return
+                    await asyncio.sleep(.12)
+
+            current_raw = rows[0]["requestedInteraction"]
+            interaction = dict(trajectoryId=self.trajectory, stepIndex=index, **expected)
+            await self._write("HandleCascadeUserInteraction", dict(interaction=interaction),
+                              request_id, check, confirm)
+
+    async def stop(self, turn):
+        def check():
+            require(turn and turn == self.turn and "stop" in self.can, "not_running")
+
+        async with self._lock:
+            check()
+            try:
+                summary = await self._fresh()
+                require(_status(summary["status"]) in ("RUNNING", "BUSY"), "not_running")
+                rows = await self._steps(integer(summary["stepCount"], 1) - 1)
+                require(rows and rows[-1]["metadata"].get("executionId") == turn, "not_running")
+            except Reject:
+                raise
+            except _ERRORS:
+                raise Reject("unavailable") from None
+
+            async def confirm():
+                await self._until(lambda: self.state == "idle" and bool(self.can))
+
+            await self._write("CancelCascadeInvocation", {}, turn, check, confirm)
+
+    async def set_engine(self, model, effort):
+        raise Reject("engine")
+
+
+class AgyLink(Provider):
+    def __init__(self, changed, *, directory=None, only_pid=None):
+        self.changed = changed
+        self.backends = {}
+        self.unavailable = {}
+        self._root = directory or Path.home() / ".gemini/antigravity-cli/daemon"
+        self._presence = os.path.realpath(Path(self._root).parent / "presence")
+        self._pid = only_pid
+        self.shown = {}  # terminal -> the conversation it shows, also one without a server
+        self._given = {}
+        self._locks = {}
+        self._targets = {}
+        self._watchers = {}
+        self._issued = {}
+        self._wake = asyncio.Event()
+        self._tasks = set()
+
+    def _spawn(self, work):
+        task = asyncio.create_task(work)
+        self._tasks.add(task)
+        task.add_done_callback(self._tasks.discard)
+        return task
+
+    async def __aenter__(self):
+        self._spawn(self._monitor())
+        self._spawn(self._poll())
+        return self
+
+    async def __aexit__(self, *exc):
+        self.update({})
+        for task in self._tasks:
+            task.cancel()
+        await asyncio.gather(*self._tasks, return_exceptions=True)
+
+    def _reserve(self, key):
+        if key in self._issued:
+            raise Uncertain()
+        self._issued[key] = True
+        if len(self._issued) > 1024:
+            del self._issued[next(iter(self._issued))]
+
+    def _attach(self, backend):
+        tid = backend.target.terminal_id
+        _check(self._watchers[tid][0] is backend)
+        self.unavailable.pop(tid, None)
+        self.backends[tid] = backend
+
+    def _lose(self, tid, reason=None):
+        watch = self._watchers.pop(tid, None)
+        if watch and watch[1] is not asyncio.current_task():
+            watch[1].cancel()
+        old = self.backends.pop(tid, None)
+        if old:
+            old.can = frozenset()
+            old.state = "idle"
+            old.turn = None
+            old.requests.clear()
+            old._waiting.clear()
+            old._pending.clear()
+            old._seen.clear()
+            old.queued = ()
+            old.echoes.clear()
+            old._signal.set()
+        previous = self.unavailable.pop(tid, None)
+        if reason:
+            self.unavailable[tid] = reason
+        if old and tid in self._targets:
+            self._wake.set()
+        if old or previous != reason:
+            self.changed(tid)
+
+    def update(self, targets):
+        self._given = {tid: t for tid, t in targets.items() if t.kind == "agy" and t.terminal_id == tid
+                       and t.pane_id and t.pid}
+        self.follow()
+
+    def look(self, tid):
+        """For every snapshot: what the process shows at that very moment."""
+        target = self._given[tid]
+        return lambda: self._look(tid, target.pid)
+
+    def _look(self, tid, pid):
+        # The whole list takes about 2 ms, one known entry next to nothing.
+        known, sid, fd, at = self._locks.get(tid, (None, None, -1, 0))
+        if known == pid:
+            if sid and _path(pid, fd).endswith(b"/" + sid.encode() + b".lock"):
+                return sid
+            if not sid and time.monotonic() - at < .5:
+                return None
+        held = _held(pid, self._presence)
+        if known != pid or sid not in held:
+            sid = next(iter(held)) if len(held) == 1 else None
+        self._locks[tid] = pid, sid, held.get(sid, -1), time.monotonic()
+        return sid
+
+    def follow(self):
+        before, self.shown = self.shown, {}
+        wanted = {}
+        for tid, target in self._given.items():
+            if sid := self._look(tid, target.pid):
+                self.shown[tid] = sid
+                wanted[tid] = replace(target, session_id=sid)
+        for tid in self._locks.keys() - self._given.keys():
+            self._locks.pop(tid, None)
+        self._follow(wanted)
+        for tid in self._given:
+            if before.get(tid) != self.shown.get(tid):
+                self.changed(tid)
+
+    async def _poll(self):
+        while True:
+            await asyncio.sleep(1)
+            self.follow()
+
+    def _follow(self, wanted):
+        if wanted == self._targets:
+            return
+        for tid, old in self._targets.items():
+            new = wanted.get(tid)
+            if not new or any(getattr(old, k) != getattr(new, k) for k in (
+                    "pane_id", "session_id", "agent_name", "cwd", "pid", "group", "started_at")):
+                self._lose(tid)
+            elif tid in self._watchers:
+                self._watchers[tid][0].target = new
+        self._targets = wanted
+        self._wake.set()
+
+    async def _catalogue(self):
+        servers = await asyncio.to_thread(_listeners, self._root, self._pid)
+        results = await asyncio.gather(*(_rpc(s, "GetAllCascadeTrajectories", {}) for s in servers))
+        catalogue = {}
+        wanted = {t.session_id for t in self._targets.values()}
+        for server, result in zip(servers, results):
+            summaries = result.get("trajectorySummaries", {})
+            _check(isinstance(summaries, dict) and (not result or "trajectorySummaries" in result))
+            for sid in wanted.intersection(summaries):
+                row = summaries[sid]
+                summary = {key: row.get(key) for key in ("trajectoryId", "stepCount", "status")}
+                summary["waitingSteps"] = bool(row.get("waitingSteps"))
+                catalogue.setdefault(sid, []).append((server, summary))
+        return catalogue
+
+    @staticmethod
+    def _unique(catalogue, sid):
+        matches = catalogue.get(sid, ())
+        if len(matches) != 1:
+            return None
+        server, row = matches[0]
+        token(row["trajectoryId"])
+        integer(row["stepCount"])
+        _status(row["status"])
+        return server, row
+
+    async def _find(self, sid):
+        return self._unique(await self._catalogue(), sid)
+
+    async def _monitor(self):
+        while True:
+            await self._wake.wait()
+            self._wake.clear()
+            if not self._targets:
+                continue
+            try:
+                catalogue = await self._catalogue()
+            except _ERRORS:
+                catalogue = None
+            for tid, target in list(self._targets.items()):
+                try:
+                    if catalogue is None:
+                        self._lose(tid, "local server unavailable")
+                        continue
+                    match = self._unique(catalogue, target.session_id)
+                    if not match:
+                        self._lose(tid, "multiple servers" if target.session_id in catalogue else "no matching server")
+                        continue
+                    server, summary = match
+                    trajectory = summary["trajectoryId"]
+                    current = self._watchers.get(tid)
+                    if current and (current[0].server, current[0].trajectory) == (server, trajectory):
+                        # A stream can fall silent. Two looks in a row that
+                        # contradict it are worth a new one.
+                        idle = _status(summary["status"]) == "IDLE"
+                        current[0].doubt = (current[0].doubt + 1 if current[0].can and
+                                            idle != (current[0].state == "idle") else 0)
+                        if current[0].doubt < 2:
+                            continue
+                    self._lose(tid)
+                    backend = _Conversation(self, target, server, trajectory)
+                    self._watchers[tid] = backend, self._spawn(self._watch(backend))
+                except _ERRORS:
+                    self._lose(tid, "unsupported server response")
+            # A stream that ends calls for a new look itself. Asking all servers costs
+            # two process listings, so nothing is asked every few seconds for nothing.
+            calm = all(tid in self._watchers for tid in self._targets)
+            try:
+                await asyncio.wait_for(self._wake.wait(), 30 if calm else 4)
+            except TimeoutError:
+                self._wake.set()
+
+    async def _watch(self, backend):
+        tid = backend.target.terminal_id
+        try:
+            try:
+                async with aclosing(_updates(backend.server, backend.conversation)) as stream:
+                    async with asyncio.timeout(5):
+                        backend.apply(await anext(stream))
+                    async for update in stream:
+                        backend.apply(update)
+            except _NoStream:
+                # Older servers may only have the unary API. Read every open
+                # interaction anew before announcing the backend.
+                while True:
+                    result = await _rpc(backend.server, "GetCascadeTrajectory",
+                                        dict(cascadeId=backend.conversation))
+                    trajectory = result["trajectory"]
+                    rows = trajectory["steps"]
+                    size = integer(result["numTotalSteps"])
+                    _check(len(rows) == size)
+                    delta = dict(indices=list(range(size)), steps=rows, totalLength=size)
+                    backend.apply(dict(conversationId=trajectory["cascadeId"], trajectoryId=trajectory["trajectoryId"],
+                                       status=result["status"], mainTrajectoryUpdate=dict(stepsUpdate=delta)), False)
+                    await asyncio.sleep(.4 if backend.turn else 2)
+        except _ERRORS:
+            if tid in self._watchers and self._watchers[tid][0] is backend:
+                self._lose(tid, "unsupported or disconnected server")

@@ -46,6 +46,8 @@ if CommandLine.arguments.count > 3 {
         shutil.copytree(MAC/"bridge", desk/"bridge", ignore=omit)
         with (desk/"bridge/herdr.py").open("a") as f:
             f.write('\nCODEX = "/nonexistent/codex"\n')
+        with (desk/"bridge/claude_link.py").open("a") as f:
+            f.write("\ndef switches():\n    return []\n")
         sources(SimpleNamespace(base=self.home))
         (self.home/".custom").rename(self.home/".codex")
         self.state = desk.parent/"desk-state"

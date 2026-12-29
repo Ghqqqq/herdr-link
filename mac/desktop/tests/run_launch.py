@@ -28,7 +28,7 @@ def fixture():
         server.start_screen = ""
         thread = threading.Thread(target=server.serve_forever, args=(.025,), daemon=True)
         thread.start()
-        env = dict(HOME=str(home), PATH="/usr/bin:/bin", LANG="en_US.UTF-8", HERDR_LINK_CODEX=str(home / "codex"),
+        env = dict(HOME=str(home), PATH="/usr/bin:/bin", LANG="en_US.UTF-8", HERDR_LINK_CLAUDE=str(home / "claude"), HERDR_LINK_CODEX=str(home / "codex"),
                    HERDR_ACTIVE_PANE_ID=ref["pane_id"], HERDR_SOCKET_PATH=server.server_address)
         try:
             with patch.dict(os.environ, env, clear=True), patch.object(runtime, "ROOT", home), \

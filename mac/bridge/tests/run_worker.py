@@ -371,6 +371,7 @@ class Server(socketserver.ThreadingUnixStreamServer):
         self.start_pending = False
         self.start_busy = 0
         self.start_error = None
+        self.codex_host = None
         self.attempts = []
         self.start_screen = "ready"
         self.start_dialog = None
@@ -706,6 +707,9 @@ class Phone:
         env = dict(HOME=str(self.base), PATH="/usr/bin:/bin", LANG="en_US.UTF-8",
                    HERDR_SOCKET_PATH=self.server.server_address, HERDR_BIN=str(self.base / "cli"),
                    HERDR_LINK_CODEX=str(self.base / "codex"),   # there only when a test writes it
+                   HERDR_LINK_CLAUDE=str(self.base / "claude"),
+                   HERDR_LINK_CODEX_DIR=str(self.base / "codex-link"),
+                   HERDR_LINK_CODEX_SERVER=str(self.base / "shared.sock"),
                    HERDR_LINK_TEST_TMP=str(self.base.parent),
                    HERDR_LINK_STATE=str(self.base / self.state),
                    HERDR_LINK_CODEX_ROOTS=str(self.base / ".custom"))
@@ -719,7 +723,10 @@ class Phone:
             env["FAKE_NO_CREW"] = "1"
         if self.server.custom_fugato:
             env["HERDR_LINK_FUGATO"] = os.pathsep.join(("~/custom", str(self.base / "second")))
-        entry = [str(BRIDGE / "worker.py")] if getattr(self.server, "real_worker", False) else [__file__, "--worker"]
+        if self.server.codex_host:
+            env["TEST_CODEX_HOST"] = self.server.codex_host
+        mode = "--real-worker" if getattr(self.server, "real_worker", False) else "--worker"
+        entry = [__file__, mode]
         self.process = subprocess.Popen([sys.executable, "-I", "-B", *entry],
                                         env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                         stderr=subprocess.PIPE)
@@ -861,14 +868,9 @@ class Phone:
 
 @contextmanager
 def scratch():
-    # Keep unattended lab artifacts for inspection. Elsewhere use the
-    # original short workspace path for Darwin's Unix socket limit.
-    lab = BRIDGE.parents[1] / ".lab/tmp"
-    if lab.is_dir():
-        yield Path(subprocess.check_output(["mktemp", "-d", str(lab / "XXXXXX")], text=True).strip())
-    else:
-        with tempfile.TemporaryDirectory(dir=HERE) as root:
-            yield Path(root)
+    # Keep the path short enough for Darwin's Unix sockets.
+    with tempfile.TemporaryDirectory(prefix="hl-worker-", dir="/tmp") as root:
+        yield Path(root).resolve()
 
 
 @contextmanager
@@ -879,6 +881,9 @@ def fixture(**flags):
         cli.write_text('#!/bin/sh\nexec "' + sys.executable + '" -I -B "' + str(Path(__file__).resolve()) +
                        '" --controller "$@"\n')
         cli.chmod(0o700)
+        claude = base / "claude"
+        claude.write_text("#!/bin/sh\n[ \"$*\" = --version ] && printf '%s\\n' '2.1.353'\n")
+        claude.chmod(0o700)
         with Server(base / "h") as server:
             for key, value in flags.items():
                 setattr(server, key, value)
@@ -1712,7 +1717,8 @@ def busy_timeout(**draft):
         result = phone.outcome(key, "delivered", code, timeout=11)
         elapsed = phone.last_time - server.effects[0][2]
         assert 9.95 <= elapsed < 10.8 and len(server.attempts) >= 20
-        assert server.attempts[-1][0] - server.effects[0][2] < 10.02
+        last_attempt = server.attempts[-1][0] - server.effects[0][2]
+        assert last_attempt < 10.02, last_attempt
         assert result["id"] == NEW and result["message"]
         assert result == phone.act("launch", "delivered", code, **request)
         assert [m for m, _, _ in server.effects] == ["tab.create"]
@@ -3379,9 +3385,31 @@ def main():
 
 
 if __name__ == "__main__":
-    if sys.argv[1:] == ["--worker"]:
+    if sys.argv[1:] in (["--worker"], ["--real-worker"]):
         assert Path(os.environ["HERDR_SOCKET_PATH"]).parent == Path(os.environ["HOME"])
         assert Path(os.environ["HOME"]).parent == Path(os.environ["HERDR_LINK_TEST_TMP"])
+        sys.path.insert(0, str(BRIDGE))
+        import codex_host
+
+        async def start_codex(cwd, pane_id, herdr_socket, full_access):
+            # The launch worker must never enter the user's login shell.
+            mode = os.getenv("TEST_CODEX_HOST")
+            if mode is not None:
+                assert mode in ("remote", "fallback")
+                home = Path(os.environ["HOME"])
+                with (home / "host-starts").open("a") as record:
+                    print(json.dumps([str(cwd), pane_id, str(herdr_socket), full_access]), file=record)
+                if mode == "remote":
+                    return "unix://" + os.environ["HERDR_LINK_CODEX_DIR"] + "/123456abcdef.sock"
+
+        async def grant(address, sid):
+            return address.endswith("/123456abcdef.sock")
+
+        import codex_server
+        codex_host.start, codex_server.grant = start_codex, grant
+        if sys.argv[1:] == ["--real-worker"]:
+            runpy.run_path(str(BRIDGE / "worker.py"), run_name="__main__")
+            sys.exit()
         sys.modules["crew"] = None if "FAKE_NO_CREW" in os.environ else SimpleNamespace(Crew=Crew)
         sys.modules["feed"] = SimpleNamespace(open_feed=Feed, Roots=SimpleNamespace,
                                               FeedUnavailable=FeedUnavailable)

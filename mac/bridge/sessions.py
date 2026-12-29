@@ -1,0 +1,800 @@
+"""One Session per Herdr pane, owned by the inbox on the worker loop.
+
+A Driver wraps one attached Backend. Choose by ability, with ScreenDriver
+as the permanent fallback. Bind the action immediately before submitting
+its original wire data to reserve(). Recheck that binding under the shared
+terminal lock. Losing it before a write refuses the action. Once called,
+only that driver can confirm it, report a different settlement or report
+uncertainty. None of these outcomes permits a second write.
+
+Providers publish complete replacements through changed(tid). Detach drops
+the binding, not the session. A returning driver must supply its open requests
+again. Keep the id of an unchanged bound question, never reinterpret a checked
+screen id as a backend request (or vice versa). The arbiter fences screen keys
+and remembers answered requests across workers. Herdr still owns key/was and
+the ledger still owns nonce replay, independent of the driver.
+"""
+import asyncio
+from dataclasses import replace
+import fcntl
+import importlib
+import os
+import secrets
+import subprocess
+import time
+
+import arbiter
+from backend import ABILITIES, Answer, Backend, Provider, Request, Target, Uncertain
+import codex_sessions
+import engine
+import herdr
+from screen import ScreenDriver
+from wire import MESSAGES, NONCE, Reject, now, require
+
+
+SCREEN = ScreenDriver()
+
+
+class SettledElsewhere(Reject):
+    """The assistant proved a different outcome. Keep the write claim."""
+
+
+class QuestionView:
+    """Project one question at a time. Neither raw nor assistant ids go on the wire."""
+    def __init__(self, conversation, request: Request):
+        self.request = request
+        self.conversation = conversation
+        self.answers = ()
+        self.checked = set()
+        require(request.id and request.kind in ("choice", "approval", "plan"))
+        require(request.questions and (request.kind == "choice" or len(request.questions) == 1))
+        require(len({q.id for q in request.questions}) == len(request.questions))
+        for q in request.questions:
+            # Validate even later pages before accepting any local answer.
+            require(q.id and q.title and herdr.display(q.title).strip())
+            require(q.options or q.free_text)
+            require(len(self.words(q)[1].encode()) <= (24576 if request.kind == "plan" else 4096))
+            require(all(len(s.encode()) <= 1024 for s in (q.header, q.note, q.warning)))
+            require(len(q.diff.encode()) <= 32768 and len(q.options) <= (9 if q.multi else 40))
+            require(len({o.id for o in q.options}) == len(q.options))
+            shown = set()
+            for opt in q.options:
+                require(opt.id and opt.label and len(opt.label) <= 512 and len(opt.hint) <= 1024)
+                require(opt.role in ("neutral", "accept", "accept_more", "reject"))
+                require(not q.multi or request.kind == "choice" and opt.role == "neutral")
+                row = herdr.display(opt.label), herdr.display(opt.hint)
+                require(row[0].strip() and row not in shown)
+                shown.add(row)
+        facts = [(q.id, q.title, q.detail, q.header, q.note, q.warning, q.diff, q.multi, q.free_text,
+                  [(o.id, o.label, o.hint, o.role) for o in q.options]) for q in request.questions]
+        self.identity = arbiter.digest((conversation, request.turn, request.id))
+        self.base = arbiter.digest((self.identity, request.kind, request.cwd, request.subagent, facts))
+        self.render()
+
+    @staticmethod
+    def words(q):
+        """A title that is too long for one stands in full above the detail."""
+        if len(q.title) <= 160:
+            return q.title, q.detail
+        return q.title[:159].rstrip() + "…", "\n\n".join(filter(None, (q.title, q.detail)))
+
+    def render(self):
+        req = self.request
+        index = len(self.answers)
+        q = req.questions[index]
+        options = []
+        ids = {}
+        for i, opt in enumerate(q.options, 1):
+            ids[str(i)] = opt.id
+            row = dict(id=str(i), label=herdr.display(opt.label), role=opt.role)
+            if opt.hint:
+                row["hint"] = herdr.display(opt.hint)
+            if q.multi:
+                row["checked"] = str(i) in self.checked
+                row["label"] = ("[x] " if row["checked"] else "[ ] ") + row["label"]
+            options.append(row)
+        if self.checked:
+            # Local submit control for the Mac and step-by-step phones. It
+            # never becomes an additional option in the backend answer.
+            options.append(dict(id="continue", label="Submit", role="neutral"))
+        title, detail = self.words(q)
+        prompt = dict(kind=req.kind, title=herdr.display(title), options=options,
+                      freeText=q.free_text, assurance="bound", id=secrets.token_urlsafe(16),
+                      fp=arbiter.digest((self.base, index, sorted(self.checked))))
+        if q.multi:
+            prompt["multi"] = True
+        if detail:
+            prompt["detail"] = herdr.display(detail)
+        if q.note or q.header:
+            prompt["note"] = herdr.display(q.note or q.header)
+        if q.warning:
+            prompt["warning"] = herdr.display(q.warning)
+        if q.diff:
+            prompt["diff"] = herdr.display(q.diff)
+        if len(req.questions) > 1:
+            prompt["step"] = f"{index + 1}/{len(req.questions)}"
+        self.prompt, self.ids = prompt, ids
+
+    def accept(self, data):
+        q = self.request.questions[len(self.answers)]
+        text = data.get("text", "")
+        require(not text or q.free_text)
+        if data.get("option") == "continue" and self.checked:
+            keys = sorted(self.checked)
+        elif "option" in data:
+            key = data["option"]
+            require(key in self.ids)
+            if q.multi:
+                # A step-by-step client toggles one checkbox. Only an explicit
+                # submission may answer the question.
+                self.checked.symmetric_difference_update((key,))
+                self.render()
+                return
+            keys = [key]
+        else:
+            keys = data.get("options", [])
+            require(("options" not in data or q.multi) and (keys or text))
+            require(all(key in self.ids for key in keys))
+        answer = Answer(q.id, tuple(self.ids[k] for k in keys), text)
+        answers = (*self.answers, answer)
+        if len(answers) == len(self.request.questions):
+            return answers
+        self.answers = answers
+        self.checked.clear()
+        self.render()
+
+
+class Driver:
+    """A binding has one lifetime, even if a provider reuses its backend object."""
+    def __init__(self, session, backend: Backend):
+        self.session = session
+        self.backend = backend
+        self.conversation = backend.conversation
+        self.target = backend.target
+        self.can = frozenset(backend.can) & ABILITIES
+        # Abilities may come and go, for instance while Codex names the
+        # conversation. That makes a new driver in the same lifetime.
+        self.life = object()
+
+    def check(self, op, pane):
+        session = self.session
+        code = "prompt_changed" if op.kind == "answer" else "changed"
+        op.connected()
+        require(session.driver is not SCREEN and session.driver.life is self.life and session.matches(pane)
+                and self.conversation == self.backend.conversation
+                and target(pane).session_id in (None, self.conversation), code)
+        require(not pane["unsupported"] and not pane["launch_pending"], "busy")
+        if op.kind != "answer":
+            require(not session.locked, "prompt_pending")
+
+    def shows(self, pane):
+        """Whether the window still shows what the provider last looked at."""
+        return True
+
+    def settled(self, op, pane):
+        """A new title is on its way to the provider. It says within milliseconds
+        whether this is still the same conversation."""
+        current = self.session.driver
+        ability = "engine" if op.kind == "engine.set" else "files" if op.data.get("files") else "send"
+        return current is SCREEN or self.shows(pane) and ability in current.can
+
+    async def guard(self, op, pane):
+        self.check(op, pane)
+        # The provider owns the request channel. Herdr still owns the foreground
+        # process and the recipient, including inferred/resumed conversations.
+        def verify():
+            group = herdr.foreground(pane)
+            latest = herdr.resolve(op.tid)
+            require(self.target.group in (None, group), "changed")
+            if op.kind in ("send", "engine.set"):
+                op.check_recipient(latest)
+            return latest
+
+        latest = await op.worker.io(verify)
+        if op.kind in ("send", "engine.set"):
+            end = time.monotonic() + 2.5
+            while not self.settled(op, latest):
+                require(time.monotonic() < end, "changed")
+                op.inbox.resync.set()
+                await asyncio.sleep(.03)
+                latest = await op.worker.io(verify)
+        self.check(op, latest)
+        if op.kind != "answer" and "requests" not in self.can:
+            require(latest["agent_status"] != "blocked" and op.tid not in op.inbox.dialogs, "prompt_pending")
+        return latest
+
+    async def write(self, op, operation):
+        # The provider may have written even though the assistant confirmed
+        # a different settlement. Only ordinary refusals release the claim.
+        op.issued = True
+        try:
+            await operation
+        except Reject as exc:
+            if str(exc) == "prompt_changed":
+                raise SettledElsewhere("prompt_changed") from None
+            op.issued = False
+            raise Reject(str(exc) if str(exc) in MESSAGES else "unavailable") from None
+        except asyncio.CancelledError:
+            if asyncio.current_task().cancelling():
+                raise
+            raise Uncertain from None
+        except Uncertain:
+            raise
+        except Exception:
+            raise Uncertain from None
+
+    async def send(self, op, pane):
+        store = op.worker.files
+        keys = op.data.get("files")
+        paths = await store.call(store.claim, keys, op.nonce) if keys else ()
+        try:
+            current = await self.guard(op, pane)
+            op.check_time()
+            op.worker.feeds.expect(current, op.nonce, op.message, now(), first=not current["agent_session"])
+            op.text_issued = True
+            await self.write(op, self.backend.send(op.message, tuple(path for path, _ in paths), op.nonce))
+        finally:
+            if keys and not op.issued:
+                await store.call(store.release, op.nonce)
+
+    async def act(self, op, pane):
+        current = await self.guard(op, pane)
+        if op.kind == "stop":
+            require(op.bound_turn and self.backend.turn == op.bound_turn
+                    and op.data.get("turnAt", op.bound_at) >= op.bound_at, "not_running")
+            return await self.write(op, self.backend.stop(op.bound_turn))
+
+        session = self.session
+        view = session.view
+        require(view and view.prompt["id"] == op.data["prompt"] and view.prompt["fp"] == op.data["fp"]
+                and self.backend.requests.get(view.request.id) == view.request, "prompt_changed")
+        require("answer" in self.can, "unavailable")
+        answers = view.accept(op.data)
+        if not answers:
+            op.inbox.changed.set()
+            return
+        # The shared write lock spans claim, call and confirmation. Leave a
+        # durable fence even if the process disappears during the call.
+        try:
+            claim = await op.worker.io(arbiter.claim_request, op.tid, view.identity)
+        except Reject as exc:
+            if str(exc) == "prompt_changed":
+                session.settled(view)
+            raise
+        try:
+            self.check(op, current)
+            require(session.view is view and self.backend.requests.get(view.request.id) == view.request,
+                    "prompt_changed")
+            await self.write(op, self.backend.answer(view.request.id, answers))
+        finally:
+            if op.issued:
+                session.settled(view)
+            else:
+                await op.worker.io(arbiter.release_request, op.tid, claim)
+
+    @staticmethod
+    async def confirm(op, pane, first):
+        # An interface call already waited for confirmation under hold().
+        pass
+
+    @staticmethod
+    def describe(op, status, code, extra):
+        # No screen or editor preview belongs to a bound result.
+        pass
+
+    async def engine(self, op, activity):
+        models = await op.engines.models(op.agent)
+        lease = activity.enter_context(await op.worker.io(arbiter.open_file, op.tid, ".engine"))
+        ticket = None
+        while True:
+            if ticket:
+                try:
+                    await asyncio.wait_for(op.retry.wait(), .35)
+                except TimeoutError:
+                    pass
+                op.retry.clear()
+                # A request during the running turn pauses a queued change.
+                # Keep its ticket, but let the answer take the input lock.
+                if (self.session.driver is self and self.session.pending
+                        and os.pread(lease.fileno(), 16, 0) == ticket):
+                    continue
+            async with op.hold():
+                pane = await op.worker.io(herdr.resolve, op.tid)
+                op.check_recipient(pane)
+                self.check(op, pane)
+                if ticket:
+                    require(os.pread(lease.fileno(), 16, 0) == ticket, "replaced")
+                current = op.inbox.engine(pane)
+                current.pop("next", None)
+                if models:
+                    engine.validate(models, op.data, current)
+                if op.agent == "claude":
+                    require(not await op.worker.io(arbiter.engine_waiting, op.tid), "busy")
+                working = self.session.feed_turn(herdr.state(pane)) == "working"
+                if not ticket:
+                    # Use the same cross-bridge replacement ticket and send
+                    # priority as a queued picker. Never hold input waiting
+                    # for the current turn (it may itself need an answer).
+                    arbiter.lock(lease, fcntl.LOCK_SH)
+                    lease.truncate(0)
+                    if op.agent != "claude" and working:
+                        ticket = secrets.token_bytes(16)
+                        require(os.pwrite(lease.fileno(), ticket, 0) == 16, "unavailable")
+                        op.engines.waiting[op.tid] = op
+                        op.observed = dict(current, next=op.wanted)
+                        op.worker.send(await op.finish("queued"))
+                        op.inbox.changed.set()
+                        op.worker.acting.discard(op)
+                if op.agent != "claude" and working:
+                    continue
+                op.worker.acting.add(op)
+                await self.guard(op, pane)
+                model, effort = op.data.get("model"), op.data.get("effort")
+                await self.write(op, self.backend.set_engine(model, effort))
+                # A confirmed model change can reset the old effort.
+                if model and model != current.get("model"):
+                    current = {}
+                if model:
+                    for row in models:
+                        if row["model"] == model:
+                            current["label"] = row["label"]
+                            break
+                op.observed = {**current, **op.wanted}
+                if self.session.driver is self:
+                    op.inbox.note_engine(pane, op.observed, verified_at=now())
+                return
+
+
+class CodexDriver(Driver):
+    def shows(self, pane):
+        title = pane.get("terminal_title_stripped") or pane.get("terminal_title") or ""
+        backend = self.backend
+        return (codex_sessions.caption(title) == codex_sessions.caption(getattr(backend, "title", backend.target.title))
+                and not getattr(backend, "checking", False))
+
+    @staticmethod
+    def record_id(ident):
+        # feed._timeline prefixes the item with the turn or rollout id.
+        return ident.partition(":")[2]
+
+
+class ClaudeDriver(Driver):
+    @staticmethod
+    def record_id(ident):
+        # feed.claude may project several blocks from one uuid.
+        uid, _, block = ident.rpartition(":")
+        return uid if block.isdecimal() else ""
+
+
+class AgyDriver(Driver):
+    @staticmethod
+    def record_id(ident):
+        return ident.removesuffix(":user")
+
+
+PROVIDERS = {
+    "codex": ("codex_server", "CodexLink", CodexDriver),
+    "claude": ("claude_link", "ClaudeLink", ClaudeDriver),
+    "agy": ("agy_link", "AgyLink", AgyDriver),
+}
+
+
+class Session:
+    def __init__(self, inbox, pane):
+        self.inbox = inbox
+        self.pane = pane
+        self.tid = pane["terminal_id"]
+        self.unavailable = ""
+        self.said = self.followed = None
+        self.target = self.marker = None
+        self.retry_marker = None
+        self.driver = SCREEN
+        self.view = self.previous = None
+        self.conversation = None
+        self.pending = False  # a question that is this session's to show
+        self.locked = False   # and nothing else goes in before it
+        self.unshown = False  # one that only the screen can show
+        self.running = None
+        self.started = 0
+        self.queued = ()
+        self.echoes = {}
+        self.consumed = set()
+        self.fenced = False
+
+    def matches(self, p):
+        old = self.pane
+        if (p.get("agent_name") != old.get("agent_name")
+                or p.get("argv_group", old.get("argv_group")) != old.get("argv_group")):
+            return False
+        if p.get("shown") and all(p[k] == old[k] for k in ("pane_id", "kind", "unsupported")):
+            return True  # the same process, whichever conversation it shows by now
+        if self.driver is SCREEN:
+            return herdr.identity(p) == herdr.identity(old)
+        # The provider says which conversation this is. A title that changes
+        # while the assistant asks or names it says nothing about that.
+        return (all(p[k] == old[k] for k in ("pane_id", "kind", "unsupported"))
+                and target(p).session_id in (None, self.driver.conversation))
+
+    def has(self, ability):
+        return self.driver is not SCREEN and ability in self.driver.can
+
+    def owns(self):
+        return self.has("requests") and not self.unshown
+
+    def reserve(self, op):
+        if self.driver is SCREEN:
+            return SCREEN
+        if op.kind == "answer":
+            # Read-only ownership is still exclusive. Never translate an old
+            # screen button into an answer on an unrelated reply channel.
+            if self.owns() and (self.pending or not self.screen_menu()):
+                return self.driver
+            return SCREEN
+        if op.kind == "send":
+            data = op.data
+            if (data.get("mode") == "fill" or data.get("mac") or data.get("close") or data.get("sure")
+                    or data.get("files") and not self.has("files")
+                    or not data.get("files") and op.message.startswith(("/", "!", "$"))):
+                return SCREEN  # local editor, command or picker semantics
+        if op.kind == "stop":
+            op.bound_turn, op.bound_at = op.seen_turn, self.started
+        if op.kind in ("send", "engine.set") and getattr(self.driver.backend, "checking", False):
+            return self.driver  # it waits there, typed it could go into another conversation
+        return self.driver if self.has("engine" if op.kind == "engine.set" else op.kind) else SCREEN
+
+    def bind(self, backend):
+        old = self.driver
+        owned = self.owns()
+        if backend is None or not backend.can:
+            self.driver = SCREEN
+        elif (old is SCREEN or old.backend is not backend or old.conversation != backend.conversation
+              or old.can != backend.can):
+            self.driver = PROVIDERS[self.pane["kind"]][2](self, backend)
+            if old is not SCREEN and old.backend is backend and old.conversation == backend.conversation:
+                self.driver.life = old.life
+            if self.conversation != backend.conversation:
+                self.previous = None
+                self.echoes.clear()
+                self.conversation = backend.conversation
+        self.claim()
+        if old is SCREEN and self.driver is SCREEN:
+            return
+        view = None
+        asked = self.has("requests") and (bool(backend.requests) or backend.state == "needs_you")
+        if asked:
+            # What holds up the assistant comes before what doesn't.
+            rows = sorted((r for key, r in backend.requests.items() if key == r.id), key=lambda r: r.optional)
+            self.locked = not rows or not rows[0].optional
+            try:
+                view = self.previous
+                if not view or view.conversation != backend.conversation or view.request != rows[0]:
+                    view = QuestionView(backend.conversation, rows[0])
+            except Exception:
+                view = None
+        else:
+            self.locked = False
+        # What cannot be shown whole, or was announced and never came, is left
+        # to the screen, just as without a backend.
+        self.unshown = asked and view is None
+        pending = asked and not self.unshown
+        if owned != self.owns() or pending != self.pending:
+            # Drop even a passive read already queued in the executor.
+            self.inbox.invalidate(self.tid)
+            self.inbox.request_screen(self.tid)
+        if self.has("requests"):
+            self.previous = view  # else keep its id, the same question may come back
+        self.view = None if view is None or view.identity in self.consumed else view
+        self.pending = pending
+        self.waiting(self.view is not None)
+        active = backend.turn if self.has("turn") or self.has("stop") else None
+        if active != self.running:
+            self.running, self.started = active, now()
+            if self.has("turn") or self.has("stop"):
+                self.inbox.states.pop(self.tid, None)
+        self.queued = tuple(backend.queued) if self.has("queue") else ()
+        if self.driver is not SCREEN:
+            for nonce, ident in backend.echoes.items():
+                if isinstance(nonce, str) and NONCE.fullmatch(nonce) and isinstance(ident, str) and ident:
+                    self.echoes[ident] = nonce
+            while len(self.echoes) > 512:
+                del self.echoes[next(iter(self.echoes))]
+        self.inbox.changed.set()
+        self.inbox.worker.feeds.refresh.set()
+        if waiting := self.inbox.worker.engines.waiting.get(self.tid):
+            waiting.retry.set()
+
+    def waiting(self, pending):
+        """Keep keys of the phone's terminal and of other bridges off a question
+        that has buttons. Without them, those keys are the way to answer it."""
+        if pending == self.fenced:
+            return
+        self.fenced = pending
+        if self.retry_marker:
+            self.retry_marker.cancel()
+            self.retry_marker = None
+        if self.marker:
+            if pending:
+                self.mark_pending()
+            else:
+                fcntl.flock(self.marker, fcntl.LOCK_UN)
+
+    def mark_pending(self):
+        # A peer checking backend_waiting() holds LOCK_EX for the duration
+        # of its probe. Keep local keys fenced and retry off the write path.
+        self.retry_marker = None
+        try:
+            arbiter.lock(self.marker, fcntl.LOCK_SH)
+        except BlockingIOError:
+            self.retry_marker = asyncio.get_running_loop().call_later(.001, self.mark_pending)
+
+    def settled(self, view):
+        self.consumed.add(view.identity)
+        if self.view is view:
+            self.view = None
+            self.inbox.changed.set()
+
+    def claim(self):
+        """Which conversation a Codex window shows is for its server to say."""
+        if self.pane["kind"] != "codex":
+            return
+        backend = None if self.driver is SCREEN else self.driver.backend
+        title = backend and getattr(backend, "title", backend.target.title)
+        said = backend and (backend.conversation, title)
+        if said != self.said:
+            self.said = said
+            if backend:
+                codex_sessions.claim(self.tid, backend.target.group, backend.conversation,
+                                     getattr(backend, "cwd", None), title)
+            else:
+                codex_sessions.release(self.tid)
+            self.inbox.resync.set()
+
+    def follow(self, sid, look=None):
+        """The conversation the process itself shows, bound or not. Every
+        snapshot looks again, the provider's word only says when to take one."""
+        if sid:
+            herdr.shown[self.tid] = self.pane["kind"], look
+        else:
+            herdr.shown.pop(self.tid, None)
+        if sid != self.followed:
+            self.followed = sid
+            self.inbox.resync.set()
+
+    def close(self):
+        self.driver = SCREEN
+        self.claim()
+        self.follow(None)
+        self.pending = self.locked = self.unshown = False
+        self.waiting(False)
+        if self.marker:
+            self.marker.close()
+            self.marker = None
+
+    def state(self, p):
+        if self.inbox.process_cache.get(self.tid, (0, False))[1]:
+            return SCREEN.state(self, p)  # stopped in the shell, it can't do anything
+        if self.pending:
+            return "needs_you"
+        if self.has("turn") and self.tid not in self.inbox.dialogs:
+            return self.driver.backend.state
+        return SCREEN.state(self, p)
+
+    def turn(self, p, state):
+        if self.has("turn"):
+            return "working" if self.running or self.driver.backend.state == "working" else "idle"
+        return SCREEN.turn(self, p, state)
+
+    def echo(self, ident):
+        if self.echoes:
+            adapter = PROVIDERS[self.pane["kind"]][2]
+            return self.echoes.get(ident) or self.echoes.get(adapter.record_id(ident))
+
+    def feed_turn(self, fallback):
+        return self.turn(self.pane, None) if self.has("turn") else fallback
+
+    def present(self, card, state):
+        if self.view:
+            card["prompt"] = self.view.prompt
+        elif not self.pending:
+            SCREEN.present(self, card, state)
+
+    def screen_menu(self):
+        prompt = self.inbox.prompts.get(self.tid)
+        return self.tid in self.inbox.pages or prompt and prompt["kind"] == "menu"
+
+    def observe(self, p, parsed, pending, stamp, view):
+        if self.owns():
+            if self.pending:
+                return
+            if parsed and parsed.prompt["kind"] != "menu":
+                # An old approval can outlive its reply on screen. Only a
+                # local menu/page is outside the provider's request domain.
+                if self.screen_menu():
+                    self.inbox.invalidate(self.tid)
+                return
+        SCREEN.observe(self, p, parsed, pending, stamp, view)
+
+    async def check(self, p, version):
+        if not self.pending:
+            return await SCREEN.check(self, p, version)
+        # No parser, live strip, or automatic queue key for a bound request.
+        inbox = self.inbox
+        if self.tid in inbox.unread:
+            del inbox.unread[self.tid]
+            if inbox.first_timer and not inbox.unread:
+                inbox.first_inbox()
+
+    def live(self, p, view):
+        if not self.pending:
+            return SCREEN.live(p, view)
+
+
+def target(p, previous=None):
+    ref = herdr.session_ref(p)
+    # What was read off the title or the arguments is no evidence for a write.
+    guess = p.get("codex_watch") or p["kind"] == "codex" and p.get("argv_session")
+    sid = ref["value"] if ref and ref["kind"] == "id" and not guess else None
+    status = p.get("agent_status")
+    return replace(previous or Target(p["terminal_id"], p["pane_id"], p["kind"]),
+                   agent_name=p.get("agent_name"), cwd=p.get("project", ""),
+                   title=p.get("terminal_title_stripped") or p.get("terminal_title") or p.get("user_title") or "",
+                   session_id=sid, agent_status=status if status in ("working", "blocked", "done", "idle") else "")
+
+
+def process_start(pid):
+    if type(pid) is not int or pid <= 1:
+        return None
+    try:
+        raw = subprocess.check_output(["/bin/ps", "-p", str(pid), "-o", "lstart="],
+                                      env={"LC_ALL": "C"}, timeout=.35, stderr=subprocess.DEVNULL)
+        return time.mktime(time.strptime(raw.decode().strip(), "%a %b %d %H:%M:%S %Y"))
+    except (OSError, subprocess.SubprocessError, ValueError, OverflowError):
+        return None
+
+
+def prepare(p):
+    """Off the loop, once per occupant. No process RPC for a missing provider."""
+    value = target(p)
+    info = herdr.process(p)
+    group = herdr.foreground(p, info)
+    for proc in info.get("foreground_processes") or ():
+        argv = tuple(proc.get("argv") or ())
+        name = herdr.ALIASES.get(proc.get("name"), proc.get("name"))
+        if name == p["kind"] or proc.get("pid") == group:
+            started = proc.get("started_at")
+            value = replace(value, pid=proc.get("pid"), argv=argv,
+                            started_at=started if isinstance(started, (float, int)) else None)
+            if name == p["kind"]:
+                break
+    if value.started_at is None:
+        value = replace(value, started_at=process_start(value.pid))
+    return replace(value, group=group), arbiter.open_file(p["terminal_id"], ".bound")
+
+
+class Sessions:
+    """Own providers for the life of one bridge, including phone reconnects."""
+    def __init__(self, inbox):
+        self.inbox = inbox
+        self.panes = {}
+        self.providers: dict[str, Provider] = {}
+        self.wake = {kind: asyncio.Event() for kind in PROVIDERS}
+
+    def for_pane(self, p):
+        tid = p["terminal_id"]
+        session = self.panes.get(tid)
+        if session is None:
+            session = self.panes[tid] = Session(self.inbox, p)
+        return session
+
+    def reserve(self, op):
+        session = self.panes.get(op.tid)
+        return session.reserve(op) if session else SCREEN
+
+    def update(self, panes):
+        kinds = set()
+        for tid, session in list(self.panes.items()):
+            p = panes.get(tid)
+            if not p or not session.matches(p) or (
+                    session.target and p.get("foreground_process_group_id") not in (None, session.target.group)):
+                kinds.add(session.pane["kind"])
+                session.close()
+                # Only Herdr's verified first binding can carry a question
+                # or exact echo over to a newly reported conversation id.
+                if (p and p.get("previous_key") and p["previous_key"] == session.pane.get("provisional")
+                        and target(p).session_id == session.conversation):
+                    replacement = Session(self.inbox, p)
+                    replacement.previous = session.previous
+                    replacement.conversation = session.conversation
+                    replacement.echoes = session.echoes
+                    replacement.consumed = session.consumed
+                    self.panes[tid] = replacement
+                else:
+                    del self.panes[tid]
+        for p in panes.values():
+            session = self.for_pane(p)
+            session.pane = p
+            if session.target:
+                session.target = target(p, session.target)
+            kinds.add(p["kind"])
+        for kind in kinds & self.wake.keys():
+            # status deliberately has compare=False on Target. Forward every
+            # applied snapshot, even if all the targets still compare equal.
+            if kind in self.providers:
+                self.publish(kind)
+            self.wake[kind].set()
+
+    def changed(self, kind, tid):
+        session = self.panes.get(tid)
+        if not session or session.pane["kind"] != kind or not session.target:
+            return
+        try:
+            provider = self.providers[kind]
+            if sid := getattr(provider, "shown", {}).get(tid):
+                session.follow(sid, provider.look(tid))
+            else:
+                session.follow(None)
+            session.unavailable = provider.unavailable.get(tid, "")
+            backend = provider.backends.get(tid)
+            if (backend and backend.target == session.target and backend.conversation
+                    and session.target.session_id in (None, backend.conversation)
+                    and backend.state in ("working", "idle", "needs_you")
+                    and backend.can <= ABILITIES):
+                session.bind(backend)
+                return
+        except Exception:
+            pass
+        session.bind(None)
+
+    def publish(self, kind):
+        targets = {tid: s.target for tid, s in self.panes.items() if s.pane["kind"] == kind and s.target}
+        try:
+            self.providers[kind].update(targets)
+        except Exception:
+            for tid in targets:
+                self.panes[tid].bind(None)
+            return
+        for tid in targets:
+            self.changed(kind, tid)
+
+    async def serve(self, kind):
+        wake = self.wake[kind]
+        await wake.wait()
+        module, name, _ = PROVIDERS[kind]
+        worker = self.inbox.worker
+        try:
+            factory = getattr(await worker.slow(importlib.import_module, module), name)
+            async with factory(lambda tid: self.changed(kind, tid)) as provider:
+                self.providers[kind] = provider
+                retry = False
+                while True:
+                    try:
+                        await asyncio.wait_for(wake.wait(), 2 if retry else None)
+                    except TimeoutError:
+                        pass
+                    retry = False
+                    wake.clear()
+                    for tid, session in list(self.panes.items()):
+                        if session.pane["kind"] != kind or session.target:
+                            continue
+                        try:
+                            value, marker = await worker.slow(prepare, session.pane)
+                        except Exception:
+                            retry = True  # foreground may still be the launching shell
+                            continue
+                        if self.panes.get(tid) is not session:
+                            marker.close()
+                            continue
+                        session.target = target(session.pane, value)
+                        session.marker = marker
+                        self.publish(kind)
+        except Exception:
+            pass  # each provider is optional, including import and cleanup
+        finally:
+            self.providers.pop(kind, None)
+            for session in self.panes.values():
+                if session.pane["kind"] == kind:
+                    session.bind(None)
+                    session.close()
+
+    async def run(self):
+        await asyncio.gather(self.inbox.worker.stop.wait(), *(self.serve(kind) for kind in PROVIDERS))

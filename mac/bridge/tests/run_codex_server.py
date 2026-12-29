@@ -1,0 +1,1289 @@
+"""A private fake Codex app-server, including a competing terminal. Invented data only."""
+import asyncio
+import base64
+from dataclasses import replace
+import hashlib
+import json
+import os
+from pathlib import Path
+import struct
+import sys
+import tempfile
+import threading
+import unittest
+from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import codex_server as cx
+from backend import ABILITIES, Answer, Option, Queued, Target, Uncertain
+from wire import Reject
+
+SID = "00000000-0000-4000-8000-000000000001"
+OTHER = "00000000-0000-4000-8000-000000000002"
+TARGET = Target("term_one", "pane1", "codex", cwd="/garden", title="Orchard | garden",
+                session_id=SID, group=25, pid=25, started_at=100)
+SECOND = replace(TARGET, terminal_id="term_two", pane_id="pane2", session_id=OTHER, group=26,
+                 title="Tool shed | garden")
+TURN = dict(id="spring", status="inProgress", items=[])
+ACTIVE = dict(type="active", activeFlags=[])
+WAITING = dict(type="active", activeFlags=["waitingOnApproval"])
+COMMAND = dict(command="printf plum", cwd="/garden", availableDecisions=["accept", "cancel"])
+YES = Option("accept", "Yes, proceed", "accept", "y")
+STOP = Option("cancel", "No, and tell Codex what to do differently", "reject", "esc")
+ASYNC_ITEM = dict(id="call_a", type="agentMessage", delivery="async", completedAtMs=110000,
+                  questions=[dict(title="Fruit?", options=["Apple", "Pear"]), dict(title="How many?")])
+
+
+def thread(sid=SID, **changes):
+    return {**dict(id=sid, status=dict(type="idle"), source="cli", threadSource="user",
+                   path="rollout", createdAt=102, cwd="/garden", name="Orchard", preview="Pick pears"), **changes}
+
+
+def event(method, sid=SID, **p):
+    return dict(method=method, params=dict(threadId=sid, **p))
+
+
+def request(method=cx.COMMAND, number=8, sid=SID, **p):
+    return dict(event(method, sid, turnId="spring", itemId="flower", **p), id=number)
+
+
+def schema():
+    """Small invented bundle with nested, shared and cyclic local references."""
+    def ref(name):
+        return {"$ref": "#/definitions/" + name}
+
+    types = {"Leaf": {"type": "string", "description": "A label."},
+             "Node": {"properties": {"description": ref("v2/Leaf"), "next": ref("v2/Node")}},
+             "Unused": {"type": "boolean"}}
+    defs = {"v2": types, "JSONRPCMessage": {"type": "object"}}
+    for kind, methods in [("ClientRequest", cx.CALLS), ("ServerRequest", cx.REQUESTS),
+                          ("ClientNotification", {"initialized"}),
+                          ("ServerNotification", cx.EVENTS | {"thread/started"})]:
+        cases = []
+        for method in sorted(methods | {"unused"}):
+            key = method.replace("/", "_")
+            props = {"method": {"enum": [method]}, "params": ref("v2/" + key + "Params")}
+            cases.append({"properties": props})
+            types[key + "Params"] = {"type": "object"}
+            if kind.endswith("Request"):
+                types[key + "Response"] = {"properties": {"item": ref("v2/Node")}}
+        defs[kind] = {"oneOf": cases}
+    return {"definitions": defs}
+
+
+class Schema(unittest.TestCase):
+    def test_digest_selects_only_used_methods_and_their_reference_graph(self):
+        original = schema()
+        digest = cx._schema_digest(original)
+        defs = original["definitions"]
+        defs["v2"]["Leaf"]["description"] = "New documentation."
+        defs["v2"]["Unused"]["type"] = "array"
+        defs["v2"]["unusedResponse"].clear()
+        defs["ClientRequest"]["oneOf"].reverse()
+        defs["v2"] = dict(reversed(list(defs["v2"].items())))
+        self.assertEqual(cx._schema_digest(original), digest)
+        for name in ("Leaf", "Node", "turn_steerResponse", "turn_startParams",
+                     "item_completedParams", "thread_name_updatedParams",
+                     "item_permissions_requestApprovalResponse", "JSONRPCMessage"):
+            changed = schema()
+            root = changed["definitions"]
+            (root if name in root else root["v2"])[name]["optional"] = True
+            self.assertNotEqual(cx._schema_digest(changed), digest, name)
+        del defs["v2"]["Node"]["properties"]["description"]
+        self.assertNotEqual(cx._schema_digest(original), digest)
+
+    def test_missing_method_or_broken_reference_cannot_match(self):
+        data = schema()
+        del data["definitions"]["v2"]["Leaf"]
+        with self.assertRaises(KeyError):
+            cx._schema_digest(data)
+        data = schema()
+        data["definitions"]["ServerNotification"]["oneOf"].clear()
+        with self.assertRaises(ValueError):
+            cx._schema_digest(data)
+
+
+def frame(data, opcode=1, final=True):
+    size = len(data)
+    head = (bytes([size]) if size < 126 else b"\x7e" + struct.pack("!H", size) if size < 65536
+            else b"\x7f" + struct.pack("!Q", size))
+    return bytes([opcode + 128 * final]) + head + data
+
+
+async def read_frame(reader):
+    flags, size = await reader.readexactly(2)
+    assert flags & 128 and size & 128
+    size &= 127
+    if size >= 126:
+        size = int.from_bytes(await reader.readexactly(2 if size == 126 else 8))
+    key = await reader.readexactly(4)
+    data = await reader.readexactly(size)
+    return flags & 15, bytes(b ^ key[i % 4] for i, b in enumerate(data))
+
+
+async def until(pred, timeout=3):
+    async with asyncio.timeout(timeout):
+        while not pred():
+            await asyncio.sleep(.005)
+
+
+class Fake:
+    def __init__(self):
+        self.connections = 0
+        self.version = "0.180.0"
+        self.threads = {SID: thread()}
+        self.turns = {}
+        self.queue = []
+        self.open = {}
+        self.joined = {}
+        self.seen = []
+        self.replies = []
+        self.writers = []
+        self.failures = []
+        self.pongs = []
+        self.pings = 0
+        self.heartbeat = True
+        self.fault = {}
+        self.no_resume = set()
+        self.bad_accept = False
+        self.replay_first = False
+
+    def calls(self, method):
+        return [m["params"] for m in self.seen if m.get("method") == method]
+
+    def raw(self, data):
+        self.writers[-1].write(data)
+
+    def emit(self, message, writer=None):
+        data = frame(json.dumps(message).encode())
+        for w in [writer] if writer else self.writers:
+            if not w.is_closing():
+                w.write(data)
+
+    def ask(self, message):
+        self.open[message["id"]] = message
+        self.emit(message)
+
+    def resolve(self, key):
+        old = self.open.pop(key, None)
+        if old:
+            p = old["params"]
+            self.emit(event("serverRequest/resolved", p.get("threadId") or p.get("conversationId"),
+                            requestId=key))
+
+    def handle(self, w, msg):
+        self.seen.append(msg)
+        method = msg.get("method")
+        p = msg.get("params", {})
+        sid = p.get("threadId")
+        if method == "initialized":
+            return
+        key = msg["id"]
+        if method is None:
+            self.replies.append(msg)
+        failure = self.fault.get(method)
+        if failure == "lost":
+            w.close()
+            return
+        if failure == "silent":
+            return
+        if failure == "internal":
+            self.emit(dict(id=key, error=dict(code=-32603, message="internal")), w)
+            return
+        if failure == "reject" or (method == "thread/resume" and sid in self.no_resume):
+            self.emit(dict(id=key, error=dict(code=-32601, message="unsupported")), w)
+            return
+        result = {}
+        if not method:
+            self.resolve(key)
+            return
+        if method == "initialize":
+            assert msg["params"]["capabilities"]["experimentalApi"]
+            assert "jsonrpc" not in msg
+            result = dict(userAgent="herdr-link/" + self.version + " (test)")
+        elif method == "thread/loaded/list":
+            ids = list(self.threads)
+            result = (dict(data=ids[1:]) if p.get("cursor") else
+                      dict(data=ids[:1], nextCursor="next" if len(ids) > 1 else None))
+        elif method == "thread/read":
+            assert p["includeTurns"] is False
+            result = dict(thread=self.threads[sid])
+        elif method == "thread/resume":
+            assert p == dict(threadId=sid, excludeTurns=True)
+            self.joined.setdefault(w, set()).add(sid)
+            result = dict(thread=self.threads[sid])
+            if self.replay_first:
+                self.replay(w, sid)
+        elif method == "thread/turns/list":
+            assert p["limit"] == 1 and p["deferImages"]
+            result = dict(data=self.turns.get(sid, []))
+        elif method == "thread/queue/list":
+            result = dict(data=self.queue)
+        elif method == "thread/unsubscribe":
+            self.joined[w].discard(sid)
+        elif method == "turn/start":
+            result = dict(turn=TURN)
+        elif method == "turn/steer":
+            result = dict(turnId=p["expectedTurnId"])
+        elif method not in ("turn/interrupt", "thread/settings/update"):
+            raise AssertionError("unexpected method")
+        self.emit(dict(id=key, result=result), w)
+        if method == "thread/resume" and not self.replay_first:
+            self.replay(w, sid)
+
+    def replay(self, writer, sid):
+        for msg in self.open.values():
+            if msg["params"].get("threadId") == sid:
+                self.emit(msg, writer)
+
+    async def serve(self, reader, writer):
+        self.connections += 1
+        self.writers.append(writer)
+        try:
+            headers = await reader.readuntil(b"\r\n\r\n")
+            key = headers.split(b"Sec-WebSocket-Key: ")[1].split(b"\r\n")[0]
+            digest = hashlib.sha1(key + b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11").digest()
+            accept = b"bad" if self.bad_accept else base64.b64encode(digest)
+            writer.write(b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n"
+                         b"Connection: Upgrade\r\nSec-WebSocket-Accept: " + accept + b"\r\n\r\n")
+            while not writer.is_closing():
+                opcode, payload = await read_frame(reader)
+                if opcode == 10:
+                    self.pongs.append(payload)
+                elif opcode == 9:
+                    self.pings += 1
+                    if self.heartbeat:
+                        writer.write(frame(payload, 10))
+                else:
+                    assert opcode == 1
+                    self.handle(writer, json.loads(payload))
+        except (asyncio.IncompleteReadError, ConnectionError):
+            pass
+        except Exception as e:
+            self.failures.append(e)
+        finally:
+            writer.close()
+            self.writers.remove(writer)
+
+
+class Mapping(unittest.TestCase):
+    def test_shell_quoting_only_unwraps_one_command(self):
+        inner = "printf 'plum' && printf 'oak'"
+        self.assertEqual(cx._command(f'/bin/zsh -lc "{inner}"'), inner)
+        for raw in ("/bin/zsh -lc date;whoami", "/bin/sh -c 'printf plum' >notes",
+                    "printf 'apple and pear'", "/bin/zsh -lc 'open"):
+            self.assertEqual(cx._command(raw), raw)
+
+    def test_process(self):
+        pane = dict(terminal_id="term_one", kind="codex", pane_id="pane1", agent_name="fresh",
+                    terminal_title="Orchard | garden", cwd="/garden")
+        proc = dict(pid=25, argv=["node", "/bin/codex.js", "resume", SID])
+        info = dict(foreground_process_group_id=25, foreground_processes=[proc], shell_pid=8)
+        with patch.object(cx, "_started", return_value=100):
+            self.assertEqual(cx._explicit(cx.pane_target(pane, info)), SID)
+            ref = dict(kind="id", value=OTHER)
+            self.assertIsNone(cx.pane_target(dict(pane, agent_session=ref), info))
+            proc["argv"] = ["codex"]
+            self.assertEqual(cx.pane_target(dict(pane, agent_session=ref), info).session_id, OTHER)
+            self.assertIsNone(cx.pane_target(dict(pane, agent_session=ref, codex_watch=True), info).session_id)
+            self.assertIsNone(cx.pane_target(dict(pane, agent_session=ref, argv_session=ref), info).session_id)
+            for argv in (["codex", "--no-daemon"], ["codex", "--remote", "ws://other"], ["sh"]):
+                proc["argv"] = argv
+                self.assertIsNone(cx.pane_target(pane, info))
+
+    def test_inference_requires_all_three(self):
+        target = replace(TARGET, session_id=None)
+        for change in (dict(title="Orch… | garden"), dict(title="Orchard | field"), dict(started_at=81),
+                       dict(started_at=None), dict(started_at=110), dict(cwd="/other/garden")):
+            self.assertFalse(cx._fits(replace(target, **change), thread()))
+        self.assertTrue(cx._fits(target, thread()))
+        self.assertTrue(cx._fits(replace(target, title="⠴ Pick pears | garden"), thread(name=None)))
+        self.assertFalse(cx._fits(replace(target, title="⠴ Pick pears | garden"), thread()))
+        self.assertFalse(cx._match({"one": target, "two": target}, {SID: thread()}))
+        self.assertFalse(cx._match({"one": TARGET, "two": TARGET}, {SID: thread()}))
+        self.assertFalse(cx._match({"one": target}, {SID: thread(), OTHER: thread(OTHER)}))
+
+    def test_a_window_has_to_name_its_conversation(self):
+        long = "Water the tomatoes twice a week in July and August"
+        for title, name, same in (
+                ("garden", None, False), ("Pears | garden", "Orchard", False), ("Pick pears | garden", None, True),
+                ("[ ! ] Action Required | garden", None, False), ("[ ! ] Action Required | Orchard | garden", "Orchard", True),
+                ("⠋ Orchard | garden", "Orchard", True), (long[:44] + "... | garden", long, True),
+                (long[:44] + "… | garden", long, True), ("Water… | garden", long, False), ("Orchard | gard…", "Orchard", False),
+                ("a b | garden", "a\n b", True)):
+            with self.subTest(title=title, name=name):
+                self.assertEqual(cx._named(replace(TARGET, title=title), thread(name=name)), same)
+
+    def test_a_window_that_left_its_conversation(self):
+        new = thread(OTHER, name="Pears", createdAt=300)
+        both = {SID: thread(), OTHER: new}
+        for session in (None, SID):
+            t = replace(TARGET, session_id=session)
+            gone, moved = replace(t, title="garden"), replace(t, title="Pears | garden")
+            with self.subTest(session=session):
+                self.assertEqual(cx._match({"one": t}, both), {"one": SID})
+                self.assertFalse(cx._match({"one": gone}, both, known={"one"}))
+                self.assertEqual(cx._match({"one": moved}, both, known={"one"}), {"one": OTHER})
+                self.assertFalse(cx._match({"one": moved}, both))  # perhaps of another server
+                self.assertFalse(cx._match({"one": replace(moved, cwd="/other/garden")}, both, known={"one"}))
+                # The new one goes by the same name. /resume can lead from one
+                # to the other without another title.
+                twins = {SID: thread(), OTHER: thread(OTHER, createdAt=300)}
+                self.assertFalse(cx._match({"one": t}, twins) or cx._match({"one": t}, twins, known={"one"}))
+                self.assertFalse(cx._match({"one": t}, twins, {"one": SID}))
+                # The name is there before the title follows.
+                self.assertEqual(cx._match({"one": t}, {SID: thread(name="Plums")}, {"one": SID}), {"one": SID})
+                self.assertEqual(cx._match({"one": gone}, both, only=OTHER), {"one": OTHER})
+
+    def test_default_socket(self):
+        with patch.dict(os.environ, CODEX_HOME="/invented", HERDR_LINK_CODEX_SERVER=""):
+            self.assertEqual(cx.socket_path(), "/invented/app-server-control/app-server-control.sock")
+
+
+class Link(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="hl-link-", dir="/tmp")))
+        self.shared = self.root / "shared.sock"
+        self.private = self.root / "s"
+        self.private.mkdir(mode=0o700)
+        self.first = self.private / "111111111111.sock"
+        self.second = self.private / "222222222222.sock"
+        self.enterContext(patch.dict(os.environ, HERDR_LINK_CODEX_SERVER=str(self.shared),
+                                     HERDR_LINK_CODEX_DIR=str(self.private),
+                                     HERDR_LINK_CODEX=str(self.root / "codex")))
+        self.enterContext(patch.object(cx, "TIMEOUT", .55))
+        self.changes = []
+        self.link = await self.enterAsyncContext(cx.CodexLink(self.changes.append))
+
+    async def listen(self, path, threads, version="0.180.0"):
+        fake = Fake()
+        fake.threads = threads
+        fake.version = version
+        sock = await asyncio.start_unix_server(fake.serve, str(path), cleanup_socket=True)
+
+        async def close():
+            sock.close()
+            sock.close_clients()
+            for writer in list(fake.writers):
+                writer.close()
+            await sock.wait_closed()
+            await until(lambda: not fake.writers)
+            self.assertEqual(fake.failures, [])
+
+        self.addAsyncCleanup(close)
+        return fake, close
+
+    def update(self, *targets):
+        self.link.update({t.terminal_id: t for t in targets})
+
+    async def test_each_window_uses_its_own_socket(self):
+        shared_sid = "00000000-0000-4000-8000-000000000003"
+        other_sid = "00000000-0000-4000-8000-000000000004"
+        a = replace(TARGET, argv=("codex", "--remote", f"unix://{self.first}"))
+        b = replace(SECOND, argv=("codex", f"--remote=unix://{self.second}"))
+        c = replace(TARGET, terminal_id="term_three", pane_id="pane3", pid=27, group=27,
+                    session_id=shared_sid, title="Depot | garden", argv=("codex",))
+        d = replace(c, terminal_id="term_four", pane_id="pane4", pid=28, group=28,
+                    session_id=other_sid, title="Barn | garden", argv=("codex", "--remote", "unix://"))
+        # Every fake advertises every conversation. Only the window arguments
+        # can establish which server owns its attachment and outbound messages.
+        threads = {SID: thread(), OTHER: thread(OTHER, name="Tool shed"),
+                   shared_sid: thread(shared_sid, name="Depot"), other_sid: thread(other_sid, name="Barn")}
+        groups = [(self.first, (a,)), (self.second, (b,)), (self.shared, (c, d))]
+        fakes = [(await self.listen(path, threads))[0] for path, _ in groups]
+        self.update(a, b, c, d)
+        await until(lambda: self.link.backends.keys() == {t.terminal_id for t in (a, b, c, d)})
+        for target in (a, b, c, d):
+            backend = self.link.backends[target.terminal_id]
+            self.assertEqual(backend.conversation, target.session_id)
+            await backend.send("Pick pears", (), target.terminal_id)
+        for (path, targets), fake in zip(groups, fakes):
+            self.assertEqual(self.link.servers[str(path)].alone, path != self.shared)
+            self.assertEqual(fake.connections, 1)
+            for method in ("thread/resume", "turn/start"):
+                self.assertCountEqual([call["threadId"] for call in fake.calls(method)],
+                                      [t.session_id for t in targets])
+        self.assertEqual(self.link.unavailable, {})
+
+        removed = self.link.backends[a.terminal_id]
+        present = {t.terminal_id: self.link.backends[t.terminal_id] for t in (b, c, d)}
+        self.update(b, c, d)
+        self.assertFalse(removed.attached)
+        self.assertEqual(self.link.backends, present)
+        await until(lambda: not fakes[0].writers)
+        self.assertNotIn(str(self.first), self.link.servers)
+        self.assertEqual([len(fake.writers) for fake in fakes], [0, 1, 1])
+
+    async def test_server_loss_and_return_only_rebind_its_window(self):
+        private = replace(TARGET, argv=("codex", "--remote", f"unix://{self.first}"))
+        shared = replace(SECOND, argv=("codex",))
+        _, close = await self.listen(self.first, {SID: thread()})
+        shared_fake, _ = await self.listen(self.shared, {OTHER: thread(OTHER, name="Tool shed")})
+        self.update(private, shared)
+        await until(lambda: len(self.link.backends) == 2)
+        old = self.link.backends[private.terminal_id]
+        other = self.link.backends[shared.terminal_id]
+        self.changes.clear()
+        await close()
+        await until(lambda: private.terminal_id not in self.link.backends)
+        self.assertFalse(old.attached)
+        self.assertEqual(self.link.backends, {shared.terminal_id: other})
+        self.assertIn(private.terminal_id, self.changes)
+        self.assertNotIn(shared.terminal_id, self.changes)
+        restored, _ = await self.listen(self.first, {SID: thread()})
+        await until(lambda: private.terminal_id in self.link.backends)
+        self.assertIsNot(self.link.backends[private.terminal_id], old)
+        self.assertIs(self.link.backends[shared.terminal_id], other)
+        self.assertEqual(restored.calls("thread/resume"), [dict(threadId=SID, excludeTurns=True)])
+        self.assertEqual(shared_fake.connections, 1)
+
+    async def test_no_daemon_does_not_open_either_socket(self):
+        fake, _ = await self.listen(self.shared, {SID: thread()})
+        private, _ = await self.listen(self.first, {OTHER: thread(OTHER)})
+        self.update(replace(TARGET, argv=("codex", "--no-daemon")),
+                    replace(SECOND, argv=("codex", "--no-daemon", "--remote", f"unix://{self.first}")))
+        await asyncio.sleep(0)
+        self.assertEqual(self.link.servers, {})
+        self.assertEqual(self.link.backends, {})
+        self.assertEqual(self.link.unavailable, {})
+        self.assertEqual((fake.connections, private.connections), (0, 0))
+
+    async def test_unavailable_is_reported_for_the_affected_window(self):
+        unsupported = replace(TARGET, argv=("codex", "--remote", f"unix://{self.first}"))
+        await self.listen(self.first, {SID: thread()}, version="bad")
+        await self.listen(self.shared, {OTHER: thread(OTHER, name="Tool shed")})
+        self.update(unsupported, SECOND)
+        await until(lambda: SECOND.terminal_id in self.link.backends and self.link.unavailable)
+        self.assertEqual(self.link.unavailable, {unsupported.terminal_id: "version unknown"})
+        self.assertEqual(set(self.link.backends), {SECOND.terminal_id})
+        self.update(SECOND)
+        self.assertEqual(self.link.unavailable, {})
+
+
+class Server(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        tmp = self.enterContext(tempfile.TemporaryDirectory(dir="/tmp"))
+        self.path = str(Path(tmp) / "codex.sock")
+        self.cli = Path(tmp) / "codex"
+        self.enterContext(patch.dict(os.environ, HERDR_LINK_CODEX_SERVER=self.path,
+                                     HERDR_LINK_CODEX=str(self.cli)))
+        self.enterContext(patch.object(cx, "_versions", {}))
+        self.enterContext(patch.object(cx, "TIMEOUT", .55))
+        self.enterContext(patch.object(cx, "POLL", 30))
+        self.fake = Fake()
+        self.socket = await asyncio.start_unix_server(self.fake.serve, self.path)
+        self.changes = []
+        self.server = await self.enterAsyncContext(cx.CodexServer(self.changes.append))
+
+    async def asyncTearDown(self):
+        self.server.update({})
+        self.socket.close()
+        await self.socket.wait_closed()
+        for w in self.fake.writers:
+            w.close()
+        await until(lambda: not self.fake.writers)
+        self.assertEqual(self.fake.failures, [])
+
+    async def join(self, *targets):
+        self.server.update({t.terminal_id: t for t in targets or (TARGET,)})
+        await until(lambda: TARGET.terminal_id in self.server.backends)
+        return self.server.backends[TARGET.terminal_id]
+
+    async def prompt(self, d, msg):
+        self.fake.ask(msg)
+        await until(lambda: d.requests)
+        return next(iter(d.requests.values()))
+
+    async def test_join_two_threads_update_and_revoke(self):
+        self.fake.threads[OTHER] = thread(OTHER, name="Tool shed")
+        d = await self.join(TARGET, SECOND)
+        await until(lambda: len(self.server.backends) == 2)
+        self.assertEqual(d.can, ABILITIES)
+        self.assertEqual(self.fake.connections, 1)
+        self.assertEqual(len(self.fake.calls("thread/resume")), 2)
+        count = len(self.fake.seen)
+        self.server.update({TARGET.terminal_id: replace(TARGET, agent_status="working"), SECOND.terminal_id: SECOND})
+        await asyncio.sleep(.03)
+        self.assertEqual(len(self.fake.seen), count)
+        req = await self.prompt(d, request(**COMMAND))
+        self.assertFalse(self.server.backends[SECOND.terminal_id].requests)
+        self.server.update({SECOND.terminal_id: SECOND})
+        self.assertFalse(d.attached or d.can or d.requests)
+        with self.assertRaises(Reject):
+            await d.answer(req.id, (Answer("decision", ("accept",)),))
+        await until(lambda: self.fake.calls("thread/unsubscribe"))
+        self.assertFalse(self.fake.replies)
+
+    async def test_mapping_uses_only_resumable_unique_user_threads(self):
+        t = replace(TARGET, session_id=None)
+        self.fake.threads[OTHER] = thread(OTHER, path=None, ephemeral=True, threadSource="thread_title")
+        d = await self.join(t)
+        self.assertEqual(d.conversation, SID)
+        self.assertEqual(len(self.fake.calls("thread/read")), 2)
+        self.assertEqual(len(self.fake.calls("thread/resume")), 1)
+        self.fake.threads[OTHER] = thread(OTHER)
+        self.fake.emit(event("thread/started", OTHER))
+        await until(lambda: not d.attached)
+        self.assertFalse(self.server.backends)
+
+    async def test_explicit_binding_survives_metadata_and_ignores_other_panes(self):
+        self.fake.threads[OTHER] = thread(OTHER, name="Tool shed")
+        d = await self.join()
+        req = await self.prompt(d, request(**COMMAND))
+        reads = len(self.fake.calls("thread/read"))
+        current = replace(TARGET, title="⠋ Orchard | garden", cwd="/shed", agent_name="new")
+        self.server.update({current.terminal_id: current, SECOND.terminal_id: SECOND})
+        self.assertIs(d.target, current)
+        self.assertEqual(d.can, ABILITIES)
+        await until(lambda: len(self.server.backends) == 2)
+        self.assertIs(d.requests[req.id], req)
+        self.assertFalse(self.fake.calls("thread/unsubscribe"))
+        self.assertEqual(len(self.fake.calls("thread/read")), reads)
+        self.assertEqual(len(self.fake.calls("thread/resume")), 2)
+        for change in (dict(pid=77), dict(group=77), dict(pane_id="new"), dict(argv=("codex",)),
+                       dict(session_id=OTHER)):
+            self.assertNotEqual(cx._binding(current), cx._binding(replace(current, **change)))
+        self.server.update({current.terminal_id: replace(current, pid=77)})
+        self.assertFalse(d.attached or d.can)
+
+    async def test_inferred_binding_survives_cwd_other_panes_and_approval_animation(self):
+        t = replace(TARGET, session_id=None)
+        self.fake.threads[OTHER] = thread(OTHER, name="Tool shed", cwd="/shed")
+        d = await self.join(t)
+        req = await self.prompt(d, request(**COMMAND))
+        moved = replace(t, cwd="/new", title="[ ! ] Action Required | Orchard | garden")
+        self.server.update({t.terminal_id: moved, SECOND.terminal_id: SECOND})
+        self.assertIs(d.target, moved)
+        self.assertEqual(d.can, ABILITIES)
+        await until(lambda: SECOND.terminal_id in self.server.backends)
+        n = len(self.fake.seen)
+        for mark in ("[ . ] Action Required | ", "[ ! ] Action Required | ", "⠋ ", ""):
+            changed = replace(moved, title=mark + t.title)
+            self.server.update({t.terminal_id: changed, SECOND.terminal_id: replace(SECOND, title=mark + SECOND.title)})
+            self.assertEqual(d.target, changed)
+            self.assertEqual(d.can, ABILITIES)
+            await asyncio.sleep(.01)
+            self.assertIs(self.server.backends[t.terminal_id], d)
+            self.assertIs(d.requests[req.id], req)
+        self.assertEqual(len(self.fake.seen), n)
+        self.assertFalse(self.fake.calls("thread/unsubscribe"))
+        self.assertEqual(len(self.fake.calls("thread/resume")), 2)
+
+    async def test_inferred_renames_freeze_all_writes_until_latest_read(self):
+        t = replace(TARGET, session_id=None)
+        self.fake.threads[SID] = thread(status=ACTIVE)
+        self.fake.turns[SID] = [TURN]
+        d = await self.join(t)
+        req = await self.prompt(d, request(**COMMAND))
+        ans = (Answer("decision", ("cancel",)),)
+        self.fake.fault["thread/read"] = "silent"
+        first = replace(t, title="Apples | garden")
+        self.server.update({t.terminal_id: first})
+        self.assertIs(d.target, first)
+        self.assertEqual(d.can, ABILITIES - cx.WRITES)
+        self.assertEqual(d.state, "needs_you")
+        for action in (d.send("a", (), "send-one"), d.send("", ("/basket",), "send-two"),
+                       d.answer(req.id, ans), d.stop("spring"), d.set_engine(None, "low")):
+            with self.assertRaisesRegex(Reject, "unavailable"):
+                await action
+        self.assertFalse(self.fake.replies or self.fake.calls("turn/interrupt"))
+        await until(lambda: len(self.fake.calls("thread/read")) == 2)
+        old_id = self.fake.seen[-1]["id"]
+        latest = replace(first, title="Pears | garden")
+        self.server.update({t.terminal_id: latest})
+        self.fake.emit(event("thread/name/updated", threadName="Pears"))
+        self.fake.emit(dict(id=old_id, result=dict(thread=thread(name="Apples"))))
+        await until(lambda: len(self.fake.calls("thread/read")) == 3)
+        self.assertIs(self.server.backends[t.terminal_id], d)
+        self.assertIs(d.target, latest)
+        self.assertFalse(d.can & cx.WRITES)
+        self.fake.fault.clear()
+        self.fake.threads[SID] = thread(name="Pears", status=ACTIVE)
+        self.fake.emit(dict(id=self.fake.seen[-1]["id"], result=dict(thread=self.fake.threads[SID])))
+        await until(lambda: "answer" in d.can)
+        self.assertIs(d.requests[req.id], req)
+        self.assertEqual(len(self.fake.calls("thread/resume")), 1)
+        self.assertFalse(self.fake.calls("thread/unsubscribe"))
+        await d.answer(req.id, ans)
+        self.assertEqual(len(self.fake.replies), 1)
+
+    async def test_name_event_before_title_keeps_inflight_answer(self):
+        t = replace(TARGET, session_id=None)
+        d = await self.join(t)
+        req = await self.prompt(d, request(**COMMAND))
+        self.fake.fault[None] = "silent"
+        reply = asyncio.create_task(d.answer(req.id, (Answer("decision", ("accept",)),)))
+        await until(lambda: self.fake.replies)
+        self.fake.threads[SID] = thread(name="Blossom")
+        self.fake.emit(event("thread/name/updated", threadName="Blossom"))
+        await until(lambda: len(self.fake.calls("thread/read")) >= 2)
+        updated = replace(t, title="Blossom | garden")
+        self.server.update({t.terminal_id: updated})
+        self.assertIs(d.target, updated)
+        self.assertNotIn("answer", d.can)
+        await until(lambda: "answer" in d.can)
+        self.assertIs(d.requests[req.id], req)
+        self.fake.resolve(8)
+        await reply
+        self.assertFalse(d.requests)
+        self.assertEqual(len(self.fake.replies), 1)
+        self.assertFalse(self.fake.calls("thread/unsubscribe"))
+
+    async def test_unrelated_title_detaches_and_rejects_old_answer(self):
+        t = replace(TARGET, session_id=None)
+        d = await self.join(t)
+        req = await self.prompt(d, request(**COMMAND))
+        self.server.update({t.terminal_id: replace(t, title="Vegetables | garden")})
+        self.assertTrue(d.attached)
+        self.assertFalse(d.can & cx.WRITES)
+        await until(lambda: not d.attached)
+        with self.assertRaises(Reject):
+            await d.answer(req.id, (Answer("decision", ("accept",)),))
+        self.assertFalse(self.fake.replies)
+
+    async def test_new_competing_pane_immediately_revokes_inference(self):
+        t = replace(TARGET, session_id=None)
+        d = await self.join(t)
+        self.server.update({t.terminal_id: t, SECOND.terminal_id: replace(SECOND, session_id=None, title=t.title)})
+        self.assertFalse(d.attached or d.can)
+        await until(lambda: self.fake.calls("thread/unsubscribe"))
+        self.assertFalse(self.server.backends)
+        d = await self.join(t)
+        self.server.update({t.terminal_id: t, SECOND.terminal_id: replace(SECOND, session_id=SID, title=t.title)})
+        self.assertFalse(d.attached or d.can)
+        await until(lambda: SECOND.terminal_id in self.server.backends)
+        self.assertNotIn(t.terminal_id, self.server.backends)
+
+    async def test_empty_or_not_loaded(self):
+        self.fake.no_resume.add(SID)
+        self.server.update({TARGET.terminal_id: TARGET, SECOND.terminal_id: SECOND})
+        await until(lambda: self.fake.calls("thread/resume"))
+        self.assertFalse(self.server.backends)
+        self.assertEqual(len(self.fake.calls("thread/resume")), 1)
+        self.fake.no_resume.clear()
+        self.fake.emit(event("thread/started"))
+        await until(lambda: self.server.backends)
+
+    async def test_send_steer_stop_settings_queue_echo(self):
+        d = await self.join()
+        await d.send("Pick", ("/garden/basket.jpg", "/garden/pick me.md"), "phone100")
+        self.assertEqual(d.turn, "spring")
+        self.assertEqual(self.fake.calls("turn/start"), [
+            dict(threadId=SID, clientUserMessageId="phone100",
+                 input=[dict(type="localImage", path="/garden/basket.jpg"),
+                        dict(type="text", text='"/garden/pick me.md" Pick')])])
+        self.fake.emit(event("item/completed", turnId="spring",
+                             item=dict(type="userMessage", id="apple", clientId="phone100", content=[])))
+        await until(lambda: d.echoes)
+        self.assertEqual(d.echoes, {"phone100": "apple"})
+        await d.send("More", (), "phone101")
+        self.assertEqual(self.fake.calls("turn/steer")[0]["expectedTurnId"], "spring")
+        self.assertEqual(self.fake.calls("turn/steer")[0]["clientUserMessageId"], "phone101")
+        self.fake.queue = [dict(id="fruit", input=[dict(type="text", text="seed")], clientUserMessageId="q")]
+        self.fake.emit(event("thread/queue/changed"))
+        await until(lambda: d.queued)
+        self.assertEqual(d.queued, (Queued("fruit", "seed", "q"),))
+        with self.assertRaisesRegex(Reject, "not_running"):
+            await d.stop("winter")
+        await d.stop("spring")
+        self.assertEqual(self.fake.calls("turn/interrupt"), [dict(threadId=SID, turnId="spring")])
+        self.fake.emit(event("turn/completed", turn=dict(TURN, status="interrupted")))
+        await until(lambda: d.state == "idle")
+        await d.set_engine("pear", "high")
+        self.assertEqual(self.fake.calls("thread/settings/update"), [dict(threadId=SID, model="pear", effort="high")])
+        self.assertFalse(self.fake.calls("thread/queue/add"))
+
+    async def test_all_approval_responses(self):
+        d = await self.join()
+        command = dict(acceptWithExecpolicyAmendment=dict(execpolicy_amendment=["printf", "plum"]))
+        network = dict(applyNetworkPolicyAmendment=dict(network_policy_amendment=dict(host="example.test", action="allow")))
+        profile = dict(network=dict(enabled=True))
+        self.fake.emit(event("item/started", item=dict(type="fileChange", id="flower", changes=[dict(path="tree")])))
+        for msg, option, result in [
+            (request(**COMMAND), "accept", dict(decision="accept")),
+            (request(command="printf plum", availableDecisions=[command]), "exec", dict(decision=command)),
+            (request(command="fetch", availableDecisions=[network]), "network", dict(decision=network)),
+            (request(cx.FILE), "cancel", dict(decision="cancel")),
+            (request(cx.FILE, availableDecisions=["acceptForSession"]), "acceptForSession", dict(decision="acceptForSession")),
+            (request(cx.PERMISSIONS, permissions=profile), "accept", dict(permissions=profile, scope="turn")),
+            (request(cx.PERMISSIONS, permissions=profile), "decline", dict(permissions={}, scope="turn")),
+            (request(cx.MCP, mode="form", serverName="trellis", message="Allow?",
+                     requestedSchema=dict(type="object", properties={})), "accept", dict(action="accept", content={})),
+            (dict(id="legacy", method="applyPatchApproval", params=dict(conversationId=SID, fileChanges={"tree": {}})),
+             "cancel", dict(decision="abort")),
+            (dict(id="legacy", method="execCommandApproval", params=dict(conversationId=SID, command=["date"])),
+             "accept", dict(decision="approved")),
+        ]:
+            req = await self.prompt(d, msg)
+            self.assertEqual(req.kind, "approval")
+            self.assertEqual(d.state, "needs_you")
+            q, = req.questions
+            if msg["method"] == cx.FILE:
+                self.assertEqual(q.detail, "tree")
+            if option in ("acceptForSession", "exec", "network"):
+                self.assertEqual(q.options[0].role, "accept_more")
+            with self.assertRaises(Reject):
+                await d.answer(req.id, (Answer(q.id, ("grantEverything",)),))
+            await d.answer(req.id, (Answer(q.id, (option,)),))
+            self.assertFalse(d.requests)
+            self.assertEqual(self.fake.replies[-1], dict(id=msg["id"], result=result))
+
+    async def test_command_matches_terminal_and_preserves_rule(self):
+        d = await self.join()
+        args = ["/bin/zsh", "-lc", "printf plum"]
+        prefix = dict(acceptWithExecpolicyAmendment=dict(execpolicy_amendment=args))
+        req = await self.prompt(d, request(command="/bin/zsh -lc 'printf plum'", environmentId="local",
+                                           reason="Check the harvest", availableDecisions=["accept", prefix, "cancel"]))
+        q, = req.questions
+        self.assertEqual(q.title, "Would you like to run the following command?")
+        self.assertEqual(q.detail, "printf plum")
+        self.assertEqual(q.note, "Environment: local\n\nCheck the harvest")
+        self.assertFalse(q.header or q.diff or q.warning)
+        self.assertEqual(q.options, (YES, Option("exec", "Yes, and don't ask again for commands that start with `printf plum`",
+                                                 "accept_more", "p"), STOP))
+        await d.answer(req.id, (Answer(q.id, ("exec",)),))
+        self.assertEqual(self.fake.replies[-1]["result"], dict(decision=prefix))
+        command = "/bin/sh -c 'printf plum' && printf apple"
+        req = await self.prompt(d, request(command=command, availableDecisions=["accept", "acceptForSession",
+                                                                                "decline", "cancel"]))
+        q, = req.questions
+        self.assertEqual(q.detail, command)
+        self.assertEqual(q.options, (YES, Option("acceptForSession",
+                                                "Yes, and don't ask again for this command in this session",
+                                                "accept_more", "a"),
+                                     Option("decline", "No, continue without running it", "reject", "d"), STOP))
+
+    async def test_host_is_visible_in_warning_and_decisions_remain_ordered(self):
+        d = await self.join()
+        host = "orchard.example"
+        allow, deny = [dict(applyNetworkPolicyAmendment=dict(network_policy_amendment=dict(host=host, action=a)))
+                       for a in ("allow", "deny")]
+        req = await self.prompt(d, request(networkApprovalContext=dict(host=host, protocol="https"),
+                                           availableDecisions=["accept", "acceptForSession", allow, "cancel", deny]))
+        q, = req.questions
+        self.assertEqual(q.title, 'Do you want to approve network access to "orchard.example"?')
+        self.assertEqual(q.warning, "Network access: https://orchard.example")
+        self.assertFalse(q.note or q.detail)
+        self.assertEqual([(o.label, o.role, o.hint) for o in q.options], [
+            ("Yes, just this once", "accept", "y"),
+            ("Yes, and allow this host for this conversation", "accept_more", "a"),
+            ("Yes, and allow this host in the future", "accept_more", "p"),
+            (STOP.label, STOP.role, STOP.hint),
+            ("No, and block this host in the future", "neutral", "d")])
+        await d.answer(req.id, (Answer(q.id, (q.options[-1].id,)),))
+        self.assertEqual(self.fake.replies[-1]["result"], dict(decision=deny))
+
+    async def test_extra_permissions_visible_outside_command(self):
+        d = await self.join()
+        entries = [dict(path=dict(type="path", path="/basket"), access="write"),
+                   dict(path=dict(type="special", value=dict(kind="project_roots", subpath="seed")), access="read"),
+                   dict(path=dict(type="glob_pattern", pattern="*.dry"), access="deny")]
+        profile = dict(network=dict(enabled=True), fileSystem=dict(read=["/shed"], write=["/garden"],
+                                                                   entries=entries, globScanMaxDepth=2))
+        req = await self.prompt(d, request(**COMMAND, additionalPermissions=profile))
+        q, = req.questions
+        self.assertEqual(q.detail, COMMAND["command"])
+        self.assertEqual(q.warning, "Network access: enabled\nRead: /shed\nWrite: /garden\nWrite: /basket\n"
+                         "Read: project_roots/seed\nDeny: *.dry\nGlob scan depth: 2")
+        self.assertEqual(q.options, (YES, STOP))
+        self.fake.resolve(8)
+        await until(lambda: not d.requests)
+        permissions = await self.prompt(d, request(cx.PERMISSIONS, permissions=profile, reason="Count fruit"))
+        p, = permissions.questions
+        self.assertEqual(p.title, "Would you like to grant these permissions?")
+        self.assertEqual(p.note, "Count fruit")
+        self.assertEqual(p.warning, q.warning)
+        self.assertFalse(p.detail)
+        self.assertEqual([o.label for o in p.options], ["Yes, grant these permissions for this turn",
+                                                        "No, continue without permissions"])
+
+    async def test_edits_show_unified_diff_and_file_scope(self):
+        d = await self.join()
+        changes = [dict(path="trees", kind=dict(type="update", move_path="plants"), diff="@@ -1 +1 @@\n-oak\n+pear"),
+                   dict(path="fruit", kind=dict(type="add"), diff="apple\nplum\n"),
+                   dict(path="seeds", kind=dict(type="delete"), diff="pips\n"),
+                   dict(path="notes", kind=dict(type="update"), diff="--- a/notes\n+++ b/notes\n@@ -1 +1 @@\n-a\n+b\n")]
+        self.fake.emit(event("item/started", item=dict(type="fileChange", id="flower", changes=changes)))
+        req = await self.prompt(d, request(cx.FILE, reason="Sort the harvest"))
+        q, = req.questions
+        self.assertEqual(q.title, "Would you like to make the following edits?")
+        self.assertEqual(q.detail, "trees\nplants\nfruit\nseeds\nnotes")
+        self.assertEqual(q.note, "Sort the harvest")
+        self.assertEqual(q.options, (YES, Option("acceptForSession", "Yes, and don't ask again for these files",
+                                                 "accept_more", "a"), STOP))
+        self.assertEqual(q.diff, "--- a/trees\n+++ b/plants\n@@ -1 +1 @@\n-oak\n+pear\n"
+                         "--- /dev/null\n+++ b/fruit\n@@ -0,0 +1,2 @@\n+apple\n+plum\n"
+                         "--- a/seeds\n+++ /dev/null\n@@ -1,1 +0,0 @@\n-pips\n"
+                         "--- a/notes\n+++ b/notes\n@@ -1 +1 @@\n-a\n+b\n")
+        await d.answer(req.id, (Answer(q.id, ("acceptForSession",)),))
+        self.assertEqual(self.fake.replies[-1]["result"], dict(decision="acceptForSession"))
+        grant = await self.prompt(d, request(cx.FILE, grantRoot="/garden"))
+        g, = grant.questions
+        self.assertEqual(g.note, "Apply proposed file edits")
+        self.assertIn("/garden", g.warning)
+        self.assertEqual(g.options[0].role, "accept_more")
+
+    async def test_late_patch_updates_in_place_and_invalidates_old_answers(self):
+        d = await self.join()
+        old = await self.prompt(d, request(cx.FILE))
+        self.assertFalse(d.can & {"requests", "answer"})
+        with self.assertRaisesRegex(Reject, "unavailable"):
+            await d.answer(old.id, (Answer("decision", ("accept",)),))
+        self.fake.ask(request(number=9, **COMMAND))
+        await until(lambda: len(d.requests) == 2)
+        other = list(d.requests.values())[1]
+        for fruit in ("apple", "plum"):
+            change = dict(path="notes", kind=dict(type="add"), diff=fruit)
+            patch = event("item/fileChange/patchUpdated", itemId="flower", changes=[change])
+            self.fake.emit(patch)
+            await until(lambda: old.id not in d.requests)
+            first, second = d.requests.values()
+            self.assertEqual(d.can, ABILITIES)
+            self.assertIs(other, second)
+            self.assertEqual(first.questions[0].detail, "notes")
+            self.assertTrue(first.questions[0].diff.endswith("+" + fruit + "\n"))
+            with self.assertRaisesRegex(Reject, "prompt_changed"):
+                await d.answer(old.id, (Answer("decision", ("accept",)),))
+            self.assertFalse(self.fake.replies)
+            old = first
+        self.fake.emit(patch)
+        self.fake.resolve(9)
+        await until(lambda: len(d.requests) == 1)
+        self.assertIs(d.requests[first.id], first)
+        await d.answer(first.id, (Answer("decision", ("cancel",)),))
+        self.assertEqual(self.fake.replies, [dict(id=8, result=dict(decision="cancel"))])
+
+    async def test_diff_limit_is_in_bytes_at_last_whole_line(self):
+        d = await self.join()
+        line = "+梨" * 8 + "\n"
+        changes = [dict(path="list", kind=dict(type="update"), diff="@@ -1 +1 @@\n" + line * 1200),
+                   dict(path="extra", kind=dict(type="add"), diff="later")]
+        self.fake.emit(event("item/started", item=dict(type="fileChange", id="flower", changes=changes)))
+        req = await self.prompt(d, request(cx.FILE))
+        q, = req.questions
+        self.assertEqual(q.detail, "list\nextra")
+        self.assertTrue(q.diff.endswith(line))
+        self.assertLessEqual(len(q.diff.encode()), 32768)
+        self.assertGreater(len((q.diff + line).encode()), 32768)
+
+    async def test_grouped_multiselect_and_free_text(self):
+        d = await self.join()
+        options = [dict(label="Apple", description="red"), dict(label="Pear", description="green")]
+        msg = request(cx.INPUT, questions=[dict(id="fruit", question="Which?", header="Fruit", options=options,
+                                                multiSelect=True, isOther=True),
+                                           dict(id="how", question="How many?", options=None)])
+        req = await self.prompt(d, msg)
+        self.assertTrue(req.questions[0].multi)
+        self.assertEqual(req.questions[0].options[0].hint, "red")
+        first = Answer("fruit", ("2", "1"), "Lime")
+        with self.assertRaises(Reject):
+            await d.answer(req.id, (first,))
+        with self.assertRaises(Reject):
+            await d.answer(req.id, (first, first))
+        self.assertFalse(self.fake.replies)
+        await d.answer(req.id, (Answer("how", text="3"), first))
+        self.assertEqual(self.fake.replies[0]["result"], dict(answers={
+            "fruit": dict(answers=["Apple", "Pear", "Lime"]), "how": dict(answers=["3"])}))
+
+    async def test_async_recovered_and_answered_like_terminal(self):
+        self.fake.threads[SID] = thread(status=ACTIVE)
+        self.fake.turns[SID] = [dict(TURN, items=[ASYNC_ITEM])]
+        d = await self.join()
+        req, = d.requests.values()
+        one, two = req.questions
+        self.assertEqual(one.id, '["request_user_input_async","call_a",0]')
+        await d.answer(req.id, (Answer(two.id, text="Three"), Answer(one.id, ("2",))))
+        expected = ('<send_user_message_question_reply>\n'
+                    r'[{"answer":"Pear","question":"Fruit?","questionItemId":"[\"request_user_input_async\",\"call_a\",0]"},'
+                    r'{"answer":"Three","question":"How many?","questionItemId":"[\"request_user_input_async\",\"call_a\",1]"}]'
+                    '\n</send_user_message_question_reply>')
+        self.assertEqual(self.fake.calls("turn/steer")[0]["input"][0]["text"], expected)
+        self.assertFalse(d.requests or self.fake.replies)
+        self.fake.emit(event("item/completed", turnId="spring", item=dict(ASYNC_ITEM, id="call_b")))
+        await until(lambda: d.requests)
+        old, = d.requests.values()
+        self.fake.emit(event("item/completed", turnId="spring", item=dict(type="userMessage", id="u1",
+                             content=[dict(type="text", text=expected.replace("call_a", "call_b"))])))
+        await until(lambda: not d.requests)
+        with self.assertRaises(Reject):
+            await d.answer(old.id, ())
+
+    async def test_unknown_and_plan_stay_on_screen(self):
+        d = await self.join()
+        for msg in (request("item/new/requestApproval"), request(command="date", availableDecisions=["future"]),
+                    request(cx.INPUT, questions=[dict(id="secret", question="Code?", isSecret=True)])):
+            self.fake.ask(msg)
+            await until(lambda: not d.attached)
+            self.assertFalse(d.can or self.server.backends)
+            self.fake.resolve(msg["id"])
+            await until(lambda: d.attached)
+        self.assertFalse(self.fake.replies)
+        self.fake.emit(event("item/completed", item=dict(type="plan", id="v1", text="plant seeds")))
+        await until(lambda: "requests" not in d.can)
+        self.assertNotIn("answer", d.can)
+        self.fake.emit(event("turn/started", turn=TURN))
+        await until(lambda: d.can == ABILITIES)
+
+    async def test_two_clients_first_response_wins(self):
+        d = await self.join()
+        async with cx.CodexServer(lambda tid: None) as other:
+            other.update({TARGET.terminal_id: TARGET})
+            await until(lambda: other.backends)
+            peer = other.backends[TARGET.terminal_id]
+            req = await self.prompt(d, request(**COMMAND))
+            await until(lambda: peer.requests)
+            peer_req, = peer.requests.values()
+            await peer.answer(peer_req.id, (Answer("decision", ("cancel",)),))
+            await until(lambda: not d.requests)
+            with self.assertRaisesRegex(Reject, "prompt_changed"):
+                await d.answer(req.id, (Answer("decision", ("accept",)),))
+            self.assertEqual(len(self.fake.replies), 1)
+            req = await self.prompt(d, request(**COMMAND))
+            self.assertNotEqual(req.id, peer_req.id)
+            self.fake.resolve(8)
+            await until(lambda: not d.requests and not peer.requests)
+
+    async def test_before_write_replay_and_id_reuse_on_restart(self):
+        self.fake.replay_first = True
+        self.fake.threads[SID] = thread(status=WAITING)
+        self.fake.turns[SID] = [TURN]
+        d = await self.join()
+        original = await self.prompt(d, request(**COMMAND))
+        self.fake.writers[0].close()
+        await until(lambda: not d.attached)
+        with self.assertRaises(Reject):
+            await d.answer(original.id, (Answer("decision", ("accept",)),))
+        await until(lambda: self.server.backends)
+        d = self.server.backends[TARGET.terminal_id]
+        replay, = d.requests.values()
+        self.assertNotEqual(replay.id, original.id)
+        self.assertEqual(d.turn, "spring")
+        self.fake.writers[0].close()
+        self.fake.open[8] = request(command="date", availableDecisions=["cancel"])
+        await until(lambda: not d.attached)
+        await until(lambda: self.server.backends)
+        after = self.server.backends[TARGET.terminal_id]
+        replacement, = after.requests.values()
+        self.assertEqual(replacement.questions[0].detail, "date")
+        with self.assertRaises(Reject):
+            await after.answer(replay.id, (Answer("decision", ("cancel",)),))
+        self.assertFalse(self.fake.replies)
+
+    async def test_lost_after_write_is_never_repeated(self):
+        d = await self.join()
+        self.fake.fault["turn/start"] = "lost"
+        with self.assertRaises(Uncertain):
+            await d.send("Pick", (), "unique001")
+        await until(lambda: not d.attached)
+        await until(lambda: self.server.backends)
+        self.assertEqual(len(self.fake.calls("turn/start")), 1)
+        with self.assertRaises(Reject):
+            await d.send("Pick", (), "unique001")
+
+    async def test_dropped_approval_acknowledgement(self):
+        d = await self.join()
+        req = await self.prompt(d, request(**COMMAND))
+        self.fake.fault[None] = "lost"
+        with self.assertRaises(Uncertain):
+            await d.answer(req.id, (Answer("decision", ("accept",)),))
+        await until(lambda: not d.attached)
+        await until(lambda: self.server.backends)
+        self.assertEqual(len(self.fake.replies), 1)
+        after = self.server.backends[TARGET.terminal_id]
+        self.assertNotIn(req.id, after.requests)
+        self.assertEqual(len(after.requests), 1)
+
+    async def test_never_confirmed_and_cancellation(self):
+        d = await self.join()
+        self.fake.fault["thread/settings/update"] = "silent"
+        with self.assertRaises(Uncertain):
+            await d.set_engine(None, "low")
+        await until(lambda: not d.attached)
+        await until(lambda: self.server.backends)
+        self.assertEqual(len(self.fake.calls("thread/settings/update")), 1)
+        d = self.server.backends[TARGET.terminal_id]
+        req = await self.prompt(d, request(**COMMAND))
+        self.fake.fault[None] = "silent"
+        task = asyncio.create_task(d.answer(req.id, (Answer("decision", ("cancel",)),)))
+        await until(lambda: self.fake.replies)
+        with self.assertRaisesRegex(Reject, "busy"):
+            await d.answer(req.id, (Answer("decision", ("cancel",)),))
+        task.cancel()
+        with self.assertRaises(Uncertain):
+            await task
+        self.assertEqual(len(self.fake.replies), 1)
+
+    async def test_queue_unsupported_and_explicit_error(self):
+        self.fake.fault["thread/queue/list"] = "reject"
+        self.fake.fault["turn/start"] = "reject"
+        d = await self.join()
+        self.assertEqual(d.can, ABILITIES - {"queue"})
+        with self.assertRaises(Reject):
+            await d.send("Pick", (), "unique002")
+        self.assertIsNone(d.turn)
+        self.assertEqual(d.can, ABILITIES - {"queue", "send", "files"})
+        self.fake.emit(event("turn/started", turn=TURN))
+        await until(lambda: d.turn == "spring")
+        self.assertIn("send", d.can)
+        self.fake.fault["thread/settings/update"] = "reject"
+        with self.assertRaises(Reject):
+            await d.set_engine(None, "low")
+        self.assertNotIn("engine", d.can)
+        self.assertIn("stop", d.can)
+
+    async def test_internal_error_does_not_authorize_a_retry(self):
+        d = await self.join()
+        self.fake.fault["turn/start"] = "internal"
+        with self.assertRaises(Uncertain):
+            await d.send("Pick", (), "unique003")
+        await until(lambda: not d.attached)
+        await until(lambda: self.server.backends)
+        self.assertEqual(len(self.fake.calls("turn/start")), 1)
+
+    async def test_no_publication_until_replay_and_read_barrier(self):
+        self.fake.replay_first = True
+        self.fake.threads[SID] = thread(status=WAITING)
+        self.fake.open[8] = request(**COMMAND)
+        self.fake.fault["thread/queue/list"] = "silent"
+        self.server.update({TARGET.terminal_id: TARGET})
+        await until(lambda: self.fake.calls("thread/queue/list"))
+        self.assertFalse(self.server.backends or self.changes)
+        self.fake.resolve(8)
+        self.fake.threads[SID] = thread()
+        self.fake.fault.clear()
+        self.fake.writers[0].close()
+        await until(lambda: self.server.backends)
+        self.assertFalse(self.server.backends[TARGET.terminal_id].requests)
+        self.assertFalse(self.fake.replies)
+
+    async def test_partial_terminal_answer_invalidates_group(self):
+        d = await self.join()
+        self.fake.emit(event("turn/started", turn=TURN))
+        self.fake.emit(event("item/completed", turnId="spring", item=ASYNC_ITEM))
+        await until(lambda: d.requests)
+        original, = d.requests.values()
+        one, two = original.questions
+        text = cx._async_text([one], {one.id: dict(answers=["Pear"])})
+        self.fake.emit(event("item/completed", turnId="spring", item=dict(type="userMessage", id="u1",
+                             content=[dict(type="text", text=text)])))
+        await until(lambda: original.id not in d.requests)
+        new, = d.requests.values()
+        self.assertEqual(new.questions, (two,))
+        with self.assertRaisesRegex(Reject, "prompt_changed"):
+            await d.answer(original.id, (Answer(one.id, ("1",)), Answer(two.id, text="Five")))
+        await d.answer(new.id, (Answer(two.id, text="Five"),))
+        self.assertEqual(len(self.fake.calls("turn/steer")), 1)
+
+    async def test_async_disappears_at_end_interrupt_and_idle_even_with_late_items(self):
+        d = await self.join()
+        for end in (event("turn/completed", turn=dict(TURN, status="completed")),
+                    event("turn/completed", turn=dict(TURN, status="interrupted")),
+                    event("turn/completed", turn=dict(TURN, status="failed")),
+                    event("thread/status/changed", status=dict(type="idle"))):
+            self.fake.emit(event("turn/started", turn=TURN))
+            item = event("item/completed", turnId="spring", item=ASYNC_ITEM)
+            self.fake.emit(item)
+            await until(lambda: d.requests)
+            req, = d.requests.values()
+            self.fake.emit(end)
+            self.fake.emit(item)
+            await until(lambda: d.state == "idle")
+            with self.assertRaisesRegex(Reject, "prompt_changed"):
+                await d.answer(req.id, ())
+            self.assertFalse(d.requests)
+        self.assertFalse(self.fake.calls("turn/start") or self.fake.calls("turn/steer"))
+        await d.send("Another crop", (), "fresh-next")
+        self.assertEqual(len(self.fake.calls("turn/start")), 1)
+
+    async def test_finished_transcript_and_reopened_terminal_do_not_restore_questions(self):
+        self.fake.turns[SID] = [dict(TURN, status="completed", items=[ASYNC_ITEM])]
+        d = await self.join()
+        self.assertFalse(d.requests)
+        self.assertEqual(d.state, "idle")
+        self.fake.threads[SID] = thread(status=ACTIVE)
+        self.fake.turns[SID] = [dict(TURN, items=[ASYNC_ITEM])]
+        new = await self.join(replace(TARGET, pid=51, started_at=111))
+        self.assertFalse(d.attached)
+        self.assertEqual(new.state, "working")
+        self.assertFalse(new.requests)
+        self.fake.emit(event("turn/started", turn=dict(TURN, id="summer")))
+        self.fake.emit(event("item/completed", turnId="spring", item=ASYNC_ITEM))
+        await until(lambda: new.turn == "summer")
+        self.assertFalse(new.requests)
+
+    async def test_ordinary_steer_allowed_and_terminal_submission_dismisses(self):
+        self.fake.threads[SID] = thread(status=ACTIVE)
+        self.fake.turns[SID] = [dict(TURN, items=[ASYNC_ITEM])]
+        d = await self.join()
+        original, = d.requests.values()
+        # Even a much older question has no 30-second expiry.
+        self.assertEqual(d.state, "needs_you")
+        await d.send("Carry on", (), "phone200")
+        sent, = self.fake.calls("turn/steer")
+        self.assertEqual(sent["expectedTurnId"], "spring")
+        message = dict(type="userMessage", id="u2", clientId="phone200", content=sent["input"])
+        self.fake.emit(event("item/completed", turnId="spring", item=message))
+        await until(lambda: d.echoes.get("phone200") == "u2")
+        self.assertIn(original.id, d.requests)
+        self.fake.ask(request(**COMMAND))
+        await until(lambda: len(d.requests) == 2)
+        with self.assertRaisesRegex(Reject, "prompt_pending"):
+            await d.send("More", (), "phone201")
+        self.fake.emit(event("item/completed", turnId="spring", item=dict(message, id="u3", clientId="terminal")))
+        await until(lambda: len(d.requests) == 1)
+        self.assertEqual(next(iter(d.requests.values())).kind, "approval")
+        self.fake.resolve(8)
+        await until(lambda: d.state == "working")
+        self.assertEqual(len(self.fake.calls("turn/steer")), 1)
+        self.assertFalse(self.fake.replies)
+
+    async def test_async_rejoin_after_ordinary_terminal_message(self):
+        self.fake.threads[SID] = thread(status=ACTIVE)
+        self.fake.turns[SID] = [dict(TURN, items=[ASYNC_ITEM, dict(type="userMessage", id="u4",
+                                     content=[dict(type="text", text="Carry on")])])]
+        d = await self.join()
+        self.assertFalse(d.requests)
+        self.assertEqual(d.turn, "spring")
+
+    async def test_only_blocking_questions_prevent_sends(self):
+        d = await self.join()
+        self.fake.emit(event("turn/started", turn=TURN))
+        question = dict(id="crop", question="Which fruit?")
+        await self.prompt(d, request(cx.INPUT, isBlocking=False, questions=[question]))
+        await d.send("More", (), "phone301")
+        self.fake.ask(request(cx.INPUT, number=9, isBlocking=True, questions=[question]))
+        await until(lambda: len(d.requests) == 2)
+        with self.assertRaisesRegex(Reject, "prompt_pending"):
+            await d.send("More", (), "phone302")
+        self.assertEqual(len(self.fake.calls("turn/steer")), 1)
+
+    async def test_unrecognized_async_question_only_affects_its_own_turn(self):
+        d = await self.join()
+        self.fake.emit(event("turn/started", turn=TURN))
+        self.fake.emit(event("item/completed", turnId="spring", item=dict(ASYNC_ITEM, questions=[{}])))
+        await until(lambda: not d.attached)
+        self.fake.emit(event("turn/completed", turn=dict(TURN, status="completed")))
+        await until(lambda: d.attached)
+        self.assertEqual(d.state, "idle")
+        self.assertFalse(self.fake.replies)
+
+    async def test_missing_socket_recovers(self):
+        self.socket.close()
+        await self.socket.wait_closed()
+        self.server.update({TARGET.terminal_id: TARGET})
+        await asyncio.sleep(.08)
+        self.assertFalse(self.server.backends or self.changes)
+        self.socket = await asyncio.start_unix_server(self.fake.serve, self.path)
+        await until(lambda: self.server.backends)
+        self.assertEqual(len(self.fake.calls("thread/resume")), 1)
+
+    async def test_fragments_ping_and_dead_server(self):
+        self.enterContext(patch.object(cx, "PING", .05))
+        d = await self.join()
+        payload = json.dumps(event("turn/started", turn=TURN)).encode()
+        self.fake.raw(frame(payload[:8], final=False) + frame(b"alive", 9) + frame(payload[8:], 0))
+        await until(lambda: d.turn == "spring" and self.fake.pongs and self.fake.pings)
+        self.assertEqual(self.fake.pongs, [b"alive"])
+        self.fake.heartbeat = False
+        await until(lambda: not d.attached)
+
+    async def test_garbage_oversize_mask_and_continuation(self):
+        for payload in (frame(b"bad json"), frame(b"[]"), b"\x81\x7f" + struct.pack("!Q", cx.LIMIT + 1),
+                        b"\x81\x80", frame(b"", 0)):
+            d = await self.join()
+            self.fake.raw(payload)
+            await until(lambda: not d.attached)
+        self.assertFalse(self.fake.replies)
+
+    async def test_bad_handshake_then_another_version_then_return(self):
+        self.fake.bad_accept = True
+        self.fake.version = "0.179.0"
+        self.server.update({TARGET.terminal_id: TARGET})
+        await until(lambda: self.fake.connections and not self.fake.writers)
+        self.assertFalse(self.fake.seen or self.server.backends)
+        self.fake.bad_accept = False
+        await until(lambda: self.fake.calls("initialize") and not self.fake.writers)
+        self.assertFalse(self.fake.calls("thread/resume") or self.server.backends)
+        self.assertEqual(self.server.unavailable, {TARGET.terminal_id: "version 0.179.0"})
+        self.fake.version = "0.180.0"
+        await until(lambda: self.server.backends)
+        self.assertEqual(self.server.unavailable, {})
+        self.assertEqual(len(self.fake.calls("thread/resume")), 1)
+
+    def install_cli(self, version, bundle, *, delay=0):
+        self.cli.write_text(f"""#!{sys.executable}
+import os, sys, time
+from pathlib import Path
+assert os.environ["HOME"] == os.environ["CODEX_HOME"]
+assert Path(os.environ["HOME"]).samefile(Path.cwd())
+assert not Path.cwd().stat().st_mode & 0o077
+if sys.argv[1:] == ["--version"]:
+    print("codex-cli {version}")
+else:
+    assert sys.argv[1:-1] == ["app-server", "generate-json-schema", "--experimental", "--out"]
+    out = Path(sys.argv[-1])
+    assert out.parent.samefile(Path.cwd())
+    with Path(__file__).with_suffix(".count").open("a") as f:
+        f.write("g")
+    time.sleep({delay})
+    out.mkdir()
+    (out / "codex_app_server_protocol.schemas.json").write_text({json.dumps(bundle)!r})
+""")
+        self.cli.chmod(0o700)
+
+    async def test_new_version_matches_once_off_loop_even_across_reconnect(self):
+        self.fake.version = "0.181.1"
+        self.install_cli(self.fake.version, schema())
+        self.enterContext(patch.object(cx, "SCHEMA_DIGEST", cx._schema_digest(schema())))
+        main = threading.get_ident()
+        generator = cx._cli_matches
+        observed = []
+
+        def check(version):
+            observed.append(threading.get_ident())
+            return generator(version)
+
+        self.enterContext(patch.object(cx, "_cli_matches", check))
+        d = await self.join()
+        self.fake.writers[0].close()
+        await until(lambda: not d.attached)
+        await until(lambda: self.server.backends)
+        self.assertEqual(self.server.unavailable, {})
+        self.assertEqual(len(observed), 1)
+        self.assertNotEqual(observed[0], main)
+        self.assertEqual(self.cli.with_suffix(".count").read_text(), "g")
+
+    async def test_different_contract_and_mismatched_binary(self):
+        self.fake.version = "0.181.0"
+        changed = schema()
+        changed["definitions"]["v2"]["Leaf"]["type"] = "integer"
+        self.install_cli(self.fake.version, changed)
+        self.enterContext(patch.object(cx, "SCHEMA_DIGEST", cx._schema_digest(schema())))
+        self.server.update({TARGET.terminal_id: TARGET})
+        await until(lambda: self.server.unavailable.get(TARGET.terminal_id) == "version 0.181.0")
+        self.server.update({SECOND.terminal_id: SECOND})
+        self.assertEqual(self.server.unavailable, {SECOND.terminal_id: "version 0.181.0"})
+        await until(lambda: len(self.fake.calls("initialize")) >= 2)
+        self.fake.version = "0.182.0"
+        await until(lambda: self.server.unavailable.get(SECOND.terminal_id) == "version 0.182.0")
+        self.assertEqual(self.cli.with_suffix(".count").read_text(), "g")
+        self.assertFalse(self.fake.calls("thread/resume") or self.server.backends)
+
+    async def test_schema_timeout_is_cached_and_unknown_agent_is_redacted(self):
+        self.enterContext(patch.object(cx, "SCHEMA_TIMEOUT", 1.5))
+        self.install_cli("0.190.0", schema(), delay=6)
+        provider = cx.CodexServer(self.changes.append)
+        provider.update({TARGET.terminal_id: TARGET, SECOND.terminal_id: SECOND})
+        self.assertFalse(await asyncio.wait_for(provider._compatible("client/0.190.0"), 4))
+        self.assertEqual(provider.unavailable, {TARGET.terminal_id: "version 0.190.0",
+                                                SECOND.terminal_id: "version 0.190.0"})
+        self.assertFalse(await provider._compatible("client/0.190.0"))
+        self.assertEqual(self.cli.with_suffix(".count").read_text(), "g")
+        self.assertFalse(await provider._compatible("bad user agent"))
+        self.assertEqual(provider.unavailable[TARGET.terminal_id], "version unknown")
+        self.assertTrue(await provider._compatible("client/0.180.9"))
+        self.assertEqual(provider.unavailable, {})
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,0 +1,713 @@
+"""Provider handoffs. Invented panes and messages, private real ledger and arbiter."""
+import asyncio
+from dataclasses import replace
+import os
+from pathlib import Path
+import sys
+import tempfile
+from types import SimpleNamespace
+import unittest
+from unittest.mock import AsyncMock, patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import arbiter
+from actions import Action
+from backend import ABILITIES, Answer, Option, Question, Queued, Request, Uncertain
+from engines import Change, Engines
+from feeds import Feeds
+import herdr
+from inbox import Inbox
+from ledger import Ledger
+from readers import Reader
+from sessions import SCREEN, PROVIDERS, target
+from wire import Reject, action, now
+
+TID = "term_garden"
+ASK = Request("review", "approval", (Question("permission", "Water plants?", (
+    Option("once", "Once", "accept"), Option("later", "Later", "reject"))),))
+
+
+class FakeBackend:
+    def __init__(self, pane):
+        self.target = pane
+        self.conversation = pane.session_id or "garden"
+        self.state, self.turn = "idle", None
+        self.can = ABILITIES
+        self.requests, self.queued, self.echoes = {}, (), {}
+        self.calls = []
+        self.after_write = self.refusal = None
+
+    async def call(self, kind, *params):
+        if self.refusal:
+            raise self.refusal
+        self.calls.append((kind, *params))
+        if self.after_write:
+            self.after_write()
+
+    async def send(self, text, files, nonce):
+        await self.call("send", text, files, nonce)
+
+    async def answer(self, request_id, answers):
+        await self.call("answer", request_id, answers)
+
+    async def stop(self, turn):
+        await self.call("stop", turn)
+
+    async def set_engine(self, model, effort):
+        await self.call("engine", model, effort)
+
+
+class FakeProvider:
+    def __init__(self, changed):
+        self.changed = changed
+        self.backends = {}
+        self.unavailable = {}
+        self.updates = []
+        self.closed = False
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *exc):
+        self.closed = True
+
+    def update(self, targets):
+        self.updates.append(dict(targets))
+        for tid in self.backends.keys() - targets.keys():
+            self.backends.pop(tid)
+            self.changed(tid)
+        for tid, value in targets.items():
+            if tid not in self.backends or self.backends[tid].target != value:
+                self.backends[tid] = FakeBackend(value)
+            self.changed(tid)
+
+    def drop(self):
+        self.backends.pop(TID, None)
+        self.changed(TID)
+
+    def attach(self, backend):
+        self.unavailable.pop(TID, None)
+        self.backends[TID] = backend
+        self.changed(TID)
+
+
+class Bridge:
+    def __init__(self, root):
+        self.loop = asyncio.get_running_loop()
+        self.phone = self.serial = 1
+        self.stop = asyncio.Event()
+        self.acting = set()
+        self.locks = {}
+        self.feeds = Feeds(self)
+        self.crews = SimpleNamespace(counts=lambda p: {}, refresh=asyncio.Event())
+        self.engines = Engines(self)
+        self.engines.models = AsyncMock(return_value=[dict(model="sun", label="Sun", efforts=["low"])])
+        self.inbox = Inbox(self)
+        self.inbox.live.set()
+        self.files = SimpleNamespace(call=self.io, claim=self.files_claim, release=self.files_release)
+        self.tokens = set()
+        self.messages = []
+        self.at_reserve = self.at_complete = None
+        with patch.dict(os.environ, HERDR_LINK_STATE=str(root)):
+            self.ledger = Ledger()
+
+    def files_claim(self, tokens, nonce):
+        self.tokens.add(nonce)
+        return [("flower.png", "image/png")]
+
+    def files_release(self, nonce):
+        self.tokens.remove(nonce)
+
+    async def io(self, fn, *args, **kw):
+        return fn(*args, **kw)
+
+    slow = io
+
+    def lock(self, kind, tid):
+        return self.locks.setdefault((kind, tid), asyncio.Lock())
+
+    def send(self, message, **kwargs):
+        self.messages.append(message)
+
+    async def persist(self, method, *args):
+        if method == "complete" and self.at_complete:
+            self.at_complete()
+        value = getattr(self.ledger, method)(*args)
+        if method == "reserve" and self.at_reserve:
+            self.at_reserve()
+        return value
+
+
+def pane(kind="codex", status="idle", sid="garden"):
+    return herdr._panes(dict(panes=[dict(terminal_id=TID, pane_id="p", agent=kind, cwd="/garden",
+                                        agent_status=status,
+                                        agent_session=dict(kind="id", value=sid) if sid else None)]))[TID]
+
+
+class Sessions(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.enterContext(patch.object(arbiter, "directory", return_value=self.root))
+        self.enterContext(patch.object(herdr, "foreground", return_value=17))
+        self.enterContext(patch.object(herdr, "process", return_value={
+            "foreground_processes": [dict(pid=17, name="codex", argv=["codex"], started_at=1.5)]}))
+        self.enterContext(patch.object(herdr, "resolve", side_effect=lambda tid: self.p.copy()))
+        self.api = self.enterContext(patch.object(herdr, "api", side_effect=AssertionError("unexpected screen I/O")))
+        self.enterContext(patch.dict(sys.modules, {module: SimpleNamespace(**{name: FakeProvider})
+                                                 for module, name, _ in PROVIDERS.values()}))
+        self.p = pane()
+        self.count = 0
+        self.w, self.provider = await self.open("phone")
+        self.b = self.provider.backends[TID]
+        self.s = self.w.inbox.sessions.panes[TID]
+
+    async def open(self, name, kind="codex"):
+        worker = Bridge(self.root / name)
+        self.addCleanup(worker.ledger.close)
+        worker.inbox.apply({TID: self.p.copy()}, set())
+        manager = worker.inbox.sessions
+        job = asyncio.create_task(manager.serve(kind))
+
+        async def close():
+            job.cancel()
+            await asyncio.gather(job, return_exceptions=True)
+
+        self.addAsyncCleanup(close)
+        await asyncio.sleep(0)
+        provider = manager.providers[kind]
+        self.assertIn(TID, provider.backends)
+        return worker, provider
+
+    def card(self, worker=None):
+        inbox = (worker or self.w).inbox
+        return inbox.card(TID, inbox.panes[TID])
+
+    def op(self, kind, worker=None, **extra):
+        worker = worker or self.w
+        self.count += 1
+        data = dict(type=kind, id=TID, nonce=f"flower_{self.count:04}")
+        card = self.card(worker)
+        if kind in ("send", "engine.set"):
+            data.update(agent=card["agent"], key=card["key"])
+        if kind == "send":
+            data.update(text="water", madeAt=now(), mode="submit")
+        if kind == "answer":
+            prompt = card["prompt"]
+            data.update(prompt=prompt["id"], fp=prompt["fp"])
+            if not extra:
+                data.update(option="1")
+        if kind == "engine.set":
+            data.update(model="sun", effort="low")
+        data.update(extra)
+        return (Change if kind == "engine.set" else Action)(worker, action(data))
+
+    def change(self):
+        self.provider.changed(TID)
+
+    def cycle(self):
+        self.provider.drop()
+        self.provider.attach(self.b)
+
+    async def test_status_updates_and_optional_providers(self):
+        original = self.s.driver
+        for status in ("working", "blocked", "done", "idle", "unknown"):
+            self.w.inbox.apply({TID: pane(status=status)}, set())
+            value = self.provider.updates[-1][TID]
+            self.assertEqual(value.agent_status, status if status != "unknown" else "")
+            self.assertEqual(value, self.b.target)
+            self.assertIs(self.s.driver, original)
+        self.assertEqual((value.session_id, value.pid, value.group, value.argv), ("garden", 17, 17, ("codex",)))
+        self.assertIsNone(target(dict(self.p, codex_watch=True)).session_id)
+        for kind in ("claude", "agy"):
+            self.p = pane(kind)
+            worker, provider = await self.open(kind, kind)
+            self.assertEqual((await self.op("send", worker).execute())["status"], "delivered")
+            self.assertEqual(provider.backends[TID].calls[0][0], "send")
+            worker.inbox.apply({}, set())
+            self.assertFalse(provider.backends)
+        self.w.inbox.apply({TID: pane("agy")}, set())
+        with patch("sessions.importlib.import_module", side_effect=RuntimeError):
+            await self.w.inbox.sessions.serve("agy")
+        self.assertIs(self.w.inbox.sessions.panes[TID].driver, SCREEN)
+
+    async def test_ability_by_ability(self):
+        self.b.turn = "run"
+        self.b.state = "working"
+        self.b.queued = (Queued("q", "seed", "flower_01"),)
+        for ability in sorted(ABILITIES):
+            with self.subTest(ability=ability):
+                self.b.can = frozenset([ability])
+                self.b.requests = {ASK.id: ASK} if ability in ("requests", "answer") else {}
+                self.change()
+                card = self.card()
+                self.assertEqual(card["turn"], "working" if ability == "turn" else "idle")
+                self.assertEqual("prompt" in card, ability == "requests")
+                self.assertEqual(self.s.queued, self.b.queued if ability == "queue" else ())
+                self.assertNotIn("queued", card)
+                if ability == "requests":
+                    self.assertEqual((await self.op("answer").execute())["code"], "unavailable")
+                for action_kind in ("send", "engine.set", "stop"):
+                    op = self.op(action_kind)
+                    if action_kind.split(".")[0] == ability:
+                        self.assertEqual((await op.execute())["status"], "delivered")
+                    else:
+                        self.assertIs(self.s.reserve(op), SCREEN)
+                        self.w.engines.changes.discard(op)
+                files = self.op("send", files=["f_" + "0"*32])
+                self.assertIs(self.s.reserve(files), SCREEN)
+        self.assertEqual(sorted(c[0] for c in self.b.calls), ["engine", "send", "stop"])
+        self.b.can = frozenset({"requests", "answer"})
+        self.b.requests = {ASK.id: ASK}
+        self.change()
+        self.assertEqual((await self.op("answer").execute())["status"], "delivered")
+        self.assertEqual(self.b.calls[-1], ("answer", ASK.id, (Answer("permission", ("once",)),)))
+        self.api.assert_not_called()
+
+    async def test_unavailable_is_local(self):
+        self.assertEqual(self.s.unavailable, "")
+        self.provider.unavailable[TID] = "older version"
+        self.provider.drop()
+        self.assertIs(self.s.driver, SCREEN)
+        self.assertEqual(self.s.unavailable, "older version")
+        self.assertNotIn("unavailable", self.card())
+        self.assertNotIn("older version", str(self.card()))
+        self.provider.unavailable[TID] = "offline"
+        self.change()
+        self.assertEqual(self.s.unavailable, "offline")
+        self.provider.attach(self.b)
+        self.assertEqual(self.s.unavailable, "")
+
+    async def test_reservation_and_replay(self):
+        for kind in ("send", "files", "answer", "stop", "engine.set"):
+            for point in ("before", "reserved", "written", "uncertain", "result"):
+                with self.subTest(kind=kind, point=point):
+                    self.b.turn = "run" if kind == "stop" else None
+                    self.b.requests = {}
+                    if kind == "answer":
+                        req = replace(ASK, id=f"ask-{self.count}")
+                        self.b.requests[req.id] = req
+                    self.change()
+                    op = self.op("send", files=["f_"+"a"*32]) if kind == "files" else self.op(kind)
+                    calls = len(self.b.calls)
+                    if point == "before":
+                        self.cycle()
+                    self.w.at_reserve = self.cycle if point == "reserved" else None
+                    self.w.at_complete = self.cycle if point == "result" else None
+
+                    def uncertain():
+                        self.cycle()
+                        raise Uncertain
+
+                    self.b.after_write = {"written": self.cycle, "uncertain": uncertain}.get(point)
+                    reply = await op.execute()
+                    self.assertEqual(reply["status"], {"reserved": "rejected", "uncertain": "unknown"}.get(point, "delivered"))
+                    self.assertEqual(len(self.b.calls), calls + int(point != "reserved"))
+                    if kind == "files":
+                        self.assertEqual(op.nonce in self.w.tokens, point != "reserved")
+                        if point != "reserved":
+                            self.assertEqual(self.b.calls[-1], ("send", "water", ("flower.png",), op.nonce))
+                    self.provider.drop()
+                    self.assertEqual(await type(op)(self.w, op.data).execute(), reply)
+                    self.provider.attach(self.b)
+                    self.assertEqual(await type(op)(self.w, op.data).execute(), reply)
+                    self.assertEqual(len(self.b.calls), calls + int(point != "reserved"))
+        self.api.assert_not_called()
+
+    async def test_queued_engine_and_loss(self):
+        for loss in (False, True):
+            self.b.turn = "run"
+            self.b.state = "working"
+            self.change()
+            op = self.op("engine.set")
+            task = asyncio.create_task(op.execute())
+            async with asyncio.timeout(1):
+                while op.tid not in self.w.engines.waiting:
+                    await asyncio.sleep(0)
+            self.assertEqual(self.w.messages[-1]["status"], "queued")
+            self.assertEqual(self.card()["engine"]["next"], op.wanted)
+            if loss:
+                self.cycle()
+            self.b.turn = None
+            self.b.state = "idle"
+            self.change()
+            reply = await asyncio.wait_for(task, 1)
+            self.assertEqual(reply["status"], "rejected" if loss else "delivered")
+        self.assertEqual(self.b.calls, [("engine", "sun", "low")])
+        self.api.assert_not_called()
+
+    async def test_queued_engine_waits_through_request(self):
+        self.b.turn, self.b.state = "run", "working"
+        self.change()
+        op = self.op("engine.set")
+        task = asyncio.create_task(op.execute())
+        async with asyncio.timeout(1):
+            while op.tid not in self.w.engines.waiting:
+                await asyncio.sleep(0)
+            self.b.requests = {ASK.id: ASK}
+            self.change()
+            while op.retry.is_set():
+                await asyncio.sleep(0)
+            self.assertFalse(task.done())
+            self.assertEqual((await self.op("answer").execute())["status"], "delivered")
+            self.b.turn, self.b.state, self.b.requests = None, "idle", {}
+            self.change()
+            self.assertEqual((await task)["status"], "delivered")
+        self.assertEqual([call[0] for call in self.b.calls], ["answer", "engine"])
+
+    async def test_screen_reserved_first(self):
+        for kind in ("send", "stop", "answer", "engine.set"):
+            with self.subTest(kind=kind):
+                self.provider.drop()
+                if kind == "answer":
+                    self.w.inbox.prompts[TID] = dict(id="checked", fp="plane")
+                op = self.op(kind)
+                self.w.at_reserve = self.cycle
+                method = "screen_change" if kind == "engine.set" else kind
+                with patch.object(op, method, AsyncMock(side_effect=Reject("busy"))) as screen:
+                    result = await op.execute()
+                self.assertEqual(result["code"], "busy")
+                screen.assert_awaited_once()
+                self.assertIs(op.driver, SCREEN)
+                self.assertFalse(self.b.calls)
+
+    async def test_request_ownership_and_stale_buttons(self):
+        inbox = self.w.inbox
+        self.provider.drop()
+        parsed = SimpleNamespace(prompt=dict(fp="sky", kind="choice"))
+        inbox.observe(self.p, parsed, True, ("appearance", 1, False))
+        old = self.op("answer")
+        self.b.requests = {ASK.id: ASK}
+        self.provider.attach(self.b)
+        shown = self.card()["prompt"]
+        self.assertEqual(shown["assurance"], "bound")
+        self.assertNotIn(TID, inbox.prompts)
+        inbox.observe(self.p, parsed, True, ("appearance", 1, False))
+        self.assertEqual(self.card()["prompt"], shown)
+        self.assertEqual((await old.execute())["code"], "prompt_changed")
+        self.assertEqual((await self.op("send").execute())["code"], "prompt_pending")
+        self.assertEqual((await self.op("answer", option="3").execute())["code"], "invalid")
+        self.assertEqual((await self.op("answer", text="water").execute())["code"], "invalid")
+        self.cycle()
+        self.assertEqual(self.card()["prompt"], shown)
+        stale = self.op("answer")
+        self.b.requests.clear()
+        self.change()
+        self.assertNotIn("prompt", self.card())
+        self.assertEqual((await stale.execute())["code"], "prompt_changed")
+        self.assertFalse(self.b.calls)
+        self.api.assert_not_called()
+
+    async def test_what_holds_it_up_comes_first(self):
+        aside = replace(ASK, id="aside", kind="choice", optional=True, questions=(
+            Question("fruit", "Which fruit?", (Option("a", "Apple"), Option("b", "Pear"))),))
+        self.b.state = "needs_you"
+        self.b.requests = {aside.id: aside}
+        self.change()
+        self.assertEqual(self.card()["prompt"]["title"], "Which fruit?")
+        self.assertEqual((await self.op("send").execute())["status"], "delivered")
+        self.b.requests = {aside.id: aside, ASK.id: ASK}
+        self.change()
+        self.assertEqual(self.card()["prompt"]["title"], "Water plants?")
+        self.assertEqual((await self.op("send").execute())["code"], "prompt_pending")
+        self.assertEqual((await self.op("answer").execute())["status"], "delivered")
+        self.b.requests = {aside.id: aside}
+        self.change()
+        self.assertEqual(self.card()["prompt"]["title"], "Which fruit?")
+        self.assertEqual([call[0] for call in self.b.calls], ["send", "answer"])
+
+    async def test_a_question_it_cannot_show_is_the_screens(self):
+        inbox = self.w.inbox
+        big = replace(ASK, id="big", questions=(replace(ASK.questions[0], detail="x" * 5000),))
+        parsed = SimpleNamespace(prompt=dict(fp="sky", kind="approval"))
+        for requests in ({big.id: big}, {}):  # too large, or announced and never sent
+            with self.subTest(requests=len(requests)):
+                self.b.state, self.b.requests = "needs_you", requests
+                self.change()
+                self.assertEqual(self.card()["state"], "needs_you")
+                self.assertFalse(self.s.pending or self.s.fenced)
+                inbox.observe(self.p, parsed, True, ("appearance", 1, False))
+                self.assertEqual(self.card()["prompt"]["fp"], "sky")
+                self.assertIs(self.s.reserve(self.op("answer")), SCREEN)
+                self.assertEqual((await self.op("send").execute())["code"], "prompt_pending")
+                self.b.state, self.b.requests = "needs_you", {ASK.id: ASK}
+                self.change()
+                self.assertEqual(self.card()["prompt"]["assurance"], "bound")
+                self.assertTrue(self.s.fenced)
+        self.assertFalse(self.b.calls)
+
+    async def test_long_title(self):
+        title = "Which of the fruit " + "trees " * 40 + "first?"
+        self.b.requests = {ASK.id: replace(ASK, questions=(replace(ASK.questions[0], title=title, detail="Now"),))}
+        self.change()
+        prompt = self.card()["prompt"]
+        self.assertLessEqual(len(prompt["title"]), 160)
+        self.assertEqual(prompt["detail"], title + "\n\nNow")
+
+    async def test_nothing_goes_out_while_the_window_changes(self):
+        for left in (False, True):
+            with self.subTest(left=left):
+                calls = len(self.b.calls)
+                self.b.checking, self.b.can = True, ABILITIES - {"send", "files", "answer", "stop", "engine"}
+                self.change()
+                op = self.op("send")
+                self.assertIs(self.s.reserve(op), self.s.driver)  # not typed
+                task = asyncio.create_task(op.execute())
+                await asyncio.sleep(.1)
+                self.assertFalse(task.done() or self.b.calls[calls:])
+                if left:
+                    self.provider.drop()
+                else:
+                    self.b.checking, self.b.can = False, ABILITIES
+                    self.change()
+                reply = await asyncio.wait_for(task, 1)
+                self.assertEqual(reply["status"], "rejected" if left else "delivered")
+                self.assertEqual(len(self.b.calls) - calls, not left)
+
+    async def test_stopped_in_the_shell(self):
+        self.b.state, self.b.turn = "working", "run"
+        self.change()
+        self.w.inbox.process_cache[TID] = 0, True
+        self.assertEqual(self.card()["state"], "stopped")
+
+    async def test_two_bridges_one_pane(self):
+        other, provider = await self.open("home")
+        peer = provider.backends[TID]
+        self.b.requests = peer.requests = {ASK.id: ASK}
+        self.change()
+        provider.changed(TID)
+        one, two = self.op("answer"), self.op("answer", other)
+        results = await asyncio.gather(one.execute(), two.execute())
+        self.assertEqual(sorted(r["status"] for r in results), ["delivered", "rejected"])
+        self.assertEqual(len(peer.calls) + len(self.b.calls), 1)
+        provider.drop()
+        with arbiter.record(TID) as locked:
+            self.assertTrue(locked.backend_waiting())
+        self.provider.drop()
+        with arbiter.record(TID) as locked:
+            self.assertFalse(locked.backend_waiting())
+            parsed = SimpleNamespace(base="review", prompt=dict(fp="review"))
+            self.assertTrue(locked.observe("key", parsed)[2])
+            self.assertFalse(locked.observe("key", None, clear=True)[2])
+
+    async def test_peer_probe_during_attach(self):
+        with arbiter.open_file(TID, ".bound") as probe:
+            arbiter.lock(probe)
+            self.b.requests = {ASK.id: ASK}
+            self.change()
+            self.assertTrue(self.s.pending)
+            self.assertIsNotNone(self.s.retry_marker)
+            with self.assertRaisesRegex(Reject, "prompt_pending"):
+                self.op("stop").check_input()
+        async with asyncio.timeout(1):
+            while self.s.retry_marker:
+                await asyncio.sleep(.001)
+        with arbiter.record(TID) as locked:
+            self.assertTrue(locked.backend_waiting())
+        self.assertEqual(self.card()["prompt"]["assurance"], "bound")
+
+    async def test_takeover_at_socket(self):
+        self.provider.drop()
+        op = self.op("send")
+        sent = []
+
+        def connected(method, before_send, **params):
+            self.b.requests = {ASK.id: ASK}
+            self.provider.attach(self.b)
+            before_send()
+            sent.append(method)
+
+        self.api.side_effect = connected
+        with self.assertRaisesRegex(Reject, "prompt_pending"):
+            await op.write("pane.send_keys", pane_id=self.p["pane_id"], keys=["enter"])
+        self.assertFalse(sent)
+        self.assertFalse(op.issued)
+
+    async def test_multi_question_and_old_phone(self):
+        self.b.requests = {"q": Request("q", "choice", (
+            Question("fruit", "Fruit?", (Option("a", "Apple"), Option("b", "Pear")), multi=True),
+            Question("notes", "Notes?", free_text=True)))}
+        self.change()
+        self.assertEqual(self.card()["prompt"]["step"], "1/2")
+        self.assertEqual((await self.op("answer", option="1").execute())["status"], "delivered")
+        self.assertTrue(self.card()["prompt"]["options"][0]["checked"])
+        self.assertEqual((await self.op("answer", options=["1", "2"]).execute())["status"], "delivered")
+        self.assertEqual(self.card()["prompt"]["step"], "2/2")
+        self.assertFalse(self.b.calls)
+        self.assertEqual((await self.op("answer", text="pear").execute())["status"], "delivered")
+        self.assertEqual(self.b.calls, [("answer", "q", (Answer("fruit", ("a", "b")), Answer("notes", text="pear")))])
+        self.assertNotIn("prompt", self.card())
+        self.cycle()
+        self.assertNotIn("prompt", self.card())
+
+    async def test_echo_priority_and_turn_without_append(self):
+        feeds = self.w.feeds
+        reader = Reader(self.p, None)
+        feeds.cache[TID] = reader
+        feeds.expect(self.p, "flower_01", "same", 100)
+        feeds.expect(self.p, "flower_02", "same", 100)
+        self.b.echoes = {"flower_01": "second"}
+        self.change()
+        rows = [dict(kind="user", id=i, text="same", at=101) for i in ("first", "second", "third")]
+        rows[1]["nonce"] = "ignored_123"
+        rows[2]["nonce"] = "flower_02"
+        with patch("feeds.now", return_value=102):
+            got = feeds.mark(TID, reader, "gen", rows)
+        self.assertEqual([row.get("nonce") for row in got], [None, "flower_01", "flower_02"])
+        reader.recent = dict(items=got, cursor="1")
+        reader.record_turn = "idle"
+        feeds.active = dict(id=TID)
+        self.b.turn = "turn"
+        self.b.state = "working"
+        self.b.echoes["flower_03"] = "first"
+        self.change()
+        feeds.refresh_session(TID, reader, feeds.active)
+        self.assertEqual(self.w.messages[-1]["turn"], "working")
+        self.assertEqual(self.w.messages[-1]["items"][0]["nonce"], "flower_03")
+        self.provider.drop()
+        feeds.refresh_session(TID, reader, feeds.active)
+        self.assertEqual(self.w.messages[-1]["turn"], "idle")
+
+    async def test_record_ids(self):
+        for kind, record, item in (("codex", "message", "turn:message"),
+                                   ("claude", "uuid", "uuid:0"), ("agy", "14", "14:user")):
+            self.assertEqual(PROVIDERS[kind][2].record_id(item), record)
+
+    async def test_late_exact_echo_replaces_guess(self):
+        feeds = self.w.feeds
+        reader = Reader(self.p, None)
+        reader.gen, reader.record_turn = "gen", "idle"
+        feeds.expect(self.p, "flower_01", "same", 100)
+        rows = [dict(kind="user", id=i, text="same", at=101) for i in ("first", "second")]
+        with patch("feeds.now", return_value=102):
+            got = feeds.mark(TID, reader, reader.gen, rows)
+        self.assertEqual([row.get("nonce") for row in got], ["flower_01", None])
+        reader.recent = dict(items=got, cursor="1")
+        feeds.active = dict(id=TID)
+        self.b.echoes = {"flower_01": "second"}
+        self.change()
+        feeds.refresh_session(TID, reader, feeds.active)
+        upserts = self.w.messages[-1]["items"]
+        self.assertEqual([row.get("nonce") for row in upserts], [None, "flower_01"])
+        self.assertEqual(feeds.mark(TID, reader, reader.gen, rows, historical=True), upserts)
+
+    async def test_reject_releases_claim_uncertain_keeps_it(self):
+        self.b.requests = {ASK.id: ASK}
+        self.change()
+        self.b.refusal = Reject("busy")
+        self.assertEqual((await self.op("answer").execute())["status"], "rejected")
+        self.b.refusal = None
+        def uncertain():
+            raise Uncertain
+        self.b.after_write = uncertain
+        self.assertEqual((await self.op("answer").execute())["status"], "unknown")
+        self.cycle()
+        self.assertNotIn("prompt", self.card())
+        self.assertEqual(len(self.b.calls), 1)
+        self.api.assert_not_called()
+
+    async def test_settled_elsewhere_is_final(self):
+        other, provider = await self.open("home")
+        peer = provider.backends[TID]
+        req = Request("q", "choice", (
+            Question("fruit", "Fruit?", (Option("a", "Apple"), Option("b", "Pear")), multi=True),))
+        self.b.requests = peer.requests = {req.id: req}
+        self.change()
+        provider.changed(TID)
+        first = self.op("answer", options=["1"])
+        stale = self.op("answer", other, options=["2"])
+
+        def settled():
+            self.provider.drop()
+            raise Reject("prompt_changed")
+
+        self.b.after_write = settled
+        reply = await first.execute()
+        self.assertEqual((reply["status"], reply["code"]), ("rejected", "prompt_changed"))
+        self.assertEqual(await Action(self.w, first.data).execute(), reply)
+        self.provider.attach(self.b)
+        self.assertNotIn("prompt", self.card())
+        self.assertEqual(await Action(self.w, first.data).execute(), reply)
+        self.assertEqual((await stale.execute())["code"], "prompt_changed")
+        self.assertEqual(len(self.b.calls), 1)
+        self.assertFalse(peer.calls)
+        self.api.assert_not_called()
+
+    async def test_moved_turn_and_replaced_request(self):
+        self.b.turn = "old"
+        self.b.state = "working"
+        self.change()
+        stop = self.op("stop", turnAt=self.card()["stateAt"])
+        self.b.turn = "new"
+        self.change()
+        self.assertEqual((await stop.execute())["code"], "not_running")
+        self.b.requests = {ASK.id: ASK}
+        self.change()
+        answer = self.op("answer")
+        q = ASK.questions[0]
+        expanded = replace(q.options[0], role="accept_more")
+        self.b.requests[ASK.id] = replace(ASK, questions=(replace(q, options=(expanded,)),))
+        self.change()
+        self.assertEqual(self.card()["prompt"]["options"][0]["role"], "accept_more")
+        self.assertEqual((await answer.execute())["code"], "prompt_changed")
+        self.assertFalse(self.b.calls)
+        self.api.assert_not_called()
+
+    async def test_failing_provider_update_and_recovery(self):
+        with patch.object(self.provider, "update", side_effect=OSError):
+            self.w.inbox.apply({TID: pane(status="working")}, set())
+            self.assertIs(self.s.driver, SCREEN)
+        self.w.inbox.apply({TID: pane()}, set())
+        self.assertIsNot(self.s.driver, SCREEN)
+        unknown = replace(self.b.target, pane_id="other")
+        self.b.target = unknown
+        self.change()
+        self.assertIs(self.s.driver, SCREEN)
+
+    async def test_manual_and_automatic_keys_fenced(self):
+        self.b.requests = {ASK.id: ASK}
+        self.change()
+        await self.w.inbox.check(self.p, self.w.inbox.versions[TID])
+        with self.assertRaisesRegex(Reject, "prompt_pending"):
+            herdr.inspect_dialog(self.p)
+        for kind in ("send", "stop", "engine.set"):
+            with self.assertRaisesRegex(Reject, "prompt_pending"):
+                self.op(kind).check_input()
+        self.api.assert_not_called()
+
+    async def test_legacy_step_submission(self):
+        self.b.requests = {"q": Request("q", "choice", (
+            Question("fruit", "Fruit?", (Option("a", "Apple"), Option("b", "Pear")), multi=True),))}
+        self.change()
+        await self.op("answer", option="2").execute()
+        submit = self.card()["prompt"]["options"][-1]
+        self.assertEqual(submit["id"], "continue")
+        self.assertEqual((await self.op("answer", option=submit["id"]).execute())["status"], "delivered")
+        self.assertEqual(self.b.calls, [("answer", "q", (Answer("fruit", ("b",)),))])
+
+    async def test_identity_and_provisional_key(self):
+        self.p = pane(sid=None)
+        self.w.inbox.apply({TID: self.p.copy()}, set())
+        provisional = self.card()["key"]
+        await asyncio.sleep(0)
+        self.provider.backends[TID].requests = {ASK.id: ASK}
+        self.change()
+        self.assertEqual(self.card()["prompt"]["assurance"], "bound")
+        self.p = pane()
+        self.w.inbox.apply({TID: self.p.copy()}, set())
+        await asyncio.sleep(0)
+        self.assertEqual(self.card()["was"], provisional)
+        self.b = self.provider.backends[TID]
+        self.b.requests = {ASK.id: ASK}
+        self.cycle()
+        self.assertEqual(self.card()["was"], provisional)
+        self.b.requests.clear()
+        self.change()
+        self.assertEqual((await self.op("send", key=provisional).execute())["status"], "delivered")
+        bad = self.op("send")
+        self.p = pane(sid="other")
+        self.assertEqual((await bad.execute())["code"], "changed")
+        self.assertEqual(len(self.b.calls), 1)
+
+
+if __name__ == "__main__":
+    unittest.main()
