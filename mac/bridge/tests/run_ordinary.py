@@ -1,9 +1,11 @@
 """Ordinary use and its recipient guards, against the fake Herdr only."""
 import asyncio
 from contextlib import contextmanager
+import fcntl
 import json
 from pathlib import Path
 import sys
+import threading
 import time
 import unittest
 from unittest.mock import patch
@@ -14,6 +16,7 @@ from daily_cases import ClockedSend, ask, captured, editor, open_panel, question
 from run_codex_sessions import rollout, store, window
 from run_worker import NEW, OTHER, TID, eventually, fixture, pane, stamp
 from trust_screens import trust_screen
+import arbiter
 
 
 @contextmanager
@@ -1130,6 +1133,31 @@ class RecipientGuards(unittest.TestCase):
                 self.assertEqual(effects, [["esc"]])
                 self.assertEqual((reply["status"], reply["code"]), ("rejected", "prompt_pending"))
                 self.assertNotIn("canClose", reply)
+
+    def test_somebody_looks_at_the_screen_while_a_page_is_closed(self):
+        """A look and the closing key can meet. The key comes a moment later, and nobody hears of it."""
+        with scripted("claude") as (phone, server, effects, frames):
+            open_panel(phone, effects, frames, "claude", "/help", captured("claude", "help-open"))
+            path, = (phone.base / ".config/herdr/link-shared").glob(f"*/{arbiter.digest(TID)}.prompt")
+            reply, looks = server.reply, []
+
+            def look():
+                with open(path, "r+b") as file:
+                    fcntl.flock(file, fcntl.LOCK_EX)  # right behind the look that has just ended
+                    time.sleep(.02)
+
+            def read(method, params):
+                if method == "pane.read" and len(looks) < 8:
+                    looks.append(threading.Thread(target=look))
+                    looks[-1].start()
+                return reply(method, params)
+
+            server.reply = read
+            frames.extend([("idle", editor("claude")), ("idle", editor("claude", "next")), ("idle", editor("claude"))])
+            phone.act("send", close=True, text="next")
+            for thread in looks:
+                thread.join()
+            self.assertEqual(effects, [["esc"], "\x1b[200~next\x1b[201~", ["enter"]])
 
     def test_group_changed_before_first_id(self):
         for agent in ("codex", "agy"):

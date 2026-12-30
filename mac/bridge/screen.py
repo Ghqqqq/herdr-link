@@ -747,7 +747,8 @@ class ScreenAction:
                             await self.write("pane.send_keys", pane_id=p["pane_id"], keys=["esc"],
                                              commits=self.page, guard=lambda: guard(page))
                         except Reject as check:
-                            if not isinstance(check, Redraw) and str(check) != "bottom":
+                            # Busy: somebody looks at the screen just now. No key was sent.
+                            if not isinstance(check, Redraw) and str(check) not in ("bottom", "busy"):
                                 raise
                         else:
                             dismissed, count = page, count + 1
