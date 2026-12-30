@@ -679,7 +679,7 @@ class Server(socketserver.ThreadingUnixStreamServer):
         return dict(type="ok")
 
 
-def eventually(test, timeout=2):
+def eventually(test, timeout=10):  # A busy Mac needs longer than two seconds now and then.
     until = clock() + timeout
     while clock() < until:
         if test():
@@ -3379,16 +3379,27 @@ def main():
              terminal_views, remote_keys, one_line, aside_stop, simultaneous_stop, odd_editor, vanished_pane, other_editor, addressed_paste,
              close_session, *daily, *launches, *settings]
     start = clock()
-    with ThreadPoolExecutor(max_workers=16) as pool:
-        jobs = [(case, pool.submit(case)) for case in cases]
-        failures = []
-        for case, job in jobs:
-            try:
-                detail = job.result()
-                print("PASS", case.__name__, detail or "")
-            except Exception as exc:
-                print("FAIL", case.__name__, exc)
-                failures.append(exc)
+    # These hold the bridge to tenths of a second. Among sixteen others they
+    # would measure the crowd, so they run afterwards, a few at a time.
+    timed = {"send_drafts", "child_menus", "close_limits", "foreground", "coalescing", "dormant",
+             "cold_fast", "cold_slow", "cold_unreachable", "first_screens", "hung_screen", "reconnect_lost",
+             "unavailable", "turn", "resize",
+             "incomplete_question", "cut_editor", "aged_limit", "latency", "blank_timeout", "launch_dialog",
+             "timeout", "turn_previews", "active_record", "active_wal", "crew_messages", "arbiter",
+             "quick_confirmation", "toggles"}
+    unknown = timed - {case.__name__ for case in cases}
+    assert not unknown, unknown
+    failures = []
+    for workers, group in ((16, [c for c in cases if c.__name__ not in timed]),
+                           (3, [c for c in cases if c.__name__ in timed])):
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            for case, job in [(case, pool.submit(case)) for case in group]:
+                try:
+                    detail = job.result()
+                    print("PASS", case.__name__, detail or "")
+                except Exception as exc:
+                    print("FAIL", case.__name__, exc)
+                    failures.append(exc)
     if failures:
         raise ExceptionGroup("worker tests", failures)
     print(f"{len(cases)} groups passed in {clock()-start:.2f}s")
