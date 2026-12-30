@@ -3446,6 +3446,7 @@ if __name__ == "__main__":
                                                  command_echo=lambda agent, view, text: composer(agent, view) == text,
                                                  holds=lambda agent, view, text: composer(agent, view) == text,
                                                  looks_open=looks_open,
+                                                 browsing=lambda agent, view: False,
                                                  framed=lambda agent, view: view.text.startswith("picker:odd"),
                                                  away=lambda agent, view: view.text.startswith("aside"),
                                                  elsewhere=lambda agent, view: view.text == "subagent",

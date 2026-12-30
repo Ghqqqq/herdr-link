@@ -270,6 +270,7 @@ The bridge talks to an assistant itself wherever it can, and to its screen where
 - Codex submits each asynchronous answer immediately. Skip dismisses one question locally. A timed question keeps its identity as the countdown changes. Notes, confirmed empty answers and optional form fields use ordinary options and text. The note can name the worker when the assistant identifies it.
 - For a bound Codex answer, `delivered` can mean that the request was resolved while the reply was in flight. The phone reports resolution without claiming which client answered.
 - A draft in the input field of the Mac does not stop a message through a backend. It stays where it is.
+- Somebody who scrolls up, searches or opens a page at the Mac is not asked anything. While a backend carries the requests, something unrecognised over the editor leaves the state of the card alone, unless Herdr reports a request or the assistant left one to the terminal. Keys still wait for that page.
 - `delivered` for a message into a running turn means that the assistant has it in its queue.
 
 After ten continuous seconds in which an ordinary text message would go through the terminal, a session card may carry `fallback`. `reconnecting` means this bridge lost a backend it had for this window. `reopen` means Claude Code has run for over 30 seconds, its version supports the module and no relay has ever appeared for this process. Other terminal routes use `terminal`. The field is absent for shells, starting or stopped windows, stale lists, open questions and messages the backend would take or wait for. It describes the route only and gives no permission to write.
@@ -722,3 +723,57 @@ Each item has an integer `at` in Unix milliseconds (last seven days, allowing fi
 Optional fields are integer `n` (1–999,999,999, default 1), `agent` (the four card agents), `size` (`s` for up to 40 rows, `m` through 200, otherwise `l`), `code` (a fixed bridge result code from `wire.MESSAGES`), and `link` (`backend` or `terminal`). The app version is a numeric release and build. Both ends discard extra fields. The Mac replaces unrecognized words with `unknown` and drops items with wrong types or out-of-range numbers. No text, identifiers, nonce or routing fields are stored.
 
 On the phone, equal kind, stage, agent and code within one minute share a note. Counts add and the longest duration stays. For scrolling, the count is slow passes. The phone keeps up to 400 notes for seven days. Turning off 记录卡顿 clears them. The Mac keeps `phone.jsonl` and two earlier files beside its action records, each at most 300 lines of 2,048 bytes, for seven days. Use `python3 -B mac/bridge/trouble.py <trouble folder>` for a read-only daily summary. Counts include joined events. Median and longest use the recorded durations.
+
+## 17. Finding, results and what still works
+
+Everything here is additive. An older phone ignores it, an older bridge does not name it in `welcome.features`, and the phone then behaves as before.
+
+### Find in a conversation (`feed.find`)
+
+```json
+→ {"type":"feed.find","id":"term_a","gen":"g2","nonce":"…","query":"…","after":"<next>"}
+← {"type":"feed.found","id":"term_a","gen":"g2","nonce":"…","hits":[{"item":"<item id>","role":"user"|"assistant","at":1790000000000,"text":"…","marks":[[12,4]]}],"next":"…"}
+→ {"type":"feed.around","id":"term_a","gen":"g2","nonce":"…","item":"<item id>"}
+← {"type":"feed.around","id":"term_a","gen":"g2","nonce":"…","item":"<item id>","items":[Item]}
+```
+
+- Searched is the displayed text of the person and of the assistant in the open conversation, newest first. No tools, no output, no workers. Without case and width; several words all have to occur in one message.
+- At most 20 hits per answer. `text` is at most 160 characters around the first match, on one line. `marks` are start and length in UTF-16 units of `text`. `next` is opaque and present only while older text is still unsearched, also when an answer has no hit: one answer reads for at most about 300 ms.
+- A new `feed.find` for the same terminal ends the one before it. `feed.close` and an empty `query` end it too. It never delays a delta, a page or an action.
+- `feed.around` returns the message and at most two items on each side, in order, in the form of `feed.page`. It changes neither the cursor nor what is open.
+- An unknown generation or item is `error`, `gone`. `feed.found` and `feed.around` are bulk traffic.
+
+### Long bodies in pages (`feed.detail.pages`)
+
+```json
+→ {"type":"feed.detail","id":"term_a","gen":"g2","item":"<item id>","nonce":"…","page":true,"after":"<next>"}
+← {"type":"feed.detail","id":"term_a","gen":"g2","item":"…","nonce":"…","body":"…","diff":true,"truncated":false,"next":"…","from":{"file":"src/a.py","old":120,"new":131,"line":4001},"tail":"…"}
+```
+
+- With `page`, `body` holds at most 64 KiB of complete lines. A single longer line is cut and marked with `cut: true`. `next` is absent on the last page. It is bound to generation, item and the state of the body; a stale one is `error`, `gone`, and the phone starts at the first page.
+- `from` tells where the page begins: `line` counts the lines of the whole body from 1; for a diff also the file and the numbers of the old and new side, so that every page can be drawn alone.
+- `tail` comes only with the first page of an output that has more: its true last lines, at most 4 KiB, so that the end is visible without paging. Absent when the source itself holds only a beginning; then `truncated` is true on the last page.
+- Without `page` everything stays as in section 5.
+
+### Where a message went (`send.next`)
+
+- A `result` of a `send` with `delivered` may carry `into`: `turn` (the running turn takes it at its next step), `queue` (it waits for the end of the turn), `new` (it began a turn). Absent when only the delivery to the terminal is known. The feed's user item of this nonce, when it appears, remains the proof that it was read.
+- `send` may carry `"when":"next"`: not before the running turn has ended. Codex keeps it in its own queue where its server has one. Otherwise the worker holds it like any waiting message (`pending`, `waiting`) until the turn is over and then sends it with every usual check. The phone keeps the entry and asks again with the same nonce after a reconnect. It can be taken back while it is only held: `{"type":"send.cancel","nonce":"…","target":"<nonce of the send>"}` answers `delivered` when nothing was written and nothing will be, otherwise `rejected`, `busy`.
+- `when` with a resting session is an ordinary `send`. With `mode: "fill"` it is `invalid`.
+
+### Folders for a new task (`launch.folders`)
+
+```json
+→ {"type":"folders","nonce":"…"}
+← {"type":"folders","nonce":"…","items":[{"ref":"f_…","name":"api","path":"~/work/api","at":1790000000000,"open":true}]}
+→ {"type":"launch","kind":"codex","folder":"f_…","text":"…","nonce":"…"}
+```
+
+- The folders of the conversations in section 12, newest first, each once, at most 40; those that are missing, temporary or hidden are left out. `open` when a session is there now. `ref` is opaque and valid for this worker's life. A folder that has gone meanwhile is `rejected`, `folder_gone`, an unknown `ref` `rejected`, `gone`, and nothing is created.
+- `folder` excludes `ref`, `path`, `folderKey`, `resume` and `reopen`. The session opens in the workspace of an open session of the same folder, otherwise in the focused one.
+
+### What still works (`health`)
+
+- A card may carry `health: {"version":"0.181.0","lost":["send"|"ask"|"model"|"queue"|"history"]}` when a running assistant does not offer an ability that this bridge knows from its other versions: messages, questions and model changes go through the terminal, messages cannot wait in its own queue, or new replies may be missing in the conversation. `inbox` may carry `health: {"herdr":"sessions"|"events"|"screen"}` for Herdr itself.
+- It is sent only for something lasting that the ordinary work of the bridge has already shown: never for a short loss, a window that has just started, a window without a module, or something that has not been tried. It goes away as soon as the ability has been seen again. No request is made only to find out.
+- The same facts with the failing stage, the version and the names of changed methods or fields go into the local report (section 16). No text, title, path or id.

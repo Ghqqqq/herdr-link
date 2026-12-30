@@ -3165,6 +3165,9 @@ def claude_incomplete(screen):
 
 _TRANSCRIPT = re.compile(r"Browsing transcript · ↑↓/jk scroll · ←→/hl prompts · "
                          r"(?:⌃t details · )?(?:↵ rewind · )?esc back(?:  +.*)?", re.I)
+# app_backtrack/prompt_navigation.rs: the hints give way on a narrow window.
+_BROWSING = re.compile(r"Browsing(?: transcript)?(?: · (?:↑↓/jk(?: ←→/hl)?(?: scroll)?|←→/hl prompts|\S+ details|"
+                       r"↵ rewind|esc(?: back)?))*(?:  +.*)?")
 _SETTINGS = re.compile(r"Settings +Status +Config +Usage +Stats")
 # Codex 0.180 resume_picker.rs, picker footer. Even the compact version
 # changes sessions with Return. Esc there can exit or start a new session.
@@ -3209,6 +3212,12 @@ def page(agent, screen):
         bool(_SESSION_PICKER.search(" ".join(rows[-3:]))) or
         "tab focus sort/filter" in " ".join(rows[-2:]) or bool(
         re.fullmatch(r"←/→ tabs · (?:.+ · )?esc close", rows[-1])))
+
+
+def browsing(agent, screen):
+    """Somebody at the Mac walks through the older conversation. Nothing asks."""
+    rows = screen.text.rstrip().splitlines()
+    return agent == "codex" and bool(rows) and _BROWSING.fullmatch(rows[-1].strip()) is not None
 
 
 def _command_page(agent, screen, rows):
@@ -3543,7 +3552,8 @@ _CODEX_TAKES = re.compile(
     r"↑ previous|↑/?↓ (?:read|browse)|focus sort/filter|enter(?:/tab)? insert|"
     r"Press a number to choose|esc · close|↑/?↓ select · ←/?→ filter", re.I)
 _CODEX_EDIT_KEYS = re.compile(
-    r"\besc (?:(?:twice )?to interrupt|(?:esc|again) to edit previous message|latest)\b", re.I)
+    # transcript_view/footer.rs: scrolled up, an empty editor adds Return to Esc.
+    r"\b(?:(?:enter/)?esc latest|esc (?:(?:twice )?to interrupt|(?:esc|again) to edit previous message))\b", re.I)
 _CODEX_POPUP = re.compile(
     r"^(?:enter(?:/tab)? ins(?:ert|e?r?…?$)|↑/?↓ select · ←/?→ (?:filter|filt?…)|Press a number to choose|"
     r"Type to search mentions|› .+  +\[(?:Skill|Plugin|App)\]|"

@@ -475,6 +475,7 @@ class Session:
         self.pending = False  # a question that is this session's to show
         self.locked = False   # and nothing else goes in before it
         self.unshown = False  # one that only the screen can show
+        self.covered = False  # something unrecognized lies over the editor
         self.running = None
         self.started = 0
         self.queued = ()
@@ -807,17 +808,26 @@ class Session:
             return SCREEN.state(self, p)  # stopped in the shell, it can't do anything
         if self.pending:
             return "needs_you"
-        if self.has("turn") and self.tid not in self.inbox.dialogs:
+        dialog = self.tid in self.inbox.dialogs
+        if self.has("turn") and (not dialog or self.browsing(p)):
             state = self.driver.backend.state
             if state == "idle":
                 # The backend knows no difference between idle and just done.
                 # Herdr does, a moment later.
-                seen = SCREEN.state(self, p)
+                seen = herdr.state(p) if dialog else SCREEN.state(self, p)
                 lately = self.ended is not None and time.monotonic() - self.ended < 3
                 if seen == "done" or seen == "working" and lately:
                     return "done"
             return state
         return SCREEN.state(self, p)
+
+    def browsing(self, p):
+        """Somebody at the Mac reads: scrolled up, searches, has a page open.
+        The assistant sends its own requests over the link. What it asks on
+        the screen alone is recognized, or announced by it or by Herdr."""
+        return (self.covered and self.owns() and herdr.state(p) != "needs_you"
+                and self.tid not in self.inbox.menus and not getattr(self.backend, "terminal_request", False)
+                and not self.plan())
 
     def turn(self, p, state):
         if self.has("turn"):
@@ -913,6 +923,7 @@ class Session:
                 if self.screen_menu():
                     self.inbox.invalidate(self.tid)
                 return
+        self.covered = bool(pending and not parsed)
         SCREEN.observe(self, p, parsed, pending, stamp, view)
         if self.via_terminal is not None and (pending or parsed):
             self.fallback()  # a brief question can open and close between cards

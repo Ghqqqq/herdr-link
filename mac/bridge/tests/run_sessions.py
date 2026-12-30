@@ -1,8 +1,10 @@
 """Provider handoffs. Invented panes and messages, private real ledger and arbiter."""
 import asyncio
 from dataclasses import replace
+import json
 import os
 from pathlib import Path
+import re
 import sys
 import tempfile
 from types import SimpleNamespace
@@ -19,6 +21,7 @@ from feeds import Feeds
 import herdr
 from inbox import Inbox
 from ledger import Ledger
+import prompts
 from readers import Reader
 import sessions
 from sessions import SCREEN, PROVIDERS, target
@@ -142,6 +145,14 @@ class Bridge:
         if method == "reserve" and self.at_reserve:
             self.at_reserve()
         return value
+
+
+def scrolled(name):
+    if name == "other":
+        raw = "Something new\n\n  enter go on"
+    else:
+        raw = "\n".join(json.loads((HERE / "prompt_screens/scrolled-codex.json").read_text())[name])
+    return prompts.Screen(re.sub(r"\x1b\[[0-9;]*m", "", raw), raw, 120, 40, False)
 
 
 def pane(kind="codex", status="idle", sid="garden"):
@@ -507,6 +518,57 @@ class Sessions(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.card()["fallback"], "reconnecting")
         self.w.inbox.live.clear()
         self.assertNotIn("fallback", self.card())
+
+    async def test_scrolling_up_at_the_mac_is_no_request(self):
+        # Real Codex: a wheel over the conversation changes the footer, and
+        # nothing asks. The same goes for any page that somebody opens there.
+        view = scrolled("browse")
+        for state in ("working", "idle"):
+            self.w.inbox.apply({TID: pane(status="working" if state == "working" else "done")}, set())
+            self.b.state = state
+            self.change()
+            before = self.card()["state"]
+            self.s.observe(self.w.inbox.panes[TID], None, True, ("a", "", False), view)
+            card = self.card()
+            self.assertEqual((card["state"], before), (before, "working" if state == "working" else "done"))
+            self.assertNotIn("screen", card)
+            self.assertIn(TID, self.w.inbox.dialogs)  # keys still belong to that page
+            self.s.observe(self.w.inbox.panes[TID], None, False, ("b", "", False), scrolled("rest"))
+            self.assertEqual(self.card()["state"], before)
+
+    async def test_what_only_the_screen_can_ask_still_needs_you(self):
+        def covered(**change):
+            self.w.inbox.apply({TID: pane(**change)}, set())
+            self.s.observe(self.w.inbox.panes[TID], None, True, ("a", "", False), scrolled("other"))
+            state = self.card()["state"]
+            self.w.inbox.dialogs.clear()
+            return state
+
+        self.b.state = "working"
+        self.change()
+        self.assertEqual(covered(status="working"), "working")
+        self.assertEqual(covered(status="blocked"), "needs_you")   # Herdr sees a request
+        self.b.terminal_request = True
+        self.change()
+        self.assertEqual(covered(status="working"), "needs_you")   # Codex left one to the terminal
+        self.b.terminal_request = False
+        self.b.can = ABILITIES - {"requests"}
+        self.change()
+        self.w.inbox.apply({TID: pane(status="working")}, set())
+        self.s.observe(self.w.inbox.panes[TID], None, True, ("a", "", False), scrolled("other"))
+        self.assertEqual(self.card()["state"], "needs_you")        # requests don't come over the link
+
+    async def test_browsing_without_a_direct_link(self):
+        for status, state in (("working", "working"), ("done", "done")):
+            self.w.inbox.apply({TID: pane(status=status)}, set())
+            self.provider.drop()
+            p = self.w.inbox.panes[TID]
+            self.s.observe(p, None, True, ("a", "", False), scrolled("browse"))
+            self.assertEqual(self.card()["state"], state)
+            self.s.observe(p, None, True, ("b", "", False), scrolled("other"))
+            self.assertEqual(self.card()["state"], "needs_you")
+            self.s.observe(p, None, False, ("c", "", False), scrolled("rest"))
+            self.assertEqual(self.card()["state"], state)
 
     async def test_reopen_needs_positive_evidence_and_an_old_enough_process(self):
         self.fallback_clock()

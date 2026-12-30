@@ -157,7 +157,9 @@ class ScreenInbox:
             else:
                 self.previews[tid] = preview
             self.changed.set()
-        if pending != (tid in self.dialogs):
+        browsed = bool(pending and not parsed and view and prompts.browsing(p["kind"], view))
+        if pending != (tid in self.dialogs) or browsed != (tid in self.browsed):
+            (self.browsed.add if browsed else self.browsed.discard)(tid)
             if pending:
                 self.dialogs.add(tid)
             else:
@@ -196,7 +198,10 @@ class ScreenInbox:
     def screen_state(self, p):
         tid = p["terminal_id"]
         if tid in self.dialogs:
-            return self.menus[tid].state if tid in self.menus else "needs_you"
+            if tid in self.menus:
+                return self.menus[tid].state
+            if tid not in self.browsed:
+                return "needs_you"
         if self.process_cache.get(tid, (0, False))[1]:
             return "stopped"
         state = herdr.state(p)

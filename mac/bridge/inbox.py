@@ -58,6 +58,7 @@ class Inbox(ScreenInbox):
         self.prompts = {}
         self.parsed = {}
         self.dialogs = set()
+        self.browsed = set()  # those of them where somebody only reads
         self.previews = {}
         self.commands = {}
         self.menus = {}
@@ -115,6 +116,7 @@ class Inbox(ScreenInbox):
             self.previews.pop(tid, None)
         if not keep_dialog and tid in self.dialogs:
             self.dialogs.discard(tid)
+            self.browsed.discard(tid)
             self.changed.set()
         if self.prompts.pop(tid, None):
             self.changed.set()

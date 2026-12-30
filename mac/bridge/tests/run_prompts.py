@@ -4784,6 +4784,7 @@ class EditorChrome(unittest.TestCase):
                        "100% context left", "1.5K used", "Plan mode (⇧tab to cycle)", "∞ Sleeping", "∞ Persistent",
                        "Persistent (2m)", "Goal paused (/goal resume)", "Pursuing goal (2m)", "Goal achieved",
                        "IDE", "IDE context", "INSERT", "⚠ 3 warnings · f2 to view", "esc latest",
+                       "enter/esc latest · ? shortcuts", "enter/esc latest", "New activity · enter/esc latest · ? shortcuts",
                        "Context 24% left", "Context 90% used", "6K window", "1M in", "4.2K out",
                        "profile: run", "provider: example", "PR #14", "No changes", "+24 -0", "5.2 credits",
                        "Daybreak off", "raw output", "Main [default]", "ctrl+/ for side", "Side starting...",
@@ -4847,6 +4848,33 @@ class EditorChrome(unittest.TestCase):
                 for broken in (voice[:-1], [" voice ● listening", ""], [line, "lost text", ""]):
                     self.assertIsNone(composer("codex", self.painted([], broken, ["› hello"],
                                                                   ["  ? for shortcuts"], "remark")))
+
+    def test_codex_scrolled_up(self):
+        frames = json.loads((HERE / "prompt_screens/scrolled-codex.json").read_text())
+
+        def shown(rows):
+            with patch.object(herdr, "read", return_value=dict(text="\n".join(rows))):
+                return herdr.screen(dict(kind="codex", rect=dict(width=119, height=40)))
+
+        for name, draft in (("rest", ""), ("up", ""), ("draft", "draft")):
+            with self.subTest(name=name):
+                view = shown(frames[name])
+                self.assertEqual(composer("codex", view), draft)
+                self.assertFalse(prompts.looks_open("codex", view))
+                self.assertFalse(prompts.browsing("codex", view))
+        view = shown(frames["browse"])
+        self.assertTrue(prompts.looks_open("codex", view))   # its keys are not the editor's
+        for footer in ("Browsing transcript · ↑↓/jk scroll · ←→/hl prompts · ⌃t details · ↵ rewind · esc back    Plan mode",
+                       "Browsing · ↑↓/jk scroll · ←→/hl prompts · ↵ rewind · esc back", "Browsing · ↑↓/jk ←→/hl · ↵ rewind · esc",
+                       "Browsing · ↵ rewind · esc back", "Browsing · esc back", "Browsing · esc", "Browsing"):
+            with self.subTest(footer=footer):
+                rows = frames["browse"][:-1] + ["  " + footer]
+                self.assertTrue(prompts.browsing("codex", shown(rows)))
+                self.assertFalse(prompts.browsing("claude", shown(rows)))
+        for footer in ("Browsing transcript · enter delete", "enter confirm · esc skip", "Browsing files · y allow", ""):
+            with self.subTest(footer=footer):
+                rows = frames["browse"][:-1] + ["  " + footer] if footer else ["  Yes"]
+                self.assertFalse(prompts.browsing("codex", shown(rows)))
 
     def test_keyboard_owners(self):
         hints = {
