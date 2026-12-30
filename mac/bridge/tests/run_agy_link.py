@@ -830,12 +830,23 @@ class Tests(unittest.IsolatedAsyncioTestCase):
     async def test_silent_running_stream(self):
         self.fake.status = RUN
         b = await self.attach()
+        # One look at a time. On a busy Mac two could follow each other
+        # before this test sees the first doubt.
+        looks, find = asyncio.Semaphore(0), self.link._find
+
+        async def one(target):
+            await looks.acquire()
+            return await find(target)
+
+        self.enterContext(patch.object(self.link, "_find", one))
         for steps, state in (([START, TAIL], "working"), ([START, ASK], "needs_you"),
                              ([START, TAIL], "working")):
             self.fake.steps = steps
+            looks.release()
             self.link._wake.set()
             await until(lambda: b.doubt == 1)
             self.assertIs(self.link.backends.get(T.terminal_id), b)
+            looks.release()
             self.link._wake.set()
             await until(lambda: self.link.backends and self.link.backends[T.terminal_id] is not b)
             b = self.link.backends[T.terminal_id]

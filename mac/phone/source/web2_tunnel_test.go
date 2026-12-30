@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
 	"strconv"
 	"strings"
 	"sync"
@@ -152,13 +153,39 @@ func TestWeb2TunnelHTTP(t *testing.T) {
 	}
 }
 
+var webPorts atomic.Uint32
+
+// webFree gives a port below those the system hands out by itself. One of
+// those is no sooner free than another test listens there, on the same address
+// or with the same number on the other one, which the gateway tries as well.
+func webFree(t *testing.T) int {
+	t.Helper()
+	for range 200 {
+		port := 20000 + int(uint32(os.Getpid())*37+webPorts.Add(1))%20000
+		free := true
+		for _, ip := range []string{"127.0.0.1", "::1"} {
+			ln, err := net.ListenTCP("tcp", &net.TCPAddr{IP: net.ParseIP(ip), Port: port})
+			if err != nil {
+				free = false
+				continue
+			}
+			ln.Close()
+		}
+		if free {
+			return port
+		}
+	}
+	t.Fatal("no free port")
+	return 0
+}
+
 func webListen(t *testing.T, network string) *net.TCPListener {
 	t.Helper()
 	host := "127.0.0.1"
 	if network == "tcp6" {
 		host = "::1"
 	}
-	ln, err := net.ListenTCP(network, &net.TCPAddr{IP: net.ParseIP(host)})
+	ln, err := net.ListenTCP(network, &net.TCPAddr{IP: net.ParseIP(host), Port: webFree(t)})
 	if err != nil {
 		t.Fatal(err)
 	}
