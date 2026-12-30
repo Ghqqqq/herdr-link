@@ -3,6 +3,7 @@ import SwiftUI
 /// One session. Equatable, so a new inbox message only touches the rows that
 /// changed, and only their text. Its identity is the session id, always.
 struct InboxRow: View, Equatable {
+    @Environment(\.inboxStamp) private var stamp
     let card: SessionCard
     let title: String
     let unread: Bool
@@ -37,7 +38,7 @@ struct InboxRow: View, Equatable {
                             // The end of a path says more than its middle.
                             .truncationMode(text.title.contains("/") && !text.title.contains(" ") ? .middle : .tail)
                         Spacer(minLength: 0)
-                        time(text.time)
+                        time(stamp ?? text.time)
                     }
                     if stopping || closing {
                         Text(closing ? "正在关闭" : "正在停止").role(.live).foregroundStyle(Tone.dim)
@@ -77,14 +78,14 @@ struct InboxRow: View, Equatable {
     }
 
     private func value(_ text: RowText) -> String {
-        [closing ? "正在关闭" : stopping ? "正在停止" : nil, text.isDraft ? "草稿" : nil, text.line, Words.whole(card), text.time].compactMap { $0 }.joined(separator: "，")
+        [closing ? "正在关闭" : stopping ? "正在停止" : nil, text.isDraft ? "草稿" : nil, text.line, Words.whole(card), stamp ?? text.time].compactMap { $0 }.joined(separator: "，")
     }
 
     private func time(_ stamp: String?) -> some View {
         HStack(alignment: .firstTextBaseline, spacing: 5) {
             MarkView(mark: mark, frozen: frozen != nil).alignmentGuide(.firstTextBaseline) { $0[VerticalAlignment.center] + rise }
             Group {
-                if let stamp { Text(stamp) } else { ElapsedText(start: card.began, frozen: frozen) }
+                if let stamp { Text(stamp).lineLimit(1).minimumScaleFactor(0.75) } else { ElapsedText(start: card.began, frozen: frozen) }
             }.role(.live).monospacedDigit().foregroundStyle(Tone.quiet)
         }
         .layoutPriority(1)

@@ -471,6 +471,51 @@ class CrewTests(unittest.TestCase):
         pointer.rename(self.home / "old-pointer.json")
         self.assertEqual(reader.poll()["run"]["goal"], self.sample["expected"]["run"]["goal"])
 
+    def test_commands_are_not_passed_checks(self):
+        self.job("mixed", status="completed", result=dict(
+            structured=dict(summary="Reviewed.", verification=["pytest failed", "SECRET=hidden", {"raw": "hidden"}]),
+            commandExecutions=[dict(command="rg tree", exitCode=1), dict(command="pytest", status="failed"),
+                               dict(command="make", status="interrupted", exitCode=None),
+                               dict(command="pwd", exitCode=0)]))
+        reader = self.reader()
+        reader.poll()
+        report = reader.detail("job-mixed")["report"]
+        self.assertEqual(report, dict(summary="Reviewed.", files=[], commands=4, failedCommands=2,
+                                      unresolvedCommands=1, verification=["pytest failed"], checks=2, failedChecks=2))
+
+    def test_claims_and_missing_evidence(self):
+        for key, data in (("claim", dict(verification=["pytest failed"])), ("blank", {}),
+                          ("legacy", dict(checks=dict(ran=["manual review"])))):
+            self.job(key, status="completed", result=dict(summary="Done.", **data))
+        reader = self.reader()
+        reader.poll()
+        for key, words in (("claim", ["pytest failed"]), ("blank", None), ("legacy", ["manual review"])):
+            with self.subTest(key=key):
+                report = reader.detail("job-" + key)["report"]
+                self.assertEqual(report.get("verification"), words)
+                self.assertNotIn("commands", report)
+                self.assertEqual((report["checks"], report["failedChecks"]), (0, 0))
+
+    def test_unfinished_call_beside_a_recorded_completion(self):
+        self.job("pair", status="completed", activity=[
+            dict(type="commandExecution", callId="old", lifecycle="started", command="rg tree"),
+            dict(type="commandExecution", callId="old", lifecycle="completed", exitCode=1),
+            dict(type="commandExecution", callId="open", lifecycle="started", command="pytest")],
+            result=dict(summary="Interrupted.", commandExecutions=[dict(id="old", exitCode=1)]))
+        reader = self.reader()
+        reader.poll()
+        report = reader.detail("job-pair")["report"]
+        self.assertEqual((report["commands"], report["failedCommands"], report["unresolvedCommands"]), (2, 1, 1))
+
+    def test_an_older_report_stays_in_the_log(self):
+        self.job("first", status="completed", threadId="tree", completedAt=1010,
+                 result=dict(summary="First.", commandExecutions=[dict(exitCode=1)]))
+        self.job("second", agentName="first", threadId="tree", createdAt=1020, followUpOf="first")
+        reader = self.reader()
+        self.assertEqual(worker(reader.poll(), "job-first")["round"], 2)
+        self.assertEqual(reader.detail("job-first"), dict(report=None, log=[
+            dict(at=1010, text="First.", kind="report", round=1)]))
+
     def test_exact_message_and_details(self):
         self.populate()
         reader = self.reader()
@@ -478,11 +523,12 @@ class CrewTests(unittest.TestCase):
         self.assertEqual(reader.counts(), dict(running=2, waiting=1, done=4, failed=1))
         self.assertIsNone(reader.poll())
         self.assertEqual(reader.detail("frond"), {
-            "log": [dict(at=130, kind="report", text="初稿。"),
+            "log": [dict(at=130, kind="report", text="初稿。", round=1),
                     dict(at=740, kind="edit", text="leaf.py"),
-                    dict(at=800, kind="report", text="修复了叶片计数。\n覆盖了空树。")],
+                    dict(at=800, kind="report", text="修复了叶片计数。\n覆盖了空树。", round=3)],
             "report": dict(summary="修复了叶片计数。\n覆盖了空树。", files=["leaf.py", "test_leaf.py"],
-                           checks=2, failedChecks=1)})
+                           checks=1, failedChecks=1, commands=2, failedCommands=1, unresolvedCommands=0,
+                           verification=["三条说明不应叠加到命令数上"])})
         self.assertEqual(reader.detail("water")["report"]["summary"], "水量充足。")
         self.assertEqual(reader.detail("tree")["log"], [dict(at=1151, kind="question", text="用哪种土壤？")])
         self.assertEqual(reader.detail("../foreign"), dict(log=[], report=None))

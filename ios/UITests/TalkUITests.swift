@@ -801,7 +801,7 @@ final class TalkUITests: XCTestCase {
         }
         XCTAssertTrue(item("crewAll").label.contains("47"), item("crewAll").label)
         item("worker-w7").tap()
-        see("4 项通过")
+        see("跑了 4 条命令")
         see("One.swift")
         item("panelDone").tapAtRest()
     }

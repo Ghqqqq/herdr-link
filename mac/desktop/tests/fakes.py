@@ -15,6 +15,11 @@ from types import SimpleNamespace
 os.environ["HERDR_PANE_ID"] = "w1:home"
 os.environ["HERDR_SOCKET_PATH"] = "/nonexistent/herdr.sock"
 os.environ["HERDR_DESK_STATE"] = os.environ["HERDR_GHOSTTY"] = "/nonexistent"
+codex = Path(tempfile.mkdtemp(prefix="desk-models-"))
+os.environ["HERDR_LINK_CODEX_ROOTS"] = str(codex)
+(codex/"models_cache.json").write_text(json.dumps(dict(models=[
+    dict(slug="gpt-6.2-sol", display_name="GPT-6.2 Sol", visibility="list",
+         supported_reasoning_levels=[dict(effort="high"), dict(effort="low")])])))
 sys.dont_write_bytecode = True
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent / "desk"))

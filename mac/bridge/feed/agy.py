@@ -171,9 +171,13 @@ def _call(display, call, turn, state, result, detail, large):
                 state = "failed"
         require(state != "ok" or string(raw) or omitted)
         description = args.get("description") or args.get("toolSummary")
-        item = tool(display, "bash", {"command": raw, "description": description})
+        item = tool(display, "bash", {"command": raw, "description": description}, detail=detail)
         if large:
             item["label"] = "命令内容过长，已截短"
+            if display.commands and payload and any(b - a > _CHUNK for a, b in payload._ranges(6, 1)):
+                item["command"] = ""  # the source itself is only a prefix
+            elif display.commands and "sub" in item:
+                item.setdefault("command", item["sub"])
         if name == "run_command" and 1 in result:
             limit = 2 * _CHUNK if detail else 4
             output = result.text(1, limit if large else None)
@@ -362,7 +366,7 @@ def _decode(display, idx, kind, status, buf, checksum, detail=False):
         step.calls = {}
         for call in data.many(7, 256):
             state = "running" if status == 3 else _state(status)
-            _add_call(step, display, call, turn, state, Message(), False, len(buf))
+            _add_call(step, display, call, turn, state, Message(), detail, len(buf))
             step.active |= state == "running"
         if status == 3 and not step.calls and step.items:
             step.end = turn, "failed"
@@ -672,6 +676,8 @@ class Antigravity(Feed):
                     pictures.pop(key, None)
                 if item.get("more"):
                     details[key] = idx
+                if item.get("command") == "":
+                    details["@command/" + key] = idx
             if step.end:
                 turn, state = step.end
                 for key in pending.pop(turn, ()):
@@ -840,7 +846,12 @@ class Antigravity(Feed):
                 if row and identity(self._path.stat()) == self._identity:
                     step, body = self._read(idx, *row, detail=True)
                     if step.checksum == self._steps[idx].checksum:
-                        diff = self._items[item_id]["kind"] == "edit"
+                        if item_id.startswith("@command/"):
+                            key = item_id.removeprefix("@command/")
+                            body = next((i.get("command", "") for i in step.items if i["id"] == key), "")
+                            diff = False
+                        else:
+                            diff = self._items[item_id]["kind"] == "edit"
                         return Detail(clip(body, _CHUNK), diff, len(body.encode()) > _CHUNK)
         return Detail("", False, False)
 

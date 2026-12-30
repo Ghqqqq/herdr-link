@@ -285,23 +285,84 @@ def _edits(job):
                     yield obj(change).get("path")
 
 
-def _report(result, display):
+def _command_id(event):
+    return string(event.get("itemId") or event.get("callId") or event.get("id"))
+
+
+def _observed_commands(events, recorded):
+    """Pair starts and completions before counting, including an unfinished tail."""
+    from crew_live_events import private
+    pending, commands = defaultdict(deque), []
+    for e in events:
+        if e.get("type") not in ("command_start", "command", "commandExecution") or private(e):
+            continue
+        key = _command_id(e) or string(e.get("command"))
+        if e["type"] == "command_start" or e.get("lifecycle") == "started":
+            pending[key].append(len(commands))
+        elif pending[key]:
+            commands[pending[key].popleft()] = e
+            continue
+        commands.append(e)
+    if not recorded:
+        return commands or recorded
+    # Captured executions can be longer than the activity window. Only join
+    # extra calls when their ids prove that they have not been counted.
+    ids = {_command_id(obj(c)) for c in recorded}
+    if "" in ids:
+        return recorded
+    return [*recorded, *(e for e in commands if _command_id(e) and _command_id(e) not in ids)]
+
+
+def _evidence(sources, events=(), *, commands=None, cumulative=False):
+    from crew_live_events import clean, private
+    sources = [s for s in sources if not private(s)]
+    evidence = {}
+    if commands is None:
+        commands = next((s["commandExecutions"] for s in sources if isinstance(s.get("commandExecutions"), list)), None)
+    commands = _observed_commands(events, commands)
+    if commands is not None:
+        total = failed = unresolved = 0
+        for c in commands:
+            if not isinstance(c, dict) or not c or private(c):
+                continue
+            total += 1
+            code = c.get("exitCode", c.get("exit_code"))
+            status = c.get("status")
+            if status in ("failed", "error", "failure") or (type(code) is int and code != 0):
+                failed += 1
+            elif type(code) is not int and status not in ("ok", "success"):
+                unresolved += 1
+        evidence.update(commands=total, failedCommands=failed, unresolvedCommands=unresolved)
+        if cumulative and total:
+            evidence["cumulative"] = True
+    for source in sources:
+        structured = obj(source.get("structured")) or source
+        if private(structured):
+            continue
+        claims = array(structured.get("verification")) or array(obj(source.get("checks")).get("ran"))
+        if words := [text for v in claims[:32] if (text := clean(v, 600))]:
+            evidence["verification"] = words
+            break
+    return evidence
+
+
+def _reported(summary, files, evidence):
+    # Older phones subtract these fields to announce passes. No command proves one.
+    failed = evidence.get("failedCommands", 0)
+    return dict(summary=summary, files=files, checks=failed, failedChecks=failed, **evidence)
+
+
+def _report(result, display, evidence=None):
     structured = obj(result.get("structured")) or result
     summary = _text(structured.get("summary"), 65536)
     if not summary:
         return None
     files = _paths(array(result.get("touchedFiles", structured.get("files"))), display)
-    # Fugato's captured checks are command executions. Claimed checks are a
-    # fallback only, never added again to the number of observed executions.
-    commands = result.get("commandExecutions")
-    if isinstance(commands, list):
-        checks = [cmd for cmd in commands if isinstance(cmd, dict)]
-        failed = sum(c.get("status") == "failed" or
-                     (type(c.get("exitCode")) is int and c["exitCode"] != 0) for c in checks)
-    else:
-        checks = array(structured.get("verification")) or array(obj(result.get("checks")).get("ran"))
-        failed = _number(obj(result.get("checks")).get("failed")) or 0
-    return dict(summary=summary, files=files, checks=len(checks), failedChecks=failed)
+    return _reported(summary, files, _evidence([result]) if evidence is None else evidence)
+
+
+def _job_evidence(raw, sources):
+    return _evidence([*sources, raw], map(obj, array(raw.get("activity"))[-500:]))
 
 
 @dataclass(slots=True)
@@ -346,7 +407,8 @@ def _detail_round(job, display, files=None):
         data = read(sidecar)
         if data.get("sessionId", job.sid) == job.sid and data.get("jobId", job.id) == job.id:
             sources.insert(0, data)
-    report = next((r for source in sources if source and (r := _report(source, display))), None)
+    evidence = _job_evidence(raw, sources)
+    report = next((r for source in sources if source and (r := _report(source, display, evidence))), None)
     if report:
         if any(source.get("sandbox") == "read-only" for source in [req, raw, *sources]):
             paths = []
@@ -1320,7 +1382,10 @@ class _Transcript:
             if text:
                 self.activity = _label(kind, text)
                 if self.log is not None:
-                    self.log.append(dict(at=at, kind=kind, text=text[:600]))
+                    entry = dict(at=at, kind=kind, text=text[:600])
+                    if kind == "report":
+                        entry["round"] = self.round
+                    self.log.append(entry)
 
     def worker(self, meta, notices, fallback):
         started = self.start or meta["started"] or fallback
@@ -1345,12 +1410,14 @@ class _Transcript:
             info["summary"] = self.summary[:300]
         return info
 
-    def detail(self, path):
-        record = _Transcript(self.sid, self.agent, log=deque(maxlen=120))
-        record.refresh(path)
+    def detail(self, path, display, notices):
+        from crew_live_native import Native
+        capture = Native(self.agent, display)
+        record = _Transcript(self.sid, self.agent, log=deque(maxlen=120), capture=capture)
+        record.refresh(path, notices)
         report = None
         if record.summary:
-            report = dict(summary=record.summary, files=[], checks=0, failedChecks=0)
+            report = _reported(record.summary, list(capture.edits), capture.evidence())
         return dict(log=list(record.log), report=report)
 
 
@@ -1495,7 +1562,8 @@ def _worker(chain, names, verdicts, clock):
 
 def _details(chain, display):
     log, report = deque(maxlen=120), None
-    for job in chain:
+    latest = max(job.round + n for n, job in enumerate(reversed(chain)))
+    for number, job in enumerate(chain, latest - len(chain) + 1):
         try:
             with ExitStack() as stack:
                 files = _Files(job.root, stack) if job.root else None
@@ -1504,12 +1572,13 @@ def _details(chain, display):
             continue
         log.extend(events)
         if result:
-            report = result
-            text = report["summary"][:600]
+            if job is chain[-1]:
+                report = result
+            text = result["summary"][:600]
             if log and log[-1]["kind"] == "message" and log[-1]["text"] == text:
                 log.pop()
             log.append(dict(at=job.info.get("endedAt", log[-1]["at"] if log else job.info["roundAt"]),
-                            kind="report", text=text))
+                            kind="report", text=text, round=number))
     return dict(log=list(log), report=report)
 
 
@@ -1593,7 +1662,10 @@ class Crew:
         if not self._detail or self._detail[0] != worker_id:
             if isinstance(source, Path):
                 try:
-                    result = self._claude.logs[source].detail(source)
+                    parent = self._claude.logs[source.parents[1].with_suffix(".jsonl")]
+                    tool = self._claude.cache.entries[source.with_suffix(".meta.json")][1]["tool"]
+                    notices = parent.notices.get(worker_id, []) + parent.notices.get(tool, [])
+                    result = self._claude.logs[source].detail(source, self._display, notices)
                 except OSError:
                     return dict(log=[], report=None)
             else:

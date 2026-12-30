@@ -9,7 +9,7 @@ import time
 import crew
 import crew_agy
 import crews
-from crew_live_events import MAX_ENTRIES, clean, fields, job_view, private, result
+from crew_live_events import MAX_ENTRIES, clean, fields, job_view, paths, private, result
 from crew_live_native import Native, agy_output, native_output
 from crew_live_rooms import Rooms
 from feed import claude
@@ -46,6 +46,18 @@ def _worker(info):
         if key in out:
             out[key] = clean(out[key])
     return out
+
+
+def _evidence(view, evidence):
+    for name in ("commands", "failedCommands"):
+        view.info.pop(name, None)
+    if claims := evidence.pop("verification", None):
+        for row in reversed(view.rows.values()):
+            if row["kind"] == "report":
+                row["verification"] = claims
+                break
+    view.info.update(evidence)
+    return view
 
 
 def _extend(worker, info):
@@ -153,7 +165,15 @@ class Live:
             if plugin:
                 if not crew_agy._job(raw, p.stem, self.conversation, self.display, False, store.host):
                     return
-                return job_view(raw, self.display, plugin=True, wanted=wanted)
+                view = job_view(raw, self.display, plugin=True, wanted=wanted)
+                if wanted or private(raw):
+                    return view
+                start = crew._ms(raw.get("startedAt"))
+                events, _, _, commands, touched = crew_agy._turn_data(raw, start, crew._number(raw.get("turnCount")) or 1)
+                evidence, touched = crew_agy._job_evidence(crew_agy._current(raw, events, start), events, commands, touched)
+                if "files" in view.info and raw.get("turnCount", 1) != 1:
+                    view.info["files"] = paths(self.display, touched, raw.get("cwd"))
+                return _evidence(view, evidence)
             if raw.get("id") != p.stem or raw.get("sessionId") != self.conversation:
                 return
             side = {}
@@ -161,8 +181,11 @@ class Live:
                 side = files.json(sidecar)
                 if side.get("sessionId", self.conversation) != self.conversation or side.get("jobId", p.stem) != p.stem:
                     side = {}
-            return job_view(raw, self.display, sidecar=side, wanted=wanted, question_id=question_id,
+            view = job_view(raw, self.display, sidecar=side, wanted=wanted, question_id=question_id,
                             deadline=deadline, needs_input=needs_input)
+            if wanted or private(raw):
+                return view
+            return _evidence(view, crew._job_evidence(raw, [side, obj(raw.get("result")), obj(raw.get("report"))]))
         if not path:
             return
         sidecar = path.with_suffix(".result.json")
@@ -175,7 +198,7 @@ class Live:
 
     def _chain(self, worker, chain, history):
         turns = []
-        totals, changed = {}, {}
+        totals = {}
         for index, job in enumerate(chain, worker["round"] - len(chain) + 1):
             info = job.view(self.reader._clock)
             turn = _round(info)
@@ -200,16 +223,12 @@ class Live:
             history.append((view, index, job.path, None))
             if "summary" in view.info:
                 worker["summary"] = view.info["summary"]
-            for key in ("commands", "failedCommands", "tokensIn", "tokensOut"):
+            for key in ("tokensIn", "tokensOut"):
                 if key in view.info:
                     totals[key] = totals.get(key, 0) + view.info[key]
-            for f in view.info.get("files", []):
-                changed[f["path"]] = f
             if index == worker["round"]:
                 _extend(worker, view.info)
         worker.update(totals, rounds=turns)
-        if changed:
-            worker["files"] = list(changed.values())[:200]
 
     def _doing(self, worker):
         """There is room for the command itself, not only for the name of its program as on the phone."""

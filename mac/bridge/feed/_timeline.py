@@ -151,7 +151,7 @@ def _companion(feed, pos, part):
 
 
 class Row:
-    __slots__ = ("origin", "key", "data", "detail", "pictures")
+    __slots__ = ("origin", "key", "data", "detail", "command", "pictures")
 
     def __init__(self, feed, pos, part, turn):
         self.origin = Origin(pos, turn, background=part.background)
@@ -168,6 +168,7 @@ class Row:
         if feed._claude and self.data["kind"] == "worker":
             feed._workers.resolve(self.data, part.key)
         self.detail = pos if self.data.get("more") else None
+        self.command = pos if self.data.get("command") == "" else None
         self._answers(part.answers)
         self.pictures = None
         self._pictures(part)
@@ -207,6 +208,9 @@ class Row:
                 feed._workers.resolve(data, part.key)
             if "text" in data:
                 self.data.pop("clipped", None)
+            if "sub" in data:
+                self.data.pop("command", None)
+                self.command = pos if data.get("command") == "" else None
             self.data.update(data)
             self._answers(part.answers)
             if data.get("more"):
@@ -378,6 +382,8 @@ class Timeline:
                 self.running.pop(row.key, None)
         if row.detail:
             remember(self.details, row.data["id"], (row.detail, row.data["kind"] == "edit"), RECENT)
+        if row.command:
+            remember(self.details, "@command/" + row.data["id"], (row.command, False), RECENT)
         if row.data.get("kind") == "worker" and not row.key:
             remember(self.jobs, row.data["id"], True)
 
@@ -567,15 +573,19 @@ class Timeline:
             self.pages = None
 
     def detail(self, feed, item_id):
+        key = item_id.removeprefix("@command/")
+        command = key != item_id
         info = self.details.get(item_id)
         if info is None:
             for row in self.backwards(feed):
-                if row.data["id"] == item_id:
-                    info = row.detail, row.data["kind"] == "edit"
+                if row.data["id"] == key:
+                    info = (row.command if command else row.detail), row.data["kind"] == "edit"
                     break
         if info and info[0]:
             part = _part(feed, info[0], detail=True)
             if part:
+                if command:
+                    return part.data.get("command", ""), False
                 return part.body, info[1]
         return "", False
 

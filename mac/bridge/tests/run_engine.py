@@ -42,13 +42,17 @@ CODEX = [dict(slug="gpt-6.3-astra", display_name="GPT-6.3-Astra", visibility="li
                   dict(effort=x) for x in ["high", "medium", "low", "xhigh", "max", "persistent"]])]
 
 
-def sources(phone):
-    path = phone.base / ".custom/models_cache.json"
-    path.parent.mkdir(exist_ok=True)
+def codex_list():
     second = dict(CODEX[0], slug="gpt-6.2-astra", display_name="GPT-6.2-Astra",
                   default_reasoning_level="low", supported_reasoning_levels=[
                       dict(effort=x) for x in ("low", "medium", "high", "xhigh", "max", "ultra")])
-    path.write_text(json.dumps(dict(models=CODEX + [second])))
+    return dict(models=CODEX + [second])
+
+
+def sources(phone):
+    path = phone.base / ".custom/models_cache.json"
+    path.parent.mkdir(exist_ok=True)
+    path.write_text(json.dumps(codex_list()))
     agy = phone.base / ".local/bin/agy"
     agy.parent.mkdir(parents=True, exist_ok=True)
     agy.write_text("#!/bin/sh\n[ \"$*\" = models ] || exit 1\ncat <<'EOF'\n" + AGY + "EOF\n")
@@ -355,6 +359,42 @@ class Evidence(unittest.TestCase):
                          ["--model", "gemini-pro-orchestrator"])
         with self.assertRaises(Reject):
             engine.switches("agy", entries, dict(model="gemini-pro-orchestrator", effort="low"))
+
+    def test_every_launch_pair(self):
+        for kind, rows in (("claude", engine.claude_models()), ("codex", engine.codex_models(codex_list())),
+                           ("agy", engine.agy_models(AGY))):
+            levels = {r["model"]: r["efforts"] for r in rows}
+            efforts = sorted({e for values in levels.values() for e in values})
+            choices = [{}, *(dict(model=m) for m in levels), *(dict(effort=e) for e in efforts),
+                       *(dict(model=m, effort=e) for m in levels for e in levels[m])]
+            for saved in choices:
+                for chosen in choices:
+                    with self.subTest(kind=kind, saved=saved, chosen=chosen):
+                        used = engine.resolve(rows, chosen, saved)
+                        args = engine.switches(kind, rows, used)
+                        model, effort = used.get("model"), used.get("effort")
+                        if model:
+                            self.assertIn(model, levels)
+                            self.assertEqual(args[:2], ["-m" if kind == "codex" else "--model", model])
+                        if effort:
+                            self.assertTrue(all(effort in values for m, values in levels.items() if not model or m == model))
+                            self.assertEqual(args[-2:], ["-c", f'model_reasoning_effort="{effort}"']
+                                             if kind == "codex" else ["--effort", effort])
+                        wanted = saved | chosen
+                        if "model" in wanted:
+                            if "effort" not in wanted or wanted["effort"] in levels[wanted["model"]]:
+                                self.assertEqual(used, wanted)
+                            elif "model" in chosen:
+                                self.assertEqual(model, chosen["model"])
+                            else:
+                                self.assertEqual(model, saved["model"], "Never another model for the sake of a level")
+                                if "effort" in chosen:
+                                    lower = [e for e in engine.LEVELS[:engine.LEVELS.index(chosen["effort"])] if e in levels[model]]
+                                    self.assertEqual(effort, lower[-1] if lower else None)
+            for model in levels:
+                for effort in set(efforts)-set(levels[model]):
+                    with self.assertRaises(Reject):
+                        engine.resolve(rows, dict(model=model, effort=effort), {})
 
     def test_wire(self):
         data = dict(type="engine.set", nonce="test_nonce", agent="agy", id=TID, key="key")

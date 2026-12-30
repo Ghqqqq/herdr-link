@@ -109,7 +109,9 @@ def _receipt(display, op, args, report, key, detail, *, by_name=False):
         if summary is not None and not isinstance(summary, str):
             return None
         body = public(display, summary, report) or _DEFAULTS[status]
-        emit("finished", count, state=_TERMINAL[status], text=display.text(body), more=True)
+        item = emit("finished", count, state=_TERMINAL[status], text=display.text(body), more=True)
+        if "turnCount" in report:
+            item["worker"]["round"] = count
         if detail:
             parts[-1].body = body
     return Receipt(parts, job, report.get("turnCount"), by_name)

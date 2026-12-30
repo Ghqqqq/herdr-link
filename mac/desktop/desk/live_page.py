@@ -612,6 +612,8 @@ def entries(log, w, view, worker, now):
             out.append(Line(("✓ 交回的报告" if e.get("state") != "failed" else "✗ 没做完", INK if e.get("state") != "failed" else BAD, True),
                             right=(verdict, ADD if e.get("verdict") == "accepted" else LAMP) if verdict else None))
             out.message(e["text"].strip(), view.wrapped)
+            if e.get("verification"):
+                out += prose("它说验证过："+"\n".join(e["verification"]), w, DIM)
             out.append(Line())
         elif kind == "tool":
             state = e.get("state")
@@ -686,8 +688,11 @@ def title(c, snapshot, view, y, now):
     c.put(x+2, y+1, " · ".join(f for f in facts if f), QUIET, n=end-x-4)
     files = w.get("files") or []
     add, gone = (sum(f.get(k) or 0 for f in files) for k in ("add", "del"))
-    sums = [f"改了 {len(files)} 个文件" if files else None, f"{w['commands']} 条命令" if w.get("commands") else None,
-            f"{w['failedCommands']} 条失败" if w.get("failedCommands") else None]
+    scope = "累计" if w.get("cumulative") else ""
+    command = scope+f"跑了 {w['commands']} 条命令" if w.get("commands") else None
+    sums = [scope+f"改了 {len(files)} 个文件" if files else None, command or ("命令没有记录" if w["state"] not in ACTIVE else None),
+            f"{w['failedCommands']} 条失败" if w.get("failedCommands") else None,
+            f"{w['unresolvedCommands']} 条没有结果" if w.get("unresolvedCommands") else None]
     x = c.put(2, y+2, "，".join(s for s in sums if s) or (w.get("task") or ""), DIM, n=c.w-4)
     if add or gone:
         x = c.put(x+2, y+2, f"+{add}", ADD)

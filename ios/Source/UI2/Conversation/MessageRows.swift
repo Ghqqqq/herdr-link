@@ -13,9 +13,11 @@ struct UserRow: View {
 
     var body: some View {
         let found = FileMarks.split(item.text ?? "")
-        let ask = FeedWords.ask(found.text), files = app.store.of(chat.id).files(of: item, in: chat.id)?.files ?? []
+        let ask = FeedWords.ask(found.text), store = app.store.of(chat.id)
+        let files = store.files(of: item, in: chat.id)?.files ?? []
         VStack(alignment: .trailing, spacing: 6) {
-            if !files.isEmpty { SentShelf(files: files) } else if !found.names.isEmpty { SentNames(names: found.names) }
+            if !files.isEmpty { SentShelf(files: files, names: found.names, store: store) }
+            else if !found.names.isEmpty { SentNames(names: found.names, store: store) }
             let shots = Shot.all([item])
             if files.isEmpty, !shots.isEmpty {
                 PictureStrip(shots: shots, chat: chat, side: .trailing)

@@ -21,6 +21,7 @@ struct FeedView: View {
     @State private var isFinishing = false
     @State private var pages: [String: Ready] = [:]
     @State private var loadsOlder = false
+    @State private var finding: Task<Void, Never>?
     /// The last message by the user is above the page.
     @State private var askIsAbove = false
     /// The first messages are simply there, and so is what has come while nobody looked.
@@ -120,6 +121,7 @@ struct FeedView: View {
         }
         .onChange(of: deck.rows.count) { trim() }
         .onChange(of: memory.jump) { toAsk() }
+        .onChange(of: pane.isShown && !isCovered) { _, visible in if !visible { cancelJump() } }
         .onChange(of: app.router.wantsMessage, initial: true) { _, nonce in want(nonce, in: memory.dealer.deck(chat)) }
         // The Mac's own list can give it another place.
         .onChange(of: placeOfWanted(deck)) { toWanted() }
@@ -202,7 +204,11 @@ struct FeedView: View {
                 FeedProbe(keeper: memory.keeper).frame(width: 0, height: 0)
                 if let reason = chat.unavailable { NoRecord(isFresh: FeedWords.isFresh(card, reason), reason: reason) }
                 if first > 0 || chat.hasMore, last != nil {
-                    OlderLine(loads: loadsOlder, retry: missesOlder && app.canAct ? { missesOlder = false; fill() } : nil)
+                    OlderLine(loads: loadsOlder, missed: missesOlder && app.canAct) {
+                        cancelJump()
+                        missesOlder = false
+                        fill(manual: true)
+                    }
                 }
                 ForEach(shown) { line in
                     let row = line.row
@@ -221,7 +227,7 @@ struct FeedView: View {
                 }
                 if end == all {
                     FeedTail(chat: chat, card: card, keeper: memory.keeper, last: last, plan: plan,
-                             toStart: ask != nil && (askIsAbove || first > (ask ?? 0)) ? { toAsk() } : nil)
+                             toStart: (ask.map { askIsAbove || first > $0 } ?? chat.hasMore) ? { toAsk() } : nil)
                         // The page goes to its new end at once, and the tail with it. On its own way
                         // it would run through the words that have just come.
                         .transaction(value: moving?.id) { $0.animation = nil }
@@ -240,6 +246,16 @@ struct FeedView: View {
         .onGeometryChange(for: CGFloat.self) { $0.frame(in: .named("session")).minY } action: { memory.keeper.top = $0 }
         .environment(\.promptFloor, floor)
         .environment(\.feedKeeper, memory.keeper)
+        // Only while it looks for the question. Otherwise nothing listens beside the scrolling.
+        .simultaneousGesture(DragGesture().onChanged { _ in cancelJump() }, including: finding == nil ? .subviews : .all)
+        .overlay(alignment: .top) {
+            if finding != nil, !chat.hasUser {
+                Button("正在找上一句，点一下取消", action: cancelJump)
+                    .role(.note).foregroundStyle(Tone.ink).padding(.horizontal, Space.m)
+                    .frame(minHeight: Size.touch).background(Tone.ground, in: Capsule())
+                    .buttonStyle(.fade).accessibilityIdentifier("findingQuestion")
+            }
+        }
         .onChange(of: moving != nil && !chat.isStale, initial: true) { isFollowing = $1 }
         .onChange(of: end < all, initial: true) { memory.keeper.isPart = $1 }
         .scrollDismissesKeyboard(.interactively)
@@ -249,6 +265,7 @@ struct FeedView: View {
             memory.follow(gen)
             // The same words may be somewhere else in another record, or nowhere.
             guard old != nil, old != gen else { return }
+            cancelJump()
             pages = [:]
             latestWindow()
             missesOlder = false
@@ -260,6 +277,7 @@ struct FeedView: View {
         }
         .onDisappear {
             isHere = false
+            cancelJump()
             let deck = memory.dealer.deck(chat), spot = memory.keeper.spot
             let item = spot.flatMap { spot in deck.rows.last { $0.id == spot.row }?.items.first?.id }
             app.router.keep(spot.flatMap { spot in item.map { ReadingPlace(gen: chat.request.gen, item: $0, spot: spot, mark: memory.mark) } }, of: chat.id)
@@ -308,23 +326,26 @@ struct FeedView: View {
     }
 
     /// Adds rows above until there are some screens in reserve, then asks the Mac.
-    private func fill() {
-        guard !isFilling, limit == nil else { return }
+    private func fill(manual: Bool = false) {
+        guard !isFilling, limit == nil, finding == nil else { return }
         isFilling = true
         Task {
             defer { isFilling = false }
-            while isHere, memory.keeper.isNearTop {
+            var tapped = manual
+            while isHere, finding == nil, tapped || memory.keeper.isNearTop {
                 let deck = memory.dealer.deck(chat), first = first(deck)
                 if first > 0 {
                     let next = max(0, first - Self.step)
                     let version = chat.revision, old = start
                     await prepare(deck.rows[next..<first].flatMap(\.items), since: Purge.epoch)
                     guard isHere, !Task.isCancelled else { return }
-                    guard start == old, chat.revision == version, memory.keeper.isNearTop else { continue }
+                    guard finding == nil, start == old, chat.revision == version, tapped || memory.keeper.isNearTop else { continue }
+                    tapped = false
                     grow(to: next, of: deck)
                     try? await Task.sleep(for: .milliseconds(20))
                 } else {
-                    guard chat.hasMore, memory.keeper.isReading, app.canAct else { return }
+                    guard chat.hasMore, tapped || memory.keeper.isReading, app.canAct else { return }
+                    tapped = false
                     start = deck.rows.first?.items.first?.id
                     let count = chat.items.count
                     loadsOlder = true
@@ -383,21 +404,46 @@ struct FeedView: View {
 
     /// Brings the last message of the user to the top. The answer begins there.
     private func toAsk() {
+        if finding != nil { cancelJump(); return }
         let deck = memory.dealer.deck(chat)
-        guard let ask = deck.lastAsk else { return }
-        if memory.keeper.show("ask") { return }
-        memory.keeper.hold()
-        jump(to: ask, of: deck)
-        Task {
+        if deck.lastAsk != nil, memory.keeper.show("ask") { return }
+        // Keep the window on its current rows until the question has arrived.
+        if start == nil { start = deck.rows.dropFirst(first(deck)).first?.items.first?.id }
+        let gen = chat.request.gen
+        finding = Task {
+            defer { if !Task.isCancelled { finding = nil } }
+            let result = await chat.findQuestion()
+            guard !Task.isCancelled, isHere, pane.isShown, !isCovered, chat.request.gen == gen,
+                  app.router.route.session == chat.id else { return }
+            switch result {
+            case .limit: app.toaster.show("还没找到，再点一次继续往前找", in: .session); return
+            case .missing: app.toaster.show("没有找到上一句", in: .session); return
+            case .failed: app.toaster.show("没能取到更早的内容", in: .session); return
+            case .cancelled: return
+            case .found: break
+            }
+            let current = memory.dealer.deck(chat)
+            guard let ask = current.lastAsk else { return }
+            memory.keeper.hold()
+            jump(to: ask, of: current)
             for _ in 0..<10 {
                 try? await Task.sleep(for: .milliseconds(30))
+                guard !Task.isCancelled, isHere, pane.isShown, chat.request.gen == gen,
+                      app.router.route.session == chat.id else { return }
                 if memory.keeper.show("ask") { return }
             }
         }
     }
 
+    private func cancelJump() {
+        guard let finding else { return }
+        finding.cancel()
+        self.finding = nil
+    }
+
     private func want(_ nonce: String?, in deck: FeedDeck) {
         guard let nonce, app.router.route.session == chat.id else { return }
+        cancelJump()
         app.router.wantsMessage = nil
         let row = deck.rows.first { $0.items.first?.nonce == nonce }
         wanted = row.map { ($0.id, CACurrentMediaTime()) }
@@ -456,7 +502,7 @@ struct FeedView: View {
 
     /// Back to the end. Warm only when a request stands there.
     private func latest(new: Int, waits: Bool) -> some View {
-        Button { memory.keeper.toEnd() } label: {
+        Button { cancelJump(); memory.keeper.toEnd() } label: {
             HStack(spacing: 7) {
                 if waits { MarkView(mark: .waiting) }
                 Text(FeedWords.latest(new: new, waits: waits)).role(.liveStrong).monospacedDigit().contentTransition(.numericText())
@@ -512,14 +558,17 @@ private struct PhrasePlace: View {
 /// Stands above the first message that is laid out.
 private struct OlderLine: View {
     let loads: Bool
-    /// The Mac did not answer.
-    let retry: (() -> Void)?
+    let missed: Bool
+    let load: () -> Void
 
     var body: some View {
         Group {
-            if let retry, !loads {
-                Button(action: retry) { words("没能取到更早的内容，点一下重试").foregroundStyle(Tone.dim) }.buttonStyle(.fade).accessibilityIdentifier("olderRetry")
-            } else { words(loads ? "正在取更早的内容" : "更早的内容").foregroundStyle(Tone.quiet) }
+            if loads { words("正在取更早的内容").foregroundStyle(Tone.quiet) }
+            else {
+                Button(action: load) {
+                    words(missed ? "没能取到更早的内容，点一下重试" : "更早的内容").foregroundStyle(missed ? Tone.dim : Tone.quiet)
+                }.buttonStyle(.fade).accessibilityIdentifier(missed ? "olderRetry" : "older")
+            }
         }
         .role(.note)
     }

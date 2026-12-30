@@ -144,7 +144,7 @@ def _item(item, display, detail, started):
         args = _object(item.get("arguments", item))
         result = _object(item.get("result"))
         data = ({"kind": "plan", "text": display.text(item["text"])}
-                if kind == "Plan" and isinstance(item.get("text"), str) else tool(display, name, args))
+                if kind == "Plan" and isinstance(item.get("text"), str) else tool(display, name, args, detail=detail))
         part = Part(data)
         if data["kind"] == "tool":
             part.pictures = _images(item.get("content_items"), ("payload", "item", "content_items"))
@@ -186,7 +186,7 @@ def _fallback(payload, display, detail):
     key = string(payload.get("call_id"))
     if kind in ("function_call", "local_shell_call") and key:
         args = _object(payload.get("arguments") or payload.get("action"))
-        data = tool(display, payload.get("name", "local_shell"), args)
+        data = tool(display, payload.get("name", "local_shell"), args, detail=detail)
         return Part(dict(data, state="running"), key, fallback=True)
     if kind in ("function_call_output", "custom_tool_call_output") and key:
         pictures = _images(payload.get("output"), ("payload", "output"))

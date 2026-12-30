@@ -27,8 +27,12 @@ struct ReadingPlace: Equatable {
     private var generation: String?
     /// Something long that is open over the conversation.
     var reading: Reading?
-    /// Worker whose panel is open.
-    var worker: String?
+    /// Opening a worker from the list always leaves the selected receipt.
+    var selection: WorkerSelection?
+    var worker: String? {
+        get { selection?.id }
+        set { selection = newValue.map { WorkerSelection(id: $0) } }
+    }
     var crewOpen = false
     var editsPhrases = false
     /// Something is written in the editor. Here so that the menus of all messages do not follow every letter.

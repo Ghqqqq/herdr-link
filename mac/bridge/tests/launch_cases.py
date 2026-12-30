@@ -431,7 +431,8 @@ def launch_precedence():
     for data, fields, expected in (
             (saved, dict(model="sonnet", access="full"), [SWITCHES["claude"], "--model", "sonnet"]),
             (saved, dict(effort="medium"), ["--model", "opus", "--effort", "medium"]),
-            (dict(saved, **{"claude.model": "haiku"}), dict(effort="max"), ["--effort", "max"]),
+            (dict(saved, **{"claude.model": "haiku"}), dict(effort="max"), ["--model", "haiku", "--effort", "xhigh"]),
+            (dict(saved, **{"claude.model": "sonnet"}), dict(effort="max"), ["--model", "sonnet", "--effort", "high"]),
             ({"claude.access": "full", "claude.effort": "low"}, dict(access="ask"), ["--effort", "low"]),
             ({"claude.model": "missing", "claude.effort": "low"}, {}, ["--effort", "low"]),
             ({"claude.model": "haiku", "claude.effort": "max"}, {}, ["--model", "haiku"]),
@@ -440,8 +441,12 @@ def launch_precedence():
         with fixture(real_worker=True) as (phone, server):
             folder = settings(phone, data)
             (folder / "access.json").write_text('{"access":"ask"}')
-            phone.act("launch", kind="claude", **fields)
+            reply = phone.act("launch", kind="claude", **fields)
             assert server.attempts[0][1].get("args", []) == expected
+            if fields.get("effort") == "max":
+                assert reply["engine"]["model"] == data["claude.model"] and reply["engine"]["effort"] == expected[-1]
+                phone.send("outcome", nonces=[reply["nonce"]])
+                assert phone.outcome(reply["nonce"]) == reply
     with fixture(real_worker=True) as (phone, server):
         # A stale choice cannot require a missing model catalogue to start.
         settings(phone, {"codex.model": "missing", "codex.effort": "bad"})

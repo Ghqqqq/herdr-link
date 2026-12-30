@@ -40,7 +40,11 @@ def validate(message):
     if kind in ("feed.before", "feed.detail", "feed.picture"):
         request.update(nonce=nonce(message.get("nonce")), gen=token(message.get("gen")))
         field = "before" if kind == "feed.before" else "item"
-        request[field] = token(message.get(field))
+        value = message.get(field)
+        if kind == "feed.detail" and isinstance(value, str) and value.startswith("@command/"):
+            request[field] = "@command/" + token(value.removeprefix("@command/"))
+        else:
+            request[field] = token(value)
     if kind == "feed.picture":
         require(message.get("size") in ("small", "full") and type(message.get("n")) is int)
         request.update(size=message["size"], n=message["n"])

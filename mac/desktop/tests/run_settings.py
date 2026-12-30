@@ -426,7 +426,8 @@ class New(Page):
         with patch.dict(look.MODELS, agy=[]), patch.dict(os.environ, PATH=f"{folder}:/usr/bin:/bin"):
             self.assertEqual(look.options("agy.model", look.read()), [("", "跟随助手")])
             fakes.ASK()
-            self.assertEqual(look.options("agy.model", look.read()), [("", "跟随助手"), ("gemini-4-neon", "Gemini Neon"), ("claude-opus-5-5", "Claude Opus 5.5")])
+            self.assertEqual(look.options("agy.model", look.read()), [("", "跟随助手"), ("gemini-4-neon", "Gemini Neon"),
+                             ("gemini-pro-orchestrator", "Orchestrator (Carbon)"), ("claude-opus-5-5", "Claude Opus 5.5")])
             look.put({"agy.model": "gemini-4-neon"})
             self.assertEqual([v for v, _ in look.options("agy.effort", look.read())], ["", "low", "high"])
             program(folder/"agy", "exit 1")

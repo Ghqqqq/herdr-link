@@ -22,27 +22,36 @@ struct InboxDigest: Equatable {
     var title: String
     var subtitle: String
     var isKnown: Bool
+    var missing: String?
+    var remembered: Set<SessionID>
 
     var working: [SessionCard] { groups.first { $0.day == .now }?.cards ?? [] }
     var recent: [SessionCard] { groups.filter { $0.day != .now }.flatMap(\.cards) }
+
+    static func waitOrder(_ a: SessionCard, _ b: SessionCard) -> Bool { (a.began, a.id) < (b.began, b.id) }
 
     /// `held` are cards that were just answered and keep their place for a moment.
     /// `known`: the Mac has said at least once what there is.
     /// `stuck`: messages that did not arrive. `open`: what else on the list did not work out, in words.
     init(_ sessions: [SessionCard], unread: Set<SessionID> = [], held: [SessionID: SessionCard] = [:], known: Bool = true,
-         stuck: [SessionID: Stuck] = [:], open: String? = nil, now: Date = Date(), calendar: Calendar = .current) {
+         stuck: [SessionID: Stuck] = [:], open: String? = nil, partial: Macs.PartialInbox? = nil, now: Date = Date(), calendar: Calendar = .current) {
+        let remembered = partial?.remembered ?? []
+        self.remembered = remembered
+        missing = partial.map { "\($0.total) 台里 \($0.missing) 台连不上" }
         // The longest wait comes first and new requests join at the end, so that
         // no button moves away under a finger.
         waiting = sessions.filter { $0.state == .needsYou || held[$0.id] != nil }.map { held[$0.id] ?? $0 }
-            .sorted { ($0.began, $0.id) < ($1.began, $1.id) }
+            .sorted(by: Self.waitOrder)
         let rest = sessions.filter { $0.state != .needsYou && held[$0.id] == nil }
         let working = rest.filter { $0.state == .working }.sorted { ($0.began, $0.id) < ($1.began, $1.id) }
         let recent = rest.filter { $0.state != .working }.sorted { ($0.lastAt ?? $0.stateAt, $0.id) > ($1.lastAt ?? $1.stateAt, $1.id) }
-        groups = (working.isEmpty ? [] : [Group(title: "进行中", count: working.count, day: .now, cards: working)])
+        let active = remembered.isEmpty ? working.count : working.lazy.filter { !remembered.contains($0.id) }.count
+        groups = (working.isEmpty ? [] : [Group(title: "进行中", count: active, day: .now, cards: working)])
             + Self.days(recent, first: Set(stuck.keys), now: now, calendar: calendar)
         self.unread = unread
 
         // The sentence follows the Mac, like the sun does.
+        let sessions = partial == nil ? sessions : sessions.filter { !remembered.contains($0.id) }
         let asks = sessions.filter { $0.state == .needsYou }.count
         let runs = sessions.filter { $0.state == .working }.count
         let background = sessions.reduce(0) { $0 + ($1.background ?? 0) }
@@ -50,11 +59,11 @@ struct InboxDigest: Equatable {
         let otherTasks = background > 0 ? "\(background) 个后台任务" : nil
         let news = sessions.filter { $0.state != .needsYou && $0.state != .working && unread.contains($0.id) }.count
         let trouble = stuck.isEmpty ? nil : Words.stuck(sessions.compactMap { stuck[$0.id] })
-        isKnown = known || !sessions.isEmpty
+        isKnown = known || partial != nil || !sessions.isEmpty
         if !isKnown {
             title = "正在连接 Mac"
             subtitle = "会话马上就到"
-        } else if sessions.isEmpty {
+        } else if sessions.isEmpty && partial == nil {
             title = "还没有会话"
             subtitle = "写下第一个任务就开始"
         } else if asks > 0 {
@@ -78,10 +87,14 @@ struct InboxDigest: Equatable {
         } else if sessions.count == 1, let card = sessions.first, card.outcome != nil {
             title = Words.state(card)
             subtitle = "没有任务在跑"
+        } else if let partial {
+            title = "\(partial.total - partial.missing) 台 Mac 已连接"
+            subtitle = ""
         } else {
             title = "都忙完了"
             subtitle = "没有任务在跑，也没有事等你"
         }
+        if let missing { subtitle = missing }
     }
 
     /// The last twelve hours count as recent, also after midnight. A session with a message that

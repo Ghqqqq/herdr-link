@@ -37,8 +37,13 @@ struct ConversationScreen: View {
             .overlay(alignment: .top) { openCrew(chat, crew) }
             .coordinateSpace(.named("session"))
             .rail(bar(chat, card))
-            .panel(chat.crew?.workers.first { $0.id == memory.worker }?.name ?? "Worker", isPresented: flag(\.worker), fills: true) {
-                if let worker = memory.worker { WorkerPanel(id: worker, chat: chat) { memory.worker = nil; memory.reading = $0 } }
+            .environment(chat)
+            .panel(memory.selection?.title(in: chat) ?? "Worker", isPresented: flag(\.worker), fills: true) {
+                if let selected = memory.selection, selected.item != nil {
+                    CrewReportPanel(selected: selected, chat: chat, memory: memory)
+                } else if let worker = memory.worker {
+                    WorkerPanel(id: worker, chat: chat) { memory.worker = nil; memory.reading = $0 }
+                }
             }
             .panel(memory.reading?.title ?? "", isPresented: Binding { memory.reading != nil } set: { if !$0 { memory.reading = nil } }, fills: true) {
                 if let reading = memory.reading { ReaderPanel(reading: reading) { memory.quote($0, into: chat) } }
@@ -130,7 +135,9 @@ struct ConversationScreen: View {
     }
 
     private func bar(_ chat: Conversation, _ card: SessionCard?) -> BarSet {
-        BarSet(top: pane.isSingle ? BarItem("chevron.left", "返回收件箱", id: "back") { app.router.back(whole: true) } : nil,
+        let count = pane.isSingle ? app.router.otherWaits(than: id).count : 0
+        let label = count > 0 ? "返回收件箱，另有 \(count) 件事等你" : "返回收件箱"
+        return BarSet(top: pane.isSingle ? BarItem("chevron.left", label, id: "back", alarm: count > 0 ? "‹ \(count)" : nil) { app.router.backToInbox() } : nil,
                second: BarItem(menu: "ellipsis", "会话选项", id: "sessionMore", state: state(of: chat, card)) { more(chat, card) },
                first: terminal)
     }
@@ -148,7 +155,7 @@ struct ConversationScreen: View {
 
     /// Everything that decides about the entries below, and who is meant by them.
     private func state(of chat: Conversation, _ card: SessionCard?) -> [AnyHashable] {
-        [chat.hasUser, !memory.focus.isMarked && app.actions.canInterrupt(card, with: chat), canFill(chat, card), app.store.isDemo,
+        [chat.canJumpToQuestion, !memory.focus.isMarked && app.actions.canInterrupt(card, with: chat), canFill(chat, card), app.store.isDemo,
          card.map(app.actions.canClose), card?.agent, card?.key, card?.stateAt, card?.fallback, app.tuning.isOffered(card), card.map(app.actions.canReopen)]
     }
 
@@ -157,7 +164,7 @@ struct ConversationScreen: View {
                 Button("换成直接连接", systemImage: "link") { memory.focus.commit(); memory.focus.dismiss(); reopens = true }
             } else if let fallback = card?.fallback { Text(fallback.words).role(.note).foregroundStyle(Tone.dim) }
             Button("跳到我上一句", systemImage: "arrow.up.message") { memory.jump += 1 }
-                .disabled(!chat.hasUser)
+                .disabled(!chat.canJumpToQuestion)
             Button("在这里开新任务", systemImage: "square.and.pencil") { startsOn = nil; startsTask = true }
             Button("重命名", systemImage: "pencil") { renaming = true }
             // Its key at the editor makes room for what is being written.

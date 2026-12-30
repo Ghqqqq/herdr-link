@@ -1,5 +1,44 @@
 import SwiftUI
 
+/// The receipt remains readable even after the worker leaves the roster.
+struct CrewReportPanel: View {
+    let selected: WorkerSelection
+    let chat: Conversation
+    let memory: FeedMemory
+    @State private var detail: ItemDetail?
+    @State private var finished = false
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: Space.m) {
+                if selected.current(in: chat) != nil {
+                    Button("看它现在的情况") { memory.worker = selected.id }
+                        .buttonStyle(.pill(.raised)).accessibilityIdentifier("currentWorker")
+                }
+                if let text = detail?.body ?? selected.item?.text, !text.isEmpty {
+                    MarkdownView(text: text, ground: Tone.surface, isPart: true) {
+                        memory.worker = nil
+                        memory.reading = $0
+                    }
+                } else {
+                    Text(finished ? "没有记录" : "正在取报告").role(.live).foregroundStyle(Tone.dim)
+                }
+                if detail?.truncated == true || (finished && detail == nil && selected.item?.more == true) {
+                    Text("这里只显示已收到的部分。").role(.note).foregroundStyle(Tone.dim)
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.bottom, Space.xl)
+        }
+        .scrollBounceBehavior(.basedOnSize)
+        .scrollIndicators(.hidden)
+        .task(id: selected.item?.id) {
+            detail = await selected.load(in: chat)
+            finished = true
+        }
+    }
+}
+
 /// One worker, read only: what it does, what it handed back, what it changed.
 struct WorkerPanel: View {
     let id: String
@@ -9,6 +48,7 @@ struct WorkerPanel: View {
     @Environment(AppModel.self) private var app
     @Environment(\.dynamicTypeSize) private var type
     @State private var detail: WorkerDetail?
+    @State private var detailRound: Int?
     @State private var problem: String?
     @State private var waits = false
     @State private var showsLog = false
@@ -22,7 +62,7 @@ struct WorkerPanel: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 22) {
                 if let worker { head(worker) }
-                if let detail { content(detail) }
+                if let detail, detailRound == worker?.round { content(detail) }
                 else if let problem {
                     VStack(alignment: .leading, spacing: Space.m) {
                         Text(problem).role(.live).foregroundStyle(Tone.dim)
@@ -95,8 +135,12 @@ struct WorkerPanel: View {
         if let report = detail.report {
             part("交回的结果") { MarkdownView(text: report.summary, ground: Tone.surface, isPart: true, read: read) }
             VStack(spacing: 0) {
-                FactRow(label: "检查", value: Self.checks(report))
-                FactRow(label: "改动", value: report.files.isEmpty ? "没有改文件" : "\(report.files.count) 个文件")
+                FactRow(label: "命令", value: Self.checks(report))
+                if let claim = Self.claim(report) {
+                    Text(claim).role(.live).foregroundStyle(Tone.dim).fixedSize(horizontal: false, vertical: true)
+                        .frame(maxWidth: .infinity, alignment: .leading).padding(.vertical, Space.m).hairline()
+                }
+                FactRow(label: "改动", value: Self.changes(report))
                 if !report.files.isEmpty {
                     let files = showsFiles || report.files.count <= 6 ? report.files : Array(report.files.prefix(4))
                     VStack(alignment: .leading, spacing: 0) {
@@ -111,13 +155,29 @@ struct WorkerPanel: View {
             }
         }
         if !detail.log.isEmpty { part("最近动作") { log(detail.log) } }
-        else if detail.report == nil { Text("还没有动作。").role(.live).foregroundStyle(Tone.dim) }
+        else if detail.report == nil { Text("没有记录").role(.live).foregroundStyle(Tone.dim) }
     }
 
     static func checks(_ report: WorkerDetail.Report) -> String {
-        guard report.checks > 0 else { return "没有运行" }
-        let passed = report.checks - report.failedChecks
-        return report.failedChecks == 0 ? "\(report.checks) 项通过" : "\(passed) 项通过，\(report.failedChecks) 项没过"
+        guard let commands = report.commands else {
+            guard report.checks > 0 else { return "没有记录" }
+            return "旧记录共 \(report.checks) 项（命令或自述）" + (report.failedChecks > 0 ? "，\(report.failedChecks) 项失败" : "")
+        }
+        guard commands > 0 else { return "没有记录" }
+        var words = (report.cumulative == true ? "累计" : "") + "跑了 \(commands) 条命令"
+        if let failed = report.failedCommands, failed > 0 { words += "，\(failed) 条失败" }
+        if let missing = report.unresolvedCommands, missing > 0 { words += "，\(missing) 条没有结果" }
+        return words
+    }
+
+    static func claim(_ report: WorkerDetail.Report) -> String? {
+        guard let words = report.verification, !words.isEmpty else { return nil }
+        return "它说验证过：" + words.joined(separator: "\n")
+    }
+
+    static func changes(_ report: WorkerDetail.Report) -> String {
+        guard !report.files.isEmpty else { return "没有记录" }
+        return (report.cumulative == true ? "累计 " : "") + "\(report.files.count) 个文件"
     }
 
     private func file(_ path: String) -> some View {
@@ -146,7 +206,9 @@ struct WorkerPanel: View {
 
     /// Two lines of a command say what it is. A tap shows all of it.
     private func line(_ entry: WorkerDetail.Entry, key: String) -> some View {
-        let isCode = entry.kind == .command, text = PathWords.home(entry.text)
+        let isCode = entry.kind == .command
+        let round = entry.kind == .report ? entry.round.map { "第 \($0) 轮报告：" } ?? "" : ""
+        let text = round + PathWords.home(entry.text)
         return Button { if open.remove(key) == nil { open.insert(key) } } label: {
             HStack(alignment: .firstTextBaseline, spacing: Space.s) {
                 Image(systemName: Self.symbol(entry.kind)).font(.system(.footnote, weight: .medium)).foregroundStyle(Tone.quiet).frame(minWidth: 20)
@@ -164,7 +226,7 @@ struct WorkerPanel: View {
             .padding(.vertical, 7)
         }
         .buttonStyle(.fade)
-        .accessibilityElement(children: .ignore).accessibilityLabel("\(Self.name(entry.kind))：\(entry.text)，\(Words.stamp(entry.at))")
+        .accessibilityElement(children: .ignore).accessibilityLabel("\(Self.name(entry.kind))：\(round)\(entry.text)，\(Words.stamp(entry.at))")
     }
 
     private func part<Content: View>(_ title: String, @ViewBuilder content: () -> Content) -> some View {
@@ -201,10 +263,18 @@ struct WorkerPanel: View {
     }
 
     private func load() async {
+        let round = worker?.round
         do {
-            detail = try await chat.workerDetail(id)
+            let result = try await chat.workerDetail(id)
+            guard !Task.isCancelled, round == worker?.round else { return }
+            detail = result
+            detailRound = round
             problem = nil
         } catch is CancellationError {
-        } catch { if detail == nil { problem = error.localizedDescription } }
+        } catch {
+            if !Task.isCancelled, round == worker?.round, detail == nil || detailRound != round {
+                problem = error.localizedDescription
+            }
+        }
     }
 }

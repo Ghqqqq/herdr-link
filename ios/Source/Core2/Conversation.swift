@@ -55,6 +55,7 @@ import Observation
     private(set) var isGone = false
     private var moreAvailable = false
     var hasMore: Bool { unavailable == nil && moreAvailable }
+    var canJumpToQuestion: Bool { hasUser || hasMore }
     private(set) var unavailable: Unavailable?
     private(set) var crew: CrewState?
     private(set) var draftTarget: DraftTarget = .shell
@@ -85,7 +86,7 @@ import Observation
     @ObservationIgnored private var cursor: String?
     @ObservationIgnored private var recipient: DraftRecipient?
     @ObservationIgnored private var newGeneration = false
-    @ObservationIgnored private var page: (nonce: String, resume: CheckedContinuation<Bool, Never>, timer: LinkTimer)?
+    @ObservationIgnored private var page: (nonce: String, readers: [UUID: CheckedContinuation<Bool, Never>], timer: LinkTimer)?
     @ObservationIgnored private var details: [String: (item: String, resume: CheckedContinuation<ItemDetail, Error>, timer: LinkTimer)] = [:]
     @ObservationIgnored private var pictures: [String: (resume: CheckedContinuation<Data, Error>, timer: LinkTimer)] = [:]
     @ObservationIgnored private var workerDetails: [String: (worker: String, resume: CheckedContinuation<WorkerDetail, Error>, timer: LinkTimer)] = [:]
@@ -439,25 +440,61 @@ import Observation
 
     /// False: the Mac has more, and it did not come.
     @discardableResult func loadOlder() async -> Bool {
-        guard let store, let gen, cursor != nil, hasMore, page == nil, let first = items.first(where: { !$0.isLocal }) else { return true }
-        guard store.canRequest(id) else { return false }
-        let nonce = UUID().uuidString
-        return await withCheckedContinuation { resume in
-            let timer = store.clock.after(12) { [weak self] in self?.reject(nonce, issue: .timeout) }
-            page = (nonce, resume, timer)
-            store.write(PhoneMessage(type: "feed.before", id: id, gen: gen, limit: 60, before: first.id, nonce: nonce))
+        guard let store, let gen, cursor != nil, hasMore, let first = items.first(where: { !$0.isLocal }) else { return true }
+        guard store.canRequest(id), !Task.isCancelled else { return false }
+        let reader = UUID()
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { resume in
+                // The shortcut may meet a page already requested by scrolling.
+                if page != nil { page?.readers[reader] = resume; return }
+                let nonce = reader.uuidString
+                let timer = store.clock.after(12) { [weak self] in self?.reject(nonce, issue: .timeout) }
+                page = (nonce, [reader: resume], timer)
+                store.write(PhoneMessage(type: "feed.before", id: id, gen: gen, limit: 60, before: first.id, nonce: nonce))
+            }
+        } onCancel: {
+            Task { @MainActor [weak self] in
+                guard let self, let resume = self.page?.readers.removeValue(forKey: reader) else { return }
+                if self.page?.readers.isEmpty == true { self.page = nil; self.store?.peekIfIdle() }
+                resume.resume(returning: false)
+            }
         }
     }
 
-    func detail(_ item: FeedItem) async throws -> ItemDetail {
+    enum QuestionPlace { case found, limit, missing, failed, cancelled }
+
+    func findQuestion() async -> QuestionPlace {
+        let generation = gen
+        for _ in 0..<5 where !hasUser && hasMore {
+            guard !Task.isCancelled else { return .cancelled }
+            let before = items.first(where: { !$0.isLocal })?.id
+            let came = await loadOlder()
+            guard !Task.isCancelled, generation == gen, !retired else { return .cancelled }
+            guard came else { return .failed }
+            if hasMore, !hasUser, before == items.first(where: { !$0.isLocal })?.id { return .failed }
+        }
+        return hasUser ? .found : hasMore ? .limit : .missing
+    }
+
+    func command(_ item: FeedItem) async throws -> String {
+        guard item.tool == .run, let text = item.command ?? item.sub else { throw LinkIssue.unavailable }
+        if !text.isEmpty { return text }
+        guard item.command == "" else { throw LinkIssue.unavailable }
+        let result = try await detail(item, command: true)
+        guard !result.diff, !result.truncated, !result.body.isEmpty else { throw LinkIssue.unavailable }
+        return result.body
+    }
+
+    func detail(_ item: FeedItem, command: Bool = false) async throws -> ItemDetail {
         guard let store, store.canRequest(id) else { throw LinkIssue.disconnected }
-        guard let gen, item.delivery == nil, item.more == true,
-              items.contains(where: { $0.id == item.id }) else { throw LinkIssue.unavailable }
+        guard let gen, item.delivery == nil, command ? item.command == "" : item.more == true,
+              positions[item.id] != nil else { throw LinkIssue.unavailable }
+        let key = command ? "@command/" + item.id : item.id
         let nonce = UUID().uuidString
         return try await withCheckedThrowingContinuation { resume in
             let timer = store.clock.after(12) { [weak self] in self?.reject(nonce, issue: .timeout) }
-            details[nonce] = (item.id, resume, timer)
-            store.write(PhoneMessage(type: "feed.detail", id: id, gen: gen, item: item.id, nonce: nonce))
+            details[nonce] = (key, resume, timer)
+            store.write(PhoneMessage(type: "feed.detail", id: id, gen: gen, item: key, nonce: nonce))
         }
     }
 
@@ -504,8 +541,9 @@ import Observation
     }
 
     private func finishPage(_ hasCome: Bool = false) {
-        page?.resume.resume(returning: hasCome)
+        guard let current = page else { return }
         page = nil
+        for reader in current.readers.values { reader.resume(returning: hasCome) }
     }
 
     func reject(_ nonce: String, issue: LinkIssue) {
@@ -863,7 +901,7 @@ import Observation
     }
 
     deinit {
-        page?.resume.resume(returning: false)
+        if let page { for reader in page.readers.values { reader.resume(returning: false) } }
         for request in details.values { request.resume.resume(throwing: LinkIssue.disconnected) }
         for request in workerDetails.values { request.resume.resume(throwing: LinkIssue.disconnected) }
     }

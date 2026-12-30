@@ -347,6 +347,86 @@ class TestLive(unittest.TestCase):
         with patch("crew._elapsed", return_value=5000):
             self.assertEqual(live.poll()["workers"][0]["state"], "stopped")
 
+    def test_phone_and_live_share_command_evidence(self):
+        self.job("first", status="completed", threadId="tree", completedAt=T+1,
+                 result=dict(summary="Old.", commandExecutions=[dict(exitCode=1)]))
+        self.job("second", status="completed", threadId="tree", createdAt=T+2, followUpOf="first",
+                 result=dict(summary="New.", commandExecutions=[]))
+        self.job("mixed", agentName="Elm", status="completed", completedAt=T+4,
+                 result=dict(summary="Done.", verification=["pytest failed"], commandExecutions=[
+                     dict(command="rg tree", exitCode=1), dict(command="pytest", exitCode=2),
+                     dict(command="ls", status="interrupted")]))
+        root = self.cc / "projects/x/orchard/subagents"
+        write(root / "agent-bird.meta.json", dict(agentType="Explore", name="Bird"))
+        path = root / "agent-bird.jsonl"
+        def call(key, name="Bash"):
+            return dict(type="tool_use", id=key, name=name, input=dict(command="ls", file_path=key+".py"))
+        def result(key, **fields):
+            return dict(type="tool_result", tool_use_id=key, content="NO_OUTPUT", **fields)
+        append(path, dict(type="assistant", timestamp=T+1, message=dict(content=[
+                   call("edit", "Edit"), call("bad", "Write"), call("search"), call("open"), call("done")])),
+               dict(type="user", timestamp=T+2, message=dict(content=[
+                   result("done"), result("search", is_error=True), result("edit"),
+                   result("bad", is_error=True), result("other")])),
+               dict(type="assistant", timestamp=T+3, message=dict(content="Done.", stop_reason="end_turn")))
+        live = self.live()
+        phone = Reader(("claude", "orchard"))
+        self.addCleanup(phone.close)
+        with patch("crews.roots", return_value=self.roots):
+            phone.read()
+        snap = live.poll()
+        self.assertEqual(phone.detail("bird")["report"]["files"], ["edit.py"])
+        for key, expected in (("bird", (3, 1, 1)), ("job-first", (0, 0, 0)), ("job-mixed", (3, 2, 1))):
+            for data in (phone.detail(key)["report"], worker(snap, key)):
+                self.assertEqual(tuple(data[k] for k in ("commands", "failedCommands", "unresolvedCommands")), expected)
+                self.assertNotIn("NO_OUTPUT", str(data))
+        report, = live.log("job-mixed")["entries"]
+        self.assertEqual(report["verification"], ["pytest failed"])
+        append(path, dict(type="assistant", timestamp=T+4, message=dict(content="Again.", stop_reason="end_turn")))
+        phone.read()
+        for data in (phone.detail("bird")["report"], worker(live.poll(), "bird")):
+            self.assertEqual((data.get("commands", 0), data.get("files", [])), (0, []))
+
+    def test_codex_and_plugin_command_scope(self):
+        rollout(self.codex, "orchard", meta("orchard"), activity(1, "bird"))
+        rollout(self.codex, "bird", spawn("bird"), event(2, "task_started"),
+                at(3, item("CommandExecution", "bad", command="rg pear", exit_code=1)),
+                message(4, "First."), event(5, "task_complete"), event(6, "task_started"),
+                at(7, item("CommandExecution", "x", started=True, command="pytest")),
+                at(8, item("CommandExecution", "x", status="interrupted", command="pytest")),
+                message(9, "Second."), event(10, "task_complete"))
+        plugin = dict(active("oak", status="completed"), host="codex", backend="claude", turnCount=2,
+                      summary="Interrupted.", commandsRan=[dict(exitCode=1), dict(status="interrupted")],
+                      activity=[], completedAt=T+10)
+        save(self.codex / "plugin_data/codex-fugato", plugin)
+        phone = Reader(("codex", "orchard"))
+        self.addCleanup(phone.close)
+        with patch("crews.roots", return_value=self.roots):
+            phone.read()
+        snap = self.live("codex").poll()
+        for key, counts in (("bird", (1, 0, 1, False)), ("job-oak", (2, 1, 1, True))):
+            for data in (phone.detail(key)["report"], worker(snap, key)):
+                self.assertEqual((data["commands"], data["failedCommands"], data["unresolvedCommands"],
+                                  data.get("cumulative", False)), counts)
+        self.assertEqual([r.get("round") for r in phone.detail("bird")["log"] if r["kind"] == "report"], [1, 2])
+
+    def test_native_trajectory_with_a_missing_result(self):
+        self.agy.mkdir()
+        db = summaries(self.agy, ("agent", "orchard", "Elm", "IDLE"))
+        self.addCleanup(db.close)
+        path = trajectory(self.agy, "agent")
+        with sqlite3.connect(path, autocommit=True) as record:
+            record.execute("delete from steps where idx=2")
+        record.close()
+        phone = Reader(("agy", "orchard"))
+        self.addCleanup(phone.close)
+        with patch("crews.roots", return_value=self.roots):
+            phone.read()
+        snap = self.live("agy").poll()
+        for data in (phone.detail("agy-agent")["report"], worker(snap, "agy-agent")):
+            self.assertEqual((data.get("commands"), data.get("failedCommands"), data.get("unresolvedCommands")),
+                             (1, 0, 1))
+
     def test_native_claude_append_and_result(self):
         base = self.cc / "projects/x/orchard"
         append(base.with_suffix(".jsonl"), dict(type="custom-title", sessionId="orchard", customTitle="Plants"))

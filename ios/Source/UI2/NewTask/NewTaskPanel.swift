@@ -393,7 +393,7 @@ private struct EngineSheet: View {
             BackLine(title: "\(Words.agent(kind)) 的模型", id: "engineBack", act: done)
             ScrollView {
                 EnginePicker(models: models, current: engines.choice(for: kind),
-                             follow: .init(name: "跟随 Mac", note: app.launches.macEngine(kind)),
+                             follow: .init(name: "跟随 Mac", note: app.launches.macEngine(kind), model: app.launches.mac.look?.start(kind).model),
                              issue: app.launches.mac.isSilent ? "连上 Mac 后才能选" : models == nil && engines.failed.contains(kind) ? "没有收到 Mac 的回音" : nil,
                              retry: app.launches.mac.accepts ? { Task { await engines.load(kind) } } : nil) { engines.choose($0, for: kind) }
             }

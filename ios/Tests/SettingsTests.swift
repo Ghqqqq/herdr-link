@@ -38,7 +38,8 @@ import XCTest
         XCTAssertEqual(EngineChoice(model: "comet", effort: "max").picking(models[1]).effort, "medium", "It does not have that level")
         XCTAssertEqual(EngineChoice(model: "comet", effort: "low").picking(models[1]).effort, "low")
         XCTAssertNil(EngineChoice(model: "comet", effort: "low").picking(models[2]).effort)
-        XCTAssertEqual(nothing.efforts(models), ["low", "medium", "high", "max"])
+        XCTAssertEqual(nothing.efforts(models), [], "Dust has no levels")
+        XCTAssertEqual(nothing.efforts(Array(models.prefix(2))), ["low", "medium"])
         XCTAssertEqual(EngineChoice(model: "dust").efforts(models), [])
         XCTAssertTrue(nothing.fits(models))
         XCTAssertFalse(EngineChoice(model: "gone").fits(models))
@@ -46,6 +47,33 @@ import XCTest
         XCTAssertEqual(EngineChoice(model: "comet", label: "Comet 3", effort: "high").words(), "Comet 3 · high")
         XCTAssertEqual(EngineChoice(effort: "high").words("跟随 Mac"), "跟随 Mac · high")
         XCTAssertEqual(EngineChoice(effort: "max").over(EngineChoice(model: "comet", label: "Comet 3", effort: "low")).words(), "Comet 3 · max")
+    }
+
+    func testFollowMacShowsOnlyItsModelsLevels() async throws {
+        let saved = MacLook(items: [], defaults: ["claude": .init(model: "pebble", effort: "low")])
+        let (rig, app) = try await rig(["engine", "look"], saved)
+        await load(rig, app, .claude, models)
+        let engines = app.launches.engines
+        let follow = app.launches.mac.look?.start(.claude).model
+        XCTAssertEqual(follow, "pebble")
+        XCTAssertEqual(engines.choice(for: .claude).efforts(models, following: follow), ["low", "medium"])
+        XCTAssertEqual(EngineChoice().efforts(models, following: "dust"), [])
+        XCTAssertEqual(EngineChoice().efforts(models, following: "unknown"), [])
+        XCTAssertEqual(EngineChoice(model: "comet").efforts(models, following: follow), models[0].efforts)
+        engines.choose(EngineChoice(effort: "medium"), for: .claude)
+        XCTAssertEqual(engines.choice(for: .claude), EngineChoice(effort: "medium"))
+        XCTAssertNil(app.launches.start(.claude, in: .home, app: app))
+        let sent = try XCTUnwrap(rig.current.sent("launch").last)
+        XCTAssertNil(sent.model)
+        XCTAssertEqual(sent.effort, "medium")
+        // A level remembered from before a change on the Mac. Its model stays, with the next lower level.
+        engines.choose(EngineChoice(effort: "max"), for: .claude)
+        XCTAssertEqual(engines.choice(for: .claude), EngineChoice(effort: "medium"))
+        XCTAssertNil(app.launches.start(.claude, in: .home, app: app))
+        XCTAssertNil(rig.current.sent("launch").last?.model)
+        XCTAssertEqual(rig.current.sent("launch").last?.effort, "medium")
+        rig.current.emit(HostMessage(type: "look", look: MacLook(items: [], defaults: ["claude": .init(model: "comet")])))
+        XCTAssertEqual(engines.choice(for: .claude), EngineChoice(effort: "max"), "The phone still only remembers the level")
     }
 
     func testTheOrderCarriesOnlyWhatWasChosen() async throws {

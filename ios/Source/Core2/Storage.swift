@@ -270,6 +270,28 @@ struct PhoneRecord: Codable {
 
     func hasFiles(_ id: SessionID) -> Bool { attached?[id]?.isEmpty == false }
 
+    /// The outbox still owns its copies for a retry. Once recorded, pictures and
+    /// documents share one budget, newest messages first. Each copy has its own age.
+    mutating func trimSentFiles(at now: Int64) -> (removed: [Attachment], next: Int64?) {
+        let waiting = Set(outbox.map(\.nonce))
+        var room = FileRules.together, removed: [Attachment] = []
+        var next: Int64?
+        let newest = (sent ?? [:]).sorted { ($0.value.files.first?.at ?? 0) > ($1.value.files.first?.at ?? 0) }
+        for (nonce, message) in newest where !waiting.contains(nonce) {
+            var kept = message.files.filter { $0.at > now - FileRules.days }
+            room -= kept.reduce(0) { $0 + $1.size }
+            if room < 0 { kept.removeAll() }
+            if kept.count != message.files.count {
+                removed += message.files.filter { !kept.contains($0) }
+                if kept.isEmpty { sent?[nonce] = nil }
+                else { sent?[nonce]?.files = kept }
+            }
+            if let oldest = kept.map(\.at).min() { next = min(next ?? .max, oldest + FileRules.days) }
+        }
+        sentRecipients = sentRecipients?.filter { sent?[$0.key] != nil }
+        return (removed, next)
+    }
+
     func draftOwner(_ card: SessionCard?) -> DraftRecipient {
         var owner = DraftRecipient(card)
         owner.afterClear = pendingClears?.last { $0.id == card?.id && $0.from.agent == card?.agent }?.nonce

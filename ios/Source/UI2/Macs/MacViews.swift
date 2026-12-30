@@ -62,12 +62,21 @@ struct MacPills: View {
         }
     }
 
+    nonisolated static func lastCheck(_ date: Date, now: Date = Date(), calendar: Calendar = .current) -> String {
+        let clock = Words.clock(date, calendar: calendar)
+        if calendar.isDate(date, inSameDayAs: now) { return "截至 " + clock }
+        if let yesterday = calendar.date(byAdding: .day, value: -1, to: now), calendar.isDate(date, inSameDayAs: yesterday) {
+            return "截至昨天 " + clock
+        }
+        return "截至" + Words.stamp(date.linkMilliseconds, now: now, calendar: calendar) + " " + clock
+    }
+
     /// What stands above the list about one of several. Nil: nothing to say. A short outage is no news.
-    nonisolated static func trouble(_ name: String, _ link: AppStore.Link, waits: Bool, isLate: Bool, at: Date?, storage: String?) -> String? {
+    nonisolated static func trouble(_ name: String, _ link: AppStore.Link, waits: Bool, isLate: Bool, at: Date?, storage: String?, dated: Bool = false) -> String? {
         if case .refused = link { return "\(name) 还没有允许这台手机" }
         if let storage { return "\(name)：\(storage)" }
         guard case .waiting = link, isLate || waits else { return nil }
-        let time = at.map { "，内容截至 \(Words.clock($0))" } ?? ""
+        let time = at.map { "，内容" + (dated ? lastCheck($0) : "截至 " + Words.clock($0)) } ?? ""
         return (waits ? "\(name) 上的 Herdr 没有回应" : "\(name) 连不上") + time
     }
 }
@@ -75,12 +84,13 @@ struct MacPills: View {
 /// A Mac that cannot be reached, while the others go on.
 struct MacStrip: View {
     let mac: AppStore
+    var dated = false
     let details: () -> Void
     @Environment(AppModel.self) private var app
     @State private var isLate = false
 
     var body: some View {
-        let words = MacWords.trouble(app.store.title(mac), mac.steadyLink, waits: mac.waitingReason != nil, isLate: isLate, at: mac.inboxAt, storage: mac.storageIssue)
+        let words = MacWords.trouble(app.store.title(mac), mac.steadyLink, waits: mac.waitingReason != nil, isLate: isLate, at: mac.inboxAt, storage: mac.storageIssue, dated: dated)
         VStack(spacing: 0) {
             if let words {
                 HStack(spacing: Space.s) {

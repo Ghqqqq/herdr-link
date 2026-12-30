@@ -1,5 +1,6 @@
 #!/opt/homebrew/bin/python3 -IB
 """Generic builds only use local signing inputs. Device operations are a separate explicit entry point."""
+import ctypes
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 import fcntl
@@ -10,6 +11,7 @@ from pathlib import Path
 import plistlib
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import time
@@ -21,7 +23,7 @@ from probe import Failure, require, scratch
 PREVIOUS = Path.home() / "Documents/Codex/2026-12-26/he/work/ios-install"
 OUT = HERE / "out/iphone"
 BUNDLE = "local.herdr.handheld"
-VERSION = ("3.4.0", "18")           # a new build number for every delivery, iOS skips an equal one
+VERSION = ("3.4.0", "19")           # a new build number for every delivery, iOS skips an equal one
 OLD = ("1.2.0", "3")
 APP = "HerdrLink.app"
 PRODUCT = "Build/Products/Release-iphoneos/" + APP
@@ -30,6 +32,9 @@ LOGIN = "Xcode 未确认原个人账户。请打开 Xcode → Settings → Apple
 CONNECT = "请用数据线连接原 iPhone，或让它和这台 Mac 连同一个 Wi-Fi。解锁并保持亮屏。"
 UNLOCK = "请解锁 iPhone 并保持亮屏，再重新双击安装。"
 MODE = "请在 iPhone 的「设置 → 隐私与安全性 → 开发者模式」中开启开发者模式，按提示重新启动。"
+PROFILE_DIRS = ("Library/Developer/Xcode/UserData/Provisioning Profiles", "Library/MobileDevice/Provisioning Profiles")
+LIFETIME = timedelta(days=7)
+DAY = timedelta(days=1)
 
 
 def say(text):
@@ -64,7 +69,7 @@ class Target:
             sha(udid.encode()) == self.pin)
 
 
-def previous_target():
+def local_target():
     pin = (PREVIOUS / "target.sha256").read_text().strip()
     project = (PREVIOUS / "Personal/HerdrLink.xcodeproj/project.pbxproj").read_bytes()
     require(re.fullmatch(r"[a-f0-9]{64}", pin) and
@@ -72,35 +77,88 @@ def previous_target():
             "上次安装的配对记录或个人工程已变动，停止安装。")
     teams = set(re.findall(rb'\bDEVELOPMENT_TEAM = "?([A-Z0-9]{10})"?;', project))
     require(len(teams) == 1 and BUNDLE.encode() in project, "无法确定上次安装的团队或应用标识。")
-    team = next(iter(teams))
+    return Target(next(iter(teams)).decode(), pin)
+
+
+def previous_target():
+    target = local_target()
     prefix = ["/usr/bin/defaults", "read", "com.apple.dt.Xcode"]
     prefs = command([*prefix, "IDEProvisioningTeamByIdentifier"], LOGIN)
     accounts = command([*prefix, "DVTDeveloperAccountManagerAppleIDLists"], LOGIN)
     require(re.search(rb"[0-9A-Fa-f-]{32,36}|[^\s]+@[^\s]+", accounts) and
-            set(re.findall(rb'\bteamID\s*=\s*"?([A-Z0-9]{10})"?\s*;', prefs)) == teams and
+            set(re.findall(rb'\bteamID\s*=\s*"?([A-Z0-9]{10})"?\s*;', prefs)) == {target.team.encode()} and
             b"isFreeProvisioningTeam = 1;" in prefs and b'teamType = "Personal Team";' in prefs, LOGIN)
-    return Target(team.decode(), pin)
+    return target
 
 
-def profile(path, target):
-    data = plistlib.loads(command(["/usr/bin/security", "cms", "-D", "-i", path], "无法读取开发描述文件。"))
+def read_profile(path):
+    return plistlib.loads(command(["/usr/bin/security", "cms", "-D", "-i", path], "无法读取开发描述文件。"))
+
+
+def profile(path, target, *, exclusive=False):
+    data = read_profile(path)
+    devices = data["ProvisionedDevices"]
     require(data["TeamIdentifier"] == [target.team] and
             data["Entitlements"]["application-identifier"] == target.team + "." + BUNDLE and
             data.get("LocalProvision") is True and
-            any(target.matches(v) for v in data["ProvisionedDevices"]),
+            any(target.matches(v) for v in devices) and
+            (not exclusive or (isinstance(devices, list) and len(devices) == 1 and not data.get("ProvisionsAllDevices"))),
             "描述文件与原个人团队、应用标识或手机不匹配。")
     return data["ExpirationDate"].replace(tzinfo=timezone.utc)
 
 
-def has_local_profile(target):
-    for base in ("Library/Developer/Xcode/UserData/Provisioning Profiles", "Library/MobileDevice/Provisioning Profiles"):
-        for p in (Path.home() / base).glob("*.mobileprovision"):
+def local_profiles(target, *, exclusive=False):
+    for index, base in enumerate(PROFILE_DIRS):
+        for p in (Path.home().resolve() / base).glob("*.mobileprovision"):
             try:
-                if profile(p, target) > now() + timedelta(minutes=5):
-                    return True
-            except (Failure, KeyError, OSError, ValueError):
+                identity = p.lstat()
+                if exclusive and (not stat.S_ISREG(identity.st_mode) or p.parent.resolve() != p.parent):
+                    continue
+                yield index, p, profile(p, target, exclusive=exclusive), identity
+            except (Failure, KeyError, OSError, ValueError, TypeError, AttributeError, plistlib.InvalidFileException):
                 continue
-    return False
+
+
+def has_local_profile(target):
+    return any(end > now() + timedelta(minutes=5) for _, _, end, _ in local_profiles(target))
+
+
+def move_profile(src, dst):
+    # Darwin RENAME_EXCL never replaces a file Xcode created in the meantime.
+    lib = ctypes.CDLL(None, use_errno=True)
+    if lib.renamex_np(os.fsencode(src), os.fsencode(dst), 4):
+        code = ctypes.get_errno()
+        raise OSError(code, os.strerror(code))
+
+
+def private_folder(path):
+    path.mkdir(mode=0o700, exist_ok=True)
+    info = path.lstat()
+    require(path.resolve() == path and stat.S_ISDIR(info.st_mode) and info.st_uid == os.getuid()
+            and stat.S_IMODE(info.st_mode) == 0o700, "请检查描述文件备份目录的权限。")
+
+
+def restore_profiles(checked=None):
+    # The directory itself is the journal. A crash between any two renames is safe.
+    pending = OUT / "renewing"
+    target = None
+    for index, base in enumerate(PROFILE_DIRS):
+        for saved in (pending / str(index)).glob("*.mobileprovision"):
+            dest = Path.home().resolve() / base / saved.name
+            require(saved.resolve() == saved and dest.parent.resolve() == dest.parent and saved.is_file(),
+                    "描述文件目录已变动，请检查后重试。")
+            if checked is not None:
+                # Even the local signature reader may have failed during this build.
+                require(checked.get(saved) == sha(saved.read_bytes()), "备份的描述文件有变化，请检查后重试。")
+            else:
+                if target is None:
+                    target = local_target()  # Recovery must also work when Xcode is logged out.
+                profile(saved, target, exclusive=True)
+            dest.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            try:
+                move_profile(saved, dest)
+            except FileExistsError:
+                move_profile(saved, dest.with_name(stamp() + ".mobileprovision"))
 
 
 def verify(app, target, expected):
@@ -154,16 +212,73 @@ def cached(target, source=None, installed=False, version=VERSION):
     return None
 
 
-def build(target, *, generic):
+class NoRenewal(Failure):
+    pass
+
+
+@dataclass
+class Renewal:
+    previous: datetime | None = None
+    declined: bool = False
+
+
+def build(target, *, generic, renewal=None):
     if generic:
         require(has_local_profile(target), "没有与原手机匹配的有效本地描述文件。此次不会向 Apple 请求新签名。")
     node(ROOT)
     source = source_hash(ROOT)
-    if not generic:
-        existing = cached(target, source)
-        if existing and existing[1] > now() + timedelta(hours=2):
-            say("已核对源码，复用签名仍有效的构建。")
-            return existing
+    if generic:
+        return signed_build(target, source, updates=False)
+    existing = cached(target, source)
+    cutoff = now() + LIFETIME - DAY
+    if existing and existing[1] > cutoff:
+        say("已核对源码，复用签名仍有效的构建。")
+        return existing
+
+    profiles = list(local_profiles(target, exclusive=True))
+    before = existing[1] if existing else max((end for _, _, end, _ in profiles), default=None)
+    if before is None or before > cutoff:
+        return signed_build(target, source, updates=True)
+    if renewal is None:
+        renewal = Renewal()
+    renewal.previous = before
+    say("正在向 Apple 申请续签…")
+    pending = OUT / "renewing"
+    checked = {}
+    try:
+        for index, path, end, identity in profiles:
+            if end > cutoff:
+                continue
+            folder = pending / str(index)
+            private_folder(pending)
+            private_folder(folder)
+            saved = folder / path.name
+            checked[saved] = sha(path.read_bytes())
+            current = path.lstat()
+            require(os.path.samestat(identity, current) and identity.st_ctime_ns == current.st_ctime_ns,
+                    "描述文件有变化，请重试。")
+            move_profile(path, saved)
+        result = signed_build(target, source, updates=True, minimum=before)
+        if result[1] > before:
+            if checked:
+                move_profile(pending, OUT / ("profiles-" + stamp()))
+            return result
+    except NoRenewal:
+        result = None
+    finally:
+        restore_profiles(checked)
+
+    renewal.declined = True
+    if result:
+        return result
+    if existing:
+        require(source_hash(ROOT) == source, "构建期间源码有变化，请重新构建。")
+        return existing
+    require(has_local_profile(target), "Apple 这次没有给新的描述文件，原签名已到期。请联网后重试。")
+    return signed_build(target, source, updates=False, minimum=before)
+
+
+def signed_build(target, source, *, updates, minimum=None):
     say("正在构建 {}（{}）并核对个人开发签名…".format(*VERSION))
     work = scratch()
     project = work / "ios"
@@ -179,11 +294,16 @@ def build(target, *, generic):
             "-configuration", "Release", "-destination", "generic/platform=iOS", "-destination-timeout", "30",
             "-derivedDataPath", work / "DerivedData", "-disableAutomaticPackageResolution",
             "CODE_SIGN_STYLE=Automatic", "CODE_SIGN_IDENTITY=Apple Development", "DEVELOPMENT_TEAM=" + target.team]
-    if not generic:
+    if updates:
         args.append("-allowProvisioningUpdates")
     result = subprocess.run([*args, "build"], cwd=project, capture_output=True, timeout=420)
     if result.returncode:
         error = (result.stdout + result.stderr).lower()
+        if updates and minimum and b".swift:" not in error and any(word in error for word in (
+                b"no profiles", b"failed to register bundle identifier", b"failed to create provisioning profile",
+                b"communication with apple failed", b"couldn't communicate with apple", b"network is offline",
+                b"not connected to the internet", b"network connection was lost")):
+            raise NoRenewal("Apple 这次没有给新的描述文件。")
         if any(word in error for word in (b"no accounts", b"log in", b"authentication", b"failed to load account")):
             raise Failure(LOGIN)
         if any(word in error for word in (b"no profiles", b"provisioning profile", b"signing certificate", b"codesign failed")):
@@ -194,8 +314,10 @@ def build(target, *, generic):
             raise Failure("Swift 编译失败，请检查 " + "、".join(dict.fromkeys(x.decode() for x in lines[:5])) + "。")
         raise Failure("Xcode 构建失败，退出码 " + str(result.returncode) + "。请检查项目和开发签名。")
     built = work / "DerivedData" / PRODUCT
-    verify(built, target, VERSION)
+    expiry = verify(built, target, VERSION)
     require((built / "HerdrLink").stat().st_size > 15_000_000, "签出的 App 里没有内置连接。")
+    if minimum and expiry < minimum:
+        raise NoRenewal("新签名比原来的更早到期，停止覆盖。")
     dest = OUT / stamp()
     dest.mkdir(parents=True)
     app = dest / APP
@@ -300,25 +422,92 @@ def may_replace(old, new=VERSION):
     return old == OLD or (3, 0, 0) <= order(old)[0] <= order(new)[0] and order(old)[1] <= order(new)[1]
 
 
+def last_install():
+    # An older build may have been installed again more recently than a newer one.
+    try:
+        path = max(OUT.glob("*/installed"), key=lambda p: p.stat().st_mtime_ns, default=None)
+        if not path:
+            return None
+        text = path.read_text()
+        if text.strip() == "verified":
+            app = path.parent / APP
+            info = plistlib.loads((app / "Info.plist").read_bytes())
+            end = read_profile(app / "embedded.mobileprovision")["ExpirationDate"]
+            return (info["CFBundleShortVersionString"], info["CFBundleVersion"]), end.replace(tzinfo=timezone.utc)
+        data = json.loads(text)
+        end = datetime.fromisoformat(data["expiry"])
+        if end.tzinfo:
+            return (data["version"], data["build"]), end
+    except (Failure, KeyError, ValueError, OSError, TypeError, AttributeError, plistlib.InvalidFileException,
+            subprocess.TimeoutExpired):
+        return None
+
+
+def record_install(app, version, expiry):
+    folder = OUT / "rollback" if version == OLD else app.parent
+    folder.mkdir(parents=True, exist_ok=True)
+    tmp = folder / "installed.tmp"
+    tmp.write_text(json.dumps(dict(version=version[0], build=version[1], expiry=expiry.isoformat())) + "\n")
+    tmp.replace(folder / "installed")
+
+
+def duration(delta):
+    hours = delta.seconds // 3600
+    if delta.days:
+        return f"{delta.days} 天" + (f" {hours} 小时" if hours else "")
+    return f"{hours} 小时" if hours else "不到 1 小时"
+
+
+def status():
+    last = last_install()
+    if not last:
+        say("这台 Mac 还没有可读取的 iPhone 安装记录。")
+        return
+    (version, build), end = last
+    left = end - now()
+    if left <= timedelta():
+        note = "已到期，请尽快续签。"
+    elif LIFETIME - left >= DAY:
+        note = f"还剩 {duration(left)}，现在续签预计可多 {duration(LIFETIME - left)}。"
+    else:
+        note = f"还剩 {duration(left)}，现在续签预计延长不足 1 天，暂时无需续签。"
+    say(f"这台 Mac 上次安装了 {version}（构建 {build}）。签名有效至 {local(end)}，{note}")
+
+
+def signature_result(expiry, before, declined):
+    retry = "Apple 这次没有给新的，到期前一天再试。" if declined else ""
+    if declined and before == expiry:
+        return f"签名仍到 {local(expiry)}，" + retry
+    text = f"签名有效至 {local(expiry)}"
+    if not before:
+        return text + "。没有上次的到期记录。" + retry
+    if expiry == before:
+        return text + "，到期时间不变。"
+    change = "多" if expiry > before else "少"
+    return text + f"，比之前{change} {duration(abs(expiry - before))}。" + retry
+
+
 def install(target, restore=False):
     device = phone(target)
     old = installed_version(device)
     require(may_replace(old), "当前版本与本次更新不匹配，停止覆盖。")
     close_leftover(device)
     require(not running(device), "请先保存草稿，完全退出手机上的 Herdr Link 后再双击。")
+    last = last_install()
+    renewal = Renewal()
     if restore:
         require(old == VERSION, "手机上已是旧版。")
-        app, expiry = original(target)
+        app, _ = original(target)
         expected = OLD
     else:
-        app, expiry = build(target, generic=False)
+        app, _ = build(target, generic=False, renewal=renewal)
         expected = VERSION
     fallback = original(target) if old == OLD else cached(target, installed=True, version=old)
     if restore and not fallback:
         # An interrupted update may have reached the phone but missed its final receipt.
         fallback = cached(target)
     require(fallback or old == expected, "没有可验证的原版本备份，停止覆盖。")
-    verify(app, target, expected)
+    expiry = verify(app, target, expected)
     require(phone(target) == device and installed_version(device) == old and not running(device),
             "安装前手机状态有变化，请解锁、退出应用后重试。")
     say("已核对原手机、原个人团队和应用标识。正在覆盖安装并启动，不会卸载应用。")
@@ -332,7 +521,7 @@ def install(target, restore=False):
             if old != expected and current == old:
                 raise OriginalKept
             require(current == expected and fallback, "没有可用备份。")
-            verify(fallback[0], target, old)
+            old_expiry = verify(fallback[0], target, old)
             require(phone(target) == device and installed_version(device) == expected and not running(device),
                     "回退前手机状态有变化。")
             deploy(device, fallback[0], old)
@@ -340,10 +529,14 @@ def install(target, restore=False):
             raise Failure(msg + " 已核对手机，旧版仍在。") from None
         except Exception:
             raise Failure(msg + " 未能确认回退。请保持手机连接并检查实际版本，切勿卸载。") from None
+        record_install(fallback[0], old, old_expiry)
         raise Failure(msg + " 已恢复并启动原版本。") from None
-    if expected == VERSION:
-        (app.parent / "installed").write_text("verified\n")
-    say(f"已从手机核对 {expected[0]}（构建 {expected[1]}）正在运行。签名有效至 {local(expiry)}。")
+    before = fallback[1] if fallback else renewal.previous
+    if last and last[0] == old:
+        before = last[1]
+    record_install(app, expected, expiry)
+    say(f"已从手机核对 {expected[0]}（构建 {expected[1]}）正在运行。" +
+        signature_result(expiry, before, renewal.declined))
 
 
 class OriginalKept(Exception):
@@ -351,7 +544,9 @@ class OriginalKept(Exception):
 
 
 def main(args):
-    require(args in (["--generic"], ["--install"], ["--rollback"]), "请指定 --generic，或双击安装入口。")
+    if args == ["--status"]:
+        return status()
+    require(args in (["--generic"], ["--install"], ["--rollback"]), "请指定 --status、--generic，或双击安装入口。")
     require(args == ["--generic"] or ("HERDR_TEST_ROOT" not in os.environ and not os.getenv("CODEX_CI")),
             "测试环境禁止操作真机，请退出测试环境后双击安装入口。")
     os.umask(0o077)
@@ -361,6 +556,7 @@ def main(args):
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             raise Failure("另一项签名或安装正在进行。") from None
+        restore_profiles()
         target = previous_target()
         if args == ["--generic"]:
             _, expiry = build(target, generic=True)

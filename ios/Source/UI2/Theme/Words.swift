@@ -114,9 +114,15 @@ enum Words {
     }
 }
 
+extension EnvironmentValues {
+    /// In a mixed inbox, the time of the last confirmed list replaces elapsed time.
+    @Entry var inboxStamp: String? = nil
+}
+
 /// Counts minutes since `start` without redrawing its row. Pass `frozen` while
 /// the phone is offline: it does not know how the work is going then.
 struct ElapsedText: View {
+    @Environment(\.inboxStamp) private var stamp
     let start: Int64
     var frozen: Date? = nil
     /// “已用 ”, “等了 ”. The first minute always reads “刚刚”.
@@ -128,7 +134,9 @@ struct ElapsedText: View {
     }
 
     var body: some View {
-        if let frozen {
+        if let stamp {
+            Text(stamp).lineLimit(1).minimumScaleFactor(0.75)
+        } else if let frozen {
             Text(words(frozen.linkMilliseconds))
         } else {
             TimelineView(.periodic(from: Date(timeIntervalSince1970: Double(start) / 1000), by: 60)) { tick in

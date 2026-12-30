@@ -27,11 +27,19 @@ struct InboxScreen: View {
 
     var body: some View {
         let digest = InboxDigest(app.store.sessions, unread: app.unread, held: app.decisions.held, known: app.store.all.contains(where: \.hasInbox), stuck: app.store.stuck,
-                                 open: app.launches.problems.first.map(LeftoverWords.open) ?? app.store.leftovers.first.map(LeftoverWords.title))
+                                 open: app.launches.problems.first.map(LeftoverWords.open) ?? app.store.leftovers.first.map(LeftoverWords.title),
+                                 partial: app.store.partialInbox)
         ZStack(alignment: .top) {
             InboxSky(digest: digest, news: news, captioned: !showsStrip, scroll: scroll)
-            list(digest)
-            InboxBar(title: digest.title, scroll: scroll, bar: bar)
+            ScrollViewReader { proxy in
+                list(digest)
+                    .onChange(of: app.router.wantsQuestion) { _, id in
+                        guard let id else { return }
+                        app.router.wantsQuestion = nil
+                        if digest.waiting.contains(where: { $0.id == id }) { proxy.scrollTo(id, anchor: .center) }
+                    }
+            }
+            InboxBar(title: digest.title, missing: digest.missing, scroll: scroll, bar: bar)
             QuickNote(quick: quick)
         }
         .rail(bar)
@@ -204,7 +212,7 @@ struct InboxScreen: View {
                     LinkStrip(always: true) { mac = nil; sheet = .link }.padding(.horizontal, Margin.text).padding(.bottom, Space.xs)
                 }
                 if app.store.several {
-                    ForEach(app.store.all, id: \.scope) { one in MacStrip(mac: one) { mac = one; sheet = .link } }
+                    ForEach(app.store.all, id: \.scope) { one in MacStrip(mac: one, dated: digest.missing != nil) { mac = one; sheet = .link } }
                         .padding(.horizontal, Margin.text).padding(.bottom, Space.xs)
                 }
             }
@@ -232,6 +240,7 @@ struct InboxScreen: View {
     private func session(_ card: SessionCard, _ row: (day: InboxDigest.Group.Day, last: Bool)?, _ digest: InboxDigest) -> some View {
         let unread = row != nil && digest.unread.contains(card.id)
         let stuck = app.store.stuck[card.id]
+        let stamp = digest.remembered.contains(card.id) ? app.store.of(card.id).inboxAt.map { MacWords.lastCheck($0) } ?? "上次的内容" : nil
         return ZStack(alignment: .top) {
             if let row {
                 InboxRow(card: app.store.withoutCleared(card), title: app.actions.title(card), unread: unread, draft: draft(card), stuck: stuck, frozen: app.frozenAt(card.id),
@@ -257,11 +266,12 @@ struct InboxScreen: View {
                     .transition(.opacity)
             }
         }
+        .environment(\.inboxStamp, stamp)
         .opacity(calm.fading.contains(card.id) ? 0 : 1)
         .swipeActions(edge: .trailing, allowsFullSwipe: false) { swipe(card) }
         .swipeActions(edge: .leading, allowsFullSwipe: true) {
             if unread {
-                Button("标为已读", systemImage: "checkmark") { app.store.markRead(card.id) }.tint(Self.swipeRead)
+                Button("标为已读", systemImage: "checkmark") { app.router.read(card.id) }.tint(Self.swipeRead)
             }
         }
     }
@@ -302,7 +312,7 @@ struct InboxScreen: View {
     }
 
     @ViewBuilder private func entries(_ card: SessionCard, unread: Bool) -> some View {
-        if unread { Button("标为已读", systemImage: "checkmark") { app.store.markRead(card.id) } }
+        if unread { Button("标为已读", systemImage: "checkmark") { app.router.read(card.id) } }
         if card.agent != .shell { Button("打开终端", systemImage: "apple.terminal") { app.router.open(card.id, terminal: true) } }
         Button("在这里开新任务", systemImage: "square.and.pencil") { newTask(in: card.id) }
         Button("重命名", systemImage: "pencil") { rename(card) }
@@ -434,7 +444,8 @@ private struct InboxSky: View {
     @State private var text: CGFloat = 63
 
     var body: some View {
-        let model = SceneModel(sessions: app.store.sessions.map(app.store.withoutCleared), link: app.store.bestSteadyLink, unread: digest.unread,
+        let current = digest.remembered.isEmpty ? app.store.sessions : app.store.sessions.filter { !digest.remembered.contains($0.id) }
+        let model = SceneModel(sessions: current.map(app.store.withoutCleared), link: app.store.bestSteadyLink, unread: digest.unread,
                                choice: app.phone.sky, hour: Calendar.current.component(.hour, from: Date()), paper: app.mac.paper)
         let metrics = SkyMetrics(single: pane.isSingle, size: pane.size, top: pane.insets.top, text: text,
                                  keyboard: pane.keyboard > 120, largest: type > .accessibility2)
@@ -457,8 +468,8 @@ private struct InboxSky: View {
                     .lineLimit(type.isAccessibilitySize ? 2 : 1).minimumScaleFactor(0.7)
                     .contentTransition(reduced ? .identity : .numericText())
                     .accessibilityAddTraits(.isHeader).accessibilityIdentifier("inboxTitle")
-                LinkCaption(active: pane.leads && captioned && news == nil, isHome: true) {
-                    Text(news ?? digest.subtitle).foregroundStyle(Tone.dim).lineLimit(2)
+                LinkCaption(active: pane.leads && captioned && news == nil && digest.missing == nil, isHome: true) {
+                    Text(digest.missing ?? news ?? digest.subtitle).foregroundStyle(Tone.dim).lineLimit(2)
                         .contentTransition(.opacity).accessibilityIdentifier("inboxSubtitle")
                 }.role(.live)
             }
@@ -508,6 +519,7 @@ private struct FadesWithScroll: ViewModifier {
 /// Buttons that stay, and the title once it has scrolled away.
 private struct InboxBar: View {
     let title: String
+    let missing: String?
     let scroll: InboxScroll
     let bar: BarSet
     @Environment(AppModel.self) private var app
@@ -525,7 +537,8 @@ private struct InboxBar: View {
                 }
                 .lineLimit(1)
                 // No line of its own while everything is fine.
-                if app.homeLink.notice?.isPassing == true { LinkCaption(isHome: true) { EmptyView() }.role(.note) }
+                if let missing { Text(missing).role(.note).foregroundStyle(Tone.dim).lineLimit(1) }
+                else if app.homeLink.notice?.isPassing == true { LinkCaption(isHome: true) { EmptyView() }.role(.note) }
             }
                 .padding(.leading, Space.s)
                 .transition(.opacity)

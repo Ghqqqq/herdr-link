@@ -111,6 +111,7 @@ import SwiftUI
     /// Files of the drafts, and by nonce those of messages that have left.
     private(set) var chosen: [SessionID: [Attachment]] = [:]
     private(set) var sentFiles: [String: SentFiles] = [:]
+    @ObservationIgnored private var sentExpiry: Int64?
     /// Nil until the Mac has said whether it takes files, now or the last time.
     private(set) var hasFiles: Bool?
     @ObservationIgnored private(set) lazy var desk = FileDesk(store: self)
@@ -384,7 +385,7 @@ import SwiftUI
             self.restoreLaunches()
             self.reconcileCache()
             self.refreshStuck()
-            self.cleanFiles()
+            if self.cleanFiles() { isolated = true }
             for (id, chat) in self.conversations {
                 chat.restore(draft: self.storedDraft(id), feed: self.cache.feeds[id],
                              locals: self.record.outbox.filter { $0.id == id })
@@ -592,6 +593,7 @@ import SwiftUI
         feed = nil
         surface = nil
         expiration = nil
+        sentExpiry = nil
         cacheTimer = nil
         lastCache = nil
         lastPeek = nil
@@ -1652,7 +1654,7 @@ extension AppStore {
         let send = record.outbox.lazy.compactMap(\.expiresAt).min()
         let launch = record.launches?.values.compactMap(\.warnAt).min()
         let clear = record.pendingClears?.compactMap(\.deadline).min()
-        guard let next = [send, launch, clear].compactMap({ $0 }).min() else { return }
+        guard let next = [send, launch, clear, sentExpiry].compactMap({ $0 }).min() else { return }
         let delay = Double(next - clock.now.linkMilliseconds) / 1000
         expiration = clock.after(max(0, delay)) { [weak self] in self?.expireMessages() }
     }
@@ -1710,7 +1712,9 @@ extension AppStore {
             stopChecking(item.nonce)
             if attempted { verify.append(item.nonce) }
         }
-        if !expired.isEmpty || !overdue.isEmpty { persist() }
+        let filesDue = sentExpiry.map { $0 <= now } ?? false
+        if filesDue { trimSentFiles() }
+        if !expired.isEmpty || !overdue.isEmpty || filesDue { persist() }
         scheduleExpiry()
         if delivers { queryOutcomes(verify) }
         for id in expired { pump(id) }
@@ -1872,11 +1876,18 @@ extension AppStore {
         scheduleExpiry()
     }
 
-    // Until the record arrives or the local row expires, a discard can still
-    // return the documents to the editor. Pictures stay for the conversation.
+    // Until the echo, a late refusal can return every file to the editor.
+    // After it, keep the copies that can be opened from the recorded message.
     private func removeDelivery(at index: Int) {
         let item = record.outbox.remove(at: index)
-        throwAway(item.files?.filter { !$0.isPicture })
+        guard let files = item.files else { return }
+        let recorded = record.sent?[item.nonce]?.row != nil
+        throwAway(files.filter { file in
+            if file.isPicture { return false }
+            if recorded, case .open = file.preview(at: place(of: file)) { return false }
+            return true
+        })
+        trimSentFiles()
     }
 
     private func result(_ event: HostMessage) {
@@ -3381,20 +3392,24 @@ extension AppStore {
         }
     }()
 
-    /// Nothing stays longer than fourteen days, and nothing that no draft or message knows.
-    private func cleanFiles() {
-        let now = clock.now.linkMilliseconds, waiting = Set(record.outbox.map(\.nonce))
+    private func trimSentFiles() {
+        let trim = record.trimSentFiles(at: clock.now.linkMilliseconds)
+        sentExpiry = trim.next
+        guard !trim.removed.isEmpty else { return }
+        throwAway(trim.removed)
+        publishFiles()
+    }
+
+    /// Only the initial sweep looks for folders no draft or message knows.
+    private func cleanFiles() -> Bool {
+        let now = clock.now.linkMilliseconds
         for id in (record.attached ?? [:]).keys { record.attached?[id]?.removeAll { $0.at < now - FileRules.days } }
-        var room = FileRules.together
-        let newest = (record.sent ?? [:]).sorted { ($0.value.files.first?.at ?? 0) > ($1.value.files.first?.at ?? 0) }
-        for (nonce, sent) in newest where !waiting.contains(nonce) {
-            room -= sent.files.reduce(0) { $0 + $1.size }
-            if room < 0 || sent.files.allSatisfy({ $0.at < now - FileRules.days }) { record.sent?[nonce] = nil }
-        }
-        record.sentRecipients = record.sentRecipients?.filter { record.sent?[$0.key] != nil }
+        let trim = record.trimSentFiles(at: now)
+        sentExpiry = trim.next
         let known = (record.attached ?? [:]).values.flatMap { $0 } + (record.sent ?? [:]).values.flatMap(\.files) + record.outbox.flatMap { $0.files ?? [] }
         disk.cleanFiles(keeping: Set(known.map(\.id)))
         publishFiles()
+        return !trim.removed.isEmpty
     }
 
     private func greetFiles(_ event: HostMessage) {

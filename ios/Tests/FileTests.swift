@@ -1,4 +1,5 @@
 import ImageIO
+import QuickLook
 import SwiftUI
 import UniformTypeIdentifiers
 import XCTest
@@ -423,9 +424,9 @@ final class FileTests: XCTestCase {
 
     @MainActor func testAMessageWaitsForItsFiles() async throws {
         let rig = Rig(), (store, chat) = try online(rig)
-        let picture = file(UUID().uuidString), paper = file(UUID().uuidString, 500, "application/pdf")
+        let picture = file(UUID().uuidString), (paper, copy) = try makePDF(rig)
         try put(store, picture, in: rig.id)
-        try put(store, paper, in: rig.id)
+        XCTAssertTrue(store.attach(paper, from: copy, to: rig.id))
         chat.draft = "看看"
         XCTAssertTrue(chat.send(.submit))
         chat.draft = "还有"
@@ -449,7 +450,7 @@ final class FileTests: XCTestCase {
         XCTAssertEqual(chat.items.filter { $0.id == "u9" }.map(\.nonce), [sent.nonce])
         XCTAssertEqual(chat.items.filter { $0.text?.contains("看看") == true }.count, 1)
         let recorded = await isThere(store, paper)
-        XCTAssertFalse(recorded)
+        XCTAssertTrue(recorded, "The conversation can still open the PDF")
         rig.current.emit(HostMessage(type: "feed.snapshot", id: rig.id, gen: "g", cursor: "1", items: [row], hasMore: false, turn: .idle))
         XCTAssertEqual(chat.items.first?.nonce, sent.nonce, "Also when it comes again")
     }
@@ -659,6 +660,171 @@ extension FileTests {
 }
 
 extension FileTests {
+    @MainActor private func makePDF(_ rig: Rig, _ title: String = "Paper") throws -> (Attachment, URL) {
+        let url = try FileDesk.draft("report.pdf")
+        let pdf = UIGraphicsPDFRenderer(bounds: CGRect(x: 0, y: 0, width: 300, height: 400))
+        try pdf.writePDF(to: url) { page in
+            page.beginPage()
+            (title as NSString).draw(at: CGPoint(x: 20, y: 20), withAttributes: nil)
+        }
+        let file = Attachment(id: UUID().uuidString, name: url.lastPathComponent, kind: "application/pdf",
+                              size: try Data(contentsOf: url).count, at: rig.clock.now.linkMilliseconds)
+        return (file, url)
+    }
+
+    @MainActor private func echo(_ file: Attachment, from url: URL, on store: AppStore, _ rig: Rig, beforeResult: Bool = false) async throws -> FeedItem {
+        let chat = store.conversation(rig.id)
+        XCTAssertTrue(store.attach(file, from: url, to: rig.id))
+        store.brought(file.id, as: token)
+        chat.draft = file.id
+        XCTAssertTrue(chat.send(.submit))
+        for _ in 0..<100 where rig.current.sent("send").last?.text != file.id { try await Task.sleep(for: .milliseconds(20)) }
+        let sent = try XCTUnwrap(rig.current.sent("send").last)
+        XCTAssertEqual(sent.text, file.id)
+        if !beforeResult { rig.current.result(sent) }
+        let row = FeedItem(id: file.id, kind: .user, at: rig.clock.now.linkMilliseconds,
+                           text: "\"/x/link-files/2026-12-27/\(file.name)\" \(file.id)")
+        rig.current.snapshot(rig.id, items: [row])
+        if beforeResult { rig.current.result(sent) }
+        let shown = try XCTUnwrap(chat.items.first { $0.id == row.id })
+        XCTAssertEqual(shown.nonce, sent.nonce)
+        return shown
+    }
+
+    @MainActor func testSameNamedPDFsOpenFromTheirOwnMessagesAfterRestartAndForget() async throws {
+        let rig = Rig(), folder = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        let disk = ProtectedDisk(directory: folder), store = rig.make(disk: disk)
+        kept.append(store)
+        try store.pair(rig.address)
+        for _ in 0..<100 where store.isRestoring { try await Task.sleep(for: .milliseconds(20)) }
+        XCTAssertFalse(store.isRestoring)
+        greet(rig)
+        store.conversation(rig.id).open()
+        var rows = [FeedItem](), originals = [Data]()
+        for title in ["First", "Second"] {
+            let (file, url) = try makePDF(rig, title)
+            originals.append(try Data(contentsOf: url))
+            rows.append(try await echo(file, from: url, on: store, rig, beforeResult: !rows.isEmpty))
+        }
+        XCTAssertNotEqual(originals[0], originals[1])
+        rig.current.snapshot(rig.id, items: rows)
+        store.scene(.background)
+        disk.flush()
+        let next = rig.make(disk: ProtectedDisk(directory: folder))
+        kept.append(next)
+        for _ in 0..<100 where next.isRestoring { try await Task.sleep(for: .milliseconds(20)) }
+        XCTAssertFalse(next.isRestoring)
+        let restored = next.conversation(rig.id).items
+        XCTAssertEqual(restored.map(\.id), rows.map(\.id))
+        for (index, row) in restored.enumerated() {
+            let file = try XCTUnwrap(next.files(of: row, in: rig.id)?.files.first)
+            XCTAssertEqual(file.name, "report.pdf")
+            XCTAssertEqual(try Data(contentsOf: next.place(of: file)), originals[index])
+        }
+        next.forget()
+        XCTAssertTrue(next.sentFiles.isEmpty)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: folder.path))
+    }
+
+    @MainActor func testSentPDFExpiresAtFourteenDaysEvenWithoutRestart() async throws {
+        let rig = Rig(), (store, _) = try online(rig), (pdf, url) = try makePDF(rig)
+        let row = try await echo(pdf, from: url, on: store, rig)
+        store.scene(.background)
+        rig.clock.advance(Int(FileRules.days) - 1)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: store.place(of: pdf).path))
+        XCTAssertEqual(store.files(of: row, in: rig.id)?.files.first?.id, pdf.id)
+        rig.clock.advance(1)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: store.place(of: pdf).path))
+        XCTAssertNil(store.files(of: row, in: rig.id))
+        XCTAssertNil(rig.make().files(of: row, in: rig.id))
+    }
+
+    @MainActor func testRestartExpiresEachCopyButLeavesTheOutboxAlone() async throws {
+        let rig = Rig(), disk = ProtectedDisk(directory: URL.temporaryDirectory.appending(path: UUID().uuidString))
+        let now = rig.clock.now.linkMilliseconds, cutoff = now - FileRules.days
+        let old = file("old", 10, "application/pdf", at: cutoff), new = file("new", 10, "application/pdf", at: now)
+        let waiting = file("waiting", 10, "application/pdf", at: cutoff)
+        let pending = OutgoingItem(id: rig.id, text: "", mode: .submit, madeAt: now, delivery: .failed("failed"), files: [waiting])
+        var record = PhoneRecord(address: rig.address, outbox: [pending])
+        record.sent = ["done": SentFiles(id: rig.id, files: [old, new], row: "one"), pending.nonce: SentFiles(id: rig.id, files: [waiting])]
+        for file in [old, new, waiting] {
+            let folder = disk.files.appending(path: file.id)
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+            try Data(count: file.size).write(to: folder.appending(path: file.name))
+        }
+        XCTAssertTrue(disk.withdraw(record))
+        let store = rig.make(disk: disk)
+        defer { store.forget() }
+        for _ in 0..<100 where store.isRestoring { try await Task.sleep(for: .milliseconds(20)) }
+        XCTAssertFalse(store.isRestoring)
+        disk.flush()
+        XCTAssertEqual(store.sentFiles["done"]?.files, [new])
+        XCTAssertEqual(FileMarks.names([old.name, new.name], beside: [new]), [new.name, old.name])
+        XCTAssertEqual(FileMarks.names([new.name, new.name], beside: [new]), [new.name, new.name])
+        XCTAssertEqual(store.sentFiles[pending.nonce]?.files, [waiting])
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: disk.files.path).sorted(), [new.id, waiting.id])
+    }
+
+    @MainActor func testSentPDFAndPicturesShareTwoHundredMiB() async throws {
+        let rig = Rig(), (store, _) = try online(rig), (pdf, url) = try makePDF(rig)
+        let row = try await echo(pdf, from: url, on: store, rig)
+        for index in 0..<8 {
+            rig.clock.advance(1)
+            let photo = file(UUID().uuidString, FileRules.each, at: rig.clock.now.linkMilliseconds)
+            let source = try FileDesk.draft(photo.name)
+            try Data().write(to: source)
+            let handle = try FileHandle(forWritingTo: source)
+            try handle.truncate(atOffset: UInt64(photo.size))
+            try handle.close()
+            XCTAssertTrue(FileManager.default.fileExists(atPath: store.place(of: pdf).path), "Before picture \(index + 1)")
+            _ = try await echo(photo, from: source, on: store, rig)
+        }
+        XCTAssertNil(store.files(of: row, in: rig.id))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: store.place(of: pdf).path))
+        XCTAssertEqual(store.sentFiles.values.flatMap(\.files).reduce(0) { $0 + $1.size }, FileRules.together)
+        rig.clock.advance(1)
+        let (new, copy) = try makePDF(rig)
+        let latest = try await echo(new, from: copy, on: store, rig)
+        XCTAssertNotNil(store.files(of: latest, in: rig.id))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: store.place(of: new).path))
+        XCTAssertEqual(store.sentFiles.values.flatMap(\.files).count, 8)
+    }
+
+    @MainActor func testDiscardedPDFDoesNotRemoveAnotherMessageWithTheSameName() async throws {
+        let rig = Rig(), (store, chat) = try online(rig), (one, first) = try makePDF(rig)
+        let row = try await echo(one, from: first, on: store, rig)
+        let (two, second) = try makePDF(rig)
+        XCTAssertTrue(store.attach(two, from: second, to: rig.id))
+        XCTAssertTrue(chat.send(.submit))
+        let nonce = try XCTUnwrap(chat.items.last?.nonce)
+        store.stopWaiting(for: two.id, because: "failed")
+        XCTAssertTrue(chat.discard(nonce))
+        XCTAssertNil(store.sentFiles[nonce])
+        XCTAssertFalse(FileManager.default.fileExists(atPath: store.place(of: two).path))
+        XCTAssertEqual(store.files(of: row, in: rig.id)?.files.first?.id, one.id)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: store.place(of: one).path))
+    }
+
+    @MainActor func testDraftAndSentDocumentsUseQuickLookAndSayWhenMissing() async throws {
+        let rig = Rig(), (store, _) = try online(rig)
+        for ext in ["txt", "csv", "docx", "xlsx", "pptx"] {
+            let source = try FileDesk.draft("report." + ext)
+            try Data("a,b\n1,2".utf8).write(to: source)
+            let file = Attachment(id: UUID().uuidString, name: source.lastPathComponent, kind: "application/octet-stream", size: 7, at: rig.clock.now.linkMilliseconds)
+            let supported = QLPreviewController.canPreview(source as NSURL)
+            if ["txt", "csv"].contains(ext) { XCTAssertTrue(supported) }
+            XCTAssertEqual(file.preview(at: source), supported ? .open(source) : .unsupported)
+            let row = try await echo(file, from: source, on: store, rig)
+            let place = store.place(of: file)
+            if supported {
+                XCTAssertEqual(file.preview(at: place), .open(place))
+                try FileManager.default.removeItem(at: place)
+                XCTAssertEqual(file.preview(at: place), .missing)
+            } else { XCTAssertFalse(FileManager.default.fileExists(atPath: place.path)) }
+            XCTAssertEqual(store.files(of: row, in: rig.id)?.files.first?.name, file.name)
+        }
+    }
+
     @MainActor func testDocumentLeavesWithTheUnrecordedDelivery() throws {
         let rig = Rig(), (store, chat) = try online(rig)
         let paper = file(UUID().uuidString, 500, "application/pdf")

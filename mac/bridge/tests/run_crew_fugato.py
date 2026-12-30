@@ -1,17 +1,34 @@
 """Isolated v2 integration with the normal bridge worker and a simulated phone."""
 from pathlib import Path
 import sys
+import tempfile
 import unittest
 
 HERE = Path(__file__).resolve().parent
 sys.path[:0] = [str(HERE), str(HERE.parent)]
 from run_crew_agy import active, heartbeat, save, write, T
 from run_crew_codex import activity, event, message as agent_message, rollout, spawn
-from run_feed import meta, response
+from run_feed import codex_mcp, meta, plugin_report, response
+from feed import Roots, open_feed
 from run_worker import fixture, pane, TID
 
 
 class TestPluginCrew(unittest.TestCase):
+    def test_round_and_body_survive_without_job(self):
+        with tempfile.TemporaryDirectory() as home:
+            root = Path(home)
+            reports = [plugin_report(turnCount=n, status="completed", summary=str(n)*5000) for n in (1, 2)]
+            rollout(root, "orchard", meta("orchard"),
+                    *(codex_mcp(str(n), "wait", {}, report) for n, report in enumerate(reports)))
+            feed = open_feed("codex", dict(kind="id", value="orchard"), "", Roots([], [root], [], root))
+            self.addCleanup(feed.close)
+            one, two = feed.snapshot(10).items
+            self.assertEqual([one["worker"].get("round"), two["worker"].get("round")], [1, 2])
+            self.assertEqual(one["worker"]["id"], two["worker"]["id"])
+            self.assertNotEqual(one["id"], two["id"])
+            for item, report in zip((one, two), reports):
+                self.assertEqual(feed.detail(item["id"]).body, report["summary"])
+
     def test_codex_opens_mixed_crew_and_clears_on_switch(self):
         with fixture(real_worker=True) as (phone, server):
             root = phone.base / ".custom"

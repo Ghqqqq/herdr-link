@@ -158,6 +158,16 @@ class Page(unittest.TestCase):
         self.assertIn("清掉了", text(page))
         self.assertIn("quit", [hit[4] for hit in page.hits])
 
+    def test_command_results_and_claims(self):
+        worker = one("a", "done", commands=3, failedCommands=1, unresolvedCommands=1)
+        log = [said("result", "report", "Done.", verification=["pytest failed"])]
+        page = text(compose(snap(worker), log, View(), 90, 40, NOW))
+        self.assertIn("跑了 3 条命令，1 条失败，1 条没有结果", page)
+        self.assertIn("它说验证过：pytest failed", page)
+        worker.update(cumulative=True, unresolvedCommands=0)
+        self.assertIn("累计跑了 3 条命令，1 条失败", text(compose(snap(worker), log, View(), 90, 40, NOW)))
+        self.assertIn("命令没有记录", text(compose(snap(one("a", "done")), log, View(), 90, 40, NOW)))
+
     def test_what_a_command_is_called(self):
         for line, name in (("/usr/bin/git log", "git"), ("date; ls", "date"), ("A=1 B=2 npm test", "npm"), ("env X=1 python3 -c 1", "python3")):
             self.assertEqual(live_page.program(line), name)

@@ -44,7 +44,7 @@ import SwiftUI
         return awake
     }
 
-    init(store: Macs? = nil, options: LaunchOptions = LaunchOptions()) {
+    init(store: Macs? = nil, options: LaunchOptions = LaunchOptions(), herald given: Herald? = nil) {
         let live = (store == nil || options.keepsSnags) && !options.demo
         let store = store ?? Self.macs()
         if live {
@@ -64,7 +64,8 @@ import SwiftUI
         tuning = SessionEngines(store: store, toaster: toaster)
         terminals = TerminalRack(store: store)
         router.terminalLeft = { [terminals] in terminals.rest($0) }
-        herald = Herald()
+        let herald = given ?? Herald()
+        self.herald = herald
         herald.choice = { [phone = store.phone] in phone.notices }
         herald.opened = { [weak self] in self?.show($0) }
         herald.isInFront = { [weak self] in self?.isInFront == true }
@@ -78,14 +79,25 @@ import SwiftUI
             guard case .open(nil) = decisions.phase(card.id) else { return false }
             return store?.of(card.id).alreadyAnswered(prompt, in: card.id) != true
         }
-        herald.endedQuestion = { [weak store] ticket in
-            guard let store, !store.isRestoring else { return false }
-            guard let mac = store.all.first(where: { $0.noticeOwner == ticket.mac }) else { return true }
-            guard mac.hasFreshInbox, !mac.isUnsure else { return false }
-            let target = ticket.target
-            guard let card = mac.card(target.session), card.state == .needsYou, card.agent == target.agent,
-                  card.key == target.key else { return true }
-            return card.prompt.map { $0.id != target.prompt || $0.fp != target.fp || mac.alreadyAnswered($0, in: card.id) } ?? false
+        herald.forgotten = { [weak store] id, owner in
+            guard let store, !store.isRestoring, !store.isDemo else { return false }
+            let mac = store.of(id)
+            return mac.pairedAddress == nil || (owner != nil && mac.noticeOwner != owner)
+        }
+        herald.answered = { [weak store, decisions] card in
+            switch decisions.phase(card.id) {
+            case .delivered: return true
+            case .sending, .uncertain: return false
+            case .open, .elsewhere: return card.prompt.map { store?.of(card.id).alreadyAnswered($0, in: card.id) == true } ?? false
+            }
+        }
+        herald.restored = { [weak self] in
+            guard let self else { return }
+            self.followNotices(self.store.sessions)
+        }
+        router.didRead = { [weak self] id in
+            guard let self, self.isInFront, let card = self.store.card(id) else { return }
+            self.herald.read(id, seeing: card)
         }
         herald.owner = { [weak store] id in store?.of(id).ownerForNotice() }
         if NSClassFromString("XCTestCase") == nil {
@@ -159,6 +171,7 @@ import SwiftUI
         guard now.timeIntervalSince(at) < Self.patience else { called = nil; return }
         guard let card = store.sessions.first(where: { $0.id == id }) else { return }
         called = nil
+        herald.read(id)
         // The question stands in the conversation, below a page and behind a terminal.
         let isThere = router.route.session == id && router.route.page == nil && (card.agent == .shell || !router.route.showsTerminal)
         if isThere { router.engage() } else { router.open(id) }
@@ -166,12 +179,20 @@ import SwiftUI
 
     @ObservationIgnored private var heard: [SessionID: SessionCard] = [:]
 
+    @discardableResult private func followNotices(_ sessions: [SessionCard]) -> Set<SessionID> {
+        // An empty list is evidence only once the Mac that owns the id is known.
+        let restoring = store.isRestoring
+        let known = Set(store.all.filter(\.hasConfirmedInbox).flatMap { $0.sessions.map(\.id) })
+        herald.follow(sessions) { known.contains($0) || !restoring && store.of($0).hasConfirmedInbox }
+        router.waiting(sessions.filter { $0.state == .needsYou && known.contains($0.id) && !herald.answered($0) })
+        return known
+    }
+
     /// Goes on behind other apps, where no view is drawn.
     private func watch() {
         withObservationTracking {
             let sessions = store.sessions
-            let sure = sessions.filter { store.of($0.id).hasFreshInbox && !store.of($0.id).isUnsure }, known = Set(sure.map(\.id))
-            herald.follow(sessions) { known.contains($0) }
+            let known = followNotices(sessions), sure = sessions.filter { known.contains($0.id) }
             // A Mac that comes and goes tells the same again. That is no news.
             store.awake?.change(isWanted: store.isBusy, hasNews: sure.contains { heard[$0.id] != $0 })
             heard = Dictionary(sessions.compactMap { card in (known.contains(card.id) ? card : heard[card.id]).map { (card.id, $0) } }) { first, _ in first }
@@ -292,6 +313,7 @@ import SwiftUI
         if isBehind { isBehind = false }
         router.isBehind = false
         herald.comeBack()
+        followNotices(store.sessions)
         isInFront = true
         askForNotices()
         // What was only on its way out of sight has not been read.

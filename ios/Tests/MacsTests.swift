@@ -114,6 +114,68 @@ import WebKit
         XCTAssertEqual(r.names(), ["HerdrLink2"], "In the folder that it always had")
     }
 
+    func testOnlyConfirmedMacsCountUntilTheOtherReturns() async throws {
+        let r = rig(), macs = try await r.both()
+        let second = r.socket(TwoMacs.two)
+        var tasks = r.card("tasks", "tasks", .done)
+        tasks.background = 2
+        let cards = [r.card("ask", "ask", .needsYou), r.card("run", "run", .working), tasks]
+        second.inbox(cards)
+        let waiting = try XCTUnwrap(macs.all[1].sessions.first?.id)
+        func digest() -> InboxDigest {
+            InboxDigest(macs.sessions, unread: Set(macs.all[1].sessions.map(\.id)), partial: macs.partialInbox)
+        }
+        XCTAssertEqual(digest().title, "1 件事等你")
+        XCTAssertNil(macs.partialInbox)
+        second.closed?(nil)
+        let away = digest()
+        XCTAssertEqual(away.title, "1 台 Mac 已连接")
+        XCTAssertEqual(away.subtitle, "2 台里 1 台连不上")
+        XCTAssertEqual(away.waiting.map(\.id), [waiting])
+        XCTAssertEqual(away.working.count, 1)
+        XCTAssertEqual(away.recent.count, 2)
+        XCTAssertEqual(away.remembered, Set(macs.all[1].sessions.map(\.id)))
+        r.socket(TwoMacs.one).inbox([r.card("here", "here", .working)])
+        XCTAssertEqual(digest().title, "1 个进行中")
+        XCTAssertEqual(digest().groups.first?.count, 1)
+        XCTAssertFalse(r.socket(TwoMacs.two) === second)
+        r.greet(TwoMacs.two, cards)
+        XCTAssertNil(macs.partialInbox)
+        XCTAssertEqual(digest().title, "1 件事等你")
+        XCTAssertTrue(digest().subtitle.contains("2 个进行中"))
+    }
+
+    func testThreeMacsAndAllAwayKeepTheList() async throws {
+        let r = rig(), macs = try await r.both()
+        try macs.add(TwoMacs.three)
+        await r.drain()
+        r.greet(TwoMacs.three, [r.card("idle", "idle")])
+        r.socket(TwoMacs.two).inbox([r.card("idle", "idle")])
+        r.socket(TwoMacs.two).closed?(nil)
+        XCTAssertEqual(InboxDigest(macs.sessions, partial: macs.partialInbox).subtitle, "3 台里 1 台连不上")
+        r.socket(TwoMacs.three).emit(HostMessage(type: "inbox", sessions: [], usage: [], stale: true))
+        let partial = InboxDigest(macs.sessions, partial: macs.partialInbox)
+        XCTAssertEqual(partial.title, "1 台 Mac 已连接")
+        XCTAssertEqual(partial.subtitle, "3 台里 2 台连不上")
+        XCTAssertEqual(partial.recent.count, 3)
+        r.socket(TwoMacs.one).closed?(nil)
+        XCTAssertNil(macs.partialInbox)
+        XCTAssertEqual(InboxDigest(macs.sessions, partial: macs.partialInbox), InboxDigest(macs.sessions))
+        macs.forget(macs.all[2])
+        macs.forget(macs.all[1])
+        XCTAssertNil(macs.partialInbox)
+        XCTAssertEqual(InboxDigest(macs.sessions, partial: macs.partialInbox).title, "都忙完了")
+    }
+
+    func testLastCheckIncludesYesterdayEvenAcrossMidnight() throws {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = try XCTUnwrap(TimeZone(secondsFromGMT: 0))
+        let at = try XCTUnwrap(calendar.date(from: DateComponents(year: 2026, month: 12, day: 29, hour: 23, minute: 57)))
+        XCTAssertEqual(MacWords.lastCheck(at, now: at, calendar: calendar), "截至 23:57")
+        XCTAssertEqual(MacWords.lastCheck(at, now: at.addingTimeInterval(600), calendar: calendar), "截至昨天 23:57")
+        XCTAssertEqual(MacWords.lastCheck(at, now: at.addingTimeInterval(172800), calendar: calendar), "截至12月29日 23:57")
+    }
+
     func testEverythingAboutASessionGoesToItsMacWithoutThePrefix() async throws {
         let r = rig(), macs = try await r.both()
         let one = r.socket(TwoMacs.one), two = r.socket(TwoMacs.two), id = macs.sessions[1].id

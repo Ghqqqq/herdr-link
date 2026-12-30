@@ -8,6 +8,7 @@ struct EnginePicker: View {
     struct Follow: Equatable {
         var name: String
         var note: String?
+        var model: String?
     }
 
     /// Nil until the Mac has said what there is.
@@ -46,7 +47,7 @@ struct EnginePicker: View {
                         .opacity(isSlow ? 1 : 0)
                 }
             }
-            let efforts = shown.efforts(models ?? [])
+            let efforts = shown.efforts(models ?? [], following: follow?.model)
             if !efforts.isEmpty {
                 EffortSteps(efforts: efforts, chosen: shown.effort) { effort in
                     var next = shown

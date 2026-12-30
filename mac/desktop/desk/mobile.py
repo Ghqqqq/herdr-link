@@ -86,11 +86,12 @@ def phone_layout(c,d):
     return c.w<60 or c.h<20 or mobile_size(c,d)
 
 def duo_controls(c,d,cut):
+    from layout import place_name
     if d.trouble:
         c.put(1,0,fit(d.trouble,c.w-13),QUIET)
     else:
         c.put(1,0,"HERDR",LILAC,bold=True)
-        c.put(8,0,fit(clean(compact(project(d.ref()))),cut-10,True),DIM)
+        c.put(8,0,place_name(d.place(),cut-10),DIM)
         c.put(cut+2,0,route(d),MINT,bold=True,n=c.w-cut-13)
     end(c,0," D 单栏 ","duo",BLUE)
     depth=2 if c.h>=11 else 1
@@ -211,13 +212,14 @@ def duo(c,d,cut):
 
 
 def home(c,d):
+    from layout import place_name
     w,h=c.w,c.h
     if d.trouble:
         c.put(1,0,fit(d.trouble,w-13),QUIET)
     else:
         c.put(1,0,"HERDR",LILAC,bold=True)
         hasroute=bool(d.connection.get("attached")) and w>=45
-        c.put(8,0,fit(clean(compact(project(d.ref()))),w-23-(14 if hasroute else 0),True),DIM)
+        c.put(8,0,place_name(d.place(),w-23-(14 if hasroute else 0)),DIM)
         if hasroute:c.put(w-26,0,fit(route(d),14),MINT)
     if w>=54:
         c.button(w-12,0," D ","duo",LILAC,CARD)

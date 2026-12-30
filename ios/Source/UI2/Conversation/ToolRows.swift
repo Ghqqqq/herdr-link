@@ -8,13 +8,14 @@ struct ActivityRow: View {
     let memory: FeedMemory
 
     var body: some View {
-        let open = memory.isOpen(id)
+        let key = memory.activityKey(items)
+        let open = memory.isOpen(key)
         VStack(alignment: .leading, spacing: 0) {
             if FeedWords.isBare(items) {
                 line.frame(maxWidth: .infinity, minHeight: Size.touch, alignment: .leading).padding(.vertical, -5)
             } else {
                 FoldLine(open: open) {
-                    memory.toggle(id)
+                    memory.toggle(key)
                     if items.count == 1 { memory.load(items[0], from: chat) }
                 } label: { line }
                     .accessibilityIdentifier("activity-\(id)")
@@ -84,6 +85,7 @@ private struct ToolStep: View {
     let chat: Conversation
     let memory: FeedMemory
     let alone: Bool
+    @Environment(AppModel.self) private var app
     private var key: String { "step-" + item.id }
 
     var body: some View {
@@ -134,7 +136,22 @@ private struct ToolStep: View {
         } else if item.tool == .run {
             Text(Words.command(PathWords.home(sub))).role(.code).foregroundStyle(Tone.dim).lineLimit(alone || memory.isOpen(key) ? nil : 2)
                 .fixedSize(horizontal: false, vertical: true).accessibilityLabel(sub)
-                .contextMenu { Button("复制命令", systemImage: "doc.on.doc") { UIPasteboard.general.string = sub; Haptic.tick.play() } }
+                .contextMenu { Button("复制命令", systemImage: "doc.on.doc", action: copyCommand) }
+        }
+    }
+
+    private func copyCommand() {
+        let clipboard = UIPasteboard.general, change = clipboard.changeCount, gen = chat.request.gen
+        Task {
+            let copy = try? await chat.command(item)
+            guard app.router.route.session == chat.id, clipboard.changeCount == change else { return }
+            guard let copy, gen == chat.request.gen else {
+                app.toaster.show("没能取到完整命令", in: .session)
+                return
+            }
+            clipboard.string = copy
+            Haptic.tick.play()
+            if let note = FeedWords.commandNote(item, copy: copy) { app.toaster.show(note, in: .session) }
         }
     }
 }

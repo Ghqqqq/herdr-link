@@ -462,6 +462,7 @@ struct FeedItem: Codable, Equatable, Identifiable {
         var id: String
         var name: String
         var event: Event
+        var round: Int?
     }
 
     var id: String
@@ -473,6 +474,8 @@ struct FeedItem: Codable, Equatable, Identifiable {
     var clipped: Bool?
     var label: String?
     var sub: String?
+    /// A ready copy, or the empty string when only a preview came with the row.
+    var command: String?
     var tool: Tool?
     var files: [File]?
     var questions: [Question]?
@@ -516,7 +519,7 @@ struct FeedItem: Codable, Equatable, Identifiable {
 
     // Delivery is exclusively managed by the phone, never decoded from the Mac.
     enum CodingKeys: String, CodingKey {
-        case id, kind, at, turn, state, text, clipped, label, sub, tool, files, questions, notice, more, nonce, worker, pictures
+        case id, kind, at, turn, state, text, clipped, label, sub, command, tool, files, questions, notice, more, nonce, worker, pictures
     }
 }
 
@@ -542,6 +545,7 @@ extension FeedItem {
         clipped = try? c.decode(Bool.self, forKey: .clipped)
         label = try? c.decode(String.self, forKey: .label)
         sub = try? c.decode(String.self, forKey: .sub)
+        command = try? c.decode(String.self, forKey: .command)
         tool = try? c.decode(Tool.self, forKey: .tool)
         files = try? c.decode([File].self, forKey: .files)
         questions = try? c.decode([Question].self, forKey: .questions)
@@ -679,6 +683,7 @@ struct WorkerDetail: Codable, Equatable {
         var at: Int64
         var kind: Kind
         var text: String
+        var round: Int?
     }
 
     struct Report: Codable, Equatable {
@@ -686,6 +691,11 @@ struct WorkerDetail: Codable, Equatable {
         var files: [String]
         var checks: Int
         var failedChecks: Int
+        var commands: Int?
+        var failedCommands: Int?
+        var unresolvedCommands: Int?
+        var cumulative: Bool?
+        var verification: [String]?
     }
 
     var log: [Entry]
@@ -734,6 +744,7 @@ extension WorkerDetail.Entry {
         at = try c.timestamp(.at)
         kind = try c.decode(Kind.self, forKey: .kind)
         text = try c.decode(String.self, forKey: .text)
+        round = try? c.counter(.round)
     }
 }
 
@@ -744,6 +755,11 @@ extension WorkerDetail.Report {
         files = try c.decode([String].self, forKey: .files)
         checks = try c.counter(.checks)
         failedChecks = min(checks, try c.counter(.failedChecks))
+        commands = try? c.counter(.commands)
+        failedCommands = try? c.counter(.failedCommands)
+        unresolvedCommands = try? c.counter(.unresolvedCommands)
+        cumulative = try? c.decode(Bool.self, forKey: .cumulative)
+        verification = try? c.decode([String].self, forKey: .verification)
     }
 }
 

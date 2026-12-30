@@ -12,6 +12,10 @@ import SwiftUI
     var wantsKeyboard: SessionID?
     /// The message that a session is opened for, by its nonce. The feed shows it and clears it.
     var wantsMessage: String?
+    /// A tap on the back key, not the arrival of a new question, moves the list.
+    var wantsQuestion: SessionID?
+    private var questions: [SessionID] = []
+    @ObservationIgnored var didRead: ((SessionID) -> Void)?
     /// Chosen by the app to fill the second column, not by the user. Until the
     /// user touches it, it does not count as read and is not remembered.
     private(set) var isAutomatic = false
@@ -80,6 +84,25 @@ import SwiftUI
     func markVisible() {
         guard !isAutomatic, !isBehind, let id = route.session, route.showsTerminal || showsNewest(id) else { return }
         store.markRead(id)
+        if route.page == nil { didRead?(id) }
+    }
+
+    func read(_ id: SessionID) {
+        store.markRead(id)
+        didRead?(id)
+    }
+
+    func waiting(_ cards: [SessionCard]) {
+        let ids = cards.sorted(by: InboxDigest.waitOrder).map(\.id)
+        if questions != ids { questions = ids }
+    }
+
+    func otherWaits(than id: SessionID) -> [SessionID] { questions.filter { $0 != id } }
+
+    func backToInbox() {
+        let next = route.session.flatMap { otherWaits(than: $0).first }
+        back(whole: true)
+        if route.session == nil { wantsQuestion = next }
     }
 
     /// What follows on a live connection comes into sight by itself. What was kept on the phone
@@ -199,6 +222,8 @@ import SwiftUI
         shownSession = nil
         shownTerminal = nil
         wantsKeyboard = nil
+        wantsQuestion = nil
+        questions = []
         isAutomatic = false
         shares = [:]
         places = [:]

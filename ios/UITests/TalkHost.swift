@@ -471,7 +471,7 @@ final class TalkHost {
         case "crew.detail":
             write(["type": "crew.detail", "id": id, "worker": message["worker"] ?? "", "nonce": nonce,
                    "log": [["at": 1_790_000_000_000, "kind": "command", "text": "swift test"]],
-                   "report": ["summary": report, "files": ["/Users/anna/a/One.swift"], "checks": 4, "failedChecks": 0]])
+                   "report": ["summary": report, "files": ["/Users/anna/a/One.swift"], "checks": 0, "failedChecks": 0, "commands": 4, "failedCommands": 0, "unresolvedCommands": 0]])
         case "close":
             closes.append(message)
             var result: Message = ["type": "result", "id": id, "nonce": nonce, "status": "delivered"]

@@ -1,5 +1,19 @@
 import QuickLook
 import SwiftUI
+import UniformTypeIdentifiers
+
+extension Attachment {
+    enum Preview: Equatable { case open(URL), missing, unsupported }
+
+    /// The same copies qualify for Quick Look on the shelf and in the conversation.
+    @MainActor func preview(at url: URL) -> Preview {
+        let type = UTType(filenameExtension: url.pathExtension)
+        guard !isPicture, isPDF || type?.conforms(to: .text) == true || type?.conforms(to: .compositeContent) == true
+                || ["doc", "docx", "xls", "xlsx", "ppt", "pptx"].contains(url.pathExtension.lowercased()) else { return .unsupported }
+        guard FileManager.default.isReadableFile(atPath: url.path) else { return .missing }
+        return QLPreviewController.canPreview(url as NSURL) ? .open(url) : .unsupported
+    }
+}
 
 /// The chosen files above the text, in the same glass as the editor. The editor
 /// itself never changes its place in the tree, so neither caret nor Pinyin is lost.
@@ -52,7 +66,12 @@ struct FileShelf: ViewModifier {
             HStack(spacing: 0) {
                 ForEach(Array(places.enumerated()), id: \.element.0) { index, place in
                     FileTile(file: place.1, isPicture: place.2, place: (index + 1, places.count), look: { file in
-                        if file.isPicture { shown = file } else { document = app.store.of(id).place(of: file) }
+                        if file.isPicture { shown = file; return }
+                        switch file.preview(at: app.store.of(id).place(of: file)) {
+                        case .open(let url): document = url
+                        case .missing: app.toaster.show("手机上已没有这个文件", in: .session)
+                        case .unsupported: app.toaster.show("手机上不能预览这个文件", in: .session)
+                        }
                     }) { desk.remove(place.0, from: id) }
                         .transition(.opacity)
                 }
@@ -80,7 +99,7 @@ private struct FileTile: View {
         let desk = app.current.desk, problem = file.flatMap { desk.problems[$0.id] }, part = file.map { desk.progress[$0.id] } ?? 0
         Button {
             guard let file else { return }
-            if problem != nil { desk.again([file.id]) } else if file.isPicture || file.isPDF { look(file) }
+            if problem != nil { desk.again([file.id]) } else { look(file) }
         } label: {
             Group {
                 if isPicture { SmallPicture(file: file, side: Self.side).frame(width: Self.side, height: Self.side) }
@@ -193,6 +212,8 @@ private struct SmallPicture: View {
 /// The files of a sent message, above its words. One picture shows its own shape.
 struct SentShelf: View {
     let files: [Attachment]
+    let names: [String]
+    let store: AppStore
     @Environment(AppModel.self) private var app
     @State private var shown: Attachment?
 
@@ -211,7 +232,7 @@ struct SentShelf: View {
                     }
                 }
             }
-            if !rest.isEmpty { SentNames(names: rest.map(\.name), files: rest) }
+            if !rest.isEmpty || !names.isEmpty { SentNames(names: FileMarks.names(names, beside: files), files: rest, store: store) }
         }
         .looksAt($shown, of: files)
     }
@@ -236,20 +257,28 @@ struct SentShelf: View {
 struct SentNames: View {
     let names: [String]
     var files: [Attachment] = []
-    @Environment(AppModel.self) private var app
+    let store: AppStore
     @State private var document: URL?
+    @State private var missing: Set<URL> = []
 
     var body: some View {
         ForEach(Array(names.enumerated()), id: \.offset) { index, name in
-            let label = Label(name, systemImage: "doc").role(.note).foregroundStyle(Tone.dim).lineLimit(2).truncationMode(.middle)
+            let file = files.indices.contains(index) ? files[index] : nil
+            let preview = file.map { $0.preview(at: store.place(of: $0)) } ?? .missing
+            let label = Label {
+                VStack(alignment: .leading, spacing: 0) {
+                    Text(name).lineLimit(2).truncationMode(.middle)
+                    if preview == .missing { Text("手机上没有副本") }
+                }
+            } icon: { Image(systemName: "doc") }
+                .role(.note).foregroundStyle(Tone.dim)
                 .padding(.horizontal, Space.m).padding(.vertical, 6).background(Tone.raised.opacity(0.6), in: RoundedRectangle.soft(15))
-            if files.indices.contains(index), files[index].isPDF {
+            if case .open(let url) = preview, !missing.contains(url) {
                 Button {
-                    let url = app.store.place(of: files[index])
-                    if FileManager.default.fileExists(atPath: url.path) { document = url }
-                    else { app.toaster.show("手机上已没有这个文件，请在 Mac 上打开", in: .session) }
+                    if FileManager.default.isReadableFile(atPath: url.path) { document = url }
+                    else { missing.insert(url) }
                 } label: { label }
-                .buttonStyle(.fade).accessibilityHint("打开 PDF").accessibilityIdentifier("sentFile")
+                .buttonStyle(.fade).accessibilityHint(file?.isPDF == true ? "打开 PDF" : "打开文件").accessibilityIdentifier("sentFile")
             } else { label.accessibilityIdentifier("sentFile") }
         }
         .padding(.leading, 48)

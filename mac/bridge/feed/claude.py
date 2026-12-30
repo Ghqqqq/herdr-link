@@ -193,7 +193,7 @@ def decode(row, pos, display, sid, detail=False, *, workers):
             if data is None:
                 return
         else:
-            data = tool(display, name, args)
+            data = tool(display, name, args, detail=detail)
         add(dict(data, state="running"), index, key)
 
     def add_notices(blocks):

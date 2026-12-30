@@ -147,7 +147,7 @@ class SettingsPage:
         """The value, between the two ways to change it on the row where you are."""
         text, chosen = self.value(key)
         if key == "phone":
-            c.key(c.put(x, y, text, INK, ground, on)+2, y, "↵", "打开", "enter", ground)
+            c.key(c.put(x, y, text, INK, ground, on)+2, y, "↵", "打开", "i", ground)
             return
         if on:
             c.put(x-2, y, "‹", ACCENT, ground, True)

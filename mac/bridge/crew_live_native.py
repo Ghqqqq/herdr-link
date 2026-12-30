@@ -56,9 +56,18 @@ class Native(Events):
 
     def _start(self, turn, at):
         if turn not in self.rounds:
+            if self.rounds:
+                self.edits.clear()
+                self.pending.clear()
+                self.seen.clear()
+                for key in ("commands", "failedCommands", "unresolvedCommands", "files"):
+                    self.info.pop(key, None)
             self.rounds[turn] = fields(startedAt=at or None)
             if len(self.rounds) > 100:
                 del self.rounds[next(iter(self.rounds))]
+
+    def evidence(self):
+        return {k: self.info[k] for k in ("commands", "failedCommands", "unresolvedCommands") if k in self.info}
 
     def _item(self, item, key, turn, at, ref=None, raw=None, original=""):
         raw = raw or {}
@@ -99,6 +108,16 @@ class Native(Events):
             if prev["kind"] == kind and prev["text"] == text and prev["round"] == turn:
                 return
         if kind in ("tool", "command", "edit", "question", "plan"):
+            if kind == "command" and key not in self.seen:
+                # Count the call once, even if there is never a tool_result.
+                if key not in self.pending:
+                    self.info["commands"] = self.info.get("commands", 0) + 1
+                    self.info["unresolvedCommands"] = self.info.get("unresolvedCommands", 0) + 1
+                    self.info.setdefault("failedCommands", 0)
+                if state in ("ok", "failed"):
+                    self.seen.append(key)
+                    self.info["unresolvedCommands"] -= 1
+                    self.info["failedCommands"] += int(state == "failed")
             if state == "running":
                 self.pending[key] = (item, at, turn)
                 if len(self.pending) > 200:
@@ -109,10 +128,6 @@ class Native(Events):
                     extra["endedAt"] = at or None
                     at = old[1]
                     turn = old[2]
-                if kind == "command" and state in ("ok", "failed") and key not in self.seen:
-                    self.seen.append(key)
-                    self.info["commands"] = self.info.get("commands", 0) + 1
-                    self.info["failedCommands"] = self.info.get("failedCommands", 0) + int(state == "failed")
         if kind == "question":
             for i, q in enumerate(item.get("questions", [])):
                 if q:

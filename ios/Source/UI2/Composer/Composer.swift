@@ -8,12 +8,15 @@ struct ComposerRules: Equatable {
         /// The answer to the request on the screen. Needs a connection.
         case answer
     }
+    enum Key: Hashable { case slash, stop, send }
 
     var placeholder: String
     var send: Send?
     /// A long press can send an ordinary message instead of answering this question.
     var messageInstead: Prompt.ID?
-    var showsStop: Bool
+    var showsShortcuts = false
+    var showsStop = false
+    var canStop = false
     /// Why the text cannot be sent as it is.
     var issue: String?
     /// How much more fits, once that is not much.
@@ -23,7 +26,8 @@ struct ComposerRules: Equatable {
 
     /// `gone`: the session was closed on the Mac. `target`: who would get the
     /// draft now. Only the assistant it was begun for may.
-    init(card: SessionCard?, turn: Turn, draft: String, online: Bool, marked: Bool, gone: Bool = false, target: DraftTarget = .same, accepts: Bool = true, files: [Attachment] = [], reading: Bool = false) {
+    init(card: SessionCard?, turn: Turn, draft: String, online: Bool, marked: Bool, gone: Bool = false, target: DraftTarget = .same,
+         accepts: Bool = true, files: [Attachment] = [], reading: Bool = false, preparing: Bool = false, stopping: Bool = false) {
         let blank = draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         issue = blank ? nil : InputRule.issue(draft, submit: true)
         let bytes = draft.utf8.count, room = InputRule.capacity - bytes
@@ -34,8 +38,6 @@ struct ComposerRules: Equatable {
             if room < 0 { issue = "超出约 \(Int(count.rounded(.up))) 字，请分段发送" }
             else { rest = count < 1 ? "已经写满" : "还能写约 \(Int(count)) 字" }
         }
-        let ready = !blank && !marked && issue == nil
-        showsStop = false
         if gone {
             placeholder = "会话已经在 Mac 上关闭"
             send = nil
@@ -47,16 +49,18 @@ struct ComposerRules: Equatable {
             send = nil
             return
         }
-        let mine = target == .same
+        let ready = target == .same && !marked && !preparing
         let optional = card?.hasOptionalQuestion == true
         let working = optional ? card?.turn == .working : turn == .working && card?.turn != .idle
+        showsShortcuts = draft.isEmpty && !marked && (!working || online)
+        showsStop = working && online && (card?.state != .needsYou || optional)
+        canStop = showsStop && !stopping
         if card?.state == .needsYou, !optional || card?.prompt?.freeText == true {
             if let prompt = card?.prompt, prompt.freeText {
                 placeholder = !online ? "连上后才能回答" : prompt.kind == .plan ? "说说怎么改" : prompt.kind == .choice ? "或者直接写回答" : "直接回答"
                 // The dialogs of the agents take a single line.
                 if issue == nil, draft.trimmingCharacters(in: .newlines).contains("\n") { issue = "这里只能写一行，请去掉换行" }
-                send = ready && issue == nil && online && mine && accepts ? .answer : nil
-                showsStop = optional && working && online
+                send = ready && !blank && issue == nil && online && accepts ? .answer : nil
                 if optional, send == .answer, FileRules.issue(files) == nil { messageInstead = prompt.id }
             } else {
                 // The draft stays until the request is settled.
@@ -68,10 +72,17 @@ struct ComposerRules: Equatable {
         placeholder = !online ? "先写好，连上后送出" : working ? "补充一句" : "回一句"
         issue = issue ?? FileRules.issue(files)
         // Files need no words. With them a “/” is one.
-        send = (ready || blank && (!files.isEmpty || reading) && !marked) && issue == nil && mine ? .message : nil
-        takesCommands = mine && files.isEmpty && !reading
-        // Only the main turn can be stopped. Workers are not a reason for the key.
-        showsStop = working && online
+        send = ready && (!blank || !files.isEmpty || reading) && issue == nil ? .message : nil
+        takesCommands = target == .same && files.isEmpty && !reading
+    }
+
+    /// A second tap on Send must never stop the turn that the first tap started.
+    func keys(hasCommands: Bool) -> [Key] {
+        var keys: [Key] = []
+        if showsShortcuts && takesCommands && hasCommands { keys.append(.slash) }
+        if showsStop { keys.append(.stop) }
+        keys.append(.send)
+        return keys
     }
 
     /// Typing under an optional button-only question starts a message, not an answer.
@@ -157,11 +168,10 @@ struct Composer: View {
 
     private var rules: ComposerRules {
         let turn = FeedWords.turn(chat.turn, card, hasRecord: chat.unavailable == nil)
-        var rules = ComposerRules(card: card, turn: turn, draft: chat.draft, online: app.canAct, marked: focus.isMarked, gone: chat.isGone, target: chat.draftTarget,
-                                  accepts: app.decisions.accepts(chat.id), files: app.store.files(in: chat.id),
-                                  reading: app.store.of(chat.id).desk.reading[chat.id]?.isEmpty == false)
-        if chat.isPreparing { rules.send = nil; rules.messageInstead = nil }
-        return rules
+        return ComposerRules(card: card, turn: turn, draft: chat.draft, online: app.canAct, marked: focus.isMarked, gone: chat.isGone, target: chat.draftTarget,
+                             accepts: app.decisions.accepts(chat.id), files: app.store.files(in: chat.id),
+                             reading: app.store.of(chat.id).desk.reading[chat.id]?.isEmpty == false,
+                             preparing: chat.isPreparing, stopping: app.actions.stopping.contains(chat.id))
     }
 
     var body: some View {
@@ -169,17 +179,14 @@ struct Composer: View {
         let rules = rules
         // What stands above at this moment. By the time a letter comes it may be another one.
         let shown = shownRequest
-        let stopping = app.actions.stopping.contains(chat.id)
-        let showsSend = !rules.showsStop || rules.send != nil
         let commands = commands(rules)
         let found = focus.isActive ? CommandSearch.word(chat.draft, for: card?.agent).map { CommandSearch.find($0, in: commands) } ?? [] : []
         let asking = rules.takesCommands ? asking : nil
         let lists = asking != nil || !found.isEmpty
-        // “/” only means something at the beginning, so the key makes room for the first letter.
-        let showsSlash = !commands.isEmpty && chat.draft.isEmpty
-        // Never while something is being typed, also when that is Pinyin and not in the draft yet.
-        let showsEngine = chat.draft.isEmpty && !focus.isMarked && !chat.isGone && app.tuning.isOffered(card)
-        let keys = CGFloat((rules.showsStop ? 1 : 0) + (showsSend ? 1 : 0) + (showsSlash ? 1 : 0)) * Size.touch
+        let keys = rules.keys(hasCommands: !commands.isEmpty)
+        let showsEngine = rules.showsShortcuts && app.tuning.isOffered(card)
+        // Even at the largest text size the model symbol needs one place beside the placeholder.
+        let right = CGFloat(keys.count + (showsEngine ? 1 : 0)) * Size.touch
         let takesFiles = !chat.isGone && app.store.takesFiles(card)
         // Keys to the left of the words.
         let left = CGFloat((takesFiles ? 1 : 0) + (focus.isActive ? 1 : 0)) * Size.touch
@@ -198,7 +205,7 @@ struct Composer: View {
                               onReturn: { returned(rules) }, composing: { composing($0, under: shown) },
                               onPicture: takesFiles ? { app.store.of(chat.id).desk.take(Clipboard.pictures(), for: chat.id) } : nil)
                     .padding(.leading, isTall || left == 0 ? Space.l - 3 : left + Space.xs)
-                    .padding(.trailing, isTall ? Space.l - 3 : keys + Space.xs)
+                    .padding(.trailing, isTall ? Space.l - 3 : right + Space.xs)
                     .padding(.bottom, isTall ? Size.touch : 0)
                 HStack(alignment: .bottom, spacing: 0) {
                     if takesFiles { FilesKey(id: chat.id, focus: focus) }
@@ -210,12 +217,19 @@ struct Composer: View {
                     Spacer(minLength: 0)
                     if isTall { Text(rules.rest ?? "\(chat.draft.count) 字").role(.note).monospacedDigit().foregroundStyle(Tone.quiet).frame(minHeight: Size.bar).padding(.trailing, Space.s) }
                     if showsEngine, let card { EngineKey(card: card) { focus.dismiss(); app.tuning.show(card.id) } }
-                    if showsSlash { BarKey(symbol: "line.diagonal", label: "命令", id: "slash", size: 18) { chat.draft = "/"; focus.focus() } }
-                    if rules.showsStop {
-                        BarKey(symbol: "stop.fill", label: "停止", id: "stop", fill: Tone.raised) { if let card { app.actions.stop(card, from: .session) } }
-                            .disabled(stopping).opacity(stopping ? 0.45 : 1)
+                    HStack(spacing: 0) {
+                        ForEach(keys, id: \.self) { key in
+                            switch key {
+                            case .slash:
+                                BarKey(symbol: "line.diagonal", label: "命令", id: "slash", size: 18) { chat.draft = "/"; focus.focus() }
+                            case .stop:
+                                BarKey(symbol: "stop.fill", label: "停止", id: "stop", fill: Tone.raised) { if let card { app.actions.stop(card, from: .session) } }
+                                    .disabled(!rules.canStop).opacity(rules.canStop ? 1 : 0.45)
+                            case .send: sendKey(rules)
+                            }
+                        }
                     }
-                    if showsSend { sendKey(rules) }
+                    .transaction { $0.animation = nil }
                 }
             }
             .overlay(alignment: .topTrailing) {

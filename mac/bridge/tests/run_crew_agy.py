@@ -137,6 +137,41 @@ class TestAgy(unittest.TestCase):
                     dict(kind="id", value="orchard", agent="claude")):
             self.assertIsNone(session_id(dict(pane, agent_session=ref)))
 
+    def test_commands_belong_to_the_latest_turn(self):
+        job = self.job
+        job["activity"].extend([dict(type="continued", turnNumber=3, ts=T+16000),
+                                dict(type="turn_completed", ts=T+17000)])
+        job.update(turnCount=3, startedAt=T+16000, completedAt=T+17000, summary="No changes.")
+        save(self.folder, job)
+        key = self.reader.poll()["workers"][0]["id"]
+        self.assertEqual(self.reader.detail(key)["report"], dict(summary="No changes.", files=[],
+                         commands=0, failedCommands=0, unresolvedCommands=0, checks=0, failedChecks=0))
+        job["activity"] = []  # the writer evicted the turn boundary
+        save(self.folder, job)
+        self.reader.poll()
+        report = self.reader.detail(key)["report"]
+        self.assertEqual((report["commands"], report["failedCommands"], report["cumulative"]), (2, 1, True))
+        for index, command in enumerate(job["commandsRan"]):
+            command["turnNumber"] = index + 2
+        save(self.folder, job)
+        self.reader.poll()
+        report = self.reader.detail(key)["report"]
+        self.assertEqual((report["commands"], report["failedCommands"]), (1, 0))
+        self.assertNotIn("cumulative", report)
+
+    def test_turn_ids_after_the_boundary_has_been_evicted(self):
+        job = self.job
+        job["activity"] = [dict(type="command", turnId=job["turnId"], itemId="x", exitCode=0)]
+        job["commandsRan"] = [dict(id="prior", turnId="old", exitCode=1),
+                              dict(id="x", turnId=job["turnId"], exitCode=0)]
+        job["touchedFiles"] = [dict(path="old.py", turnId="old"), dict(path="now.py", turnId=job["turnId"])]
+        save(self.folder, job)
+        key = self.reader.poll()["workers"][0]["id"]
+        report = self.reader.detail(key)["report"]
+        self.assertEqual(report["files"], ["now.py"])
+        self.assertEqual((report["commands"], report["failedCommands"]), (1, 0))
+        self.assertNotIn("cumulative", report)
+
     def test_writer_sample(self):
         write(self.index, SAMPLE["index"])
         write(self.path, self.job)
@@ -149,7 +184,8 @@ class TestAgy(unittest.TestCase):
                          ["message", "question", "answer", "tool", "command", "edit", "command", "report"])
         self.assertEqual(detail["log"][4], dict(kind="command", text="python3 check.py", at=T+11000))
         self.assertEqual(detail["report"], dict(summary=self.job["summary"], files=["tree.py"],
-                                               checks=2, failedChecks=1))
+                                               commands=2, failedCommands=1, unresolvedCommands=0,
+                                               checks=1, failedChecks=1))
         self.assertNotIn("hidden", json.dumps(detail))
         self.assertIsNone(self.reader.poll())
         self.assertFalse(self.open("sprout").poll()["workers"])
@@ -205,7 +241,9 @@ class TestAgy(unittest.TestCase):
         self.assertFalse(self.open().poll()["workers"])
         detail = other.detail(worker)
         self.assertFalse(any(e["kind"] == "question" for e in detail["log"]))
-        self.assertEqual(detail["report"]["checks"], 2)
+        self.assertEqual(detail["report"]["commands"], 2)
+        self.assertEqual(detail["report"]["checks"], 1)
+        self.assertEqual(detail["report"]["failedChecks"], 1)
         self.assertEqual(detail["report"]["files"], ["tree.py"])
         self.assertNotIn("hidden", json.dumps(detail))
         write(self.index, dict(version=1, jobs=[]))
@@ -353,6 +391,7 @@ class TestAgy(unittest.TestCase):
             self.assertEqual(self.reader.poll()["workers"][1]["summary"], "One branch needs pruning.")
             detail = self.reader.detail("agy-sprout")
             self.assertEqual(detail["report"], dict(summary="One branch needs pruning.", files=[],
+                                                   commands=1, failedCommands=1, unresolvedCommands=0,
                                                    checks=1, failedChecks=1))
             self.assertNotIn("hidden", json.dumps(detail))
             self.assertEqual([e["kind"] for e in detail["log"]], ["command", "report"])

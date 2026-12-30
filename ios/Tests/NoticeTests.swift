@@ -500,6 +500,37 @@ extension NoticeTests {
         let remaining = SystemBoard.registered(restarted, keeping: [second.identifier])
         XCTAssertEqual(Set(remaining.keys), ["wait","end",second.identifier])
     }
+
+    func testRestoresOldTicketsAndNoticesWithoutButtons() throws {
+        let rig = Rig(), store = try rig.online(), waiting = question(rig, written)
+        var done = rig.card()
+        done.state = .done
+        done.key = "conversation"
+        done.end = "before"
+        for card in [waiting, done] {
+            let ticket = try response(card, mac: store).ticket
+            let content = UNMutableNotificationContent()
+            content.categoryIdentifier = "notice." + ticket.nonce
+            content.userInfo = ["session": card.id, "ticket": try PropertyListEncoder().encode(ticket)]
+            let request = UNNotificationRequest(identifier: card.id, content: content, trigger: nil)
+            let restored = try XCTUnwrap(SystemBoard.event(request))
+            XCTAssertEqual(restored.mac, ticket.mac)
+            XCTAssertTrue(restored.matches(card))
+            var other = card
+            other.end = "after"
+            other.prompt?.fp = "after"
+            XCTAssertFalse(restored.matches(other))
+            content.categoryIdentifier = card.end == nil ? "wait" : "end"
+            content.userInfo = ["session": card.id]
+            let plain = UNNotificationRequest(identifier: card.id, content: content, trigger: nil)
+            let legacy = try XCTUnwrap(SystemBoard.event(plain))
+            XCTAssertTrue(legacy.matches(card))
+            XCTAssertFalse(legacy.matches(rig.card()))
+            content.userInfo["event"] = try PropertyListEncoder().encode(restored)
+            let fallback = UNNotificationRequest(identifier: card.id, content: content, trigger: nil)
+            XCTAssertEqual(SystemBoard.event(fallback), restored)
+        }
+    }
 }
 
 extension NoticeTests {

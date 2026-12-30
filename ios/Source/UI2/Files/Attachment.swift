@@ -1,7 +1,6 @@
 import Foundation
 
-/// A picture or a file that was chosen for a message. Its bytes lie in the app's
-/// own folder until the message has arrived.
+/// A picture or a file chosen for a message. Each copy has its own folder, also after delivery.
 struct Attachment: Codable, Equatable, Identifiable {
     var id: String
     var name: String
@@ -30,7 +29,7 @@ struct Attachment: Codable, Equatable, Identifiable {
     }
 }
 
-/// The files of a message that has left. The conversation shows its pictures.
+/// The files of a message that has left. Its nonce identifies the copies in the conversation.
 struct SentFiles: Codable, Equatable {
     var id: SessionID
     var files: [Attachment]
@@ -80,6 +79,18 @@ enum FileRules {
 /// How the record of an assistant speaks of files: “[Image #1]” for a picture, and
 /// the path in quotes for everything else. Pure, tested.
 enum FileMarks {
+    /// A newer attachment can outlive another one in the same message. Missing
+    /// names come last, so a name from the Mac can never select a local copy.
+    static func names(_ recorded: [String], beside files: [Attachment]) -> [String] {
+        let local = files.filter { !$0.isPicture }.map(\.name)
+        guard recorded.count > local.count else { return local }
+        var missing = recorded
+        for file in files {
+            if let index = missing.firstIndex(of: file.name) { missing.remove(at: index) }
+        }
+        return local + missing
+    }
+
     /// `text` still has the marks of pictures, see `FeedWords.ask`.
     static func split(_ text: String) -> (names: [String], text: String) {
         guard text.contains("/link-files/") else { return ([], text) }

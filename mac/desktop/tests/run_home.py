@@ -788,6 +788,73 @@ class Reach(Case):
         what, kind, _, ref = world.calls[-1]
         self.assertEqual((what, kind, runtime.project(ref)), ("remote", "claude", str(fakes.HOME/"Projects/atlas")))
 
+    def test_settings_clicks_use_their_own_row(self):
+        fakes.fresh()
+        self.addCleanup(fakes.fresh)
+        look.put({"codex.access": "ask"})
+        world = self.world(quiet()).key(",")
+        keys = [key for key, *_ in world.desk.subpage.rows() if key]
+        with patch.object(look, "put") as put:
+            put.return_value = False
+            for here in keys:
+                for key in keys:
+                    world.click("row:"+here).click("row:"+key)
+                    self.assertEqual(world.desk.subpage.here(), key)
+                    put.assert_not_called()
+                world.click("row:"+here)
+                if here != "phone":
+                    for act in ("left", "right"):
+                        world.click(act)
+                        put.assert_called_once()
+                        self.assertEqual(list(put.call_args.args[0]), [here])
+                        put.reset_mock()
+                # Click the actual Open button, even when another row has focus.
+                page = world.desk.last
+                y = next(y for _, y, _, _, a in page.hits if a == "row:phone")
+                x = next(x for x, cell in enumerate(page.cells[y]) if cell[0] == "开")
+                later(.7)
+                world.turn(f"\x1b[<0;{x+1};{y+1}M\x1b[<0;{x+1};{y+1}m".encode()).turn()
+                put.assert_not_called()
+                self.assertEqual(world.desk.view, "phone", here)
+                world.key("esc", ",")
+        self.assertEqual(look.read()["codex.access"], "ask")
+
+    def test_heading_is_the_next_launch_folder(self):
+        folders = ["long-project-name/branch-"+name+"/api" for name in ("east", "west")]
+        rows = [session(str(i), "claude", "测试", path, "idle", i) for i, path in enumerate(folders)]
+        for size in ((58, 25), (80, 24), (116, 19), (160, 44)):
+            for index in (0, 1):
+                for key in ("t", "A"):
+                    with self.subTest(size=size, folder=index, launch=key):
+                        world = self.world(rows).click("place:"+str(index)).resize(*size)
+                        expected = str(fakes.HOME/"Projects"/folders[index])
+                        self.assertEqual(world.desk.place(), expected)
+                        def heading():
+                            page = world.desk.last
+                            if world.desk.phone():
+                                return page.text()[0]
+                            action = "place:0" if page.offers("place:0") else "folders"
+                            x, y, w = next((x, y, w) for x, y, w, _, act in page.hits if act == action)
+                            return "".join(cell[0] for cell in page.cells[y][x:x+w])
+                        suffix = ("east", "west")[index]+"/api"
+                        self.assertIn(suffix, heading())
+                        world.desk.manager.refreshing.add("codex")
+                        world.desk.dirty = True
+                        world.turn()
+                        self.assertIn(suffix, heading())
+                        if key == "A":
+                            world.key("d").settle(2)
+                        self.assertIn(suffix, heading())
+                        world.key(key)
+                        self.assertEqual(world.calls[-1], ("launch", "claude" if key == "A" else "", key == "A", expected))
+
+    def test_home_folder_stays_in_the_visible_choices(self):
+        world = self.world([session("root", "claude", "测试", "~", "idle")]+busy())
+        self.assertEqual(world.desk.place(), str(fakes.HOME))
+        self.assertEqual(world.desk.last.paths[0], fakes.HOME)
+        world.key("t")
+        self.assertEqual(world.calls[-1][-1], str(fakes.HOME))
+
 
 class Answers(Case):
     def test_keep_the_answer_until_it_is_accepted(self):

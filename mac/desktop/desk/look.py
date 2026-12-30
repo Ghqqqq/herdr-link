@@ -24,6 +24,12 @@ import time
 
 HOME = Path.home()
 _here = Path(__file__).resolve()
+_bridge = _here.parent/"bridge"
+if not _bridge.is_dir() and _here.parents[1].name == "desktop":
+    _bridge = _here.parents[2]/"bridge"
+sys.path.insert(0, str(_bridge))
+import engine
+
 # Installed next to the home. In the source tree they lie where they are drawn.
 DRAWN = next((p for p in (_here.parent/"wallpaper", _here.parents[1]/"wallpaper") if p.is_dir()), _here.parent/"wallpaper")
 OSASCRIPT, SIPS = "/usr/bin/osascript", "/usr/bin/sips"
@@ -41,11 +47,7 @@ CONF = dict(wallpaper=("background-image", "background-image-position", "backgro
             strength=("background-image-opacity",), icon=("macos-icon", "macos-custom-icon"))
 
 NAMES = dict(claude="Claude Code", codex="Codex", agy="Antigravity")
-LEVELS = ("low", "medium", "high", "xhigh", "max", "ultra")
-# In the form of mac/bridge/engine.py, which can take this place. Antigravity is asked itself.
-MODELS = dict(claude=[dict(model=m, label=m.title(), efforts=LEVELS[:n]) for m, n in (("fable", 5), ("opus", 5), ("sonnet", 3), ("haiku", 3))],
-              codex=[dict(model="gpt-"+m.lower().replace(" ", "-"), label="GPT-"+m, efforts=LEVELS)
-                     for m in ("6.3 Astra", "6.2 Astra", "6.2 Sol", "6.1 Terra", "6.1 Sol")], agy=[])
+MODELS = dict(claude=engine.claude_models(), codex=None, agy=[])
 ACCESS = dict(full=("完全放行", "不再询问权限，也信任这个文件夹"), ask=("每次询问", "需要权限时先问你"))
 FOLLOW = "跟随助手"
 LABELS = dict(wallpaper="壁纸", strength="浓淡", sky="首页天空", icon="Ghostty 图标", fugato="Fugato Live", model="模型", effort="思考深度", access="权限")
@@ -199,7 +201,7 @@ def start(kind, now):
 
 def ask_agy():
     """The models of Antigravity, in its own order. This takes seconds, so the answer counts for a day of this version."""
-    tool = shutil.which("agy") or str(HOME/".local/bin/agy")
+    tool = os.getenv("HERDR_LINK_AGY") or shutil.which("agy") or str(HOME/".local/bin/agy")
     try:
         # The file behind the name is another one after an update.
         there = Path(tool).resolve().stat()
@@ -227,25 +229,34 @@ def _number(value):
 
 
 def agy_models(said):
-    found = {}
-    for model, label, level in re.findall(r"^(\S+)\t(.+) \((\w+)\)$", said if isinstance(said, str) else "", re.M):
-        if level.lower() in LEVELS and model.endswith("-"+level.lower()):
-            found.setdefault(model[:-len(level)-1], (label, []))[1].append(level.lower())
-    return [dict(model=m, label=label, efforts=levels) for m, (label, levels) in found.items()]
+    return [dict(model=r["model"], label=r["label"], efforts=r["efforts"])
+            for r in engine.agy_models(said if isinstance(said, str) else "")]
+
+
+def models(kind):
+    if MODELS[kind] is None:
+        from engines import catalog
+        MODELS[kind] = catalog(kind)
+    return MODELS[kind]
 
 
 def learn():
-    """The same in the background. Until then there is nothing to choose for Antigravity but to follow it."""
-    asking = threading.Thread(target=ask_agy, daemon=True)
-    if not MODELS["agy"]:
-        asking.start()
+    """Keep the last list on screen while asking again, off the input thread."""
+    def ask():
+        from engines import catalog
+        MODELS["codex"] = catalog("codex")
+        if not MODELS["agy"]:
+            ask_agy()
+
+    if MODELS["codex"] is None:
+        MODELS["codex"] = []
+    asking = threading.Thread(target=ask, daemon=True)
+    asking.start()
     return asking
 
 
 def efforts(kind, model):
-    """The levels of this model. When the assistant chooses it, those of all its models."""
-    rows = [r for r in MODELS[kind] if r["model"] == model] or MODELS[kind]
-    return [level for level in LEVELS if any(level in r["efforts"] for r in rows)]
+    return engine.efforts(models(kind), model)
 
 
 def pictures():
@@ -280,7 +291,7 @@ def options(key, now):
     elif part == "access":
         known = {k: word for k, (word, _) in ACCESS.items()}
     else:
-        known = {"": FOLLOW} | ({r["model"]: r["label"] for r in MODELS[kind]} if part == "model" else
+        known = {"": FOLLOW} | ({r["model"]: r["label"] for r in models(kind)} if part == "model" else
                                 {level: level for level in efforts(kind, now[kind+".model"])})
     return list((known | {k: v for k, v in extra.items() if k not in known}).items())
 
@@ -303,13 +314,16 @@ def put(wanted):
     """Set some keys, as one change. True when Ghostty has to read its files again. ValueError: not offered."""
     now, raw = read(), {}
     for key, value in wanted.items():
-        if key not in now or value not in dict(options(key, now)):
+        kind, _, part = key.rpartition(".")
+        check = now
+        if part == "effort" and kind+".model" in wanted:
+            check = now | {kind+".model": wanted[kind+".model"], key: ""}
+        if key not in now or value not in dict(options(key, check)):
             raise ValueError(key)
         if value == now[key]:
             continue
         raw |= meant(key, value) if key in CONF else {key: value or None}
-        kind, _, part = key.rpartition(".")
-        if part == "model" and now[kind+".effort"] not in ("", *efforts(kind, value)):
+        if part == "model" and kind+".effort" not in wanted and now[kind+".effort"] not in ("", *efforts(kind, value)):
             raw[kind+".effort"] = None
     if "background-image" in raw and "background-image-opacity" not in lines(theirs()) | lines(ghostty()/"herdr-look.conf"):
         raw["background-image-opacity"] = "0.34"        # Ghostty's own default would hide every word
@@ -411,7 +425,10 @@ def tell():
 
 def main(args):
     try:
-        if args and args[0] == "list" or args[:1] == ["set"] and args[1:2] and args[1].startswith("agy."):
+        if supplied := os.getenv("HERDR_LINK_LOOK_MODELS"):
+            # The bridge already knows what it offered, including models with no levels.
+            MODELS.update(dict(codex=[], agy=[]) | json.loads(supplied))
+        elif args and args[0] == "list" or args[:1] == ["set"] and args[1:2] and args[1].startswith("agy."):
             ask_agy()
         now = read()
         match args:

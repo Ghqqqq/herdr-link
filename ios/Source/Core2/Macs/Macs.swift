@@ -260,6 +260,21 @@ import SwiftUI
 
     // MARK: One list
 
+    struct PartialInbox {
+        let total: Int
+        let missing: Int
+        let remembered: Set<SessionID>
+    }
+
+    /// When nobody answers, the whole list already has the offline presentation.
+    var partialInbox: PartialInbox? {
+        let all = all
+        guard all.count > 1 else { return nil }
+        let missing = all.filter { !$0.hasConfirmedInbox }
+        guard !missing.isEmpty, missing.count < all.count else { return nil }
+        return PartialInbox(total: all.count, missing: missing.count, remembered: Set(missing.flatMap { $0.sessions.map(\.id) }))
+    }
+
     /// Of all Macs. With several of them every card says where it runs.
     var sessions: [SessionCard] {
         let all = all
@@ -372,6 +387,8 @@ import SwiftUI
 }
 
 extension AppStore {
+    var hasConfirmedInbox: Bool { hasFreshInbox && !isUnsure }
+
     /// “Studio-Mac” is a name for the network, “Studio Mac” one for people.
     var title: String {
         name ?? ownTitle

@@ -63,6 +63,42 @@ import XCTest
         XCTAssertFalse(digest.subtitle.contains("没有任务在跑"))
     }
 
+    func testReplyIsNotTheEndOfBackgroundWork() throws {
+        for state in [SessionCard.State.done, .idle] {
+            var card = try finished("a", background: 1)
+            card.state = state
+            XCTAssertEqual(Herald.notice(card, .all)?.text, "回复了，后台还有 1 个任务：旧回答")
+            XCTAssertEqual(Herald.notice(card, .all)?.buttons, [.reply])
+            card.background = nil
+            for running in [0, 1] {
+                let crew = CrewCounts(running: running, waiting: 1 - running, done: 2, failed: 0)
+                card.crew = crew
+                XCTAssertEqual(Herald.notice(card, .all)?.text, "回复了，" + Words.crew(crew) + "：旧回答")
+            }
+            card.crew?.running = 0
+            XCTAssertEqual(Herald.notice(card, .all)?.text, "做完了：旧回答")
+        }
+    }
+
+    func testLastBackgroundTaskEndsQuietly() throws {
+        for named in [true, false] {
+            let clock = ManualClock(), (board, herald) = notices(clock)
+            var card = try finished("a", background: 1)
+            if !named { card.end = nil }
+            herald.leave([card])
+            card.stateAt += 1
+            card.background = nil
+            herald.follow([card])
+            clock.advance(3000)
+            XCTAssertTrue(board.posts.isEmpty)
+            card.end = "b"
+            card.stateAt += 1
+            herald.follow([card])
+            clock.advance(3000)
+            XCTAssertEqual(board.posts.map(\.text), ["做完了：旧回答"])
+        }
+    }
+
     func testRestartDoesNotAnnounceOldEnds() throws {
         let clock = ManualClock(), (board, herald) = notices(clock)
         var cards = try (0..<12).map { index in

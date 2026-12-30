@@ -161,11 +161,21 @@ private struct Camera: UIViewControllerRepresentable {
 
     private static func make(_ kind: String) -> FileChoice {
         switch kind {
-        case "document", "large":
+        case "document":
+            let data = UIGraphicsPDFRenderer(bounds: CGRect(x: 0, y: 0, width: 400, height: 540)).pdfData { page in
+                page.beginPage()
+                ("Atlas" as NSString).draw(at: CGPoint(x: 40, y: 60), withAttributes: [.font: UIFont.boldSystemFont(ofSize: 30)])
+            }
             return FileChoice(isPicture: false) {
-                let place = try FileDesk.draft(kind == "large" ? "atlas-recording.mov" : "atlas-notes.pdf")
-                try Data(count: kind == "large" ? 31 << 20 : 420_000).write(to: place)
-                return kind == "large" ? try FileDesk.copy(place) : place
+                let place = try FileDesk.draft("atlas-notes.pdf")
+                try data.write(to: place)
+                return place
+            }
+        case "large":
+            return FileChoice(isPicture: false) {
+                let place = try FileDesk.draft("atlas-recording.mov")
+                try Data(count: 31 << 20).write(to: place)
+                return try FileDesk.copy(place)
             }
         default:
             // Dots of chance cannot be packed, so this one takes its time.

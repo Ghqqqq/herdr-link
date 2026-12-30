@@ -3254,6 +3254,113 @@ class EchoTests(unittest.IsolatedAsyncioTestCase):
                                    before=snap["items"][0]["id"], limit=100), self.feeds.active)
         return self.frames[-1]
 
+    async def test_copy_command(self):
+        from feeds import validate
+
+        async def detail(key):
+            request = validate(dict(type="feed.detail", id=self.tid, gen=snap["gen"],
+                                    nonce="copy_line", item=key))
+            await self.feeds.more(request, self.feeds.active)
+            frame = self.frames[-1]
+            self.assertEqual((frame["type"], frame["item"], frame["diff"]), ("feed.detail", key, False))
+            return frame["body"], frame["truncated"]
+
+        for agent in (CLAUDE, CODEX, AGY):
+            with self.subTest(agent=agent):
+                self.prepare(agent)
+                home = self.log.roots.home = Path("/sample/home")
+                token = "sk-" + "x" * 22
+                doc = "cat <<'END'\n  中文 \"$a\"\t"
+                tail = f"\n{home}/raw\nEND\n"
+                source = [
+                    "printf '%s' '春天'\n  printf \"%s\" \"$seed\"",
+                    "echo '" + "花" * 194 + "'",
+                    doc + "种" * (5000 - len(doc) - len(tail)) + tail,
+                    f"cd {home}/beds && cat \"{home}/my file\" '{home}/b'\necho {token}",
+                    "echo " + "a" * 195,
+                    f"cat {home}/plain '{home}/quoted' {home}/again",
+                    "date",
+                    "echo " + "x" * 262144,
+                ]
+                self.assertEqual([len(source[i]) for i in (1, 2, 4)], [201, 5000, 200])
+                for n, command in enumerate(source, 1):
+                    key = f"run{n}"
+                    output = "ordinary output" if n % 2 == 0 else ""
+                    if agent == CLAUDE:
+                        call = start_call(key)
+                        call["message"]["content"][0]["input"]["command"] = command
+                        append(self.log.paths[agent], call, human(n, [
+                            dict(type="tool_result", tool_use_id=key, content=output)]))
+                    elif agent == CODEX:
+                        append(self.log.paths[agent], item("CommandExecution", key,
+                               command=["sh", "-lc", command], aggregated_output=output))
+                    else:
+                        self.log.step(n, 132, agy_result("RunCommand", pb((6, command)), output),
+                                      call=agy_call(key, "run_command", CommandLine="draft"))
+                snap = await self.read(limit=3)
+                page = await self.page(snap)
+                runs = [r for r in page["items"] + snap["items"] if r.get("tool") == "run"]
+                self.assertEqual(len(runs), len(source))
+                for n, (run, command) in enumerate(zip(runs, source), 1):
+                    with self.subTest(record=n):
+                        shown = command.replace(token, "[已隐藏]").replace("\n", " ")[:200]
+                        self.assertEqual(run["sub"], shown)
+                        self.assertEqual(bool(run.get("more")), n % 2 == 0)
+                        if n % 2 == 0:
+                            self.assertEqual(await detail(run["id"]), ("ordinary output", False))
+                        if n in (5, 6, 7):
+                            expected = command.replace(f" {home}/", " ~/")
+                            self.assertEqual(run.get("command", shown), expected)
+                            if n == 5:
+                                self.assertIn("command", run)
+                            continue
+                        self.assertEqual(run.get("command"), "")
+                        body, cut = await detail("@command/" + run["id"])
+                        if n == 8:
+                            self.assertTrue(cut)
+                            self.assertEqual(len(body.encode()), 262144)
+                        else:
+                            expected = command.replace(token, "[已隐藏]").replace(f"cd {home}/", "cd ~/")
+                            self.assertFalse(cut)
+                            self.assertEqual(body.encode(), expected.encode())
+
+    async def test_command_completion_and_output_are_separate(self):
+        for agent in (CLAUDE, CODEX, AGY):
+            with self.subTest(agent=agent):
+                self.prepare(agent)
+                command = "echo '一'\n\techo '二'\n"
+                if agent == CLAUDE:
+                    call = start_call("cmd")
+                    call["message"]["content"][0]["input"]["command"] = command
+                    append(self.log.paths[agent], call)
+                elif agent == CODEX:
+                    append(self.log.paths[agent], item("CommandExecution", "cmd", started=True, command=command))
+                else:
+                    call = agy_call("cmd", "run_command", CommandLine=command)
+                    self.log.step(1, 15, pb((7, call)))
+                snap = await self.read(limit=10)
+                row = snap["items"][-1]
+                self.assertEqual(row["command"], "")
+                key = "@command/" + row["id"]
+                request = dict(type="feed.detail", gen=snap["gen"], id=self.tid, item=key, nonce="read_cmd")
+                await self.feeds.more(request, self.feeds.active)
+                self.assertEqual(self.frames[-1]["body"], command)
+                if agent == CLAUDE:
+                    append(self.log.paths[agent], end_call("cmd"))
+                elif agent == CODEX:
+                    command += "date\n"
+                    append(self.log.paths[agent], item("CommandExecution", "cmd", command=command,
+                                                      aggregated_output="Friday"))
+                else:
+                    command += "date\n"
+                    self.log.step(2, 132, agy_result("RunCommand", pb((6, command)), "Friday"), call=call)
+                updated = (await self.read())["items"][-1]
+                self.assertEqual((updated["id"], updated["command"], updated["more"]), (row["id"], "", True))
+                await self.feeds.more(request, self.feeds.active)
+                self.assertEqual(self.frames[-1]["body"], command)
+                await self.feeds.more(dict(request, item=row["id"]), self.feeds.active)
+                self.assertEqual(self.frames[-1]["body"], "Friday")
+
     def users(self, *frames):
         rows = {}
         for frame in frames:

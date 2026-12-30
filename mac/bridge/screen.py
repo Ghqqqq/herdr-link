@@ -184,6 +184,7 @@ class ScreenAction:
         self.page = (self.kind == "answer" and data.get("option") == "esc"
                      and data["prompt"] == data["fp"])
         self.switches = []
+        self.launch_engine = None
         self.answered = None
         self.answering_question = False
         self.group = None
@@ -1462,16 +1463,12 @@ class ScreenAction:
         selected = engine.choice(self.data)
         if selected or engine.choice(saved):
             models = await self.worker.engines.models(kind)
-            for field in ("model", "effort"):
-                if field in saved and field not in selected:
-                    candidate = {**selected, field: saved[field]}
-                    try:
-                        engine.validate(models, candidate)
-                    except Reject:
-                        continue  # stale or incompatible default
-                    selected = candidate
+            selected = engine.resolve(models, selected, saved)
             if selected:
                 self.switches = engine.switches(kind, models, selected)
+                if "model" in selected:
+                    selected["label"] = next(row["label"] for row in models if row["model"] == selected["model"])
+        self.start_choice = selected
         params = desktop or dict(focus=False)
         method = "workspace.create" if desktop and "workspace_id" not in params else "tab.create"
         if kind != "shell" and not desktop:
@@ -1539,6 +1536,7 @@ class ScreenAction:
             flag = {"claude": "--resume", "codex": "resume", "agy": "--conversation"}[kind]
             args = [flag, self.resume.sid, *args]
         await self.start_in_shell(args, deadline)
+        self.launch_engine = self.start_choice
 
     async def start_in_shell(self, args, deadline, *, guard=None):
         kind = self.data["kind"]

@@ -24,6 +24,13 @@ import SwiftUI
     func ask() async { asked += 1 }
     func isDenied() async -> Bool { denies }
     var posts = 0
+    var restored: [SessionID: NoticeEvent] = [:]
+    var holdRestore = false
+    var finishRestore: (() -> Void)?
+    func restore(_ receive: @escaping ([SessionID: NoticeEvent]) -> Void) {
+        if holdRestore { finishRestore = { [restored] in receive(restored) } }
+        else { receive(restored) }
+    }
     func post(_ notice: Notice) { posts += 1; shown.removeAll { $0.id == notice.id }; shown.append(notice) }
     func remove(_ ids: [SessionID]) { shown.removeAll { ids.contains($0.id) } }
     func clear() { shown = [] }
@@ -745,6 +752,212 @@ import SwiftUI
         herald.comeBack()
         rig.clock.advance(5000)
         XCTAssertEqual(board.posts, 0)
+    }
+
+    func testReturnKeepsOtherNoticesAcrossTwoLeavings() {
+        let rig = Rig(), (board, herald) = herald(rig)
+        var questions = ["a", "b", "c"].map { id in
+            var waiting = card(rig, .needsYou, prompt: id)
+            waiting.id = id
+            return waiting
+        }
+        herald.leave([])
+        herald.follow(questions)
+        rig.clock.advance(3000)
+        XCTAssertEqual(board.posts, 3)
+        herald.comeBack()
+        XCTAssertEqual(Set(board.shown.map(\.id)), ["a", "b", "c"])
+        herald.leave(questions)
+        herald.follow(questions)
+        rig.clock.advance(3000)
+        XCTAssertEqual(board.posts, 3)
+        XCTAssertEqual(board.shown.count, 3)
+        herald.comeBack()
+        questions[0].state = .working
+        questions.removeLast()
+        herald.follow(questions) { _ in false }
+        XCTAssertEqual(board.shown.count, 3, "An unconfirmed list cannot settle a request")
+        herald.follow(questions)
+        XCTAssertEqual(board.shown.map(\.id), ["b"], "Answered and closed on the Mac while in front")
+        questions[1].prompt?.fp = "next"
+        herald.follow(questions)
+        XCTAssertTrue(board.shown.isEmpty)
+    }
+
+    func testOneTapReadsOnlyOneOfThreeAndBackFindsTheOldestOther() async throws {
+        let (rig, macs) = try online(.working, stage: TestStage())
+        let (board, herald) = herald(rig)
+        let app = AppModel(store: macs, herald: herald)
+        app.herald.choice = { .all }
+        app.sceneChanged(.active)
+        app.router.open("term_a")
+        app.sceneChanged(.background)
+        var questions = ["term_a", "term_b", "term_c"].enumerated().map { index, id in
+            var waiting = card(rig, .needsYou)
+            waiting.prompt = Prompt(id: id, fp: id, kind: .text, title: "?", options: [], freeText: true, assurance: .bound)
+            waiting.id = id
+            waiting.key = id
+            waiting.stateAt = [30, 10, 20][index]
+            waiting.lastItem = nil
+            return waiting
+        }
+        rig.current.inbox(questions)
+        for _ in 0..<10 { await Task.yield() }
+        rig.clock.advance(2500)
+        XCTAssertEqual(board.posts, 3)
+        let retained = board.shown.first { $0.id == "term_c" }
+        XCTAssertEqual(retained?.buttons, [.write])
+        XCTAssertEqual(retained?.target?.prompt, "term_c")
+        XCTAssertNotNil(retained?.mac)
+        board.opened?("term_b")
+        app.sceneChanged(.active)
+        XCTAssertEqual(app.router.route.session, "term_b")
+        XCTAssertEqual(Set(board.shown.map(\.id)), ["term_a", "term_c"])
+        XCTAssertEqual(app.router.otherWaits(than: "term_b"), ["term_c", "term_a"])
+        app.router.backToInbox()
+        XCTAssertNil(app.router.route.session)
+        XCTAssertEqual(app.router.wantsQuestion, "term_c")
+        XCTAssertEqual(board.shown.count, 2)
+        app.sceneChanged(.background)
+        app.sceneChanged(.active)
+        questions[0].state = .working
+        questions[0].prompt = nil
+        rig.current.inbox(questions)
+        for _ in 0..<10 { await Task.yield() }
+        XCTAssertEqual(board.posts, 3)
+        XCTAssertEqual(board.shown, [try XCTUnwrap(retained)])
+        app.router.open("term_c")
+        XCTAssertTrue(board.shown.isEmpty)
+        XCTAssertEqual(app.router.otherWaits(than: "term_c"), ["term_b"], "Reading is not answering")
+    }
+
+    func testIconLaunchRestoresQuestionsAndEndsUntilConfirmed() async throws {
+        let rig = Rig(), mac = try rig.online(), (board, herald) = herald(rig, .all)
+        let owner = try XCTUnwrap(mac.ownerForNotice())
+        herald.owner = { _ in owner }
+        var waiting = card(rig, .needsYou, prompt: "p"), done = card(rig, .done)
+        waiting.key = "one"
+        done.key = "two"
+        done.end = "e"
+        done.id = "term_b"
+        herald.leave([rig.card(), rig.card("term_b")])
+        var running = done
+        running.state = .working
+        running.end = nil
+        herald.follow([running])
+        herald.follow([waiting, done])
+        rig.clock.advance(2500)
+        XCTAssertEqual(board.posts, 2)
+        for notice in board.shown { board.restored[notice.id] = try XCTUnwrap(notice.event) }
+        let cold = Rig()
+        cold.disk.record = rig.disk.record
+        cold.disk.snapshot = InboxCache(address: cold.address, sessions: [cold.card()], inboxAt: cold.clock.now)
+        cold.disk.holdLoad = true
+        let app = AppModel(store: Macs(cold.make()), herald: Herald(board: board, clock: cold.clock))
+        app.sceneChanged(.active)
+        cold.disk.finishLoad?()
+        cold.current.welcome()
+        cold.current.emit(HostMessage(type: "inbox", sessions: [], usage: [], stale: true))
+        for _ in 0..<10 { await Task.yield() }
+        XCTAssertEqual(board.shown.count, 2, "A cached or stale list proves nothing")
+        cold.current.inbox([waiting, done])
+        for _ in 0..<10 { await Task.yield() }
+        XCTAssertEqual(board.shown.count, 2, "Opening the inbox reads neither")
+        app.sceneChanged(.background)
+        app.sceneChanged(.active)
+        done.end = "another"
+        cold.current.inbox([waiting, done])
+        for _ in 0..<10 { await Task.yield() }
+        XCTAssertEqual(board.shown.map(\.id), [waiting.id])
+        cold.current.inbox([])
+        for _ in 0..<10 { await Task.yield() }
+        XCTAssertTrue(board.shown.isEmpty)
+        XCTAssertEqual(board.posts, 2)
+    }
+
+    func testLateRestorationCannotRepeatAQuestionOrUndoARead() {
+        let rig = Rig(), board = TestBoard()
+        let waiting = card(rig, .needsYou, prompt: "p")
+        let event = NoticeEvent(isEnd: false, prompt: "p", fp: "fp")
+        board.holdRestore = true
+        board.restored = [waiting.id: event, "other": event]
+        let herald = Herald(board: board, clock: rig.clock)
+        herald.read("other")
+        herald.leave([])
+        herald.follow([waiting])
+        rig.clock.advance(2500)
+        board.finishRestore?()
+        rig.clock.advance(2500)
+        XCTAssertEqual(board.posts, 0)
+        var next = waiting
+        next.id = "other"
+        herald.follow([waiting, next])
+        rig.clock.advance(2500)
+        XCTAssertEqual(board.shown.map(\.id), ["other"])
+    }
+
+    func testOldConversationOnScreenCannotReadANewerNotice() {
+        let rig = Rig(), board = TestBoard(), waiting = card(rig, .needsYou, prompt: "next")
+        board.holdRestore = true
+        board.shown = [Notice(id: rig.id, title: "测试", text: "在等你")]
+        board.restored = [rig.id: NoticeEvent(isEnd: false, prompt: "next", fp: "fnext")]
+        let herald = Herald(board: board, clock: rig.clock)
+        herald.read(rig.id, seeing: card(rig, .needsYou, prompt: "old"))
+        board.finishRestore?()
+        XCTAssertEqual(board.shown.count, 1)
+        herald.read(rig.id, seeing: waiting)
+        XCTAssertTrue(board.shown.isEmpty)
+    }
+
+    func testFirstMacCannotWithdrawAnotherMacsNoticeDuringDiscovery() async throws {
+        let a = Rig(), b = Rig(), board = TestBoard()
+        let first = try a.online()
+        b.disk.record = PhoneRecord(address: "100.95.2.4")
+        let second = AppStore(clock: b.clock, path: b.path, disk: b.disk, scope: "m2.", jitter: { 0 }) { _ in
+            let socket = TestChannel()
+            b.sockets.append(socket)
+            return socket
+        }
+        var discover: (([String]) -> Void)?
+        let macs = Macs(MacShelf(folders: { [] }, discover: { discover = $0 }) { $0 == MacShelf.first ? first : second })
+        let id = "m2." + a.id
+        board.shown = [Notice(id: id, title: "测试", text: "在等你")]
+        board.restored = [id: NoticeEvent(isEnd: false, mac: try XCTUnwrap(second.ownerForNotice()))]
+        let app = AppModel(store: macs, herald: Herald(board: board, clock: a.clock))
+        app.sceneChanged(.active)
+        XCTAssertEqual(board.shown.count, 1)
+        discover?([MacShelf.first, "HerdrLink2-mac-2"])
+        b.current.welcome()
+        b.current.inbox([card(b, .needsYou, prompt: "p")])
+        for _ in 0..<10 { await Task.yield() }
+        XCTAssertEqual(board.shown.count, 1)
+        XCTAssertEqual(app.router.otherWaits(than: a.id), [id])
+        b.current.inbox([])
+        for _ in 0..<10 { await Task.yield() }
+        XCTAssertTrue(board.shown.isEmpty)
+    }
+
+    func testInboxAnswerAndExplicitReadWithdrawOnlyTheirOwnNotices() async throws {
+        let rig = Rig(), mac = try rig.online(), (board, herald) = herald(rig, .all)
+        var question = card(rig, .needsYou, prompt: "p"), done = card(rig, .done)
+        question.key = "one"
+        done.id = "term_b"
+        done.lastItem = "new"
+        herald.leave([rig.card(), rig.card(done.id)])
+        herald.follow([question, done])
+        rig.clock.advance(2500)
+        XCTAssertEqual(board.posts, 2)
+        rig.current.inbox([question, done])
+        let app = AppModel(store: Macs(mac), herald: herald)
+        app.sceneChanged(.active)
+        XCTAssertEqual(board.shown.count, 2)
+        app.router.read(done.id)
+        XCTAssertEqual(board.shown.map(\.id), [question.id])
+        app.decisions.answer(try XCTUnwrap(question.prompt), on: question, with: .option("1"))
+        rig.current.result(try XCTUnwrap(rig.current.sent("answer").last))
+        for _ in 0..<10 { await Task.yield() }
+        XCTAssertTrue(board.shown.isEmpty, "The answer receipt arrived before the next inbox")
+        XCTAssertTrue(app.router.otherWaits(than: done.id).isEmpty)
     }
 
     func testTheEndOnlyWhenItIsWanted() async throws {

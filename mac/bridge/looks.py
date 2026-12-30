@@ -118,10 +118,14 @@ def state_of(files):
     return seen
 
 
-def run(path, deadline, change, wanted=None):
+def run(path, deadline, change, wanted=None, models=None):
+    # All three calls must check the same catalogue that the worker showed.
+    # For other rows only the saved defaults are needed, even if no list is available.
+    env = dict(os.environ, HERDR_LINK_LOOK_MODELS=json.dumps(models or {}))
+
     def call(*args):
         require(program() == path and time.monotonic() < deadline, "unavailable")
-        proc = subprocess.run([sys.executable, "-I", "-B", path, *args], stdin=subprocess.DEVNULL,
+        proc = subprocess.run([sys.executable, "-I", "-B", path, *args], env=env, stdin=subprocess.DEVNULL,
                               stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=deadline - time.monotonic())
         require(len(proc.stdout) <= DOWN, "unavailable")
         answer = json.loads(proc.stdout)
@@ -195,8 +199,13 @@ async def request(worker, change=None):
     require(worker.look, "unavailable")
     deadline = time.monotonic() + TIMEOUT
     async with asyncio.timeout(TIMEOUT):
+        models = {}
+        if change:
+            kind, _, part = change.data["key"].partition(".")
+            if part in ("model", "effort"):
+                models[kind] = await worker.engines.models(kind)
         async with worker.lock("settings", "@look"):
-            answer = await worker.slow(run, worker.look, deadline, change)
+            answer = await worker.slow(run, worker.look, deadline, change, None, models)
     if change:
         return answer
     view, worker.look_files = answer

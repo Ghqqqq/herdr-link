@@ -143,6 +143,92 @@ final class EngineUITests: WalkCase {
         XCTAssertGreaterThan(item("sessionEngine").frame.minX, item("draft").frame.minX + 52, "The placeholder keeps its room")
     }
 
+    func testSendStaysAtTheEdgeWhenTheTurnStarts() throws {
+        let lab = try WebLab()
+        defer { lab.stop() }
+        host.lab = lab
+        host.takesFiles = true
+        for size in ["L", "AccessibilityXXXL"] {
+            let previous = host.visits
+            start("-UIPreferredContentSizeCategoryName", "UICTContentSizeCategory" + size, "--choose", "document")
+            XCTAssertTrue(eventually(6) { self.host.startup.inbox > previous })
+            wait("sessionEngine")
+            item("draft").tap()
+            wait("dismissKeyboard")
+            for position in hasHinge ? Pose.allCases : [.outer] {
+                pose(position)
+                let name = "bar-turn-\(position)-\(size)"
+                settle()
+                item("draft").tap()
+                wait("dismissKeyboard")
+                settle()
+                XCTAssertFalse(wait("send").isEnabled)
+                XCTAssertFalse(item("stop").exists)
+                let idle = item("send").frame
+                item("draft").enter("a")
+                let before = wait("send").frame
+                XCTAssertEqual(before, idle, name)
+                XCTAssertGreaterThanOrEqual(min(before.width, before.height), 43.5, name)
+                let count = host.sends.count
+                tap("send")
+                XCTAssertTrue(eventually(6) { self.host.sends.count == count + 1 && !self.item("send").isEnabled })
+                host.change(a, ["state": "working", "turn": "working"])
+                host.push(a, [], turn: "working")
+                XCTAssertTrue(wait("stop").stands())
+                let stop = item("stop").frame
+                XCTAssertEqual(stop.maxX, before.minX, accuracy: 0.5, name)
+                XCTAssertFalse(stop.intersects(before), name)
+                func check(_ enabled: Bool, line: UInt = #line) {
+                    let send = wait("send")
+                    XCTAssertEqual(send.isEnabled, enabled, name, line: line)
+                    // A key of the hardware keyboard lets the simulator put the other one away, and the bar goes down with it.
+                    let place = send.frame, beside = item("stop").frame
+                    XCTAssertEqual(place.minX, before.minX, accuracy: 0.5, name, line: line)
+                    XCTAssertEqual(place.size, before.size, name, line: line)
+                    XCTAssertEqual(beside.minX, stop.minX, accuracy: 0.5, name, line: line)
+                    XCTAssertEqual(beside.midY, place.midY, accuracy: 0.5, name, line: line)
+                    XCTAssertTrue(item("stop").isHittable, name, line: line)
+                }
+                check(false)
+                // A second tap at the first one's coordinates must not interrupt the new turn.
+                app.coordinate(withNormalizedOffset: .zero).withOffset(CGVector(dx: before.midX - app.frame.minX, dy: before.midY - app.frame.minY)).tap()
+                let ids = ["addFiles", "dismissKeyboard", "sessionEngine", "slash", "stop", "send"]
+                let frames = ids.map { wait($0).frame }
+                for frame in frames { XCTAssertGreaterThanOrEqual(min(frame.width, frame.height), 43.5, name) }
+                for (left, right) in zip(frames, frames.dropFirst()) { XCTAssertLessThanOrEqual(left.maxX, right.minX + 0.5, name) }
+                let draft = item("draft").frame
+                XCTAssertGreaterThanOrEqual(item("sessionEngine").frame.minX - draft.minX, size == "L" ? 68 : 44, name)
+                if position == .outer { capture(name) }
+                item("draft").enter(" ")
+                check(false)
+                item("draft").enter("a")
+                check(true)
+                app.typeText(XCUIKeyboardKey.delete.rawValue)
+                check(false)
+                app.typeText(XCUIKeyboardKey.delete.rawValue)
+                check(false)
+                if size == "L" {
+                    // The bar goes down with the keyboard that the delete key has put away.
+                    settle(1.5)
+                    tap("addFiles")
+                    app.buttons["文件"].firstMatch.tapAtRest()
+                    wait("file-1")
+                    settle()
+                    check(true)
+                    tap("removeFile-1")
+                    check(false)
+                }
+                host.change(a, ["state": "done", "turn": "idle"])
+                host.push(a, [], turn: "idle")
+                gone("stop")
+                XCTAssertEqual(item("send").frame.minX, before.minX, accuracy: 0.5, name)
+                XCTAssertEqual(host.stops, 0)
+                XCTAssertEqual(host.sends.count, count + 1)
+            }
+            app.terminate()
+        }
+    }
+
     /// Every key of the bar at once: 44 points each, none over another, in every pose.
     func testEverythingInTheBar() throws {
         let lab = try WebLab()

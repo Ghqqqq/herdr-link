@@ -102,6 +102,14 @@ enum FeedWords {
     /// Nothing more to see: no command, no file, no output.
     static func isBare(_ tools: [FeedItem]) -> Bool { tools.allSatisfy { ($0.sub ?? "").isEmpty && $0.more != true } }
 
+    static func commandNote(_ item: FeedItem, copy: String) -> String? {
+        // The bridge counts Unicode code points, including combining marks.
+        let short = item.command == nil && (copy.unicodeScalars.count >= 200 || item.clipped == true ||
+            item.label?.contains("已截短") == true || copy.hasSuffix("…"))
+        if copy.contains("[已隐藏]") { return short ? "命令已截短，敏感内容已隐藏" : "已复制，敏感内容已隐藏" }
+        return short ? "只复制了截短的命令" : nil
+    }
+
     static func failures(_ tools: [FeedItem]) -> String? {
         let refused = tools.filter { $0.state == .cancelled }.count, failed = tools.filter { $0.state == .failed }.count
         if tools.count == 1 { return failed == 1 ? "失败" : refused == 1 ? "没有运行" : nil }

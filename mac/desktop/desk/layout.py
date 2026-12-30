@@ -77,9 +77,19 @@ def where(row, short=False):
     return (name+" " if name else "")+"在 "+row["folder"]
 
 
-def place_name(path):
+def place_name(path, room=None):
     path = compact(path)
-    return "主目录" if path == "~" else clean(path)
+    name = "主目录" if path == "~" else clean(path)
+    if room is None or width(name) <= room:
+        return name
+    # Keep the parent as well as the leaf when two projects end alike.
+    tail = ""
+    for text, size in reversed(clusters(name)):
+        if room <= size:
+            break
+        tail = text+tail
+        room -= size
+    return "…"+tail if room > 0 else ""
 
 
 # ---------- a request ----------
@@ -969,7 +979,7 @@ def column(c, d, x, y, w, bottom):
     for i, (name, path) in enumerate(d.places()[:max(1, min(5, bottom-y-kept))]):
         here = str(path) == d.place()
         c.put(x, y, HERE if here else " ", ACCENT, bold=True)
-        c.put(x+3, y, fit(place_name(path), w-3, True), INK if here else DIM, bold=here)
+        c.put(x+3, y, place_name(path, w-3), INK if here else DIM, bold=here)
         c.paths.append(path)
         c.hit(x, y, w, 1, f"place:{i}")
         y += 1
@@ -1025,9 +1035,12 @@ def strip(c, d, x, y, w, rows):
     at = x if w < 85 else x+4+gap
     handset = "手机"+(phone.short if w >= 70 else "")
     room = x+w-at-18-4*gap-width(handset)  # O, U 账号, F, M 远控, I and the phone status
-    hint = "刷新 " if room >= 35 else ""
-    summary = hint+d.manager.summary(room-4-width(hint))
-    place = fit(place_name(d.place()), room-width(summary), True)
+    hint = "刷新 " if room >= 35 and not d.manager.refreshing else ""
+    keep = min(width(place_name(d.place())), 18)
+    summary = hint+d.manager.summary(room-keep-width(hint))
+    if d.manager.refreshing and "正在刷新" not in summary:
+        summary = d.manager.summary(room-4)
+    place = place_name(d.place(), room-width(summary))
     for key, text, act in (("O", place, "folders"), ("U", "账号", "accounts"), ("F", summary, "refresh"),
                            ("M", "远控", "remote"), ("I", handset, "iphone")):
         tone = BAD if act == "refresh" and low else LAMP if act == "iphone" and phone.warm else DIM

@@ -1,10 +1,11 @@
 """Settings through the real worker in private homes. No desktop applications."""
 import json
+import os
 import subprocess
 import sys
 import time
 
-from run_worker import BRIDGE, eventually, fixture, pair
+from run_worker import BRIDGE, NEW, eventually, fixture, pair
 
 
 FAKE = r'''
@@ -210,6 +211,10 @@ def look_real():
         (pictures / "山 (2).png").write_bytes(b"sample")
         # Run the home's actual command entry point, replacing both external calls.
         real = BRIDGE.parent / "desktop/desk/look.py"
+        (home / "bridge").symlink_to(BRIDGE, target_is_directory=True)
+        (home / ".custom").mkdir(exist_ok=True)
+        (home / ".custom/models_cache.json").write_text(json.dumps(dict(models=[
+            dict(slug="gpt-6.2-sol", display_name="GPT-6.2 Sol", visibility="list", supported_reasoning_levels=[])])))
         (home / "home_look.py").write_bytes(real.read_bytes())
         wrapper = """
 import importlib.util, json, sys
@@ -250,4 +255,53 @@ sys.exit("error" in answer)
         assert not server.effects
 
 
-cases = [look_absent, look_pictures, look_picture, look_serial, look_timeout, look_real]
+def look_catalog():
+    from run_engine import sources
+    with fixture(real_worker=True) as (phone, server):
+        sources(phone)
+        (phone.base / ".config/ghostty").mkdir(parents=True)
+        path = install(phone, (BRIDGE.parent / "desktop/desk/look.py").read_text())
+        (path.parent / "bridge").symlink_to(BRIDGE, target_is_directory=True)
+        settings = phone.base / ".config/herdr/desk-state/settings.json"
+
+        def home():
+            env = dict(HOME=str(phone.base), PATH=os.defpath, HERDR_LINK_CODEX_ROOTS=str(phone.base / ".custom"))
+            data = subprocess.check_output([sys.executable, "-I", "-B", path, "list"], env=env, timeout=5)
+            return {row["key"]: row for row in json.loads(data)["settings"]}
+
+        settings.parent.mkdir(exist_ok=True)
+        settings.write_text(json.dumps({"codex.model": "missing", "codex.effort": "later"}))
+        old = home()
+        for key, value in (("codex.model", "missing"), ("codex.effort", "later")):
+            assert old[key]["value"] == value and dict(value=value, label=value) in old[key]["options"]
+        assert page(phone)["defaults"]["codex"] == dict(model="missing", effort="later", access="full")
+        for kind in ("claude", "codex", "agy"):
+            phone.send("engine.list", kind=kind, nonce="read_models")
+            rows = phone.get("engine")["models"]
+            assert rows
+            for row in rows:
+                model = row["model"]
+                view = phone.act("look.set", key=kind+".model", value=model)["look"]
+                now = home()
+                assert now[kind+".model"]["value"] == model
+                assert now[kind+".model"]["options"][1:] == [dict(value=r["model"], label=r["label"]) for r in rows]
+                assert [item["value"] for item in now[kind+".effort"]["options"]] == ["", *row["efforts"]]
+                for level in row["efforts"] or [None]:
+                    wanted = dict(model=model)
+                    args = ["-m" if kind == "codex" else "--model", model]
+                    if level:
+                        view = phone.act("look.set", key=kind+".effort", value=level)["look"]
+                        wanted["effort"] = level
+                        args += ["-c", f'model_reasoning_effort="{level}"'] if kind == "codex" else ["--effort", level]
+                    assert view["defaults"][kind] == dict(wanted, access="full"), (kind, row, level)
+                    saved = json.loads(settings.read_bytes())
+                    assert {k.split(".")[1]: v for k, v in saved.items() if k.startswith(kind+".")} == wanted
+                    server.panes.pop(NEW, None)
+                    result = phone.act("launch", kind=kind, access="ask")
+                    assert server.attempts[-1][1]["args"] == args, (kind, row, level)
+                    assert result["engine"] == dict(wanted, label=row["label"])
+        assert "agy.effort" not in saved
+        phone.act("look.set", "rejected", "invalid", key="agy.effort", value="high")
+
+
+cases = [look_absent, look_pictures, look_picture, look_serial, look_timeout, look_real, look_catalog]

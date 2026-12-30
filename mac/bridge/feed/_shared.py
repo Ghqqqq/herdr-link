@@ -102,6 +102,8 @@ def human(text):
 
 
 class Display:
+    commands = False
+
     def __init__(self, home):
         self.home = str(home).rstrip("/")
 
@@ -141,6 +143,22 @@ class Display:
 
     def filename(self, value):
         return self.short(self.path(value), 1024) or "文件"
+
+    def shell(self, text):
+        # Abbreviate only plain shell words. Leave quoted text, substitutions
+        # and here-document bodies exactly as they were recorded.
+        if not self.home or self.home not in text or not re.fullmatch(r"/[\w./+-]+", self.home):
+            return text
+        words = re.compile(r"""'[^']*'|"[^"\\$\x60]*"|(?P<stop>['"\\$\x60#(){}]|<<)|"""
+                           r"(?<![^ \t\n;&|])" + re.escape(self.home) + r"(?=/|[ \t\n;&|]|\Z)")
+        pieces, start = [], 0
+        for match in words.finditer(text):
+            if match["stop"]:
+                break
+            if match[0] == self.home:
+                pieces.extend((text[start:match.start()], "~"))
+                start = match.end()
+        return "".join(pieces) + text[start:]
 
 
 def file_label(path, name_limit=None):
@@ -215,7 +233,7 @@ def answers(display, args, data):
     return result
 
 
-def tool(display, name, args):
+def tool(display, name, args, *, detail=False):
     name = string(name).lower().split("__")[-1]
     path = args.get("file_path") or args.get("path")
     if name in ("askuserquestion", "request_user_input", "request_user_input_async",
@@ -229,7 +247,8 @@ def tool(display, name, args):
     kind, label, sub = "other", "调用工具", ""
     if name in ("bash", "shell", "exec_command", "commandexecution", "shell_command", "local_shell"):
         raw = command(args.get("command") or args.get("cmd"))
-        sub = display.short(re.sub(r"\r\n|[\r\n]", " ", raw))
+        preview = display.clean(re.sub(r"\r\n|[\r\n]", " ", raw))
+        sub = preview[:200]
         program = file_label(display.filename(_program(raw)), 48)
         # Claude states the purpose of a command. That beats "运行 for".
         kind, label = "run", display.short(args.get("description"), 80) or "运行 " + program
@@ -245,6 +264,14 @@ def tool(display, name, args):
     item = {"kind": "tool", "tool": kind, "label": label}
     if sub:
         item["sub"] = sub if kind == "run" else display.short(sub)
+        if kind == "run" and display.commands:
+            # A page never retains the script. Only a detail read expands it.
+            if detail:
+                item["command"] = display.shell(display.clean(re.sub(r"\r\n?", "\n", raw)))
+            elif len(preview) > 200 or (("\n" in raw or "\r" in raw) and sub != display.clean(raw)):
+                item["command"] = ""
+            elif (copy := display.shell(sub)) != sub or len(sub) == 200 or sub.endswith("…"):
+                item["command"] = copy
     return item
 
 

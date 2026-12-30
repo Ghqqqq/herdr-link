@@ -1,5 +1,15 @@
 import Foundation
 
+extension FeedMemory {
+    /// When an older page extends the first group, its old first step is still a member.
+    func activityKey(_ items: [FeedItem]) -> String {
+        if !open.isEmpty, let step = items.first(where: { open.contains("group-" + $0.id) }) {
+            return "group-" + step.id
+        }
+        return "group-" + (items.first?.id ?? "")
+    }
+}
+
 /// The feed as it is shown: one row per message, neighbouring tools in one row,
 /// workers that were sent out together in one row. Pure, tested.
 enum FeedRow: Equatable, Identifiable {

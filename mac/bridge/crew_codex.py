@@ -8,7 +8,7 @@ import re
 import time
 
 from crew import (_Cache, _Files, _MB, _QUIET, _command, _decode, _label,
-                  _ms, _number, _text)
+                  _ms, _number, _reported, _text)
 from feed import codex
 from feed._files import digest, valid_id
 from feed._shared import array, obj, string
@@ -186,8 +186,6 @@ class _Rollout:
         self.expanded = detail
         self.log = deque(maxlen=120) if detail else []
         self.files = {}
-        self.checks = self.failed = 0
-        self.commands = set()
 
     def _dispatch(self, item, at):
         kind = item.get("type")
@@ -276,8 +274,6 @@ class _Rollout:
                 self.rounds += 1
                 self.turn, self.round_at, self.end, self.state = turn, at, 0, "running"
                 self.files.clear()
-                self.commands.clear()
-                self.checks = self.failed = 0
                 self.summary = self.last_id = self.unphased = ""
             elif sub == "token_count":
                 usage = obj(obj(p.get("info")).get("total_token_usage"))
@@ -293,7 +289,7 @@ class _Rollout:
                         # Older versions lack phase. Only promote the last
                         # visible assistant message, never last_agent_message.
                         self.summary = self.unphased
-                        self.log[-1] = dict(self.log[-1], kind="report")
+                        self.log[-1] = dict(self.log[-1], kind="report", round=max(1, self.rounds))
             elif sub == "agent_message" and p.get("phase") in (None, "commentary", "final_answer"):
                 self._message(at, p.get("message"), p.get("phase"))
             elif sub in ("item_started", "item_completed"):
@@ -330,6 +326,8 @@ class _Rollout:
         if not self.expanded:
             self.log.clear()
         self.log.append(dict(at=at, kind=kind, text=text[:600]))
+        if kind == "report":
+            self.log[-1]["round"] = max(1, self.rounds)
 
     def _display(self, row, at):
         # Reuse feed's allowlist for phases, roles, tools and file operations.
@@ -355,23 +353,16 @@ class _Rollout:
                 if path and data.get("state") == "ok" and len(self.files) < 200:
                     self.files[path] = None
             self._log(at, "edit", _visible(data["label"]), key)
-        elif data.get("tool") == "run" or (part.result and part.key in self.commands):
+        elif data.get("tool") == "run":
             if not part.result:
                 self._log(at, "command", _visible(_command(data.get("sub"))) or "Bash", key)
-            if part.fallback and not part.result and valid_id(part.key) and len(self.commands) < 200:
-                self.commands.add(part.key)
-            if data.get("state") in ("ok", "failed"):
-                self.commands.discard(part.key)
-                self.checks += 1
-                self.failed += data["state"] == "failed"
         elif kind == "tool":
             self._log(at, "tool", _visible(data.get("label")), key)
 
     def detail(self):
         report = None
         if self.summary:
-            report = dict(summary=self.summary, files=list(self.files), checks=self.checks,
-                          failedChecks=self.failed)
+            report = _reported(self.summary, list(self.files), self.capture.evidence() if self.capture else {})
         return dict(log=list(self.log), report=report)
 
     def worker(self, notice, now):
@@ -516,6 +507,9 @@ class Native:
                     log = _Rollout(*meta, self.display, detail)
                     if self.capture and (detail or sid == self.sid or sid in self.index.children):
                         log.capture = self.capture(sid, meta[2])
+                    elif detail:
+                        from crew_live_native import Native as Capture
+                        log.capture = Capture(sid, self.display)
                 for position, row in _rows(stream, stamp[1], sid == self.sid, not detail):
                     log.row(row, sid == self.sid, position)
                 log.offset = stream.tell()

@@ -82,6 +82,29 @@ def validate(models, data, current=None):
                 (not effort or effort in item["efforts"]) for item in models), "engine")
 
 
+def efforts(models, model):
+    """With no fixed model, offer only levels that work whichever one starts."""
+    if model:
+        return next((row["efforts"] for row in models if row["model"] == model), [])
+    return [e for e in LEVELS if models and all(e in row["efforts"] for row in models)]
+
+
+def resolve(models, chosen, saved):
+    """What fits together. An effort may have been chosen before the Mac changed its model: then the
+    model stays, it decides about more than the level does, and takes the next lower level it has."""
+    if chosen:
+        validate(models, chosen)
+    model = chosen.get("model", saved.get("model"))
+    effort = chosen.get("effort", saved.get("effort"))
+    if not any(row["model"] == model for row in models):
+        model = None
+    if effort and effort not in (levels := efforts(models, model)):
+        # A saved level that does not fit, or that nobody knows, leaves the native default alone.
+        lower = [e for e in LEVELS[:LEVELS.index(effort)] if e in levels] if "effort" in chosen else []
+        effort = lower[-1] if lower else None
+    return {key: value for key, value in (("model", model), ("effort", effort)) if value}
+
+
 def switches(kind, models, data):
     validate(models, data)
     model, effort = data.get("model"), data.get("effort")

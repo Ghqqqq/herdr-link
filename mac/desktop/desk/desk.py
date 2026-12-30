@@ -872,9 +872,9 @@ class Desk:
 
     def places(self):
         """Folders that are in use, then the usual ones."""
-        found, seen = [], set()
-        for path in [Path(self.place())]+[Path(project(p)) for p in self.rows]:
-            if path not in seen and path != BASE:
+        found, seen, here = [], set(), Path(self.place())
+        for path in [here]+[Path(project(p)) for p in self.rows]:
+            if path not in seen and (path != BASE or path == here):
                 found.append((clean(path.name or "/"), path))
                 seen.add(path)
         return found+[(n, path) for n, path in self.locations if path not in seen]

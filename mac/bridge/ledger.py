@@ -132,9 +132,11 @@ class Ledger:
             return dict(result(nonce, "pending", tid=tid), created=True)
         if status == "reserved":
             return result(nonce, "pending", tid=tid)
-        if kind == "engine.set" and status in ("queued", "delivered"):
+        if kind in ("engine.set", "launch") and status in ("queued", "delivered"):
             saved = self.db.execute("SELECT value FROM engines WHERE nonce=?", (nonce,)).fetchone()
             if saved:
+                if kind == "launch":
+                    return dict(result(nonce, status, code, tid, kind=kind), engine=json.loads(saved[0]))
                 if status == "queued":
                     return result(nonce, status, tid=tid, kind=kind, engine=json.loads(saved[0]), agent=code)
                 return result(nonce, status, code, tid, kind=kind, engine=json.loads(saved[0]))

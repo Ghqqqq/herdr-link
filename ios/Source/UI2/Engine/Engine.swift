@@ -34,10 +34,10 @@ struct EngineChoice: Codable, Equatable {
         EngineChoice(model: next.model, label: next.label, effort: effort.flatMap { next.efforts.contains($0) ? $0 : nil } ?? next.effort)
     }
 
-    /// The levels to choose from: those of the model, or of all when somebody else picks it. Pure, tested.
-    func efforts(_ models: [EngineModel]) -> [String] {
-        if let model { return models.first { $0.model == model }?.efforts ?? [] }
-        return models.map(\.efforts).max { $0.count < $1.count } ?? []
+    /// When the assistant decides, only offer levels that fit every model.
+    func efforts(_ models: [EngineModel], following saved: String? = nil) -> [String] {
+        if let model = model ?? saved { return models.first { $0.model == model }?.efforts ?? [] }
+        return models.first?.efforts.filter { level in models.allSatisfy { $0.efforts.contains(level) } } ?? []
     }
 
     /// With the name that the assistant has for it.
@@ -55,7 +55,8 @@ struct EngineChoice: Codable, Equatable {
 
     /// Over what is in force: a waiting change may name only one of the two.
     func over(_ current: EngineChoice) -> EngineChoice {
-        EngineChoice(model: model ?? current.model, label: model == nil ? current.label : label, effort: effort ?? current.effort)
+        EngineChoice(model: model ?? current.model, label: model == nil ? current.label : label,
+                     effort: effort ?? (model == nil || model == current.model ? current.effort : nil))
     }
 }
 
@@ -119,7 +120,20 @@ struct SessionEngine: Codable, Equatable {
     func choice(for kind: AgentKind) -> EngineChoice {
         guard store.abilities.contains("engine"), let choice = chosen[kind.rawValue] else { return EngineChoice() }
         guard let models = models[kind] else { return choice }
-        return choice.fits(models) ? choice.named(models) : EngineChoice()
+        guard choice.fits(models) else { return EngineChoice() }
+        // The Mac's model may have changed since this phone chose only a level. The model stays.
+        if choice.model == nil, let effort = choice.effort {
+            let fitting = choice.efforts(models, following: store.look?.start(kind).model)
+            if !fitting.contains(effort) { return EngineChoice(effort: Self.lower(effort, in: fitting, of: models)) }
+        }
+        return choice.named(models)
+    }
+
+    /// The Mac takes the same one: the next lower level that there is.
+    private static func lower(_ effort: String, in fitting: [String], of models: [EngineModel]) -> String? {
+        let all = models.map(\.efforts).max { $0.count < $1.count } ?? []
+        guard let top = all.firstIndex(of: effort) else { return nil }
+        return all[..<top].last(where: fitting.contains)
     }
 
     func choose(_ choice: EngineChoice, for kind: AgentKind) {

@@ -245,6 +245,8 @@ class Action(ScreenAction):
         if status in ("rejected", "unknown") or code == "not_sent":
             self.note(status, code)
         record = result(self.nonce, status, code, self.target, kind=self.kind, **extra)
+        if self.kind == "launch" and status == "delivered" and self.launch_engine:
+            record["engine"] = self.launch_engine
         if self.kind == "look.set" and status == "delivered":
             record.update(look=self.look, reload=self.reload)
         try:

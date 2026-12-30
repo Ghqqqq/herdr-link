@@ -107,7 +107,8 @@ class TestNative(unittest.TestCase):
             state="done", startedAt=T+10, roundAt=T+20, endedAt=T+28, round=2, tokens=324, summary="Found it."))
         detail = self.reader.detail("lark")
         self.assertEqual([x["kind"] for x in detail["log"]], ["message", "report", "command", "edit", "tool", "report"])
-        self.assertEqual(detail["report"], dict(summary="Found it.", files=["fruit.py"], checks=1, failedChecks=1))
+        self.assertEqual(detail["report"], dict(summary="Found it.", files=["fruit.py"], checks=1, failedChecks=1,
+                                               commands=1, failedCommands=1, unresolvedCommands=0))
         self.assertNotIn("hidden", str(detail))
         self.assertIsNone(self.reader.poll())
 

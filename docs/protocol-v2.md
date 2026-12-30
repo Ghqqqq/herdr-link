@@ -138,7 +138,8 @@ Item {
   text?: string         // user and assistant: Markdown, ≤ 64 KiB; notice: plain text
   clipped?: true        // only when the bridge shortened user or assistant text at the 64 KiB UTF-8 limit
   label?: string        // tool: “运行 pytest”, “读取 app.py”, or the purpose the agent gave for a command, ≤ 80; edit: file name
-  sub?: string          // tool: command or argument, ≤ 200
+  sub?: string          // tool: one-line command preview or argument, ≤ 200
+  command?: string      // run: empty asks for a command detail, otherwise the ready copy (≤ 200)
   tool?: "run"|"read"|"search"|"edit"|"web"|"agent"|"other"
   files?: [{path: string, add: int, del: int, op: "create"|"update"|"delete"|"move"}]
   questions?: [{title: string, options: string[], multi: bool, answer?: string}]
@@ -188,6 +189,8 @@ Item {
 - **Messages the record never names.** The phone keeps a delivered message below everything while it may still be waiting to be read. Once the turn is over, or a later message has been read, and the conversation has gone on for a minute, it stands at the time when it was sent. An older page can still settle it.
 - **Pictures.** `welcome.features` has `feed.picture`. `pictures` of an item says how many there are and their size in pixels as they are shown, so that the phone can keep the room before they come. They are only those that stand in the assistant's own record: what the person has pasted or attached on the Mac, and what a tool gave back (a screenshot, a picture that was read, one that was made). The path of a file alone is no picture of the record. For one that a reply names the phone may ask with `path` in place of `gen`, `item` and `n`: PNG, JPEG, GIF, WebP and HEIC, with the rules and reasons of `web.file` (a relative path belongs to the folder of the session and does not leave it). `access` also means that macOS is asking the person at the Mac right now. The bytes never come with the item. `feed.picture` asks for one: `n` counts from 0, `small` is at most 720 pixels on the longer side and 90 kB, `full` at most 2400 pixels and 1100 kB, before base64. The answer is always a JPEG without any metadata, upright, on white where the original is transparent, and it is bulk traffic. An unknown item, number or generation is `error`, `gone`; one that cannot be read is `error`, `unavailable`. Three are worked on at once, the rest wait in order; those of a feed that was closed are dropped.
 - Bodies in `feed.detail` are at most 256 KiB. A diff body is unified diff text.
+- **Copy command.** Under the existing `feed` feature, a run with `command: ""` offers the original on demand. Send `feed.detail` with `item` equal to `@command/` followed by the run id, even when `more` is absent. The reply echoes that key and has `diff: false`. A missing, empty or truncated reply leaves the clipboard alone. The ordinary item id still fetches only the output.
+- A nonempty `command` supplies a short copy when a preview would be ambiguous (exactly 200 characters) or a plain shell word can safely use `~` for the home folder. Quoted paths and here-document contents keep their recorded form. The copy preserves line breaks and applies the usual control and secret filters. The phone reports `[已隐藏]` in a short notice. With no `command`, copy `sub` locally and warn if it reaches the 200-character limit or has a truncation mark. Older bridges did not mark flattened line breaks.
 
 Live strip, sent only while a feed is open and `turn` is `working`, at most every 700 ms and only when it changed:
 
@@ -520,15 +523,18 @@ Run { goal: string, startedAt: int, criteria: int, closed?: "passed"|"blocked"|"
 ```json
 ← {"type":"crew","id":"term_a","run":Run|null,"workers":[Worker]}
 → {"type":"crew.detail","id":"term_a","worker":"<id>","nonce":"…"}
-← {"type":"crew.detail","id":"term_a","worker":"<id>","nonce":"…","log":[{"at":int,"kind":"message"|"command"|"edit"|"tool"|"report"|"question"|"answer","text":"…"}],"report":{"summary":"…","files":["…"],"checks":int,"failedChecks":int}|null}
+← {"type":"crew.detail","id":"term_a","worker":"<id>","nonce":"…","log":[{"at":int,"kind":"message"|"command"|"edit"|"tool"|"report"|"question"|"answer","text":"…","round"?:int}],"report":{"summary":"…","files":["…"],"checks":int,"failedChecks":int,"commands"?:int,"failedCommands"?:int,"unresolvedCommands"?:int,"cumulative"?:true,"verification"?:["…"]}|null}
 ```
 
 - `crew` is sent after `feed.open` and then whenever it changed, at most every 500 ms, while that feed is open. It is always complete: at most 60 workers, running and waiting ones first, then the latest. `crew.detail` is bulk: at most 120 log entries of 600 characters each.
+- **Report evidence.** Under the existing `crew` feature, `report` describes the latest round only. Earlier reports can remain in `log` with their own optional `round`. `commands` counts recorded commands, including searches. `failedCommands` counts explicit failures and nonzero exits. `unresolvedCommands` counts the disjoint subset without an outcome, including interrupted and still running calls. An absent count gives no evidence. Use the current round when identified. A retained total that cannot be split by round carries `cumulative: true` (“累计”). A transferred job never supplies evidence from the old owner.
+- `verification` contains the worker’s own statements (up to 32 strings of 600 characters), shown separately as “它说验证过”. A successful command alone proves no check passed. Older phones compute passes by subtraction, so `checks` and `failedChecks` both carry the number of recorded failures or zero. Older bridges mixed commands and claims in these fields. Show them as older records without inferring passes. An empty file list means no changes were recorded.
 - A new `feed.snapshot` on the same subscription is followed by the current `crew` even when the roster has not changed. A replacement generation can therefore discard the previous roster.
 - Stopped workers retain their own state in the roster. On the local Home connection a roster of only stopped workers has four zero counters, so Home can still open it.
 - **State of the card.** While at least one worker is running or waiting and the main conversation is idle, the card's `state` is `working` and `activity` is, for example, “5 个 worker 在跑”. A dialog of the main session still wins: `needs_you`.
 - A waiting worker asks the main session, not the user. The phone shows the question and never answers it.
 - **Feed items.** Dispatching an agent, sending it a message and its completion are `kind: "worker"` items, not tools with raw arguments: `label` is the name, `sub` the task or the first line of the message, `text` the readable summary of a report, never its raw JSON. Automatic notifications never appear as messages from a person.
+- A finished item may carry a one-based `worker.round` from the receipt. Open the selected item by its generation and item id through `feed.detail` when `more` is true. Keep its own `text` if detail is unavailable, even if the job has disappeared. `worker.id` links separately to the current worker and can be shared by several reports.
 - The reader ignores unknown index versions and unsupported private records. It never writes, never runs `fugato`, and never shows full prompts, developer instructions or environment values.
 
 ```python
@@ -621,6 +627,7 @@ session row and head:  "engine":{"model":"opus","label":"Opus 5.6","effort":"hig
 → {"type":"engine.set","nonce":"…","id":"term_a","agent":"claude","key":"…","model":"opus","effort":"xhigh"}
 ← {"type":"result","nonce":"…","status":"delivered"|"queued"|"rejected"|"unknown","code":"…","engine":{…}}
 → {"type":"launch",…,"model":"opus","effort":"high"}
+← {"type":"result","nonce":"…","id":"term_b","status":"delivered","engine":{"model":"opus","label":"Opus 5.6","effort":"high"}}
 ```
 
 - `engine` of a session is what the assistant itself says is in force: its own record or the line on its screen, never what was asked for last. Unknown parts are left out. It follows a change made on the Mac.
@@ -629,7 +636,9 @@ session row and head:  "engine":{"model":"opus","label":"Opus 5.6","effort":"hig
 - `engine.set` may name one of the two or both. It is `delivered` only after the assistant shows or records the new value; the answer carries `engine` as it is then. The same guarded steps, recipient checks and arbiter as for `send` and `answer`. A text in the editor stays there.
 - Claude Code takes the change as soon as its main editor is readable, empty and free of requests, even during a turn. Messages can pass a waiting Claude change and wait only while the bridge applies it or clears its own `/model` draft. Codex and Antigravity apply the change after the turn, before the next queued message. The row shows one `queued` change as `engine.next` until it is applied, replaced or the session ends.
 - A change is for this session. When the assistant can only store it as the default for new ones too, `engine.list` says so with `shared: true`, and the phone shows it.
-- `launch`: `model` and `effort` are optional and go to the switches of the assistant. Without them the assistant decides, as today. An unknown one is `rejected`, `engine`.
+- The home checks and saves defaults against the same catalogue. A saved value missing from the latest list stays visible. With “跟随 Mac” the phone offers the levels of the Mac’s saved model. When the assistant chooses the model, only levels common to every model are offered.
+- `launch` takes optional `model` and `effort` switches. An unknown explicit value or incompatible explicit pair is `rejected`, `engine`. A compatible Mac default fills a missing part. An explicit model takes its own default if the saved level does not fit. An explicit level that does not fit the Mac’s model becomes the next lower one that this model has: the model is never changed for the sake of a level. With neither switch nor a usable default the assistant decides.
+- After the assistant starts, a delivered launch result can carry `engine` with the switches actually passed and the model’s label when known. Parts left to the assistant are omitted. A replay preserves that result. The session’s own `engine` still comes only from its screen or record.
 
 ## 14. Settings of the Mac
 

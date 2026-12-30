@@ -321,6 +321,8 @@ class Reader:
         if p["kind"] == "shell":
             raise feed.FeedUnavailable("unsupported")
         self.handle = feed.open_feed(p["kind"], p.get("agent_session"), p["project"], roots())
+        if isinstance(self.handle, getattr(feed, "Feed", ())):
+            self.handle._display.commands = True
 
     def read(self, p, request):
         batch, snapshot = self.batch(p, request)

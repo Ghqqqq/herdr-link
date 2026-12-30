@@ -336,8 +336,10 @@ final class ClearCrewUITests: WalkCase {
         XCTAssertEqual(item("crewBar").label, "1 个在跑，1 个在等")
         tap("crewBar")
         settle()
-        // Its message still leads to its page.
+        // Its message leads to what it handed back then, and from there to its page.
         labelled("Ada 交回").tap()
+        XCTAssertTrue(labelled("Handed back ada.").appears(within: 5))
+        tap("currentWorker")
         XCTAssertTrue(labelled("Part ada").appears(within: 5))
         tap("panelDone")
         // One works again and is back. Then everybody is done, and the strip goes with them.

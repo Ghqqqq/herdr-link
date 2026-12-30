@@ -47,6 +47,14 @@ import XCTest
         XCTAssertEqual(comet.change(from: comet), EngineChoice(model: "comet", effort: "high"), "Takes a waiting one back")
     }
 
+    func testAWaitingModelWithoutLevelsHasNoEffort() {
+        let next = EngineChoice(model: "dust", label: "Dust")
+        let current = SessionEngine(model: "comet", effort: "high", next: next)
+        XCTAssertEqual(current.waiting, next)
+        XCTAssertEqual(next.over(comet).words(), "Dust")
+        XCTAssertEqual(EngineChoice(effort: "low").over(comet).words(), "Comet 3 · low")
+    }
+
     func testAChoiceGoesOutAndCountsWhenTheMacSaysSo() async throws {
         let (rig, app, card) = try await rig()
         app.tuning.choose(comet.picking(models[1]), for: card)

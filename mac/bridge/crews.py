@@ -73,7 +73,8 @@ class Reader:
 
     def detail(self, worker_id):
         data = self.handle.detail(worker_id)
-        log = [dict(at=x["at"], kind=x["kind"], text=x["text"][:600]) for x in data["log"][-120:]]
+        log = [dict(at=x["at"], kind=x["kind"], text=x["text"][:600],
+                    **({"round": x["round"]} if "round" in x else {})) for x in data["log"][-120:]]
         return dict(log=log, report=deepcopy(data.get("report")))
 
     def close(self):

@@ -91,6 +91,28 @@ final class FileUITests: WalkCase {
         reachable("addFiles")
     }
 
+    func testPDFOpensInDraftAfterEchoAndAfterRestart() {
+        func preview(_ id: String, line: UInt = #line) {
+            tap(id, line: line)
+            let close = app.buttons.matching(NSPredicate(format: "label IN {'完成', 'Done', '关闭', 'Close'}")).firstMatch
+            XCTAssertTrue(close.appears(within: 5), "Quick Look did not open", line: line)
+            XCTAssertTrue(labelled("atlas-notes").exists, line: line)
+            close.tapAtRest()
+            reachable(id, line: line)
+        }
+        open("document")
+        choose("文件")
+        until("Ready") { self.state(1) == "已就绪" }
+        preview("file-1")
+        tap("send")
+        until("Delivered") { self.host.sends.count == 1 && self.labelled("已送达").exists }
+        preview("sentFile")
+        app.terminate()
+        launch()
+        preview("sentFile")
+        XCTAssertEqual(host.sends.count, 1)
+    }
+
     func testAPictureAloneWaitsForItsUpload() {
         lab.putPace = 0.25
         open("wide,heavy,picture")

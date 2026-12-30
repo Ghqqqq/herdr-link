@@ -12,10 +12,36 @@ struct Notice: Equatable, Identifiable {
     var buttons: [NoticeButton] = []
     var target: NoticeTarget?
     var mac: UUID?
+    var event: NoticeEvent?
     var isReport = false
 
     var requestID: String { isReport ? "reason." + id : id }
     var supersededReport: String? { isReport ? nil : "reason." + id }
+}
+
+/// Just the identity of a notice, also for one without buttons. No question or answer text.
+struct NoticeEvent: Codable, Equatable {
+    var isEnd: Bool
+    var mac: UUID?
+    var agent: AgentKind?
+    var key: String?
+    var at: Int64?
+    var prompt: String?
+    var fp: String?
+    var end: String?
+
+    func matches(_ card: SessionCard) -> Bool {
+        guard let mark = Herald.Mark(card), mark.isEnd == isEnd else { return false }
+        if let agent, card.agent != agent || card.key != key { return false }
+        if isEnd {
+            if let end, let current = card.end { return end == current }
+        } else if let fp {
+            // Even a confirmed wait can briefly be without its words.
+            guard let current = card.prompt else { return true }
+            return current.fp == fp && (prompt == nil || current.id == prompt)
+        }
+        return at == nil || at == card.stateAt
+    }
 }
 
 /// Where notices go. Replaced in tests.
@@ -28,11 +54,12 @@ struct Notice: Equatable, Identifiable {
     func post(_ notice: Notice)
     func dismiss(_ ticket: NoticeTicket, done: @escaping () -> Void)
     func remove(_ ids: [SessionID])
-    func clear()
+    func restore(_ receive: @escaping ([SessionID: NoticeEvent]) -> Void)
 }
 
 extension NoticeBoard {
     func dismiss(_ ticket: NoticeTicket, done: @escaping () -> Void) { done() }
+    func restore(_ receive: @escaping ([SessionID: NoticeEvent]) -> Void) { receive([:]) }
 }
 
 /// Says that somebody waits, while the user is somewhere else. It comes from the app itself,
@@ -94,10 +121,25 @@ extension NoticeBoard {
     private var stops: [SessionID: (card: SessionCard, request: Pending)] = [:]
     private var pending: [SessionID: LinkTimer] = [:]
     private var isAway = false
+    /// Independent of the baseline for the next time the app goes away.
+    private var delivered: [SessionID: NoticeEvent] = [:]
+    private var readWhileRestoring: [(SessionID, SessionCard?)]? = []
+    private var dueWhileRestoring: Set<SessionID> = []
+    var restored: (() -> Void)?
 
     init(board: NoticeBoard? = nil, clock: LinkClock? = nil) {
         self.board = board ?? SystemBoard()
         self.clock = clock ?? SystemLinkClock()
+        self.board.restore { [weak self] events in
+            guard let self else { return }
+            self.delivered.merge(events) { posted, _ in posted }
+            let seen = self.readWhileRestoring ?? []
+            self.readWhileRestoring = nil
+            for (id, card) in seen where self.delivered[id] == events[id] { self.read(id, seeing: card) }
+            if !events.isEmpty { self.restored?() }
+            for id in self.dueWhileRestoring { self.say(id) }
+            self.dueWhileRestoring = []
+        }
     }
 
     var opened: ((SessionID) -> Void)? { get { board.opened } set { board.opened = newValue } }
@@ -108,9 +150,8 @@ extension NoticeBoard {
     }
 
     var owner: (SessionID) -> UUID? = { _ in nil }
-    var endedQuestion: ((NoticeTicket) -> Bool)? {
-        didSet { (board as? SystemBoard)?.endedQuestion = endedQuestion }
-    }
+    var forgotten: (SessionID, UUID?) -> Bool = { _, _ in false }
+    var answered: (SessionCard) -> Bool = { _ in false }
     var acted: ((NoticeResponse, @escaping () -> Void) -> Void)? {
         didSet { (board as? SystemBoard)?.acted = acted }
     }
@@ -151,9 +192,25 @@ extension NoticeBoard {
     func comeBack() {
         isAway = false
         pending = [:]
+        dueWhileRestoring = []
         told = [:]
         ends = [:]
-        board.clear()
+    }
+
+    func read(_ id: SessionID, seeing card: SessionCard? = nil) {
+        if readWhileRestoring != nil, delivered[id] == nil {
+            readWhileRestoring?.append((id, card))
+            return
+        }
+        (board as? SystemBoard)?.readReport(id)
+        if let card, let event = delivered[id] {
+            guard event.matches(card), event.fp == nil || card.prompt != nil else { return }
+        }
+        withdraw(id)
+    }
+
+    private func withdraw(_ id: SessionID) {
+        if delivered.removeValue(forKey: id) != nil { board.remove([id]) }
     }
 
     private func remember(_ card: SessionCard) {
@@ -164,6 +221,14 @@ extension NoticeBoard {
     func follow(_ sessions: [SessionCard], isSure: (SessionID) -> Bool = { _ in true }) {
         let before = cards
         cards = Dictionary(sessions.compactMap { card in (isSure(card.id) ? card : before[card.id]).map { (card.id, $0) } }) { first, _ in first }
+        for (id, event) in delivered {
+            if forgotten(id, event.mac) { withdraw(id); continue }
+            guard isSure(id) else { continue }
+            guard let card = cards[id], event.matches(card), event.isEnd || !answered(card) else { withdraw(id); continue }
+            // A placeholder or an old notification with no ticket can now follow this exact event.
+            if event.fp == nil && card.prompt != nil { delivered[id]?.fp = card.prompt?.fp }
+            if event.isEnd && event.end == nil { delivered[id]?.end = card.end }
+        }
         var stoppedHere = Set<SessionID>()
         for (id, stop) in stops where cards[id] == nil || isSure(id) {
             guard let card = cards[id], card.owns(DraftRecipient(stop.card)) else { stops[id] = nil; continue }
@@ -188,7 +253,9 @@ extension NoticeBoard {
                 drop(id)
                 continue
             }
-            if same, let old = told[id], mark.isSame(as: old) {
+            let onlyBackgroundEnded = mark.isEnd && mark.end == nil && before[id]?.hasRemainingWork == true
+                && before[id]?.turn != .working && !card.hasRemainingWork
+            if same, let old = told[id], mark.isSame(as: old) || old.isEnd && onlyBackgroundEnded {
                 told[id]?.at = mark.at
                 if let prompt = mark.prompt { told[id]?.prompt = prompt }
                 if mark.end != nil {
@@ -200,13 +267,14 @@ extension NoticeBoard {
             // Two short turns can both finish during the grace period.
             if same, pending[id] != nil, let last = told[id]?.end, let next = mark.end,
                last != next, let prior = before[id] {
-                pending[id] = nil
+                drop(id)
                 post(prior)
             } else { drop(id) }
             told[id] = mark
+            if delivered[id]?.matches(card) == true { remember(card); continue }
             if mark.isEnd {
                 // A newly discovered conversation can have been finished for days.
-                guard same, !stoppedHere.contains(id), previous == nil || previous != mark.end else {
+                guard same, !onlyBackgroundEnded, !stoppedHere.contains(id), previous == nil || previous != mark.end else {
                     remember(card)
                     continue
                 }
@@ -217,20 +285,26 @@ extension NoticeBoard {
 
     private func drop(_ id: SessionID) {
         pending[id] = nil
-        if told.removeValue(forKey: id) != nil { board.remove([id]) }
+        dueWhileRestoring.remove(id)
+        told[id] = nil
     }
 
     private func say(_ id: SessionID) {
+        // Even a slow first read of the notification center must precede a second posting.
+        if readWhileRestoring != nil { dueWhileRestoring.insert(id); return }
         pending[id] = nil
         // `told` has followed every change of the same question. Another one would have dropped this.
-        guard isAway, told[id] != nil, let card = cards[id] else { return }
+        guard isAway, told[id] != nil, let card = cards[id], delivered[id]?.matches(card) != true else { return }
         post(card)
     }
 
     private func post(_ card: SessionCard) {
         remember(card)
         guard var notice = offering(card, choice()) else { return }
-        if notice.target != nil { notice.mac = owner(card.id) }
+        notice.mac = owner(card.id)
+        notice.event = NoticeEvent(isEnd: notice.isEnd, mac: notice.mac, agent: card.agent, key: card.key, at: card.stateAt,
+                                   prompt: notice.target?.prompt, fp: card.prompt?.fp, end: notice.isEnd ? card.end : nil)
+        delivered[card.id] = notice.event
         board.post(notice)
     }
 
@@ -244,21 +318,27 @@ extension NoticeBoard {
             return canOffer ? notice.offered(on: card, before: before) : notice
         case (.done, .all), (.idle, .all):
             guard card.state == .done || card.end != nil || card.outcome != nil else { return nil }
-            if card.outcome != nil { return Notice(id: card.id, title: title, place: card.mac, text: Words.state(card), isEnd: true).offered(on: card, before: before) }
-            return Notice(id: card.id, title: title, place: card.mac, text: card.preview.map { "做完了：" + String(RowText.flat($0).prefix(160)) } ?? "做完了", isEnd: true).offered(on: card, before: before)
+            var text = card.outcome != nil ? Words.state(card) : card.hasRemainingWork ? "回复了" : "做完了"
+            if let count = card.background, count > 0 { text += "，" + Words.background(count) }
+            if let crew = card.crew, crew.running > 0 || crew.waiting > 0 { text += "，" + Words.crew(crew) }
+            if card.outcome == nil, let preview = card.preview { text += "：" + String(RowText.flat(preview).prefix(160)) }
+            return Notice(id: card.id, title: title, place: card.mac, text: text, isEnd: true).offered(on: card, before: before)
         default: return nil
         }
     }
+}
+
+private extension SessionCard {
+    var hasRemainingWork: Bool { (background ?? 0) > 0 || (crew?.running ?? 0) > 0 || (crew?.waiting ?? 0) > 0 }
 }
 
 @MainActor final class SystemBoard: NSObject, NoticeBoard, UNUserNotificationCenterDelegate {
     var opened: ((SessionID) -> Void)?
     var showReason: ((String) -> Void)?
     var acted: ((NoticeResponse, @escaping () -> Void) -> Void)?
-    var endedQuestion: ((NoticeTicket) -> Bool)?
-    private var restored: [SessionID: NoticeTicket] = [:]
     private var center: UNUserNotificationCenter { .current() }
     private var posted: [SessionID: String] = [:]
+    private var reports: Set<SessionID> = []
     private var tail: Task<Void, Never>?
     private var categories: [String: UNNotificationCategory] = [:]
 
@@ -266,12 +346,19 @@ extension NoticeBoard {
         super.init()
         guard NSClassFromString("XCTestCase") == nil else { return }
         center.delegate = self
+    }
+
+    func restore(_ receive: @escaping ([SessionID: NoticeEvent]) -> Void) {
+        guard NSClassFromString("XCTestCase") == nil else { return receive([:]) }
         queue { [self] in
             for kind in await center.notificationCategories() { categories[kind.identifier] = kind }
             let pending = await center.pendingNotificationRequests()
             let delivered = await center.deliveredNotifications()
-            for request in pending + delivered.map(\.request) {
+            var events: [SessionID: NoticeEvent] = [:]
+            for request in delivered.map(\.request) + pending {
                 let content = request.content
+                if let id = content.userInfo["session"] as? String, request.identifier == "reason." + id { reports.insert(id) }
+                if let event = Self.event(request) { events[request.identifier] = event }
                 guard let data = content.userInfo["ticket"] as? Data,
                       let ticket = try? PropertyListDecoder().decode(NoticeTicket.self, from: data),
                       content.categoryIdentifier == "notice." + ticket.nonce else { continue }
@@ -279,27 +366,26 @@ extension NoticeBoard {
                    let buttons = try? PropertyListDecoder().decode([NoticeButton].self, from: data) {
                     categories[content.categoryIdentifier] = Self.kind(content.categoryIdentifier, end: ticket.target.end != nil, buttons: buttons)
                 }
-                if ticket.target.prompt != nil { restored[request.identifier] = ticket }
             }
             await register()
-            followRestored()
+            receive(events)
         }
     }
 
-    // On a cold action launch no scene has seen these cards. A confirmed answer on the Mac
-    // still withdraws its old notification, including when the new inbox is empty.
-    private func followRestored() {
-        withObservationTracking {
-            for (id, ticket) in restored where endedQuestion?(ticket) == true {
-                restored[id] = nil
-                queue { [self] in
-                    guard posted[id] == nil else { return }
-                    center.removePendingNotificationRequests(withIdentifiers: [id])
-                    center.removeDeliveredNotifications(withIdentifiers: [id])
-                    await register()
-                }
-            }
-        } onChange: { [weak self] in Task { @MainActor in self?.followRestored() } }
+    /// Older installations stored an identity only on notices with buttons.
+    static func event(_ request: UNNotificationRequest) -> NoticeEvent? {
+        let content = request.content
+        guard content.userInfo["session"] as? String == request.identifier else { return nil }
+        if let data = content.userInfo["event"] as? Data,
+           let event = try? PropertyListDecoder().decode(NoticeEvent.self, from: data) { return event }
+        if let data = content.userInfo["ticket"] as? Data,
+           let ticket = try? PropertyListDecoder().decode(NoticeTicket.self, from: data), ticket.matches(request) {
+            let target = ticket.target
+            return NoticeEvent(isEnd: target.end != nil, mac: ticket.mac, agent: target.agent, key: target.key,
+                               prompt: target.prompt, fp: target.fp, end: target.end)
+        }
+        guard ["wait", "end"].contains(content.categoryIdentifier) else { return nil }
+        return NoticeEvent(isEnd: content.categoryIdentifier == "end")
     }
 
     /// Center registration replaces the entire set. Serialize registration, addition and removal,
@@ -351,12 +437,14 @@ extension NoticeBoard {
             content.sound = .default
             content.threadIdentifier = notice.id
             content.categoryIdentifier = notice.isEnd ? "end" : "wait"
-            content.userInfo = ["session": notice.id]
+            var info: [AnyHashable: Any] = ["session": notice.id]
+            if let event = notice.event { info["event"] = try? PropertyListEncoder().encode(event) }
+            content.userInfo = info
             if let old = notice.supersededReport {
-                restored[notice.id] = nil
                 posted[notice.id] = content.categoryIdentifier
+                reports.remove(notice.id)
                 center.removeDeliveredNotifications(withIdentifiers: [old])
-            }
+            } else { reports.insert(notice.id) }
             if let target = notice.target, let mac = notice.mac {
                 let ticket = NoticeTicket(mac: mac, target: target)
                 if let data = try? PropertyListEncoder().encode(ticket), let buttons = try? PropertyListEncoder().encode(notice.buttons),
@@ -368,7 +456,7 @@ extension NoticeBoard {
                     await register(Self.kind(content.categoryIdentifier, end: notice.isEnd, buttons: notice.buttons))
                     if !(await center.notificationCategories()).contains(where: { $0.identifier == content.categoryIdentifier }) {
                         content.categoryIdentifier = notice.isEnd ? "end" : "wait"
-                        content.userInfo = ["session": notice.id]
+                        content.userInfo = info
                         posted[notice.id] = content.categoryIdentifier
                         _ = try? NoticeInbox.local.consume(ticket.nonce)
                     }
@@ -389,27 +477,20 @@ extension NoticeBoard {
                 center.removeDeliveredNotifications(withIdentifiers: [id])
             }
             if posted[id] == kind { posted[id] = nil }
-            if restored[id] == ticket { restored[id] = nil }
             await register()
             done()
         }
     }
 
-    func remove(_ ids: [SessionID]) {
-        queue { [self] in
-            for id in ids { posted[id] = nil; restored[id] = nil }
-            center.removePendingNotificationRequests(withIdentifiers: ids)
-            center.removeDeliveredNotifications(withIdentifiers: ids)
-            await register()
-        }
+    func readReport(_ id: SessionID) {
+        if reports.remove(id) != nil { remove(["reason." + id]) }
     }
 
-    func clear() {
+    func remove(_ ids: [SessionID]) {
         queue { [self] in
-            posted = [:]
-            restored = [:]
-            center.removeAllPendingNotificationRequests()
-            center.removeAllDeliveredNotifications()
+            for id in ids { posted[id] = nil }
+            center.removePendingNotificationRequests(withIdentifiers: ids)
+            center.removeDeliveredNotifications(withIdentifiers: ids)
             await register()
         }
     }

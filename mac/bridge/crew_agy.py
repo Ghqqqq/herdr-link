@@ -5,8 +5,8 @@ import re
 import sqlite3
 import time
 
-from crew import (_ACTIVE, _Cache, _Files, _MB, _QUIET, _answered, _command, _gone, _label,
-                  _line, _ms, _number, _report, _text)
+from crew import (_ACTIVE, _Cache, _Files, _MB, _QUIET, _answered, _command, _evidence, _gone, _label,
+                  _line, _ms, _number, _report, _reported, _text)
 from feed import FeedUnavailable, Roots, agy
 from feed._files import valid_id
 from feed._shared import Display, array, obj, string
@@ -144,9 +144,39 @@ def _current(job, events, start):
         if not events or at < start:
             job.pop(key, None)
     if not events or _ms(job.get("completedAt")) < start:
-        for key in ("summary", "result", "report", "completedAt", "usage"):
+        for key in ("summary", "result", "report", "verification", "checks", "completedAt", "usage"):
             job.pop(key, None)
     return job
+
+
+def _job_evidence(job, events, commands, files):
+    # commandsRan and touchedFiles survive a continuation. A retained boundary
+    # identifies this round even when the individual records have no turn id.
+    number, turn = _number(job.get("turnCount")), string(job.get("turnId"))
+
+    def belongs(value):
+        row = obj(value)
+        if number and _number(row.get("turnNumber")):
+            return row["turnNumber"] == number
+        if turn and string(row.get("turnId")):
+            return row["turnId"] == turn
+
+    boundary = next((i for i in reversed(range(len(events))) if events[i].get("type") == "continued"
+                     and belongs(events[i])), None)
+    if boundary is not None:
+        events = events[boundary:]
+    cumulative = number != 1 and boundary is None and not any(
+        belongs(c) is not None for c in [*commands, *files, *events])
+    if not cumulative and number != 1:
+        events = [e for e in events if belongs(e) or boundary is not None and belongs(e) is None]
+        commands = [c for c in commands if belongs(c)]
+        files = [f for f in files if belongs(f)] or [e for e in events if e.get("type") == "file_change"]
+    sources = [job, obj(job.get("result")), obj(job.get("report"))]
+    sources = [s for s in sources if belongs(s) is not False]
+    evidence = _evidence(sources, events, commands=commands, cumulative=cumulative)
+    if cumulative and files:
+        evidence["cumulative"] = True
+    return evidence, files
 
 
 def _job(job, ident, sid, display, detail, host="antigravity"):
@@ -170,8 +200,8 @@ def _job(job, ident, sid, display, detail, host="antigravity"):
     if detail:
         report = None
         if state not in _ACTIVE:
-            report = _report(dict(summary=job.get("summary"), touchedFiles=files,
-                                  commandExecutions=commands), display)
+            evidence, files = _job_evidence(job, events, commands, files)
+            report = _report(dict(summary=job.get("summary"), touchedFiles=files), display, evidence)
             if report:
                 cwd = display.path(job.get("cwd")).rstrip("/")
                 if cwd:
@@ -304,7 +334,7 @@ def _trajectory(db, child, display, detail):
         from steps order by idx desc limit ?
     """, (120 if detail else 12,))
     log, summary, end, outcome = [], "", None, None
-    paths, checks, failed = [], 0, 0
+    paths, commands = [], {}
     budget = 4 * _MB if detail else _MB
     for idx, kind, status, fmt, size in rows:
         if kind not in (agy.GENERIC, agy.PLANNER, agy.ERROR) or fmt != 0 or not 0 < size <= budget:
@@ -322,22 +352,23 @@ def _trajectory(db, child, display, detail):
                 summary = next((_text(i.get("text"), 65536 if detail else 300)
                                 for i in step.items if i["kind"] == "assistant"), "")
         for item in reversed(step.items):
+            if detail and item.get("tool") == "run":
+                # Newest first. Keep the result over the planner's start.
+                commands.setdefault(item["id"], item["state"])
             if kind == agy.PLANNER and item["kind"] != "assistant":
                 continue  # the generic step has the execution and its outcome
             label, text = _native_event(item)
             if text:
                 log.append(dict(at=item.get("at") or step.updated, kind=label, text=text))
-            if label == "command" and item["state"] in ("ok", "failed"):
-                checks += 1
-                failed += item["state"] == "failed"
             if label == "edit" and item["state"] == "ok":
                 paths.extend(f["path"] for f in item.get("files", []))
         if log and not detail:
             break
     log.reverse()
     if detail:
-        report = (dict(summary=summary, files=list(dict.fromkeys(paths)), checks=checks,
-                       failedChecks=failed) if summary else None)
+        evidence = dict(commands=len(commands), failedCommands=sum(s == "failed" for s in commands.values()),
+                        unresolvedCommands=sum(s not in ("ok", "failed") for s in commands.values())) if commands else {}
+        report = _reported(summary, list(dict.fromkeys(paths)), evidence) if summary else None
         return _detail(log, report, end or start)
     return start, end or 0, outcome, summary, log
 
