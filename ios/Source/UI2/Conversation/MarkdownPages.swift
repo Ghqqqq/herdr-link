@@ -306,8 +306,7 @@ enum MarkdownPages {
 }
 
 /// Assistants write links to files on the Mac: `[Cache.swift](/Users/…/Cache.swift:42)`.
-/// The phone cannot follow them, so they become names: `Cache.swift:42`. Pages and
-/// pictures stay links, because they can be opened, see `MacFile`.
+/// Keep the location on a file name. Only unsupported targets become plain names.
 enum MarkdownSource {
     /// The lines of the quote that begins at a byte, without their marks.
     static func quoted(_ text: String, at offset: Int) -> String {
@@ -361,41 +360,92 @@ enum MarkdownSource {
             }
             let inside = rest[rest.index(after: open)...]
             guard let close = inside.firstIndex(of: "]"), inside[close...].hasPrefix("]("),
-                  let end = inside[close...].firstIndex(of: ")") else {
+                  let parsed = linkTarget(inside, from: inside.index(close, offsetBy: 2)) else {
                 result += rest[..<inside.startIndex]
                 rest = inside
                 continue
             }
-            let label = inside[..<close], target = inside[inside.index(close, offsetBy: 2)..<end]
+            let label = inside[..<close], target = parsed.target, end = parsed.end
             let isPicture = rest[..<open].last == "!"
-            if let page = MacFile(link: String(target))?.url {
+            if let file = MacFile(link: String(target)), let page = file.url {
                 // The phone can open these. Written so that nothing in the path gets in the way.
-                let words = label.contains { !$0.isWhitespace } ? String(label) : PathWords.parts(MacFile(link: String(target))?.path ?? "").name
+                var words = label.contains { !$0.isWhitespace } ? String(label) : file.name
+                if let line = file.line, !words.contains(":"), !words.contains(" "), words.contains(".") || words.contains("/") {
+                    let suffix = ":\(line)" + (file.column.map { ":\($0)" } ?? "")
+                    if words.last == "`" { words.insert(contentsOf: suffix, at: words.index(before: words.endIndex)) }
+                    else { words += suffix }
+                }
                 result += (isPicture ? rest[..<open].dropLast() : rest[..<open]) + "[\(words)](\(page.absoluteString.replacingOccurrences(of: "(", with: "%28").replacingOccurrences(of: ")", with: "%29")))"
-            } else if let name = name(label, target) {
+            } else if target.hasPrefix("#"), !label.contains("`"), !label.contains(":"), !label.contains("<") {
                 result += isPicture ? rest[..<open].dropLast() : rest[..<open]
-                result += name
-            } else { result += rest[...end] }
+                result += label
+            } else if isPicture, !isBrowserLink(target) {
+                // Leave refused targets in bracket form so Markdown keeps the label as text or code, never a link.
+                result += rest[..<open].dropLast() + rest[open...end]
+            } else {
+                result += rest[...end]
+            }
             rest = rest[inside.index(after: end)...]
         }
         return result + rest
     }
 
-    /// nil: a link that a browser can open.
-    private static func name(_ label: Substring, _ target: Substring) -> String? {
-        let goal = target.trimmingCharacters(in: CharacterSet(charactersIn: "<> "))
-        let start = goal.lowercased()
-        guard !goal.isEmpty, !["http://", "https://", "mailto:", "localhost"].contains(where: start.hasPrefix) else { return nil }
-        let text = label.filter { $0 != "`" }
-        if start.hasPrefix("#") { return String(text) }
-        // “:42”, “:42:7” and “#L42” are worth keeping.
-        var line = ""
-        if let hash = goal.range(of: "#L") { line = String(goal[hash.upperBound...].prefix(while: \.isNumber)) }
-        else if let colon = goal.firstIndex(of: ":") { line = String(goal[goal.index(after: colon)...].prefix(while: \.isNumber)) }
-        guard text.contains(where: { !$0.isWhitespace }) else { return "`\(PathWords.parts(goal).name)`" }
-        // Words such as “the notes” stay words. Only names look like code.
-        let isName = !text.contains(" ") && (text.contains(".") || text.contains("/"))
-        guard isName else { return String(text) }
-        return "`\(text)\(line.isEmpty || text.contains(":") ? "" : ":" + line)`"
+    /// Separate the destination from an optional Markdown link title before judging it.
+    private static func linkTarget(_ inside: Substring, from start: Substring.Index) -> (target: Substring, end: Substring.Index)? {
+        var i = start
+        while i < inside.endIndex, inside[i] == " " || inside[i] == "\t" { i = inside.index(after: i) }
+        guard i < inside.endIndex else { return nil }
+        let dest: Substring
+        if inside[i] == "<" {
+            i = inside.index(after: i)
+            let destStart = i
+            while i < inside.endIndex, inside[i] != ">", inside[i] != "<", inside[i] != "\n" { i = inside.index(after: i) }
+            guard i < inside.endIndex, inside[i] == ">" else { return nil }
+            dest = inside[destStart..<i]
+            i = inside.index(after: i)
+        } else {
+            let destStart = i
+            var depth = 1
+            while i < inside.endIndex, !inside[i].isWhitespace {
+                if inside[i] == "(" { depth += 1 }
+                else if inside[i] == ")" {
+                    depth -= 1
+                    if depth == 0 { return (inside[destStart..<i], i) }
+                }
+                i = inside.index(after: i)
+            }
+            guard depth == 1 else { return nil }
+            dest = inside[destStart..<i]
+        }
+        let wsStart = i
+        while i < inside.endIndex, inside[i] == " " || inside[i] == "\t" { i = inside.index(after: i) }
+        if i < inside.endIndex, inside[i] == ")" { return (dest, i) }
+        guard i > wsStart, i < inside.endIndex else { return nil }
+        let close: Character
+        switch inside[i] {
+        case "\"": close = "\""
+        case "'": close = "'"
+        case "(": close = ")"
+        default: return nil
+        }
+        i = inside.index(after: i)
+        while i < inside.endIndex, inside[i] != close {
+            if inside[i] == "\n" || (close == ")" && inside[i] == "(") { return nil }
+            if inside[i] == "\\" {
+                let next = inside.index(after: i)
+                if next < inside.endIndex, inside[next] != "\n" { i = inside.index(after: next); continue }
+            }
+            i = inside.index(after: i)
+        }
+        guard i < inside.endIndex, inside[i] == close else { return nil }
+        i = inside.index(after: i)
+        while i < inside.endIndex, inside[i] == " " || inside[i] == "\t" { i = inside.index(after: i) }
+        guard i < inside.endIndex, inside[i] == ")" else { return nil }
+        return (dest, i)
+    }
+
+    private static func isBrowserLink(_ target: Substring) -> Bool {
+        let lower = target.lowercased()
+        return ["http://", "https://", "mailto:", "localhost:"].contains(where: lower.hasPrefix)
     }
 }

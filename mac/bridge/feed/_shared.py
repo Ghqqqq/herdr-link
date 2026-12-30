@@ -28,6 +28,7 @@ class Part:
     source: tuple | None = None   # (file, offset, line length, digest), only for pictures
     target: tuple | None = None   # known (position, turn) of a native worker completion
     background: bool = False
+    truncated: bool = False
 
 
 @dataclass(slots=True)
@@ -45,6 +46,11 @@ class Event:
     steer: bool = False          # Claude read a queued message inside the running turn
     begins: bool = False
     finished: bool = False       # a service error alone can be retried
+
+
+def prefix_only(record):
+    return any(record.get(key) is True for key in
+               ("truncated", "isTruncated", "output_truncated", "outputTruncated", "isOutputTruncated"))
 
 
 def string(value):

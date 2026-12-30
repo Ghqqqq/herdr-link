@@ -146,7 +146,12 @@ def _write(folder, record):
     # Compare what fits on disk, leaving room for a larger count.
     if record:
         while len(encode(record)) > _LIMIT - 16:
-            record["screen"] = [row[:len(row)//2] for row in record["screen"]]
+            if "screen" in record and any(record["screen"]):
+                record["screen"] = [row[:len(row)//2] for row in record["screen"]]
+            elif record.get("names"):
+                record["names"] = record["names"][:-1]
+            else:
+                return
     for name in reversed(_NAMES):
         try:
             file = _open(folder, name, create=bool(record and name == _NAMES[0]))
@@ -310,10 +315,53 @@ def note(kind, status, code, stage, *, agent, link, waited, view=None, facts=Non
         pass
 
 
+# Only shipped names can appear here. Check again when reading the report.
+_HEALTH = frozenset(("probe module listener handshake state commands help prepare shell host socket grant "
+                     "upgrade initialize mismatch generate schema title columns rpc requests lock trajectory "
+                     "stream poll database records sessions events screen").split())
+_ABILITIES = frozenset("send ask model queue history sessions events screen".split())
+_FIELDS = frozenset((
+    "version v status waitingFor command.list model effort --remote --listen --no-daemon --version "
+    "snapshot panes agents pane_id terminal_id agent_status agent type format source text read result event "
+    "session.snapshot pane.read events.subscribe threads id name cwd archived thread_source first_user_message title "
+    "user_version steps step_type step_payload requestedInteraction trajectorySummaries trajectoryId stepCount "
+    "GetAllCascadeTrajectories GetCascadeTrajectory StreamAgentStateUpdates mainTrajectoryUpdate stepsUpdate "
+    "userAgent initialize initialized thread/loaded/list thread/read thread/resume thread/unsubscribe "
+    "thread/turns/list thread/queue/list thread/queue/add thread/settings/update turn/start turn/steer turn/interrupt "
+    "thread/status/changed thread/name/updated thread/queue/changed thread/closed thread/reverted thread/deleted "
+    "thread/archived thread/started turn/started turn/completed item/started item/completed item/fileChange/patchUpdated "
+    "serverRequest/resolved item/commandExecution/requestApproval item/fileChange/requestApproval "
+    "item/permissions/requestApproval item/tool/requestUserInput mcpServer/elicitation/request applyPatchApproval "
+    "execCommandApproval request_user_input_async").split())
+
+
+def release(value):
+    return _versions({"cli": value}).get("cli", "unknown")
+
+
+def _facts(program, version, ability, stage, names):
+    if program not in ("claude", "codex", "agy", "herdr") or ability not in _ABILITIES or stage not in _HEALTH:
+        return
+    if not isinstance(names, (tuple, list)):
+        return
+    return dict(program=program, version=release(version), ability=ability, stage=stage,
+                names=sorted({s for s in names if type(s) is str and s in _FIELDS})[:48])
+
+
+def health(program, version, ability, stage, names=()):
+    try:
+        if facts := _facts(program, version, ability, stage, names):
+            _queue(dict(time=datetime.fromtimestamp(time.time()).astimezone().isoformat(timespec="milliseconds"),
+                        kind="health", count=1, **facts))
+    except Exception:
+        pass
+
+
 def report(folder):
     from statistics import median
 
     groups = {}
+    changes = {}
     now = time.time()
     fd = os.open(folder, files.FOLDER)
     try:
@@ -337,9 +385,17 @@ def report(folder):
                         n, ms = row.get("n", 1), row["ms"]
                     else:
                         when = datetime.fromisoformat(row["time"])
-                        if when.timestamp() < now - _WEEK or row["kind"] not in _KINDS or row["stage"] not in _STAGES | {"unknown"}:
+                        if when.timestamp() < now - _WEEK:
                             continue
                         day = when.astimezone().date()
+                        if row["kind"] == "health":
+                            facts = _facts(row["program"], row["version"], row["ability"], row["stage"], row["names"])
+                            if facts and type(row["count"]) is int and 1 <= row["count"] <= 999999999:
+                                key = day, *list(facts.values())[:-1], ",".join(facts["names"]) or "-"
+                                changes[key] = changes.get(key, 0) + row["count"]
+                            continue
+                        if row["kind"] not in _KINDS or row["stage"] not in _STAGES | {"unknown"}:
+                            continue
                         n, ms = row["count"], round(row["waited"] * 1000)
                         if type(n) is not int or not 1 <= n <= 999999999 or not 0 <= ms <= 86400000:
                             continue
@@ -354,6 +410,10 @@ def report(folder):
         times = [ms for _, ms in values]
         count = sum(n for n, _ in values)
         print(f"{day} {source:5} {kind:9} {stage:16} {count:5} {median(times):9g} {max(times):10}")
+    if changes:
+        print("day        program version ability stage changed count")
+        for key, count in sorted(changes.items()):
+            print(*key, count)
 
 
 if __name__ == "__main__":

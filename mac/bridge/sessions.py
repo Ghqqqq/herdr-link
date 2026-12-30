@@ -28,11 +28,12 @@ import arbiter
 from backend import ABILITIES, Answer, Backend, Provider, Request, Target, Uncertain, before_write
 import codex_sessions
 import engine
+import health
 import herdr
 import prompts
 from screen import ScreenDriver
 import trouble
-from wire import MESSAGES, NONCE, Reject, now, require
+from wire import MESSAGES, NONCE, Refused, Reject, WaitTurn, now, require
 
 
 SCREEN = ScreenDriver()
@@ -188,11 +189,14 @@ class Driver:
         session = self.session
         code = "prompt_changed" if op.kind == "answer" else "changed"
         op.connected()
+        if (op.kind == "send" and op.data.get("when") and op.untouched()
+                and (session.driver is SCREEN or session.driver.life is not self.life)):
+            raise WaitTurn("busy")  # a held one looks again whether it is the same conversation
         require(session.driver is not SCREEN and session.driver.life is self.life and session.matches(pane)
                 and self.conversation == self.backend.conversation
                 and target(pane).session_id in (None, self.conversation), code)
         require(not pane["unsupported"] and not pane["launch_pending"], "busy")
-        if op.kind != "answer":
+        if op.kind not in ("answer", "send.cancel"):
             require(not session.locked, "prompt_pending")
 
     def shows(self, pane):
@@ -203,10 +207,13 @@ class Driver:
         """A new title is on its way to the provider. It says within milliseconds
         whether this is still the same conversation."""
         current = self.session.driver
+        if current is SCREEN or current.life is not self.life:
+            return True
         if op.kind in ("answer", "stop"):
-            return current is SCREEN or self.shows(pane)
-        ability = "engine" if op.kind == "engine.set" else "files" if op.data.get("files") else "send"
-        return current is SCREEN or self.shows(pane) and (ability in current.can or self.session.soon(ability))
+            return self.shows(pane)
+        ability = ("engine" if op.kind == "engine.set" else "queue" if op.kind == "send.cancel"
+                   else "files" if op.data.get("files") else "send")
+        return self.shows(pane) and (ability in current.can or self.session.soon(ability))
 
     async def guard(self, op, pane):
         self.check(op, pane)
@@ -228,7 +235,7 @@ class Driver:
             await asyncio.sleep(.03)
             latest = await op.worker.io(verify)
         self.check(op, latest)
-        if op.kind != "answer" and "requests" not in self.can:
+        if op.kind not in ("answer", "send.cancel") and "requests" not in self.can:
             require(latest["agent_status"] != "blocked" and op.tid not in op.inbox.dialogs, "prompt_pending")
         return latest
 
@@ -241,6 +248,10 @@ class Driver:
             op.connected()
             if op.kind == "send":
                 op.check_time()
+                if op.data.get("when"):
+                    require(not self.session.locked and not self.session.pending and not self.session.unshown
+                            and (op.tid not in op.inbox.dialogs or op.data.get("close")
+                                 or self.session.browsing(self.session.pane)), "prompt_pending")
             if self.target.kind == "codex":
                 # This runs after the last await, just before writer.write.
                 current = self.session.driver
@@ -250,12 +261,16 @@ class Driver:
 
         token = before_write.set(allowed)
         try:
-            await operation
+            return await operation
+        except WaitTurn:
+            op.issued = False
+            raise
         except Reject as exc:
             if str(exc) == "prompt_changed":
                 raise SettledElsewhere("prompt_changed") from None
             op.issued = False
-            raise Reject(str(exc) if str(exc) in MESSAGES or str(exc) == "terminal" else "unavailable") from None
+            kind = Refused if isinstance(exc, Refused) else Reject
+            raise kind(str(exc) if str(exc) in MESSAGES or str(exc) == "terminal" else "unavailable") from None
         except asyncio.CancelledError:
             if asyncio.current_task().cancelling():
                 raise
@@ -274,9 +289,29 @@ class Driver:
         try:
             current = await self.guard(op, pane)
             op.check_time()
+            send = self.backend.send
+            if op.data.get("when"):
+                op.check_next(current)
+                send = getattr(self.backend, "send_next", send)
             op.worker.feeds.expect(current, op.nonce, op.message, now(), first=not current["agent_session"])
             op.text_issued = True
-            await self.write(op, self.backend.send(op.message, tuple(path for path, _ in paths), op.nonce))
+            op.into = await self.write(op, send(op.message, tuple(path for path, _ in paths), op.nonce))
+        except WaitTurn:
+            op.text_issued = False
+            op.worker.feeds.retire(op.nonce)
+            raise
+        except Reject as exc:
+            # Nothing was written. The next look says whether it is still the same conversation,
+            # and a question that came during the turn is waited for like the turn.
+            asked = str(exc) == "prompt_pending" and self.backend.turn
+            if (not op.issued and op.data.get("when") and not isinstance(exc, Refused)
+                    and (asked or str(exc) in ("offline", "unavailable", "changed"))):
+                op.text_issued = False
+                if asked or op.short_loss():
+                    op.worker.feeds.retire(op.nonce)
+                    raise WaitTurn("busy") from None
+                op.text_issued = True
+            raise
         finally:
             if keys and not op.issued:
                 await store.call(store.release, op.nonce)
@@ -390,6 +425,14 @@ class Driver:
                 return
 
 
+async def elsewhere(op, pane, conversation):
+    """Two conversations can have the same title, and Codex changes between them without a
+    word. The keys go where the window is, so refuse when its text proves the other one."""
+    if pane["kind"] == "codex" and conversation:
+        other = await op.worker.io(codex_sessions.namesake, pane, conversation, herdr.screen)
+        require(not other, "changed")
+
+
 class CodexDriver(Driver):
     def shows(self, pane):
         title = pane.get("terminal_title_stripped") or pane.get("terminal_title") or ""
@@ -404,9 +447,15 @@ class CodexDriver(Driver):
             if str(exc) != "terminal":
                 raise
         # Only the pre-write focus check returns this refusal.
-        op.driver, op.text_issued = SCREEN, False
+        await elsewhere(op, pane, self.conversation)
+        op.driver, op.screen_only, op.text_issued = SCREEN, True, False
         op.worker.feeds.retire(op.nonce)
         await SCREEN.send(op, pane)
+
+    async def cancel(self, op, pane):
+        require(hasattr(self.backend, "recall"), "busy")
+        await self.guard(op, pane)
+        await self.write(op, self.backend.recall(op.data["target"]))
 
     @staticmethod
     def record_id(ident):
@@ -426,7 +475,7 @@ class ClaudeDriver(Driver):
             if str(exc) != "terminal":
                 raise
         # Claude has said that it took nothing, so the keys cannot send it twice.
-        op.driver, op.text_issued = SCREEN, False
+        op.driver, op.screen_only, op.text_issued = SCREEN, True, False
         op.worker.feeds.retire(op.nonce)
         await SCREEN.send(op, pane)
 
@@ -455,6 +504,9 @@ class Session:
         self.inbox = inbox
         self.pane = pane
         self.tid = pane["terminal_id"]
+        self.health = health.Status(pane.get("kind"), getattr(getattr(inbox, "changed", None), "set", None))
+        self.history = health.History(self.health)
+        self._suppressed = False
         self.unavailable = ""
         self.backend = None
         self.had_backend = False
@@ -477,6 +529,7 @@ class Session:
         self.unshown = False  # one that only the screen can show
         self.covered = False  # something unrecognized lies over the editor
         self.running = None
+        self.unsettled = None
         self.started = 0
         self.queued = ()
         self.echoes = {}
@@ -515,6 +568,43 @@ class Session:
         # During a check the driver waits. Typing could reach another conversation.
         return (self.has(ability) or self.soon(ability)
                 or ability in ("send", "engine", "stop") and self.moving())
+
+    def _suppressed_warning(self):
+        p = self.pane
+        return bool(p.get("launch_pending") or p.get("newborn")
+                    or self.tid in self.inbox.launches
+                    or p.get("agent_status") in ("stopped", "booting", "background")
+                    or self.inbox.process_cache.get(self.tid, (0, False))[1])
+
+    def _claude_waiting(self):
+        p = self.pane
+        return (self._suppressed_warning()
+                or not self.had_backend and not p.get("agent_session")
+                and (p.get("agent_status") == "blocked" or self.tid in self.inbox.dialogs or self.screen_menu()))
+
+    def warning(self):
+        p = self.pane
+        if self._suppressed_warning():
+            self._suppressed = True
+            return
+        if self._suppressed:
+            self._suppressed = False
+            if p["kind"] == "claude" and not self.had_backend:
+                self.health.defer("state")
+                if (provider := self.inbox.sessions.providers.get("claude")) and hasattr(provider, "resume_missing"):
+                    provider.resume_missing(self.tid)
+        if (not self.health.missing
+                or p["kind"] == "claude" and not (self.had_backend or self.health.seen.get("module"))):
+            return
+        return self.health.card()
+
+    def record_read(self, row, *, error=None, unknown=0):
+        if error:
+            if getattr(error, "reason", None) == "unsupported":
+                self.health.see("database", "history", False, getattr(error, "fields", ()))
+            return
+        self.health.see("database", "history", True)
+        self.history.read(row, unknown)
 
     def note_backend(self, status, waited):
         rect = self.pane.get("rect") or {}
@@ -588,6 +678,9 @@ class Session:
                 return SCREEN  # local editor, command or picker semantics
         if op.kind == "stop":
             op.bound_turn, op.bound_at = op.seen_turn, self.started
+        if op.kind == "send.cancel":
+            return (self.driver if isinstance(self.driver, CodexDriver)
+                    and self.has("queue") and hasattr(self.driver.backend, "recall") else SCREEN)
         ability = "engine" if op.kind == "engine.set" else op.kind
         return self.driver if self.direct(ability) else SCREEN
 
@@ -597,6 +690,8 @@ class Session:
         if (backend is None and old is not SCREEN and old.conversation == self.conversation
                 and getattr(old.backend, "finished", None)):
             self.finished = old.backend.finished
+            if self.finished[1] == "stopped":
+                self.history.stopped(self.finished[0])
         if self.backend is not None and backend is None and not self.inbox.worker.stop.is_set():
             self.note_backend("lost", 0)
         self.backend = backend
@@ -612,6 +707,7 @@ class Session:
                 self.previous = None
                 self.echoes.clear()
                 self.finished = None
+                self.unsettled = None
                 self.conversation = backend.conversation
         self.claim()
         proposal = self.plan()
@@ -675,15 +771,36 @@ class Session:
         self.pending = pending
         self.waiting(pending and self.locked)
         active = backend.turn if self.has("turn") or self.has("stop") else None
+        end = getattr(backend, "finished", None) if self.has("turn") else None
         if active != self.running:
+            if self.running and self.has("turn") and old is not SCREEN and old.backend is backend:
+                if end and end[0] == self.running:
+                    self.history.end(*end)
+                    self.unsettled = None
+                elif not active:
+                    self.unsettled = backend, self.running
+                else:
+                    self.unsettled = None
+            else:
+                self.unsettled = None
             if active:
+                self.history.begin()
                 self.new_turn()
+                self.unsettled = None
             self.ended = time.monotonic() if self.running and not active else None
             self.running, self.started = active, now()
             if self.has("turn") or self.has("stop"):
                 self.inbox.states.pop(self.tid, None)
-        if self.has("turn") and not active and getattr(backend, "finished", None):
-            self.finished = backend.finished
+        elif (not active and end and self.unsettled == (backend, end[0])
+              and old is not SCREEN and old.backend is backend):
+            self.history.end(*end)
+            self.unsettled = None
+        elif self.unsettled and (self.unsettled[0] is not backend or active):
+            self.unsettled = None
+        if self.has("turn") and not active and end:
+            self.finished = end
+        if getattr(backend, "finished", None) and backend.finished[1] == "stopped":
+            self.history.stopped(backend.finished[0])
         self.queued = tuple(backend.queued) if self.has("queue") else ()
         for nonce in getattr(backend, "dropped", ()):
             if nonce not in self.dropped:
@@ -698,9 +815,14 @@ class Session:
             while len(self.echoes) > 512:
                 del self.echoes[next(iter(self.echoes))]
         self.inbox.changed.set()
-        self.inbox.worker.feeds.refresh.set()
+        feeds = self.inbox.worker.feeds
+        if getattr(feeds, "active", None) and feeds.active["id"] == self.tid:
+            feeds.backend_changed(self)
         if waiting := self.inbox.worker.engines.waiting.get(self.tid):
             waiting.retry.set()
+        for op in getattr(self.inbox.worker, "held_sends", {}).values():
+            if op.tid == self.tid:
+                op.wake.set()
 
     def waiting(self, pending):
         """Keep keys of the phone's terminal and of other bridges off a question
@@ -795,6 +917,7 @@ class Session:
             self.hint_timer = None
         self.backend = None
         self.driver = SCREEN
+        self.unsettled = None
         self.claim(ending=True)
         self.follow(None)
         self.pending = self.locked = self.unshown = False
@@ -806,7 +929,9 @@ class Session:
     def state(self, p):
         if self.inbox.process_cache.get(self.tid, (0, False))[1]:
             return SCREEN.state(self, p)  # stopped in the shell, it can't do anything
-        if self.pending:
+        # While somebody reads further up the screen cannot show it, and the provider knows. Otherwise
+        # the screen decides: an answered one can stay open there for a moment.
+        if self.pending or self.covered and self.has("turn") and self.driver.backend.state == "needs_you":
             return "needs_you"
         dialog = self.tid in self.inbox.dialogs
         if self.has("turn") and (not dialog or self.browsing(p)):
@@ -841,6 +966,7 @@ class Session:
 
     def result(self, card, p, state):
         turn, last, kind, idle = card.pop("_record", (None, None, None, False))
+        card.pop("_progress", None)
         record = (turn, last) if last else None
         done = state in ("idle", "done") and card["turn"] == "idle"
         ident, outcome = self.finished or (None, None)
@@ -1051,17 +1177,35 @@ class Sessions:
                     replacement.had_backend = session.had_backend
                     replacement.echoes = session.echoes
                     replacement.consumed = session.consumed
+                    replacement.health = session.health
+                    replacement.history = session.history
                     self.panes[tid] = replacement
                 else:
                     del self.panes[tid]
                 if carry:
                     replacement = self.for_pane(p)
                     replacement.target, replacement.marker = target(p, session.target), marker
+                    replacement.health = session.health
+                    replacement.history = health.History(session.health)
+                    replacement.history.progress()
         for p in panes.values():
             session = self.for_pane(p)
             if session.pane.get("agent_session") and session.pane["agent_session"] != p.get("agent_session"):
                 session.finished = session.last_record = session.before = None
+                session.history = health.History(session.health)
+                session.health.see("records", "history", True)
+                session.health.see("database", "history", True)
+            was_waiting = p["kind"] == "claude" and session._claude_waiting()
             session.pane = p
+            if p["kind"] == "claude":
+                if session._suppressed_warning():
+                    session._suppressed = True
+                elif session._suppressed and not session.had_backend:
+                    session._suppressed = False
+                    session.health.defer("state")
+                if was_waiting and not session._claude_waiting():
+                    if (provider := self.providers.get("claude")) and hasattr(provider, "resume_missing"):
+                        provider.resume_missing(session.tid)
             kinds.add(p["kind"])
             if dirty is not None and session.tid not in dirty and session.target:
                 continue
@@ -1133,6 +1277,10 @@ class Sessions:
         for tid in targets:
             self.changed(kind, tid, quiet=dirty is not None and tid not in dirty)
 
+    def claude_paused(self, tid):
+        session = self.panes.get(tid)
+        return bool(session and session._claude_waiting())
+
     async def serve(self, kind):
         wake = self.wake[kind]
         await wake.wait()
@@ -1143,6 +1291,8 @@ class Sessions:
             async with factory(lambda tid: self.changed(kind, tid)) as provider:
                 if kind == "codex" and hasattr(provider, "refresh"):
                     provider.refresh = self.inbox.codex_refresh
+                if kind == "claude" and hasattr(provider, "paused"):
+                    provider.paused = self.claude_paused
                 self.providers[kind] = provider
                 retry = False
                 while True:
@@ -1168,7 +1318,11 @@ class Sessions:
                             marker.close()
                             retry = True
                             continue
-                        session.target = target(session.pane, value)
+                        facts = health.launched(value.agent_name)
+                        session.health.versioned(facts.get("version"))
+                        if value.kind == "codex" and facts.get("stage"):
+                            session.health.see(facts["stage"], "send", False, facts.get("names", ()), key="launch")
+                        session.target = replace(target(session.pane, value), health=session.health)
                         session.marker = marker
                         self.publish(kind)
         except Exception:

@@ -9,6 +9,7 @@ import time
 import arbiter
 import codex_sessions
 import herdr
+import health
 import engine
 import usage
 import usage_live
@@ -78,6 +79,7 @@ class Inbox(ScreenInbox):
         self.rev = 0
         self.live = asyncio.Event()
         self.changed = asyncio.Event()
+        self.health = health.Status("herdr", self.health_changed)
         self.resync = asyncio.Event()
         self.pull = self.pulled = None
         self.pull_timer = None
@@ -383,6 +385,8 @@ class Inbox(ScreenInbox):
             card["activity"] = running
         if self.online:
             session.present(card, shown)
+            if not stale and (warning := session.warning()):
+                card["health"] = warning
             if not stale and (value := session.fallback()):
                 card["fallback"] = value
                 if value == "reopen":
@@ -394,6 +398,15 @@ class Inbox(ScreenInbox):
                         self.states[tid] = shown, card["stateAt"], None
                     self.reopen_cards[tid] = card["stateAt"], mark
         return card
+
+    def health_changed(self):
+        if self.online:
+            self.changed.set()
+        elif self.connected.is_set() and self.health.missing:
+            self.publish(stale=True)
+
+    def screen_health(self, tid, field=None):
+        self.health.see("screen", "screen", not field, (field,), key=("screen", tid))
 
     def first_inbox(self):
         if self.first_timer:
@@ -414,7 +427,7 @@ class Inbox(ScreenInbox):
         # the pane is quiet. Never cache the hold applied during an answer.
         session = self.sessions.for_pane(p)
         state = session.state(p)
-        inputs = (session, session.driver, state, session.turn(p, state), session.fallback(), p.get("previous_key"),
+        inputs = (session, session.driver, state, session.turn(p, state), session.fallback(), session.warning(), p.get("previous_key"),
                   (p["sequence"], p["completion_seq"]) if session.hint == "reopen" else None,
                   session.pending, session.view and session.view.prompt, session.finished, session.before, session.running,
                   self.prompts.get(tid), self.previews.get(tid), tid in self.menus,
@@ -446,6 +459,8 @@ class Inbox(ScreenInbox):
                         sessions[i] = old
         rows = usage.current(self.usage, now()) if self.usage else self.usage
         obj = dict(type="inbox", sessions=sessions, usage=rows, **self.worker.route)
+        if warning := self.health.card():
+            obj["health"] = warning
         if stale:
             obj["stale"] = True
         reply = None if stale else self.pulled
@@ -478,6 +493,11 @@ class Inbox(ScreenInbox):
             self.publish()
 
     def apply(self, panes, hints):
+        self.health.versioned(getattr(panes, "version", None))
+        known = ("unknown", "idle", "working", "blocked", "booting", "done", "stopped", "background", "shell")
+        field = next(("agent_status" for p in panes.values()
+                      if p.get("agent_status") not in known and p.get("agent_status") not in (None, "")), None)
+        self.health.see("sessions", "sessions", not field, (field,) if field else ())
         for tid, new in panes.items():
             # A page before the first conversation (the trust of a folder or a hook) counts as done
             # once it is answered, after a second of work for the start itself. Nothing has been said
@@ -545,6 +565,10 @@ class Inbox(ScreenInbox):
                 self.worker.feeds.replaced(tid)
             if not new or binding(old) != binding(new):
                 self.process_cache.pop(tid, None)
+            if not new or not same_occupant(old, new):
+                self.health.missing.pop(("screen", tid), None)
+                self.health.seen.pop(("screen", tid), None)
+                self.health.reported.discard(("screen", tid))
             if not new or new["kind"] == "shell":
                 if reader := self.worker.feeds.cache.pop(tid, None):
                     reader.run(reader.close)
@@ -646,7 +670,9 @@ class Inbox(ScreenInbox):
         if not changed:
             return
         self.changed.set()
-        self.worker.feeds.refresh.set()
+        feeds = self.worker.feeds
+        if feeds.active and (fresh or feeds.active["id"] in dirty):
+            feeds.refresh.set()
         self.worker.crews.refresh.set()
 
     def codex_refresh(self, tids):
@@ -694,9 +720,17 @@ class Inbox(ScreenInbox):
             reader = None
             failed = False
             try:
-                stream, self.stream = await herdr.subscribe(ids)
                 hints = set()
-                reader = asyncio.create_task(self.events(stream, hints))
+                try:
+                    stream, self.stream = await herdr.subscribe(ids)
+                except herdr.ProtocolError as exc:
+                    # A refusal says nothing about the snapshot. Continue
+                    # with that same read and retry events on its next wake.
+                    self.health.see("events", "events", False, (exc.field,))
+                else:
+                    self.health.versioned(getattr(stream, "herdr_version", None))
+                    self.health.see("events", "events", True)
+                    reader = asyncio.create_task(self.events(stream, hints))
                 # The discovery snapshot is already usable once the new
                 # filters are installed. Reconcile without making the client
                 # wait through a second potentially slow snapshot.
@@ -719,10 +753,12 @@ class Inbox(ScreenInbox):
                             self.pull_timer = None
                         self.next_pull = self.worker.loop.time() + 1
                     panes = await self.worker.io(herdr.snapshot, timeout=5, previous=self.panes)
-                    if reader.done() or self.worker.serial != serial:
+                    if reader and reader.done() or self.worker.serial != serial:
                         break
                     new_ids = {p["pane_id"] for p in panes.values()}
-                    if ids != new_ids:
+                    if not reader:
+                        ids = new_ids  # the next request names what exists
+                    elif ids != new_ids:
                         ids = new_ids
                         pending = serial, panes, current, pull
                         break
@@ -731,7 +767,7 @@ class Inbox(ScreenInbox):
                     try:
                         # A daemon-side /resume or rename need not change
                         # agent_status. Revisit a throttled title when due.
-                        wait = 8
+                        wait = 8 if reader else 1  # nobody tells us of a change
                         for p in panes.values():
                             if p.get("codex_watch") and not p.get("codex_claimed"):
                                 wait = min(wait, 2)
@@ -740,10 +776,13 @@ class Inbox(ScreenInbox):
                         await asyncio.wait_for(self.resync.wait(), wait)
                     except TimeoutError:
                         pass
-                    if reader.done():
+                    if not reader or reader.done():
                         break
                     await asyncio.sleep(.008)
-                failed = reader.done()
+                failed = reader and reader.done()
+            except herdr.ProtocolError as exc:
+                self.health.see("sessions", "sessions", False, (exc.field,))
+                failed = True
             except Exception:
                 failed = True
             finally:
@@ -769,16 +808,20 @@ class Inbox(ScreenInbox):
 
     async def screens(self):
         running = set()
+        # Two of the ten Herdr threads stay free for what somebody waits
+        # for: opening a conversation or a terminal, a key, the next list.
+        room = asyncio.Semaphore(8)
 
         async def read(tid, p, version):
             try:
-                await self.check(p, version)
+                async with room:
+                    await self.check(p, version)
             finally:
                 running.remove(tid)
                 self.check_screens.set()
 
-        # One job per pane. The Herdr pool bounds concurrency, and a slow
-        # pane never prevents another pane's next observation.
+        # One job per pane. A slow pane never prevents another pane's next
+        # observation.
         async with asyncio.TaskGroup() as tasks:
             while True:
                 self.check_screens.clear()

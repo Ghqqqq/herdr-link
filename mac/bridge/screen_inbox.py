@@ -261,6 +261,8 @@ class ScreenInbox:
         except Exception as exc:
             if not self.online or version != self.versions.get(tid):
                 return
+            if isinstance(exc, herdr.ReadChanged):
+                self.screen_health(tid, exc.field)
             busy = isinstance(exc, Reject) and str(exc) == "busy"
             if busy:
                 self.due[tid] = time.monotonic() + .1
@@ -278,6 +280,7 @@ class ScreenInbox:
             if tid in self.unread:
                 del self.unread[tid]
                 self.changed.set()
+            self.screen_health(tid)
             self.observe(current, parsed, pending, stamp, view)
             if self.first_timer and not self.unread:
                 self.first_inbox()

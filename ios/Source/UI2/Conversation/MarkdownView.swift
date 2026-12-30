@@ -62,8 +62,9 @@ private struct MarkdownBlock: View {
     var body: some View {
         switch block.kind {
         case .heading(let level, let text):
-            Text(text).role(level <= 2 && !isPart ? .section : .name).fixedSize(horizontal: false, vertical: true).accessibilityAddTraits(.isHeader)
-        case .paragraph(let text): Text(text).role(.body).fixedSize(horizontal: false, vertical: true)
+            let role = level <= 2 && !isPart ? TextRole.section : .name
+            Text(text).role(role).fixedSize(horizontal: false, vertical: true).marksWords(text, role).accessibilityAddTraits(.isHeader)
+        case .paragraph(let text): Text(text).role(.body).fixedSize(horizontal: false, vertical: true).marksWords(text, .body)
         case .list(let items):
             VStack(alignment: .leading, spacing: 6) { ForEach(items) { MarkdownItem(item: $0) } }
         case .code(let code): CodeBlock(code: code, read: read)
@@ -87,7 +88,7 @@ private struct MarkdownItem: View {
                 else { Text(item.depth == 0 ? "•" : "◦").role(.body) }
             }
             .foregroundStyle(Tone.quiet).fixedSize().frame(minWidth: item.number == nil ? 12 : 20, alignment: .trailing)
-            Text(item.text).role(.body).fixedSize(horizontal: false, vertical: true)
+            Text(item.text).role(.body).fixedSize(horizontal: false, vertical: true).marksWords(item.text, .body)
         }
         .padding(.leading, CGFloat(min(4, item.depth)) * 20)
         .accessibilityElement(children: .combine)
@@ -106,13 +107,13 @@ struct CodeBlock: View {
             if showsAll {
                 WholeCode(source: code.source).padding(.leading, 14).padding(.trailing, 44).padding(.vertical, 12)
             } else {
-                SideScroll(ground: Tone.surface, open: read.map { read in { read(whole) } }) {
-                    Text(code.text).role(.code).foregroundStyle(Tone.ink).fixedSize()
+                SideScroll(ground: Tone.surface, open: read.map { read in { read(code.whole) } }) {
+                    Text(code.text).role(.code).foregroundStyle(Tone.ink).fixedSize().marksWords(code.text, .code, breaks: false, of: code.isCut ? code.source : nil)
                         .padding(.leading, 14).padding(.trailing, 44).padding(.vertical, 12)
                 }
             }
             if !showsAll, code.isCut, let read {
-                Button { read(whole) } label: {
+                Button { read(code.whole) } label: {
                     Text(code.hidden > 0 ? "看全部 \(code.lines) 行" : "看全部").role(.liveStrong).foregroundStyle(Tone.ink)
                         .frame(maxWidth: .infinity, minHeight: Size.touch).hairline(.top)
                 }
@@ -124,8 +125,6 @@ struct CodeBlock: View {
         .overlay(alignment: .topTrailing) { CopyKey(text: code.source, label: "复制代码", ground: Tone.surface) }
         .clipShape(RoundedRectangle.soft(Radius.code))
     }
-
-    private var whole: Reading { Reading(title: "代码", kind: .code(code.source, language: code.language)) }
 }
 
 /// All of a text, with broken lines. In parts, because one picture has a limit.
@@ -200,32 +199,31 @@ private struct MarkdownTable: View {
                 ViewThatFits(in: .horizontal) {
                     grid(floor: 88)
                     if showsAll { WholeCode(source: TableText.plain([table.header] + table.rows, aligned: false)) }
-                    else { SideScroll(ground: ground, open: read.map { read in { read(whole) } }) { grid(floor: 190) } }
+                    else { SideScroll(ground: ground, open: read.map { read in { read(table.whole) } }) { grid(floor: 190) } }
                 }
             }
             if !showsAll, table.source != nil {
                 if let read {
-                    Button { read(whole) } label: { Text("看全部 \(table.total) 行").role(.liveStrong).foregroundStyle(Tone.ink).frame(minHeight: Size.touch) }
+                    Button { read(table.whole) } label: { Text("看全部 \(table.total) 行").role(.liveStrong).foregroundStyle(Tone.ink).frame(minHeight: Size.touch) }
                         .buttonStyle(.fade)
                 } else { Text("还有 \(table.total - table.rows.count) 行没有显示。").role(.note).foregroundStyle(Tone.dim).padding(.top, Space.s) }
             }
         }
     }
 
-    private var whole: Reading { Reading(title: "表格", kind: .table(table.source ?? TableText.plain([table.header] + table.rows))) }
-
     private func grid(floor: CGFloat) -> some View {
         ColumnsLayout(columns: table.header.count, spacing: 14, floor: floor) {
             ForEach(Array(table.header.enumerated()), id: \.offset) {
-                Text($1).role(.note).foregroundStyle(Tone.quiet).padding(.bottom, 6)
+                Text($1).role(.note).foregroundStyle(Tone.quiet).marksWords($1, .note).padding(.bottom, 6)
             }
             ForEach(Array(table.rows.enumerated()), id: \.offset) { index, row in
                 Rectangle().fill(Tone.line)
                 ForEach(Array(row.enumerated()), id: \.offset) {
-                    Text($1).role(.live).monospacedDigit().padding(.vertical, 9)
+                    Text($1).role(.live).monospacedDigit().marksWords($1, .live).padding(.vertical, 9)
                 }
             }
         }
+        .marksWords(AttributedString(), .live, of: table.source)
         .accessibilityElement(children: .contain)
         .accessibilityLabel("表格，\(table.total) 行")
     }

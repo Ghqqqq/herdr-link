@@ -39,12 +39,35 @@ struct OutgoingItem: Codable, Equatable {
     var isCommand: Bool?
     /// Held back until the turn that was on the screen has been stopped.
     var afterStop: Bool?
+    /// Not before the running turn has ended. The Mac keeps it until then.
+    var later: Bool?
+    /// The Mac keeps it itself and has said so.
+    var kept: Bool?
+    /// The queue of the assistant was seen to move on with it.
+    var hasBegun: Bool?
+    /// It is wanted back. Nothing but the answer to that ends this, or the record that shows the message.
+    var recall: Recall?
+    var into: Landing?
     /// The command whose successor will be the recipient. No key until then.
     var afterClear: String?
     /// Sent before the text. Without a token one is still on its way to the Mac.
     var files: [Attachment]?
 
     var isUncertain: Bool { delivery == .unknown || nonceEcho == true || duplicateRisk == true }
+    /// How far a message is that is read only after the running turn: the Mac keeps it, it lies in the queue
+    /// of the assistant, or a later turn has taken it from there and its record is still to come.
+    enum Wait { case held, queued, begun }
+    var wait: Wait? {
+        if later == true, attemptedAt != nil, active { return .held }
+        guard delivery == .delivered, into == .queue else { return nil }
+        return hasBegun == true ? .begun : .queued
+    }
+    var isHeld: Bool { wait == .held }
+    var isQueued: Bool { wait == .queued }
+    /// Stands at the end, also while it is still on the phone.
+    var waits: Bool { wait != nil || later == true && active }
+    /// Somebody can write the same words meanwhile. Only its own name says that this one was read.
+    var needsName: Bool { wait != nil || recall != nil }
 
     var recipient: DraftRecipient {
         var owner = DraftRecipient(agent: agent, key: key, title: title)
@@ -56,13 +79,15 @@ struct OutgoingItem: Codable, Equatable {
 
     var message: PhoneMessage {
         PhoneMessage(type: "send", id: id, nonce: nonce, text: text, mode: mode, madeAt: madeAt,
-                     key: replayKey ?? key, agent: agent, sure: sure, close: close, mac: mac, files: files?.compactMap(\.token))
+                     key: replayKey ?? key, agent: agent, when: later == true ? "next" : nil, sure: sure, close: close, mac: mac, files: files?.compactMap(\.token))
     }
 
     var local: FeedItem {
         FeedItem(id: "local-" + nonce, kind: .user, at: madeAt, text: text, nonce: nonce, delivery: delivery,
                  mayDuplicate: delivery == .unknown || duplicateRisk == true, deliveryMessage: deliveryMessage,
                  deliveryCode: deliveryCode, refusal: refusal, isCommand: isCommand == true, afterStop: afterStop == true,
+                 later: later == true && active, isHeld: isHeld && kept == true || isQueued,
+                 canHurry: later == true && (active || isQueued), recall: recall, isFill: mode == .fill, into: into,
                  sentAt: deliveredAt ?? attemptedAt, nonceEcho: nonceEcho == true)
     }
 
@@ -79,6 +104,8 @@ struct OutgoingItem: Codable, Equatable {
         joined.deliveryMessage = deliveryMessage
         joined.refusal = refusal
         joined.mayDuplicate = delivery == .unknown || duplicateRisk == true
+        joined.later = later == true && active
+        joined.into = into
         return joined
     }
 
@@ -92,9 +119,13 @@ struct OutgoingItem: Codable, Equatable {
     var active: Bool { isLaunch != true && isNoticeReply != true && (delivery == .queued || delivery == .sending) }
 
     // Even after the assistant reports a discard, its record takes precedence.
-    var awaitsRecord: Bool { delivery == .delivered || deliveryCode == "dropped" && deliveredAt != nil }
+    var awaitsRecord: Bool { delivery == .delivered || deliveredAt != nil && ["dropped", Self.unsureRecall].contains(deliveryCode ?? "") }
+    /// The connection broke while it was being taken out of the queue.
+    static let unsureRecall = "recall"
 
     var expiresAt: Int64? {
+        // Its words and files may be here alone now, until the Mac has said so.
+        if recall != nil { return nil }
         if isLaunch == true && launchConfirmed != true { return nil }
         if active { return madeAt + 12 * 60 * 60 * 1000 }
         if delivery == .delivered {
@@ -129,6 +160,11 @@ struct LaunchIntent: Codable {
     var access: LaunchAccess?
     /// Name of the old conversation that it goes on with.
     var title: String?
+    /// A folder where nobody was, by the word of the Mac for it, and what the text was meant for.
+    var folder: String?
+    var plan: TaskPlan?
+    /// Which draft it was. Records from before go by the nonce.
+    var draft: TaskDraft.ID?
 
     var warnAt: Int64? { overdue == true ? nil : madeAt + 24 * 60 * 60 * 1000 }
 }
@@ -147,6 +183,8 @@ struct LaunchIssue: Identifiable, Codable, Equatable {
     let delivery: Delivery
     var access: LaunchAccess?
     var title: String?
+    var plan: TaskPlan?
+    var draft: TaskDraft.ID?
 }
 
 struct AnswerIntent: Codable {
@@ -229,6 +267,27 @@ struct ClearedCrew: Codable, Equatable {
     }
 }
 
+/// The newest message of this phone that the record of a session shows. The outbox has let go of
+/// it, and a Mac that has started anew does not know whose message it was.
+struct Landed: Codable, Equatable {
+    static let most = 60
+    var nonce: String
+    /// Only when the Mac has named it itself. A row that was found by its words stays without a name.
+    var row: String?
+    var at: Int64?
+    var into: Landing?
+}
+
+/// How far the queue of an assistant is. A turn ends and the next one takes the first message: the card at rest, the
+/// record of that message and the working card tell of one and the same step, in any order and not always all of them.
+struct QueueStep: Codable, Equatable {
+    /// The last end before the turn that the queue stands behind.
+    var end: String?
+    /// Who goes with the next turn, once this one is over.
+    var head: String?
+    var hasRested = false
+}
+
 struct ReturnedDraft: Codable {
     let text: String
     var recipient: DraftRecipient?
@@ -258,6 +317,10 @@ struct PhoneRecord: Codable {
     var recipients: [SessionID: DraftRecipient]?
     var returned: [SessionID: [ReturnedDraft]]?
     var taskDraft: String?
+    var taskPlan: TaskPlan?
+    /// Names the text in the panel, see `TaskDraft`.
+    var taskID: TaskDraft.ID?
+    var otherTasks: [TaskDraft]?
     /// By the key of the conversation, so that a new one in the same terminal starts with everybody.
     var cleared: [String: ClearedCrew]?
     /// Files of the drafts, and by nonce those of messages that have left.
@@ -265,6 +328,8 @@ struct PhoneRecord: Codable {
     var sent: [String: SentFiles]?
     var sentRecipients: [String: DraftRecipient]?
     var pendingClears: [PendingClear]?
+    var landed: [SessionID: Landed]?
+    var queues: [SessionID: QueueStep]?
     /// Unlike ready feeds, these keys need not have a read mark.
     var unmarkedKeys: Set<String>?
 

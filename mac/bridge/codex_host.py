@@ -73,15 +73,34 @@ def _answers(path):
             return False
 
 
+_failures = {}
+
+
+def failed(pane_id):
+    return _failures.pop(pane_id, None)
+
+
+def _note(pane_id, stage, names=()):
+    _failures[pane_id] = stage, names
+    if len(_failures) > 64:
+        del _failures[next(iter(_failures))]
+    import trouble
+    trouble.health("codex", "unknown", "send", stage, names)
+
+
 async def start(cwd, pane_id, herdr_socket, full_access):
     """The address for --remote, or None: then the terminal does without."""
+    _failures.pop(pane_id, None)
     process = None
+    stage, names = "prepare", ()
     try:
         async with asyncio.timeout(READY):
             path = await asyncio.to_thread(_prepare)
+            stage = "shell"
             user = await asyncio.to_thread(pwd.getpwuid, os.getuid())
             shell = user.pw_shell
             if os.path.basename(shell) not in ("zsh", "bash"):
+                _note(pane_id, "shell")
                 return None
             env = await asyncio.to_thread(_environment, herdr_socket)
             if not env:
@@ -91,6 +110,7 @@ async def start(cwd, pane_id, herdr_socket, full_access):
             env.setdefault("TERM", "xterm-256color")
             env.setdefault("COLORTERM", "truecolor")
             env.update(HERDR_ENV="1", HERDR_PANE_ID=pane_id, HERDR_SOCKET_PATH=str(herdr_socket))
+            stage, names = "host", ("--listen",)
             # Read the inherited mask before login scripts run, without changing
             # the process-wide mask of the multithreaded bridge.
             process = await asyncio.create_subprocess_exec(
@@ -98,10 +118,13 @@ async def start(cwd, pane_id, herdr_socket, full_access):
                 shell, "-ilc", 'exec "$0" "$@"', sys.executable, "-I", "-B", os.path.abspath(__file__), str(path), cwd,
                 *(FULL_ACCESS if full_access else ()), cwd=cwd, env=env, start_new_session=True,
                 stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-            if await process.wait() == 0 and await asyncio.to_thread(_answers, path):
-                return PREFIX + str(path)
+            if await process.wait() == 0:
+                stage, names = "socket", ()
+                if await asyncio.to_thread(_answers, path):
+                    return PREFIX + str(path)
+            _note(pane_id, stage, names)
     except (OSError, ValueError, KeyError, TimeoutError):
-        pass
+        _note(pane_id, stage, names)
     finally:
         if process and process.returncode is None:
             # Once the shell has exec'd the launcher, it can stop and reap the

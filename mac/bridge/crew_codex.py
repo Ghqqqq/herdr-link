@@ -5,6 +5,7 @@ from dataclasses import dataclass, field
 from functools import lru_cache
 import os
 import re
+import stat
 import time
 
 from crew import (_Cache, _Files, _MB, _QUIET, _command, _decode, _label,
@@ -14,7 +15,8 @@ from feed._files import digest, valid_id
 from feed._shared import array, obj, string
 
 
-_LIMIT = 256 * _MB
+_LIMIT = 256 * _MB  # beyond this size, catch up over successive polls
+_CATCH_UP = 16 * _MB
 _ROW = 2 * _MB
 # A host can have hundreds of thousands of rows unrelated to its crew.
 _MARKERS = (b'"SubAgentActivity"', b'"CollabAgentToolCall"', b'"spawn_agent"', b'"followup_task"')
@@ -184,6 +186,7 @@ class _Rollout:
         self.state = "running"
         self.tokens = None
         self.expanded = detail
+        self.more = False
         self.log = deque(maxlen=120) if detail else []
         self.files = {}
 
@@ -408,7 +411,7 @@ class _Index:
 
     def _update(self, files, path):
         def header(p):
-            with files.open(p, _LIMIT) as stream:
+            with files.open(p, None) as stream:
                 if data := _header(stream, p):
                     return data[:2]
 
@@ -483,18 +486,26 @@ class Native:
         self.root, self.sid, self.display = root, sid, display
         self.index = _index(root)
         self.logs = {}
+        self.published = {}
         self.opened = None
 
     def _read(self, files, path, sid, detail=False):
         stamp = files.stamp(path)
-        if not stamp or stamp[1] > _LIMIT:
+        if not stamp:
             return
         old = self.opened if detail else self.logs.get(sid)
-        if old and old.file == path and old.stamp == stamp:
+        same = old and old.file == path and old.stamp == stamp
+        if same and not old.more:
             return old
         try:
-            with files.open(path, _LIMIT) as stream:
-                if (old and old.file == path and stamp[0] == old.stamp[0] and stamp[1] > old.stamp[1]
+            with files.open(path, None) as stream:
+                st = os.fstat(stream.fileno())
+                if not stat.S_ISREG(st.st_mode):
+                    return
+                stamp = st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns
+                if (old and old.file == path and stamp[0] == old.stamp[0]
+                        and stamp[1] >= old.offset
+                        and (stamp[1] > old.stamp[1] or (stamp == old.stamp and old.more))
                         and old.fingerprint == _fingerprint(stream, old.offset)):
                     log = old
                     stream.seek(log.offset)
@@ -510,9 +521,15 @@ class Native:
                     elif detail:
                         from crew_live_native import Native as Capture
                         log.capture = Capture(sid, self.display)
-                for position, row in _rows(stream, stamp[1], sid == self.sid, not detail):
+                # Keep the verified header and cursor even if the writer pauses
+                # mid-row. An explicit detail needs the complete current turn.
+                end = stamp[1]
+                if not detail and end > _LIMIT:
+                    end = min(end, stream.tell() + _CATCH_UP)
+                for position, row in _rows(stream, end, sid == self.sid, not detail):
                     log.row(row, sid == self.sid, position)
                 log.offset = stream.tell()
+                log.more = end < stamp[1]
                 log.fingerprint = _fingerprint(stream, log.offset)
                 log.file, log.stamp, log.modified = path, stamp, stamp[2] // 1_000_000
                 # A subsequent directory change needn't reread this header.
@@ -522,15 +539,15 @@ class Native:
             return
 
     def read(self):
-        workers, logs = {}, {}
+        workers, logs, published, visited, incomplete_logs = {}, {}, {}, set(), set()
         now = time.time_ns() // 1_000_000
         with ExitStack() as stack:
             files = _Files(self.root, stack, self.index.cache)
             self.index.refresh(files, self.logs)
-            queue = deque([(self.sid, None, _Dispatch())])
+            queue = deque([(self.sid, None, _Dispatch(), False)])
             while queue:
-                sid, parent, notice = queue.popleft()
-                if sid in workers:
+                sid, parent, notice, partial = queue.popleft()
+                if sid in visited:
                     continue
                 paths = self.index.paths.get(sid, {})
                 if len(paths) > 1:
@@ -539,27 +556,46 @@ class Native:
                 if parent and path and paths[path] != parent:
                     continue
                 log = self._read(files, path, sid) if path else None
+                incomplete = partial or bool(log and log.more)
                 if log:
                     if parent and log.parent != parent:
                         continue
                     logs[sid] = log
+                    if incomplete:
+                        incomplete_logs.add(sid)
                 elif parent:
                     if path or not notice.rounds:
                         continue
-                    # The parent can publish started before the child creates
-                    # its file. No child content is available at this point.
-                    log = _Rollout(sid, parent, {}, {}, self.display)
-                    # Unrelated appends to a busy host cannot renew an
-                    # abandoned child that never wrote its own rollout.
-                    notice.observed = notice.observed or logs[parent].modified
-                    log.modified = notice.observed
+                    if not incomplete:
+                        # The parent can publish started before the child creates
+                        # its file. No child content is available at this point.
+                        log = _Rollout(sid, parent, {}, {}, self.display)
+                        # Unrelated appends to a busy host cannot renew an
+                        # abandoned child that never wrote its own rollout.
+                        notice.observed = notice.observed or logs[parent].modified
+                        log.modified = notice.observed
+                visited.add(sid)
                 if parent:
-                    workers[sid] = log.worker(notice, now)
+                    if incomplete:
+                        prev = self.published.get(sid)
+                        if prev and prev[0] == parent:
+                            workers[sid] = prev[1]
+                            published[sid] = (parent, prev[1], path is not None)
+                    else:
+                        info = log.worker(notice, now)
+                        workers[sid] = info
+                        published[sid] = (parent, info, path is not None)
                 notices = log.children if log else {}
                 for child in set(self.index.children.get(sid, {}).values()) | notices.keys():
                     if child != self.sid:
-                        queue.append((child, sid, notices.get(child) or _Dispatch()))
+                        queue.append((child, sid, notices.get(child) or _Dispatch(), incomplete))
+        for sid, prev in self.published.items():
+            parent, info, has_file = prev
+            if sid not in visited and not has_file and parent in incomplete_logs and not self.index.paths.get(sid):
+                workers[sid] = info
+                published[sid] = prev
         self.logs = logs
+        self.published = published
         if self.opened and self.opened.sid not in logs:
             self.opened = None
         return workers
@@ -574,7 +610,7 @@ class Native:
     def detail(self, sid):
         # Revalidate every link in case a parent or child has been replaced.
         if sid in self.read() and sid in self.logs:
-            if not self.logs[sid].log:
+            if not self.logs[sid].log and not self.logs[sid].more:
                 return self.logs[sid].detail()
             with ExitStack() as stack:
                 if log := self.expand(_Files(self.root, stack, self.index.cache), sid):

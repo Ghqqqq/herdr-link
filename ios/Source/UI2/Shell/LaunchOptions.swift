@@ -66,6 +66,8 @@ struct LaunchOptions: Equatable {
         if let rehearsal = Rehearsal.current { return rehearsal.macs() }
         guard let port = fixturePort, PrivateSocket(fixturePort: port) != nil else { return nil }
         let root = URL.applicationSupportDirectory.appending(path: "fixture-\(port)", directoryHint: .isDirectory), phone = PhoneSettings(), second = secondPort
+        // The settings are common to all hosts. A new one does not know where the last test has started something.
+        if !FileManager.default.fileExists(atPath: root.path) { UserDefaults.standard.removeObject(forKey: Launches.placeKey) }
         // The address says which of the two hosts is meant.
         let store = Macs(.files(in: root) { disk, scope in
             AppStore(disk: disk, phone: phone, scope: scope, factory: { mac in PrivateSocket(fixturePort: mac.address == "100.64.0.2" ? second ?? port : port) ?? PrivateSocket(mac) })

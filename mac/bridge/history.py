@@ -838,6 +838,7 @@ class History:
         self.stop = threading.Event()
         self.published = asyncio.Event()
         self.refs, self.keys = {}, {}
+        self.folders, self.folder_keys = {}, {}
         self.pages = OrderedDict()
 
     def disconnect(self):
@@ -865,6 +866,27 @@ class History:
         self.refs[ref] = replace(row, first="", last="", title="")
         return ref
 
+    def folder(self, ref):
+        cwd = self.folders.get(ref)
+        require(cwd, "gone")
+        require(os.path.isdir(cwd), "folder_gone")
+        return cwd
+
+    def folder_items(self, rows):
+        inbox = self.worker.inbox
+        opened = {p["project"] for p in inbox.panes.values()} if inbox.online else set()
+        items = []
+        for row in rows:
+            cwd = row.cwd
+            if cwd not in self.folder_keys:
+                ref = "f_" + secrets.token_urlsafe(18)
+                self.folders[ref] = cwd
+                self.folder_keys[cwd] = ref
+            labels = herdr.project_labels({"project": cwd})
+            items.append(dict(ref=self.folder_keys[cwd], name=labels["folder"], path=labels["path"],
+                              at=row.at, open=cwd in opened))
+        return items
+
     def labels(self):
         panes = self.worker.inbox.panes if self.worker.inbox.online else {}
         by_ref, keys = {}, {}
@@ -876,10 +898,11 @@ class History:
                     keys[tid] = pane.get("provisional") or herdr.recipient(pane)
         return by_ref, {tid: pane.get("user_title") for tid, pane in panes.items()}, keys
 
-    async def select(self, source, start, criteria, labels, floor, limit, serial):
+    async def select(self, source, start, criteria, labels, floor, limit, serial, folders=False):
         agent, folder, words = criteria
         by_ref, titles, _ = labels
         selected = []
+        seen = set()
         until = time.monotonic() + .001
         for i in range(start, len(source)):
             if time.monotonic() >= until:
@@ -892,6 +915,10 @@ class History:
                 continue
             if agent and row.agent != agent:
                 continue
+            if folders:
+                if row.cwd in seen:
+                    continue
+                seen.add(row.cwd)
             if not words and (row.gone or search_only(row.cwd)):
                 continue
             if folder and folder != row.cwd and folder not in herdr.project_labels({"project": row.cwd}).values():
@@ -904,10 +931,15 @@ class History:
             if len(selected) == limit:
                 return selected, i
             selected.append(row)
+            if folders and len(selected) == limit:
+                break
         return selected, None
 
     async def page(self, message, serial):
         key = nonce(message.get("nonce"))
+        folders = message.get("type") == "folders"
+        if folders:
+            message = {}  # no history filters or cursors on this request
         agent, folder = message.get("agent"), message.get("folder")
         require(agent in (None, "claude", "codex", "agy"))
         if folder is not None:
@@ -943,9 +975,9 @@ class History:
             if partial:
                 self.published.clear()
             snapshot = self.index.rows if source is None else source
-            labels = self.labels()
+            labels = ({}, {}, {}) if folders else self.labels()
             rows, more = await self.select(snapshot, offset, criteria, search or labels,
-                                           floor, limit, serial)
+                                           floor, limit, serial, folders)
             if not partial or len(rows) >= limit or loop.time() >= deadline:
                 break
             if self.task.done():
@@ -962,6 +994,8 @@ class History:
             return
         if source is None and self.task.done():
             self.task.result()
+        if folders:
+            return dict(type="folders", nonce=key, items=self.folder_items(rows))
         by_ref, titles, keys = labels
         items = []
         for row in rows:

@@ -651,7 +651,8 @@ class ScreenChange(Action):
             if reader:
                 reader.due = 0
                 feeds.background_wake.set()
-                feeds.refresh.set()
+                if feeds.active and feeds.active["id"] == self.tid:
+                    feeds.refresh.set()
             deadline = time.monotonic() + (engines.NOTICE_WAIT if self.agent == "claude" else 2)
             while time.monotonic() < deadline:
                 await asyncio.sleep(.08)

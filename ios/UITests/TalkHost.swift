@@ -75,6 +75,17 @@ final class TalkHost {
     var roundTrip = 0.0
     /// Old conversations, newest first. Nil: a Mac that cannot do that yet.
     var past: [Message]?
+    /// Folders of those conversations. Nil: a Mac that cannot say them yet.
+    var folders: [Message]?
+    /// Its first answers, while it is still reading.
+    var firstFolders: [[Message]] = []
+    private(set) var folderAsks = 0
+    var folderTakes = 0.0
+    /// Sessions that this Mac does not close, by id: code and sentence. And how long one takes.
+    var keeps: [String: (code: String, message: String)] = [:]
+    var closeTakes = 0.0
+    /// It closes the next one, and the line breaks before anybody hears of it. Nobody gets in until `close(false)`.
+    var closesSilently = false
     /// Models of each assistant, and the settings of this Mac. Nil: it cannot do that yet.
     var models: [String: [Message]]?
     var look: Message?
@@ -87,6 +98,27 @@ final class TalkHost {
     /// What was asked for, and the orders to start something.
     private(set) var asked: [Message] = []
     private(set) var launches: [Message] = []
+    /// Keeps a message for after the turn, as docs/protocol-v2.md §17 says. The feed then says whether the turn runs.
+    var keepsForLater = false
+    private var held: [Message] = []
+    private(set) var cancels: [Message] = []
+    /// Too late to take one back.
+    var letsGo = true
+    /// Like Codex: such a message goes into the queue of the assistant at once.
+    var queuesItself = false
+    /// It can take one out of that queue again. Without it the phone may not offer that.
+    var recallsQueued = false
+    private var inQueue: [Message] = []
+    /// Where the next messages go: “turn”, “queue”, “new”. Nil: only the terminal is known.
+    var into: String?
+    /// False: the assistant has not read it yet.
+    var keepsRecord = true
+    /// What Herdr itself has lost.
+    var loss: String? { didSet { queue.sync { write(inbox) } } }
+    /// It can look through a conversation, and give long bodies in pages of so many bytes. How long a search takes, and how much has nothing.
+    var finds = false, pageSize: Int?, findTime = 0.05, findRests = 0
+    private(set) var searches: [Message] = []
+    private(set) var pageRequests: [Message] = []
     /// How long a new session is only a terminal, as on a real Mac, until its assistant is there.
     var birth: TimeInterval = 0
 
@@ -200,6 +232,36 @@ final class TalkHost {
         }
     }
 
+    /// The turn is over, and what was kept for that goes out.
+    func endTurn(_ id: String) {
+        queue.sync {
+            guard let index = cards.firstIndex(where: { $0["id"] as? String == id }) else { return }
+            cards[index].merge(["state": "done", "turn": "idle"]) { $1 }
+            write(inbox)
+            write(["type": "feed.delta", "id": id, "gen": gen, "cursor": String(feeds[id]?.count ?? 0), "items": [Message](), "turn": "idle"])
+            let ready = (inQueue + held).filter { $0["id"] as? String == id }
+            for key in [\TalkHost.inQueue, \.held] { self[keyPath: key].removeAll { $0["id"] as? String == id } }
+            for message in ready { deliver(message, into: "new") }
+        }
+    }
+
+    private func turn(_ id: String) -> String {
+        keepsForLater && cards.first { $0["id"] as? String == id }?["turn"] as? String == "working" ? "working" : "idle"
+    }
+
+    private func deliver(_ message: Message, into: String?) {
+        let id = message["id"] as? String ?? "", nonce = message["nonce"] as? String ?? ""
+        var result: Message = ["type": "result", "id": id, "nonce": nonce, "status": "delivered"]
+        if let into { result["into"] = into }
+        results[nonce] = result
+        write(result)
+        if into == "queue" { inQueue.append(message) }
+        guard keepsRecord, into != "queue", message["mode"] as? String != "fill" else { return }
+        let row = Self.item("kept-" + nonce, "user", ["text": message["text"] ?? "", "nonce": nonce, "at": Int(Date().timeIntervalSince1970 * 1000)])
+        feeds[id, default: []].append(row)
+        write(["type": "feed.delta", "id": id, "gen": gen, "cursor": String(feeds[id]?.count ?? 0), "items": [row], "turn": turn(id)])
+    }
+
     /// News twenty times a second: each time over a slightly slower way, and somebody is one step further.
     func murmur(_ times: Int) {
         queue.asyncAfter(deadline: .now() + 0.05) { [weak self] in
@@ -250,7 +312,11 @@ final class TalkHost {
 
     // MARK: Protocol
 
-    private var inbox: Message { ["type": "inbox", "rev": 12, "sessions": cards, "usage": [Message](), "route": "direct", "rtt": 20] }
+    private var inbox: Message {
+        var inbox: Message = ["type": "inbox", "rev": 12, "sessions": cards, "usage": [Message](), "route": "direct", "rtt": 20]
+        if let loss { inbox["health"] = ["herdr": loss] }
+        return inbox
+    }
 
     /// How often the phone has come, and when it was heard last.
     var visits: Int { queue.sync { came } }
@@ -286,7 +352,7 @@ final class TalkHost {
     private func write(_ message: Message) {
         var message = message
         if message["type"] as? String == "welcome" {
-            let more = [past == nil ? nil : "history", models == nil ? nil : "engine", look == nil ? nil : "look"].compactMap { $0 }
+            let more = ["close.clean", keepsForLater ? "send.next" : nil, recallsQueued ? "send.recall" : nil, past == nil ? nil : "history", folders == nil ? nil : "launch.folders", models == nil ? nil : "engine", look == nil ? nil : "look"].compactMap { $0 }
             if !more.isEmpty { message["features"] = (message["features"] as? [String] ?? []) + more }
         }
         guard let link, let data = try? JSONSerialization.data(withJSONObject: message) else { return }
@@ -304,9 +370,9 @@ final class TalkHost {
         openFeed = id
         guard let rows = feeds[id] else { return write(["type": "feed.none", "id": id, "reason": "no_record"]) }
         if resumes, known["gen"] as? String == gen, let cursor = Int(known["cursor"] as? String ?? ""), cursor <= rows.count {
-            return write(["type": "feed.delta", "id": id, "gen": gen, "cursor": String(rows.count), "items": Array(rows[cursor...]), "turn": "idle"])
+            return write(["type": "feed.delta", "id": id, "gen": gen, "cursor": String(rows.count), "items": Array(rows[cursor...]), "turn": turn(id)])
         }
-        write(["type": "feed.snapshot", "id": id, "gen": gen, "cursor": String(rows.count), "items": Array(rows.suffix(60)), "hasMore": rows.count > 60, "turn": "idle"])
+        write(["type": "feed.snapshot", "id": id, "gen": gen, "cursor": String(rows.count), "items": Array(rows.suffix(60)), "hasMore": rows.count > 60, "turn": turn(id)])
         if let crew = crews[id] { write(crew) }
     }
 
@@ -365,7 +431,9 @@ final class TalkHost {
     private func launch(_ message: Message, _ nonce: String) {
         launches.append(message)
         let chat = past?.first { $0["ref"] as? String == message["resume"] as? String }
+        let place = message["folder"].map { ref in folders?.first { $0["ref"] as? String == ref as? String } }
         var result: Message = ["type": "result", "nonce": nonce, "status": "delivered"]
+        if refusal.isEmpty, let place, place == nil { refusal = ["status": "rejected", "code": "gone", "message": "没有这个目录"] }
         if !refusal.isEmpty {
             for key in ["status", "code", "message"] { result[key] = refusal[key] }
             refusal = [:]
@@ -373,7 +441,7 @@ final class TalkHost {
             let id = "term_new\(launches.count)", last = chat?["last"] as? String
             result["id"] = id
             feeds[id] = last.map { [Self.item("old", "assistant", ["text": $0])] } ?? []
-            cards.insert(["id": id, "agent": message["kind"] ?? "claude", "title": chat?["title"] ?? "New one", "folder": chat?["folder"] ?? "atlas",
+            cards.insert(["id": id, "agent": message["kind"] ?? "claude", "title": chat?["title"] ?? "New one", "folder": chat?["folder"] ?? place??["name"] ?? "atlas",
                           "state": "idle", "feed": "ready", "key": "k-" + id, "stateAt": Int(Date().timeIntervalSince1970 * 1000)], at: 0)
             if birth > 0 {
                 let ready = cards[0]
@@ -407,6 +475,7 @@ final class TalkHost {
         case "hello":
             greeted = came
             let features = (lab == nil && name == nil ? [] : ["web"]) + (commands == nil ? [] : ["commands", "send2", "menu"]) + (takesFiles ? ["files"] : []) + ["feed.picture"]
+                + (finds ? ["feed.find"] : []) + (pageSize == nil ? [] : ["feed.detail.pages"])
             write(features.isEmpty ? ["type": "welcome"] : ["type": "welcome", "features": features])
             watchesPorts = false
             write(inbox)
@@ -440,6 +509,11 @@ final class TalkHost {
             frame["bytes"] = Data(screen.utf8).base64EncodedString()
             write(frame)
         case "history.list": write(history(message, nonce))
+        case "folders":
+            folderAsks += 1
+            guard let folders else { return }
+            let answer: Message = ["type": "folders", "nonce": nonce, "items": firstFolders.isEmpty ? folders : firstFolders.removeFirst()]
+            if folderTakes > 0 { queue.asyncAfter(deadline: .now() + folderTakes) { [self] in write(answer) } } else { write(answer) }
         case "engine.list":
             let card = cards.first { $0["id"] as? String == id }, kind = message["kind"] as? String ?? card?["agent"] as? String ?? "claude"
             write(["type": "engine", "nonce": nonce, "kind": kind, "rev": "r", "current": card?["engine"] ?? Message(), "models": models?[kind] ?? [], "shared": sharesEngine])
@@ -456,7 +530,21 @@ final class TalkHost {
             write(["type": "feed.page", "id": id, "gen": gen, "nonce": nonce, "items": Array(rows[..<end].suffix(60)), "hasMore": end > 60])
         case "feed.detail":
             let item = message["item"] as? String ?? "", body = bodies[item] ?? ("", false)
+            if let pageSize, message["page"] as? Bool == true {
+                pageRequests.append(message)
+                let page = ReadAnswers.page(body.0, diff: body.1, isPart: parts.contains(item), after: message["after"] as? String, size: pageSize)
+                return write(page.merging(["type": "feed.detail", "id": id, "gen": gen, "item": item, "nonce": nonce]) { $1 })
+            }
             write(["type": "feed.detail", "id": id, "gen": gen, "item": item, "nonce": nonce, "body": body.0, "diff": body.1, "truncated": parts.contains(item)])
+        case "feed.find":
+            searches.append(message)
+            guard message["query"] as? String != "" else { return }
+            let answer = ReadAnswers.find(message, in: feeds[id] ?? [], rests: findRests)
+            queue.asyncAfter(deadline: .now() + findTime) { [self] in write(answer.merging(["type": "feed.found", "id": id, "gen": gen, "nonce": nonce]) { $1 }) }
+        case "feed.around":
+            let item = message["item"] as? String ?? ""
+            guard let items = ReadAnswers.around(item, in: feeds[id] ?? []) else { return write(["type": "error", "nonce": nonce, "code": "gone"]) }
+            write(["type": "feed.around", "id": id, "gen": gen, "nonce": nonce, "item": item, "items": items])
         case "feed.picture":
             pictureAsks.append(message)
             if brokenPictures > 0 { brokenPictures -= 1; return write(["type": "error", "nonce": nonce, "code": "unavailable"]) }
@@ -474,17 +562,25 @@ final class TalkHost {
                    "report": ["summary": report, "files": ["/Users/anna/a/One.swift"], "checks": 0, "failedChecks": 0, "commands": 4, "failedCommands": 0, "unresolvedCommands": 0]])
         case "close":
             closes.append(message)
-            var result: Message = ["type": "result", "id": id, "nonce": nonce, "status": "delivered"]
-            if refusal.isEmpty {
+            if closesSilently {
+                closesSilently = false
                 cards.removeAll { $0["id"] as? String == id }
-                feeds[id] = nil
-            } else {
-                for key in ["status", "code", "message"] { result[key] = refusal[key] }
-                refusal = [:]
+                isClosed = true
+                link?.cancel()
+                return
             }
-            results[nonce] = result
-            write(result)
-            write(inbox)
+            var result: Message = ["type": "result", "id": id, "nonce": nonce, "status": "delivered"]
+            if let reason = keeps[id] { refusal = ["status": "rejected", "code": reason.code, "message": reason.message] }
+            let isKept = !refusal.isEmpty
+            for key in ["status", "code", "message"] where isKept { result[key] = refusal[key] }
+            refusal = [:]
+            let end = { [self] in
+                if !isKept { cards.removeAll { $0["id"] as? String == id }; feeds[id] = nil }
+                results[nonce] = result
+                write(result)
+                write(inbox)
+            }
+            if closeTakes > 0 { queue.asyncAfter(deadline: .now() + closeTakes, execute: end) } else { end() }
         case "outcome":
             for nonce in message["nonces"] as? [String] ?? [] {
                 write(results[nonce] ?? ["type": "result", "nonce": nonce, "status": "rejected", "code": "gone", "message": "没有送达"])
@@ -526,6 +622,28 @@ final class TalkHost {
             results[nonce] = result
             write(result)
             write(inbox)
+        case "send.cancel":
+            cancels.append(message)
+            let target = message["target"] as? String ?? "", isHeld = letsGo && held.contains { $0["nonce"] as? String == target }
+            if isHeld {
+                held.removeAll { $0["nonce"] as? String == target }
+                // As the real one: the message itself ends as well.
+                results[target] = ["type": "result", "nonce": target, "status": "rejected", "code": "gone", "message": "没有发送"]
+                write(results[target] ?? [:])
+            }
+            // The message in the queue keeps its own result, whatever becomes of it.
+            let isQueued = letsGo && recallsQueued && inQueue.contains { $0["nonce"] as? String == target }, isBack = isHeld || isQueued
+            if isQueued { inQueue.removeAll { $0["nonce"] as? String == target } }
+            write(["type": "result", "nonce": nonce, "status": isBack ? "delivered" : "rejected", "code": isBack ? "" : "busy"])
+        case "send" where keepsForLater:
+            if held.contains(where: { $0["nonce"] as? String == nonce }) || message["when"] as? String == "next" && results[nonce] == nil && turn(id) == "working" && !queuesItself {
+                if !held.contains(where: { $0["nonce"] as? String == nonce }) { held.append(message); sends.append(message) }
+                return write(["type": "result", "id": id, "nonce": nonce, "status": "pending", "code": "waiting", "message": "正在等这一轮结束。"])
+            }
+            if let result = results[nonce] { return write(result) }
+            sends.append(message)
+            sent.append(message["text"] as? String ?? "")
+            deliver(message, into: message["when"] as? String == "next" && turn(id) == "working" ? "queue" : into)
         case "send":
             let text = message["text"] as? String ?? ""
             sent.append(text)

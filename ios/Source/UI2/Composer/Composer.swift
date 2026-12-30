@@ -157,7 +157,7 @@ struct Composer: View {
     @Environment(AppModel.self) private var app
     @Environment(Pane.self) private var pane
     @Environment(\.dynamicTypeSize) private var type
-    @State private var isTall = false
+    private var isTall: Bool { focus.isTall }
     /// “放着”: the user has read for whom the draft is.
     @State private var isLeft = false
     @State private var noteHeight: CGFloat = 0
@@ -236,7 +236,7 @@ struct Composer: View {
                 if isTall || focus.overflows {
                     BarKey(symbol: isTall ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right",
                            label: isTall ? "缩小输入框" : "放大输入框", id: "expandEditor", ink: Tone.dim, size: 13) {
-                        Motion.expand.run { isTall.toggle() }
+                        Motion.expand.run { focus.isTall.toggle() }
                     }
                     .transition(.opacity)
                 }
@@ -275,11 +275,11 @@ struct Composer: View {
             if isEmpty { app.decisions.began(false, in: chat.id, under: nil) } else { app.decisions.appeared(in: chat.id, under: nil) }
         }
         // An empty page has nothing to be large for.
-        .onChange(of: chat.draft.isEmpty) { _, empty in if empty, isTall { Motion.expand.run { isTall = false } } }
+        .onChange(of: chat.draft.isEmpty) { _, empty in if empty, isTall { Motion.expand.run { focus.isTall = false } } }
         .onChange(of: chat.draftTarget) { isLeft = false }
         .confirmationDialog("还要发送吗？", isPresented: Binding(get: { chat.sendCheck != nil }, set: { if !$0 { chat.sendCheck = nil } }),
                             titleVisibility: .visible, presenting: chat.sendCheck) { check in
-            Button(check.action == .interrupt ? "打断并发送" : check.action == .fill ? "仍然填入" : "再发一次") { confirm(check) }
+            Button(check.action == .interrupt ? "打断并发送" : check.action == .later ? "等这轮结束再发" : check.action == .fill ? "仍然填入" : "再发一次") { confirm(check) }
             Button("不发", role: .cancel) {}
         } message: { check in
             Text(SendTrouble.warning(app.actions.title(check.card)))
@@ -389,13 +389,16 @@ struct Composer: View {
 
     /// Still, because the session goes on working while its menu is open.
     private func sendKey(_ rules: ComposerRules) -> some View {
-        let interrupts = canInterrupt(rules), fills = rules.send == .message && app.canAct, draft = chat.draft
-        return Still(state: ["\(rules)", interrupts, fills, draft, card?.key, card?.stateAt, card?.prompt?.id]) {
+        let interrupts = canInterrupt(rules), waits = canWait(rules), fills = rules.send == .message && app.canAct, draft = chat.draft
+        return Still(state: ["\(rules)", interrupts, waits, fills, draft, card?.key, card?.stateAt, card?.prompt?.id]) {
             BarKey(symbol: "arrow.up", label: rules.send == .answer ? "发送回答" : "发送", id: "send",
                    fill: rules.send == nil ? nil : Tone.ink, ink: rules.send == nil ? Tone.quiet : Tone.ground) { submit(rules) }
                 .disabled(rules.send == nil)
                 // Holding a key is hard to find without seeing it.
-                .accessibilityActions { if interrupts { Button("打断并发送", action: interrupt) } }
+                .accessibilityActions {
+                    if waits { Button("等这轮结束再发", action: sendLater) }
+                    if interrupts { Button("打断并发送", action: interrupt) }
+                }
                 .contextMenu {
                     if rules.messageInstead != nil {
                         Button("当普通消息发送", systemImage: "paperplane") {
@@ -404,6 +407,7 @@ struct Composer: View {
                             sent()
                         }
                     }
+                    if waits { Button("等这轮结束再发", systemImage: "clock", action: sendLater) }
                     if interrupts { Button("打断并发送", systemImage: "stop.circle", action: interrupt) }
                     if fills {
                         Button("只填入，不提交", systemImage: "text.cursor") {
@@ -428,6 +432,18 @@ struct Composer: View {
         if app.actions.interrupt(card, with: chat) { sent() }
     }
 
+    // MARK: After this turn
+
+    private func canWait(_ rules: ComposerRules) -> Bool { rules.send == .message && app.actions.canSendLater(card, with: chat) }
+
+    private func sendLater() {
+        guard canWait(rules) else { return }
+        guard app.decisions.isMessage(in: chat.id) else { app.toaster.show(Decisions.gone, in: .session); return }
+        guard chat.sendLater() else { return }
+        Haptic.send.play()
+        sent()
+    }
+
     /// Return on a real keyboard. A tap on the return key of the screen only
     /// begins a new line.
     private func returned(_ rules: ComposerRules) {
@@ -439,6 +455,7 @@ struct Composer: View {
             let rules = rules
             switch check.action {
             case .interrupt: interrupt()
+            case .later: sendLater()
             case .fill:
                 if rules.send == .message, app.canAct, chat.send(.fill) { Haptic.send.play(); sent() }
             case .message:

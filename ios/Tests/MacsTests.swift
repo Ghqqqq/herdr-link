@@ -805,6 +805,9 @@ import WebKit
         XCTAssertTrue(launches.mac === macs.all[1])
         XCTAssertEqual(launches.draft, "Nur dort")
         launches.begin(on: nil, from: macs.focus)
+        XCTAssertTrue(launches.mac === macs.all[1], "A text that waits stays on the Mac that it was written for")
+        launches.draft = ""
+        launches.begin(on: nil, from: macs.focus)
         XCTAssertTrue(launches.mac === macs.all[0], "The next time the open session counts again")
         for key in ["lastTaskMac", Launches.placeKey + "." + macs.all[1].scope, Launches.placeKey] { UserDefaults.standard.removeObject(forKey: key) }
     }
@@ -845,6 +848,57 @@ import WebKit
         let old = TestDisk()
         old.record = PhoneRecord(address: TwoMacs.one)
         XCTAssertTrue(WebPages.data(of: onDisks(r, [old]).front) === WKWebsiteDataStore.default(), "Logins from before stay")
+    }
+
+    /// Written with build 19, which did not say what a text is meant for.
+    func testATextWithoutAPlanStaysOnItsMac() async throws {
+        let r = rig(), macs = try await r.both(), launches = Launches(store: macs, defaults: r.defaults), second = macs.sessions[1].id
+        launches.turn(to: macs.all[0])
+        macs.all[0].taskDraft = "alt"
+        XCTAssertNil(macs.all[0].taskPlan)
+        launches.begin(on: nil, from: second)
+        XCTAssertTrue(launches.mac === macs.all[0])
+        XCTAssertEqual(launches.draft, "alt")
+        XCTAssertEqual(macs.all[1].taskDraft, "")
+        launches.begin(on: nil, from: second, isNamed: true)
+        XCTAssertTrue(launches.mac === macs.all[0], "Only an own word moves it")
+    }
+
+    /// Words for another assistant lie in the panel of one Mac, and somebody looks at the draft of the other.
+    func testTheOtherMacKeepsItsDraftAndTheWordsGo() async throws {
+        let r = rig(), macs = try await r.both(), launches = Launches(store: macs, defaults: r.defaults)
+        launches.turn(to: macs.all[0])
+        launches.agent = .codex
+        launches.draft = "mine"
+        let place = Launches.Folder(try XCTUnwrap(macs.all[0].sessions.first))
+        launches.mean(place)
+        let kept = try XCTUnwrap(macs.all[0].taskPlan)
+        XCTAssertNotNil(launches.handOn("go on", from: macs.sessions[1]))
+        launches.begin(on: macs.all[1], from: macs.sessions[1].id)
+        XCTAssertEqual(launches.agent, .claude)
+        launches.turn(to: macs.all[0])
+        XCTAssertEqual(launches.agent, .codex, "Before anything is saved")
+        launches.mean(place)
+        XCTAssertEqual(macs.all[0].taskPlan, kept)
+        launches.end()
+        XCTAssertEqual(macs.all[1].taskDraft, "", "Nobody has touched them")
+        XCTAssertTrue(macs.all[1].otherTasks.isEmpty)
+        XCTAssertEqual(launches.draft, "mine")
+    }
+
+    /// The same, but the words go along to a Mac where nothing waits.
+    func testWordsThatWentAlongGoAsWell() async throws {
+        let r = rig(), macs = try await r.both(), launches = Launches(store: macs, defaults: r.defaults)
+        launches.turn(to: macs.all[1])
+        launches.draft = "mine"
+        XCTAssertNotNil(launches.handOn("go on", from: macs.sessions[1]))
+        launches.begin(on: macs.all[1], from: macs.sessions[1].id)
+        launches.turn(to: macs.all[0])
+        XCTAssertEqual(launches.draft, "go on")
+        launches.end()
+        XCTAssertEqual(macs.all[0].taskDraft, "")
+        XCTAssertEqual(macs.all[1].taskDraft, "mine", "The own one is back in its place")
+        XCTAssertTrue(macs.all[1].otherTasks.isEmpty)
     }
 
     /// Opened without a choice. Another session comes to the front while somebody writes.

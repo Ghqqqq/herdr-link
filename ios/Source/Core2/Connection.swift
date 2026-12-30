@@ -169,7 +169,7 @@ final class LinkTimer {
     /// How much may go out: nothing, what the user has sent, everything.
     private var level: Int { writable ? 2 : delivers ? 1 : 0 }
     private var settled = 0
-    private static let quiet: Set<String> = ["send", "outcome", "file.put", "feed.open", "feed.close", "feed.peek"]
+    private static let quiet: Set<String> = ["send", "send.cancel", "outcome", "file.put", "feed.open", "feed.close", "feed.peek"]
 
     init(clock: LinkClock, path: LinkPath, jitter: @escaping () -> Double) {
         self.clock = clock

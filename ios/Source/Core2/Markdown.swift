@@ -326,39 +326,32 @@ private extension Markdown {
             case 93:
                 guard let index = bracket else { continue }
                 bracket = nil
-                guard i < end, bytes[i] == 40 else { continue }
-                let target = i + 1
-                var depth = 1
-                i = target
-                // `[a](</My Site/index.html>)`
-                let isWrapped = i < end && bytes[i] == 60
-                if isWrapped {
-                    while i < end, bytes[i] != 62, bytes[i] != 10 { i += 1 }
-                    guard i + 1 < end, bytes[i] == 62, bytes[i + 1] == 41 else { continue }
-                    i += 1
-                }
-                while i < end, !space(bytes[i]) {
-                    if bytes[i] == 40 { depth += 1 }
-                    if bytes[i] == 41 { depth -= 1 }
-                    if depth == 0 { break }
-                    i += 1
-                }
-                guard depth == 0 else { continue }
-                let url = destination(isWrapped ? bytes[(target + 1)..<(i - 1)] : bytes[target..<i])
-                i += 1
-                if let url {
+                guard i < end, bytes[i] == 40, let parsed = linkTarget(bytes, from: i + 1) else { continue }
+                i = parsed.end + 1
+                if let url = destination(parsed.destination) {
                     marks[index].active = true
                     marks[index].link = url
                     // A name in code inside of a link belongs to that link.
-                    for inner in marks.indices[(index + 1)...] { marks[inner].link = nil }
+                    for inner in marks.indices[(index + 1)...] {
+                        if marks[inner].link != nil && marks[inner].intent.isEmpty { marks[inner].active = false }
+                        marks[inner].link = nil
+                    }
                     marks.append(Marker(range: start..<i, link: url))
+                } else {
+                    // A refused destination never lets the label become a link of its own.
+                    marks[index].active = true
+                    for inner in marks.indices[(index + 1)...] where marks[inner].link != nil {
+                        if marks[inner].intent.isEmpty { marks[inner].active = false }
+                        marks[inner].link = nil
+                    }
+                    marks.append(Marker(range: start..<i))
                 }
             case 60:
-                // Keep HTML tags verbatim, including attributes and their URLs.
+                // Keep HTML tags, headers and placeholders verbatim. Only real URI autolinks become links.
                 var last = i
                 while last < end, bytes[last] != 62, bytes[last] != 60, bytes[last] != 10 { last += 1 }
                 if last < end, bytes[last] == 62 {
-                    if let url = destination(bytes[i..<last]) {
+                    if let url = autolink(bytes[i..<last]) {
                         marks.append(Marker(range: start..<i, link: url))
                         marks.append(Marker(range: last..<(last + 1), link: url))
                     }
@@ -408,15 +401,95 @@ private extension Markdown {
         }
     }
 
+    /// Parse `(destination ["title"])` or `(<destination> 'title')` after `](`.
+    static func linkTarget(_ bytes: Bytes, from start: Int) -> (destination: Bytes, end: Int)? {
+        let end = bytes.endIndex
+        var i = start
+        while i < end, bytes[i] == 32 || bytes[i] == 9 { i += 1 }
+        guard i < end else { return nil }
+        let dest: Bytes
+        if bytes[i] == 60 {
+            i += 1
+            let destStart = i
+            while i < end, bytes[i] != 62, bytes[i] != 60, bytes[i] != 10 { i += 1 }
+            guard i < end, bytes[i] == 62 else { return nil }
+            dest = bytes[destStart..<i]
+            i += 1
+        } else {
+            let destStart = i
+            var depth = 1
+            while i < end, !space(bytes[i]) {
+                if bytes[i] == 40 { depth += 1 }
+                else if bytes[i] == 41 {
+                    depth -= 1
+                    if depth == 0 { return (bytes[destStart..<i], i) }
+                }
+                i += 1
+            }
+            guard depth == 1 else { return nil }
+            dest = bytes[destStart..<i]
+        }
+        let wsStart = i
+        while i < end, bytes[i] == 32 || bytes[i] == 9 { i += 1 }
+        if i < end, bytes[i] == 41 { return (dest, i) }
+        guard i > wsStart, i < end else { return nil }
+        let close: UInt8
+        switch bytes[i] {
+        case 34: close = 34
+        case 39: close = 39
+        case 40: close = 41
+        default: return nil
+        }
+        i += 1
+        while i < end, bytes[i] != close {
+            if bytes[i] == 10 || (close == 41 && bytes[i] == 40) { return nil }
+            if bytes[i] == 92, i + 1 < end, bytes[i + 1] != 10 { i += 2; continue }
+            i += 1
+        }
+        guard i < end, bytes[i] == close else { return nil }
+        i += 1
+        while i < end, bytes[i] == 32 || bytes[i] == 9 { i += 1 }
+        guard i < end, bytes[i] == 41 else { return nil }
+        return (dest, i)
+    }
+
+    static func autolink(_ bytes: Bytes) -> URL? {
+        guard !bytes.isEmpty, bytes.count <= 8192, !bytes.contains(92) else { return nil }
+        let value = string(bytes)
+        guard !value.contains(where: \.isWhitespace) else { return nil }
+        let lower = value.lowercased()
+        if lower.hasPrefix("file:///") || lower.hasPrefix("file://localhost/") {
+            return MacFile(link: value)?.url
+        }
+        if let host = ["localhost", "127.0.0.1", "0.0.0.0", "[::1]"].first(where: {
+            lower.hasPrefix($0) && value.dropFirst($0.count).first == ":"
+        }) {
+            let bare = host.trimmingCharacters(in: CharacterSet(charactersIn: "[]"))
+            guard let url = URL(string: "http://" + value), url.user == nil,
+                  url.host?.lowercased() == bare, url.port != nil else { return nil }
+            return url
+        }
+        guard lower.hasPrefix("http://") || lower.hasPrefix("https://") || lower.hasPrefix("mailto:"),
+              let url = URL(string: value), let scheme = url.scheme?.lowercased() else { return nil }
+        switch scheme {
+        case "http", "https": return url.host?.isEmpty == false ? url : nil
+        case "mailto": return url.path.isEmpty ? nil : url
+        default: return nil
+        }
+    }
+
     static func destination(_ bytes: Bytes) -> URL? {
         guard !bytes.isEmpty, bytes.count <= 8192, !bytes.contains(92) else { return nil }
         let value = string(bytes)
         if string(bytes.prefix(10)).lowercased() == "localhost:" {
-            guard let url = URL(string: "http://" + value), url.port != nil else { return nil }
+            guard !value.contains(where: \.isWhitespace), let url = URL(string: "http://" + value),
+                  url.user == nil, url.host?.lowercased() == "localhost", url.port != nil else { return nil }
             return url
         }
-        if let file = MacFile(link: value) ?? URL(string: value).flatMap(MacFile.init(url:)) { return file.url }
-        guard let url = URL(string: value), let scheme = url.scheme?.lowercased() else { return nil }
+        let start = string(bytes.prefix(8)).lowercased(), isWeb = start.hasPrefix("http://") || start.hasPrefix("https://")
+        if !isWeb, let file = MacFile(link: value) ?? URL(string: value).flatMap(MacFile.init(url:)) { return file.url }
+        guard !value.contains(where: \.isWhitespace), let url = URL(string: value),
+              let scheme = url.scheme?.lowercased() else { return nil }
         switch scheme {
         case "http", "https": return url.host?.isEmpty == false ? url : nil
         case "mailto": return url.path.isEmpty ? nil : url

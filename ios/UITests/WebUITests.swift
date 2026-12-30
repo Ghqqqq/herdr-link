@@ -251,11 +251,14 @@ final class WebUITests: WalkCase {
         tap("pageBack")
         see("secure true")
         press("Archive")
-        says("不能在手机上显示", "pageNote")
+        says("file.zip", "pageDownload")
         capture("web-note-\(look)")
+        tap("downloadClose")
+        gone("pageDownload")
         see("secure true")
         press("Download")
-        says("不能下载", "pageNote")
+        wait("pageDownload")
+        XCTAssertFalse(item("pageDownload").label.contains("file.zip"))
         see("secure true")
     }
 
@@ -463,6 +466,117 @@ final class WebUITests: WalkCase {
         web.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.3)).press(forDuration: 0.05, thenDragTo: web.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.7)), withVelocity: .slow, thenHoldForDuration: 0.1)
         settle()
         XCTAssertTrue(item("pageClose").isHittable, "It has only scrolled")
+    }
+
+    func testEditingAFileAndSharingIt() throws {
+        let token = lab.share { request in
+            .html("<meta name=viewport content='width=device-width'><h1>Path " + request.path + "</h1>")
+        }
+        host.share = { path in .page(token: token, path: "/" + path, name: (path as NSString).lastPathComponent) }
+        talk("See [report](docs/index.html).")
+        open()
+        link("report").tap()
+        see("Path /docs/index.html")
+        tap("pageAddress")
+        wait("addressField").typeText("\n")
+        gone("addressField")
+        see("Path /docs/index.html")
+        tap("pageAddress")
+        wait("addressField").typeText("next.html\n")
+        gone("addressField")
+        see("Path /docs/next.html")
+        XCTAssertEqual(host.askedFiles.last, "docs/next.html")
+        tap("pageMore")
+        for label in ["拷贝路径", "分享文件", "存到“文件”"] {
+            XCTAssertTrue(app.buttons[label].firstMatch.appears(within: 4))
+        }
+    }
+
+    func testMarkdownSourceSwitchAndLogEnd() throws {
+        let token = lab.share { request in
+            switch request.path {
+            case "/docs/report.md":
+                return .text("# Report Heading\n\n| ColA | ColB |\n|---|---|\n| 1 | 2 |\n")
+            case "/src/app.py":
+                return .text((1...80).map { "code line \($0)" }.joined(separator: "\n"), "text/plain; charset=utf-8")
+            case "/build.log":
+                let end = request.headers["x-herdr-tail"] == "1"
+                return .text(end ? "final failure line" : "first log line", "text/plain; charset=utf-8",
+                             ["X-Herdr-Truncated": "1", "X-Herdr-Tail": end ? "1" : "available"])
+            case "/old.log":
+                return .text("old host log head", "text/plain; charset=utf-8", ["X-Herdr-Truncated": "1"])
+            default:
+                return .init(status: 404)
+            }
+        }
+        host.share = { path in
+            let clean = path.hasPrefix("./") ? String(path.dropFirst(2)) : path
+            return .page(token: token, path: "/" + clean, name: (clean as NSString).lastPathComponent)
+        }
+        talk("See [报告](docs/report.md), `src/app.py:42:7`, [日志](build.log), [旧日志](old.log).")
+        open()
+        link("报告").tap()
+        XCTAssertTrue(labelled("Report Heading").appears(within: 8))
+        says("源码", "pageSource")
+        tap("pageSource")
+        see("# Report Heading")
+        says("排版", "pageSource")
+        tap("pageSource")
+        XCTAssertTrue(labelled("Report Heading").appears(within: 4))
+        XCTAssertEqual(host.askedFiles.filter { $0 == "./docs/report.md" }.count, 1)
+        tap("pageClose")
+        gone("pageSource")
+        link("42:7").tap()
+        see("code line 42")
+        XCTAssertEqual(host.askedFiles.last, "./src/app.py")
+        tap("pageClose")
+        gone("pageContent")
+        link("日志").tap()
+        see("first log line")
+        says("只显示开头 1 MB", "pagePart")
+        says("看末尾", "pageEnd")
+        tap("pageEnd")
+        see("final failure line")
+        says("只显示末尾 1 MB", "pagePart")
+        says("看开头", "pageEnd")
+        tap("pageEnd")
+        see("first log line")
+        says("只显示开头 1 MB", "pagePart")
+        tap("pageClose")
+        gone("pagePart")
+        link("旧日志").tap()
+        see("old host log head")
+        says("只显示开头 1 MB", "pagePart")
+        XCTAssertFalse(item("pageEnd").exists)
+    }
+
+    /// The links stand further down: a tap at the very edge belongs to the system.
+    func testIncompleteDownloadIsReportedAndNotShared() throws {
+        try lab.serve(UInt16(page + offset)) { request in
+            switch request.path {
+            case "/":
+                return .html("<title>Downloads</title><meta name=viewport content='width=device-width'><p style='margin:160px 20px'><a href='/broken.zip'>Broken</a> <a href='/good.zip'>Good</a></p>")
+            case "/broken.zip":
+                return .init(headers: ["Content-Type": "application/zip"], body: Data(repeating: 0x50, count: 4000), truncate: 2000)
+            case "/good.zip":
+                return .init(headers: ["Content-Type": "application/zip"], body: Data([80, 75, 3, 4, 1, 2]))
+            default:
+                return .init(status: 404)
+            }
+        }
+        host.listen(on: [page + offset])
+        talk("Open \(address)/")
+        open()
+        link("localhost:\(page)").tap()
+        press("Broken")
+        says("文件没有下载完整", "pageNote")
+        XCTAssertFalse(item("pageDownload").exists)
+        press("Good")
+        says("good.zip", "pageDownload")
+        tap("pageDownload")
+        for label in ["分享文件", "存到“文件”"] {
+            XCTAssertTrue(app.buttons[label].firstMatch.appears(within: 4))
+        }
     }
 
     func testEditingTheAddress() throws {

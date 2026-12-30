@@ -3,6 +3,9 @@ import UserNotifications
 
 /// What is said on the lock screen. Pure, tested.
 struct Notice: Equatable, Identifiable {
+    /// How it comes: with a sound, on the screen without one, or only into the list.
+    enum Voice { case sound, still, quiet }
+
     var id: SessionID
     var title: String
     var place: String?
@@ -14,9 +17,15 @@ struct Notice: Equatable, Identifiable {
     var mac: UUID?
     var event: NoticeEvent?
     var isReport = false
+    /// About a message of the user that did not arrive. It stands beside what the session itself asks or says.
+    var isSend = false
+    var voice = Voice.sound
+    /// Good ends lie together, everything else by session.
+    var isRoutine = false
 
-    var requestID: String { isReport ? "reason." + id : id }
-    var supersededReport: String? { isReport ? nil : "reason." + id }
+    static let send = "send."
+    var requestID: String { isReport ? "reason." + id : isSend ? Self.send + id : id }
+    var supersededReport: String? { isReport || isSend ? nil : "reason." + id }
 }
 
 /// Just the identity of a notice, also for one without buttons. No question or answer text.
@@ -29,6 +38,10 @@ struct NoticeEvent: Codable, Equatable {
     var prompt: String?
     var fp: String?
     var end: String?
+    /// It could wait for its answer.
+    var optional: Bool?
+    /// The messages that a notice is about.
+    var sends: [String]?
 
     func matches(_ card: SessionCard) -> Bool {
         guard let mark = Herald.Mark(card), mark.isEnd == isEnd else { return false }
@@ -38,6 +51,8 @@ struct NoticeEvent: Codable, Equatable {
         } else if let fp {
             // Even a confirmed wait can briefly be without its words.
             guard let current = card.prompt else { return true }
+            // Now nothing goes on without it. That is another notice.
+            if optional == true, current.optional != true { return false }
             return current.fp == fp && (prompt == nil || current.id == prompt)
         }
         return at == nil || at == card.stateAt
@@ -65,19 +80,32 @@ extension NoticeBoard {
 /// Says that somebody waits, while the user is somewhere else. It comes from the app itself,
 /// so it comes only as long as `Awake` keeps it running.
 @MainActor final class Herald {
+    /// What may make a sound. The names of the older choices stay as they were stored.
     enum Choice: String, CaseIterable {
-        case waiting, all, none
+        case trouble, waiting, all, none
         var name: String {
             switch self {
-            case .waiting: return "有事等我"
-            case .all: return "等我，和做完"
-            case .none: return "不通知"
+            case .trouble: return "等我或出错"
+            case .waiting: return "只在等我时"
+            case .all: return "全部"
+            case .none: return "关"
+            }
+        }
+
+        var about: String {
+            switch self {
+            case .trouble: return "等你回答、出错、消息没发出去时响，其余静静列着。"
+            case .waiting: return "只在等你回答时响，可稍后答的静静列着。"
+            case .all: return "做完一轮也响。"
+            case .none: return "什么都不提。"
             }
         }
     }
 
     /// Something that is over at once is no news: somebody answered on the Mac, or a rule did.
     static let patience: TimeInterval = 2
+    /// What comes within this time of a sound is heard with it.
+    static let burst: TimeInterval = 8
 
     /// What a session asks for, or that it has finished.
     struct Mark: Equatable {
@@ -104,14 +132,26 @@ extension NoticeBoard {
         func isSame(as other: Mark) -> Bool {
             guard isEnd == other.isEnd else { return false }
             if let end, let known = other.end { return end == known }
-            if let prompt, let known = other.prompt { return prompt.sameWait(as: known) }
+            if let prompt, let known = other.prompt { return prompt.sameWait(as: known) && (known.optional != true || prompt.optional == true) }
             return at == other.at
         }
     }
 
     private let board: NoticeBoard
     private let clock: LinkClock
-    var choice: () -> Choice = { .waiting }
+    var choice: () -> Choice = { .trouble }
+    /// Ends from before the app was started are no news, whatever the list of yesterday said. By the clock of the phone.
+    var startedAt: Int64 = 0
+    var clockOffset: (SessionID) -> Int64 = { _ in 0 }
+    /// Seen on a list of its Mac since the start, not only on the one that the phone had kept.
+    private var seen: Set<SessionID> = []
+    private var heardAt: Date?
+    /// Messages that did not arrive: all of them now, those that are no news, and what was posted about them.
+    /// Nil until the phone has read its own record.
+    private var lost: [SessionID: [LostSend]]?
+    private var knownLost: Set<String>?
+    private var lostTimers: [SessionID: LinkTimer] = [:]
+    private var deliveredLost: [SessionID: [String]] = [:]
     /// The latest list, also when no view is drawn.
     private var cards: [SessionID: SessionCard] = [:]
     /// What the user has seen, or was told.
@@ -132,7 +172,10 @@ extension NoticeBoard {
         self.clock = clock ?? SystemLinkClock()
         self.board.restore { [weak self] events in
             guard let self else { return }
-            self.delivered.merge(events) { posted, _ in posted }
+            for (key, event) in events {
+                if let sends = event.sends { self.deliveredLost[String(key.dropFirst(Notice.send.count))] = sends }
+                else if self.delivered[key] == nil { self.delivered[key] = event }
+            }
             let seen = self.readWhileRestoring ?? []
             self.readWhileRestoring = nil
             for (id, card) in seen where self.delivered[id] == events[id] { self.read(id, seeing: card) }
@@ -146,7 +189,9 @@ extension NoticeBoard {
     var before: (SessionCard) -> [Trail.Step] = { _ in [] }
     var canOffer: (SessionCard) -> Bool = { _ in true }
     func offering(_ card: SessionCard, _ choice: Choice) -> Notice? {
-        Self.notice(card, choice, before: before(card), canOffer: canOffer(card))
+        let title = Self.title(card)
+        let isShared = cards.values.contains { $0.id != card.id && Self.title($0) == title }
+        return Self.notice(card, choice, before: before(card), canOffer: canOffer(card), isShared: isShared)
     }
 
     var owner: (SessionID) -> UUID? = { _ in nil }
@@ -184,6 +229,8 @@ extension NoticeBoard {
     func leave(_ sessions: [SessionCard]) {
         guard !isAway else { return }
         isAway = true
+        heardAt = nil
+        knownLost = lost.map { Set($0.values.joined().map(\.nonce)) }
         cards = Dictionary(sessions.map { ($0.id, $0) }) { first, _ in first }
         told = cards.compactMapValues(Mark.init)
         for card in sessions { remember(card) }
@@ -195,6 +242,7 @@ extension NoticeBoard {
         dueWhileRestoring = []
         told = [:]
         ends = [:]
+        lostTimers = [:]
     }
 
     func read(_ id: SessionID, seeing card: SessionCard? = nil) {
@@ -203,6 +251,7 @@ extension NoticeBoard {
             return
         }
         (board as? SystemBoard)?.readReport(id)
+        if deliveredLost.removeValue(forKey: id) != nil { board.remove([Notice.send + id]) }
         if let card, let event = delivered[id] {
             guard event.matches(card), event.fp == nil || card.prompt != nil else { return }
         }
@@ -237,6 +286,8 @@ extension NoticeBoard {
             if case .rejected = stop.request.state { continue }
             if card.outcome == .stopped { stoppedHere.insert(id) }
         }
+        let known = seen
+        for id in cards.keys where isSure(id) { seen.insert(id) }
         guard isAway else { return }
         for id in before.keys where cards[id] == nil { drop(id) }
         for (id, card) in cards {
@@ -274,7 +325,9 @@ extension NoticeBoard {
             if delivered[id]?.matches(card) == true { remember(card); continue }
             if mark.isEnd {
                 // A newly discovered conversation can have been finished for days.
-                guard same, !onlyBackgroundEnded, !stoppedHere.contains(id), previous == nil || previous != mark.end else {
+                let at = min(card.stateAt, card.lastAt ?? .max) + clockOffset(id)
+                guard same, !onlyBackgroundEnded, !stoppedHere.contains(id), previous == nil || previous != mark.end,
+                      known.contains(id) || at >= startedAt else {
                     remember(card)
                     continue
                 }
@@ -303,29 +356,92 @@ extension NoticeBoard {
         guard var notice = offering(card, choice()) else { return }
         notice.mac = owner(card.id)
         notice.event = NoticeEvent(isEnd: notice.isEnd, mac: notice.mac, agent: card.agent, key: card.key, at: card.stateAt,
-                                   prompt: notice.target?.prompt, fp: card.prompt?.fp, end: notice.isEnd ? card.end : nil)
+                                   prompt: notice.target?.prompt, fp: card.prompt?.fp, end: notice.isEnd ? card.end : nil,
+                                   optional: card.hasOptionalQuestion ? true : nil)
         delivered[card.id] = notice.event
+        post(notice)
+    }
+
+    /// Several at once are one burst: the first is heard, the others only appear.
+    private func post(_ notice: Notice) {
+        var notice = notice
+        if notice.voice == .sound {
+            let gap = heardAt.map { clock.now.timeIntervalSince($0) }
+            if let gap, (0..<Self.burst).contains(gap) { notice.voice = .still } else { heardAt = clock.now }
+        }
         board.post(notice)
     }
 
-    nonisolated static func notice(_ card: SessionCard, _ choice: Choice, before: [Trail.Step] = [], canOffer: Bool = true) -> Notice? {
-        guard card.menu != true else { return nil }
-        let title = RowText.saysNothing(card.title, card.agent) ? Words.agent(card.agent) : card.title
-        switch (card.state, choice) {
-        case (.needsYou, .waiting), (.needsYou, .all):
-            let words = card.prompt.map { Ask($0, agent: card.agent).summary } ?? ""
-            let notice = Notice(id: card.id, title: title, place: card.mac, text: words.isEmpty ? "在等你" : "等你：" + String(words.prefix(160)))
+    /// Messages of the user that did not arrive. What had failed before he went away is no news.
+    func follow(_ lost: [SessionID: [LostSend]]) {
+        self.lost = lost
+        for (id, sends) in deliveredLost where lost[id]?.contains(where: { sends.contains($0.nonce) }) != true {
+            deliveredLost[id] = nil
+            board.remove([Notice.send + id])
+        }
+        guard isAway else { return }
+        let all = Set(lost.values.joined().map(\.nonce))
+        guard let known = knownLost else { knownLost = all; return }
+        knownLost = known.union(all)
+        for (id, sends) in lost {
+            let news = sends.map(\.nonce).filter { !known.contains($0) }
+            guard !news.isEmpty else { continue }
+            // A receipt can be late, and one message can fail right after another.
+            lostTimers[id] = clock.after(Self.patience) { [weak self] in self?.sayLost(id, news) }
+        }
+    }
+
+    private func sayLost(_ id: SessionID, _ news: [String]) {
+        lostTimers[id] = nil
+        guard isAway, let sends = lost?[id], sends.contains(where: { news.contains($0.nonce) }),
+              var notice = Self.notice(sends, in: id, card: cards[id], choice()) else { return }
+        notice.mac = owner(id)
+        notice.event = NoticeEvent(isEnd: false, mac: notice.mac, agent: cards[id]?.agent, key: cards[id]?.key, sends: sends.map(\.nonce))
+        deliveredLost[id] = notice.event?.sends
+        post(notice)
+    }
+
+    nonisolated static func notice(_ sends: [LostSend], in id: SessionID, card: SessionCard?, _ choice: Choice) -> Notice? {
+        guard choice == .trouble || choice == .all, let last = sends.last else { return nil }
+        let unsure = sends.filter(\.isUncertain).count, failed = sends.count - unsure
+        // What may have arrived is never called lost. With both it is not said whose words these are.
+        let words = failed > 0 && unsure > 0 ? "" : RowText.flat(last.text)
+        let text = failed > 0 && unsure > 0 ? "\(failed) 条没发出去，\(unsure) 条待核对"
+            : sends.count > 1 ? unsure > 0 ? "\(unsure) 条消息待核对" : "\(failed) 条消息没发出去" : unsure > 0 ? "不确定有没有送到" : "没发出去"
+        return Notice(id: id, title: card.map(title) ?? last.title ?? "你的消息", place: card?.mac,
+                      text: words.isEmpty ? text : text + "：" + String(words.prefix(120)), isSend: true)
+    }
+
+    nonisolated private static func title(_ card: SessionCard) -> String {
+        RowText.saysNothing(card.title, card.agent) ? Words.agent(card.agent) : card.title
+    }
+
+    /// `isShared`: another session has the same name. Then it says which one is meant.
+    nonisolated static func notice(_ card: SessionCard, _ choice: Choice, before: [Trail.Step] = [], canOffer: Bool = true, isShared: Bool = false) -> Notice? {
+        guard card.menu != true, choice != .none else { return nil }
+        let title = title(card)
+        let which = !isShared || card.folder.isEmpty ? nil : title == Words.agent(card.agent) ? "在 \(card.folder)" : Words.place(card)
+        let place = which.map { [$0, card.mac].compactMap { $0 }.joined(separator: "，") } ?? card.mac
+        switch card.state {
+        case .needsYou:
+            let words = card.prompt.map { Ask($0, agent: card.agent).summary } ?? "", isOptional = card.hasOptionalQuestion
+            let notice = Notice(id: card.id, title: title, place: place, text: words.isEmpty ? "在等你" : (isOptional ? later : "等你：") + String(words.prefix(160)),
+                                voice: isOptional && choice != .all ? .quiet : .sound)
             return canOffer ? notice.offered(on: card, before: before) : notice
-        case (.done, .all), (.idle, .all):
-            guard card.state == .done || card.end != nil || card.outcome != nil else { return nil }
-            var text = card.outcome != nil ? Words.state(card) : card.hasRemainingWork ? "回复了" : "做完了"
+        case .done, .idle:
+            guard choice != .waiting, card.state == .done || card.end != nil || card.outcome != nil else { return nil }
+            var text = card.outcome != nil ? Words.state(card) : card.hasRemainingWork ? "本轮已回复" : "做完了"
             if let count = card.background, count > 0 { text += "，" + Words.background(count) }
             if let crew = card.crew, crew.running > 0 || crew.waiting > 0 { text += "，" + Words.crew(crew) }
             if card.outcome == nil, let preview = card.preview { text += "：" + String(RowText.flat(preview).prefix(160)) }
-            return Notice(id: card.id, title: title, place: card.mac, text: text, isEnd: true).offered(on: card, before: before)
-        default: return nil
+            let isTrouble = card.outcome == .failed || card.outcome == .limit
+            return Notice(id: card.id, title: title, place: place, text: text, isEnd: true, voice: isTrouble || choice == .all ? .sound : .quiet,
+                          isRoutine: card.outcome == nil).offered(on: card, before: before)
+        case .working, .stopped, .shell: return nil
         }
     }
+
+    nonisolated static let later = "可稍后答："
 }
 
 private extension SessionCard {
@@ -375,7 +491,12 @@ private extension SessionCard {
     /// Older installations stored an identity only on notices with buttons.
     static func event(_ request: UNNotificationRequest) -> NoticeEvent? {
         let content = request.content
-        guard content.userInfo["session"] as? String == request.identifier else { return nil }
+        guard let id = content.userInfo["session"] as? String else { return nil }
+        if request.identifier == Notice.send + id {
+            let event = (content.userInfo["event"] as? Data).flatMap { try? PropertyListDecoder().decode(NoticeEvent.self, from: $0) }
+            return event?.sends == nil ? nil : event
+        }
+        guard id == request.identifier else { return nil }
         if let data = content.userInfo["event"] as? Data,
            let event = try? PropertyListDecoder().decode(NoticeEvent.self, from: data) { return event }
         if let data = content.userInfo["ticket"] as? Data,
@@ -394,6 +515,9 @@ private extension SessionCard {
         let previous = tail
         tail = Task { await previous?.value; await work() }
     }
+
+    /// Said for one that failed and for one that nobody is sure of.
+    static let sendKind = UNNotificationCategory(identifier: "send", actions: [], intentIdentifiers: [], hiddenPreviewsBodyPlaceholder: "有消息可能没送到", options: [])
 
     static func kind(_ id: String, end: Bool, buttons: [NoticeButton]) -> UNNotificationCategory {
         UNNotificationCategory(identifier: id, actions: buttons.map(\.action), intentIdentifiers: [],
@@ -434,9 +558,11 @@ private extension SessionCard {
             content.title = notice.title
             if let place = notice.place { content.subtitle = place }
             content.body = notice.text
-            content.sound = .default
-            content.threadIdentifier = notice.id
-            content.categoryIdentifier = notice.isEnd ? "end" : "wait"
+            content.sound = notice.voice == .sound ? .default : nil
+            // The list takes it without lighting up the screen.
+            content.interruptionLevel = notice.voice == .quiet ? .passive : .active
+            content.threadIdentifier = notice.isRoutine ? "ends" : notice.id
+            content.categoryIdentifier = notice.isSend ? "send" : notice.isEnd ? "end" : "wait"
             var info: [AnyHashable: Any] = ["session": notice.id]
             if let event = notice.event { info["event"] = try? PropertyListEncoder().encode(event) }
             content.userInfo = info
@@ -444,7 +570,8 @@ private extension SessionCard {
                 posted[notice.id] = content.categoryIdentifier
                 reports.remove(notice.id)
                 center.removeDeliveredNotifications(withIdentifiers: [old])
-            } else { reports.insert(notice.id) }
+            } else if notice.isReport { reports.insert(notice.id) }
+            if notice.isSend { posted[notice.requestID] = "send"; await register(Self.sendKind) }
             if let target = notice.target, let mac = notice.mac {
                 let ticket = NoticeTicket(mac: mac, target: target)
                 if let data = try? PropertyListEncoder().encode(ticket), let buttons = try? PropertyListEncoder().encode(notice.buttons),

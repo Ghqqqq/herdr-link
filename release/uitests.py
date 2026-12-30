@@ -36,7 +36,7 @@ FIRST = {"17": "HL-Foundation-17", "duo": "HL-Foundation-Duo"}      # these run 
 USUAL = ("InboxUITests", "AccessUITests", "CloseUITests", "ClearCrewUITests", "ShellUITests", "Shell2UITests", "Shell3UITests",
          "WalkUITests", "WebUITests", "MacsUITests", "AwakeUITests", "PictureUITests", "AskUITests", "DailyUITests",
          "DrawerUITests", "EngineUITests", "FileUITests", "HistoryUITests", "SettingsUITests", "TalkUITests", "TermUITests",
-         "RealDayUITests", "PolishUITests", "TalkLook")
+         "RealDayUITests", "PolishUITests", "TaskUITests", "AfterTurnUITests", "ReadUITests", "TalkLook")
 ALONE = ("WalkUITests/", "WebUITests/testHowLongItTakes", "InboxUITests/testAnsweredCardWaitsForTheFinger", "InboxUITests/testShortOutageMovesNothing")
 DONE = re.compile(r"Test Case '-\[\w+\.(\w+) (\w+)\]' (passed|failed|skipped) \(([\d.]+)")
 WRONG = re.compile(r"error: -\[\w+\.(\w+) (\w+)\] : (.*)")

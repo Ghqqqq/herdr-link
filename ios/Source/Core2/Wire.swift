@@ -39,6 +39,8 @@ struct PhoneMessage: Encodable, Equatable {
     var ref: SessionID?
     var path: String?
     var folderKey: String?
+    /// One of `folders`, instead of the three above.
+    var folder: String?
     /// Old conversations: which ones to list, and the one that a launch goes on with.
     var query: String?
     var after: String?
@@ -58,12 +60,17 @@ struct PhoneMessage: Encodable, Equatable {
     var on: Bool?
     /// The user was told that running work ends with it.
     var working: Bool?
+    /// Close only when nothing unsent stands in the editor on the Mac. An older Mac does not look.
+    var clean: Bool?
     /// Only for the launch of an assistant.
     var access: LaunchAccess?
     var agent: AgentKind?
     var view: Int?
     /// The recipient key of a card, on terminal input that is meant for it alone.
     var to: String?
+    /// “next”: not before the running turn has ended. `target` is the message that is taken back.
+    var when: String?
+    var target: String?
     // How a refused message goes on.
     var sure: Bool?
     var close: Bool?
@@ -76,6 +83,8 @@ struct PhoneMessage: Encodable, Equatable {
     var stableID: String?
     var app: String?
     var items: [Snag]?
+    /// Asks for a body in pages. `after` names the next one.
+    var page: Bool?
 
     func encoded() -> String? {
         guard let data = try? file.map({ try JSONEncoder().encode($0) }) ?? JSONEncoder().encode(self), data.count <= 100 * 1024 else { return nil }
@@ -110,6 +119,7 @@ struct HostMessage: Decodable {
     var hasMore: Bool?
     /// Old conversations. They arrive under `items`, which is something else elsewhere.
     var chats: [PastChat]?
+    var folders: [RecentFolder]?
     var after: String?
     var models: [EngineModel]?
     /// Of a session: in the answer to a question, and to a change.
@@ -167,12 +177,22 @@ struct HostMessage: Decodable {
     var jpeg: String?
     var stableID: String?
     var key: String?
+    /// Where a delivered message went, and what Herdr has lost.
+    var into: String?
+    var health: HerdrHealth?
+    // What was found in a conversation, and one page of a long body.
+    var hits: [FoundText]?
+    var next: String?
+    var from: BodyPage.Start?
+    var tail: String?
+    var cut: Bool?
 
     static func decode(_ text: String) -> Self? {
         guard text.utf8.count <= 2 * 1024 * 1024 else { return nil }
         let data = Data(text.utf8)
         var message = try? JSONDecoder().decode(Self.self, from: data)
         if message == nil || message?.type == "history" || message?.type == "look" { message = PastChat.page(data) ?? MacLook.answer(data) ?? message }
+        if message == nil || message?.type == "folders" { message = RecentFolder.page(data) ?? message }
         if message?.type == "web.file.error" || message?.type == "feed.picture" { message?.fileReason = (try? JSONDecoder().decode(FileReason.self, from: data))?.reason }
         if message == nil || message?.type == "commands" { message = CommandsReply.message(data) ?? message }
         return message
@@ -180,6 +200,52 @@ struct HostMessage: Decodable {
 }
 
 private struct FileReason: Decodable { var reason: String }
+
+/// Never a reason to lose the inbox that it came with.
+struct HerdrHealth: Decodable, Equatable {
+    var herdr: HerdrLoss?
+    private enum CodingKeys: CodingKey { case herdr }
+    init(herdr: HerdrLoss?) { self.herdr = herdr }
+    init(from decoder: Decoder) throws {
+        herdr = try? decoder.container(keyedBy: CodingKeys.self).decode(HerdrLoss.self, forKey: .herdr)
+    }
+}
+
+/// A message in which the words were found.
+struct FoundText: Codable, Equatable, Identifiable {
+    var item: String
+    /// “user” or “assistant”.
+    var role: String
+    var at: Int64?
+    /// One line around the first place.
+    var text: String
+    /// Start and length in UTF-16 units of `text`.
+    var marks: [[Int]]?
+    var id: String { item }
+}
+
+/// One page of a long output or diff, as the Mac sends it.
+struct BodyPage: Equatable {
+    /// Where the page begins, so that it can be drawn alone.
+    struct Start: Codable, Equatable {
+        var file: String?
+        var old: Int?
+        var new: Int?
+        /// In the whole body, from 1.
+        var line: Int?
+    }
+    var body: String
+    var diff: Bool
+    /// On the last page: the record itself holds only a beginning.
+    var truncated = false
+    /// Names the next page. nil: this is the last one.
+    var next: String?
+    var from: Start?
+    /// The true end of an output that has more pages. Only with the first one.
+    var tail: String?
+    /// A single line was too long for a page: it goes on over there, or came from there.
+    var cut = false
+}
 
 /// Its `items` are not those of a conversation.
 private struct CommandsReply: Decodable {

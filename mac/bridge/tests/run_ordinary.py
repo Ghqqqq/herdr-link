@@ -946,6 +946,19 @@ class OrdinaryUse(unittest.TestCase):
                 phone.act("close")
                 self.assertEqual([m for m, _, _ in server.effects], ["pane.close"])
 
+    def test_close_only_when_nothing_is_written(self):
+        """Several at once: a sentence that somebody has begun at the Mac is not thrown away."""
+        for text, clean in ((editor("claude", "half a sentence"), False), (editor("claude", ""), True)):
+            with self.subTest(clean=clean), fixture(real_worker=True, panes={TID: pane(TID, "claude", "idle")},
+                                                    screens={TID: text}) as (phone, server):
+                phone.wait_card(state="idle")
+                if clean:
+                    phone.act("close", clean=True)
+                else:
+                    record = phone.act("close", "rejected", "draft", clean=True)
+                    self.assertIn("没有关闭", record["message"])
+                self.assertEqual([m for m, _, _ in server.effects], ["pane.close"] if clean else [])
+
     def test_sure_agy(self):
         with scripted("agy") as (phone, server, effects, frames):
             odd = "An unfamiliar field\nnew prompt > "

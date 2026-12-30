@@ -13,7 +13,7 @@ TERMINAL = re.compile(r"term_[A-Za-z0-9_-]{1,96}")
 FOCUSED = "@focused"
 NONCE = re.compile(r"[A-Za-z0-9_-]{8,64}")
 AGENTS = {"codex": "Codex", "claude": "Claude Code", "agy": "Antigravity", "shell": "终端"}
-ACTIONS = {"send", "answer", "launch", "rename", "stop", "close", "engine.set", "look.set"}
+ACTIONS = {"send", "send.cancel", "answer", "launch", "rename", "stop", "close", "engine.set", "look.set"}
 LOOK_ITEMS = ("wallpaper", "strength", "sky", "icon")
 LOOK_DEFAULTS = {f"{agent}.{part}" for agent in ("claude", "codex", "agy")
                  for part in ("model", "effort", "access")}
@@ -52,6 +52,14 @@ MESSAGES = {
 
 class Reject(Exception):
     """No effect, unless an earlier step has already been issued."""
+
+
+class Refused(Reject):
+    """The assistant has looked at it and said no. The same again brings nothing."""
+
+
+class WaitTurn(Reject):
+    """No input was accepted. A new turn won the race with a deferred send."""
 
 
 def require(value, code="invalid"):
@@ -99,6 +107,11 @@ def action(message):
     """Ignore extensions and routing metadata. Only these values enter the MAC."""
     kind = message["type"]
     data = dict(type=kind, nonce=nonce(message.get("nonce")))
+    if kind == "send.cancel":
+        return dict(data, ref="@cancel", target=nonce(message.get("target")))
+    if kind == "launch" and "folder" in message:
+        require(not message.keys() & {"ref", "path", "folderKey", "resume", "reopen"})
+        data["folder"] = token(message["folder"])
     if kind == "look.set":
         key, value = message.get("key"), message.get("value")
         require(isinstance(key, str) and (key in LOOK_ITEMS or key in LOOK_DEFAULTS))
@@ -149,6 +162,9 @@ def action(message):
     data["id"] = terminal_id(message.get("id"))
     if kind == "send":
         require(message.get("mode") in ("submit", "fill"))
+        if "when" in message:
+            require(message["when"] == "next" and message["mode"] == "submit")
+            data["when"] = "next"
         require(isinstance(message.get("agent"), str) and message["agent"] in AGENTS)
         for flag in ("sure", "close"):
             if flag in message:
@@ -184,6 +200,10 @@ def action(message):
         require(isinstance(message.get("agent"), str) and message["agent"] in AGENTS)
         require(type(message.get("working")) is bool)
         data.update(agent=message["agent"], key=token(message.get("key")), working=message["working"])
+        if "clean" in message:
+            require(type(message["clean"]) is bool)
+            if message["clean"]:
+                data["clean"] = True
     elif kind == "stop" and "turnAt" in message:
         data["turnAt"] = integer(message["turnAt"])
     elif kind == "answer":
@@ -217,6 +237,10 @@ def result(nonce, status, code="", tid=None, *, kind=None, screen=None, draft=No
            agent=None):
     record = dict(type="result", nonce=nonce, status=status, code=code,
                   message=MESSAGES.get(code, ""))
+    if kind == "send" and status == "delivered" and code in ("turn", "queue", "new"):
+        record.update(code="", into=code)
+    if status == "pending" and code == "waiting":
+        record["message"] = "正在等这一轮结束。"
     if kind == "engine.set":
         if engine is not None:
             record["engine"] = engine
@@ -239,8 +263,6 @@ def result(nonce, status, code="", tid=None, *, kind=None, screen=None, draft=No
             # The terminal can be blocked while its live bottom is
             # unreadable. Never substitute scrollback or invent a key.
             record.setdefault("screen", [])
-    if code == "dropped":
-        record["late"] = True  # the only result that follows a delivered one
     if code == "one_line":
         record["code"] = "invalid"
     if code == "ticks_changed":
@@ -249,6 +271,8 @@ def result(nonce, status, code="", tid=None, *, kind=None, screen=None, draft=No
         record["code"] = "unavailable"
     if code == "at_work":
         record["code"] = "busy"
+    if kind == "close" and code == "draft":
+        record["message"] = "Mac 的输入框里还有没发的字，没有关闭。"
     if kind == "close" and code == "changed":
         record["message"] = "终端里的助手或会话已经变了，没有关闭。"
     if tid:

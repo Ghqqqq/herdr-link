@@ -44,17 +44,35 @@ def _rendered(name):
         return name[:parts[21].start] + "..." if len(parts) > 24 else name
 
 
-def folder_matches(cwd, folder):
+def _could_render(name, folder):
+    name, folder = _nfc(name), _nfc(folder)
+    return folder == name or (folder.endswith("...") and len(folder) >= 24 and name.startswith(folder[:-3]))
+
+
+def folder_match(cwd, folder):
+    """True: confirmed match. False: mismatch. None: unmeasurable on this Python."""
     if not folder.strip() or folder.endswith("…") or not os.path.isabs(cwd):
         return False
     path = Path(os.path.normpath(cwd))
-    if _rendered(path.name) == folder:
+    rendered = _rendered(path.name)
+    if rendered == folder:
         return True
-    if any(_rendered(p.name) == folder for p in path.parents):
+    unknown = rendered is None and _could_render(path.name, folder)
+    parents = [(_rendered(p.name), p.name) for p in path.parents]
+    if any(r == folder or (r is None and _could_render(n, folder)) for r, n in parents):
         from herdr import repository
         root = repository(path)
-        return bool(root and _rendered(root.name) == folder)
-    return False
+        if root:
+            r = _rendered(root.name)
+            if r == folder:
+                return True
+            if r is None and _could_render(root.name, folder):
+                return None
+    return None if unknown else False
+
+
+def folder_matches(cwd, folder):
+    return folder_match(cwd, folder) is True
 
 
 def _title(p, *, exact=True):
@@ -108,6 +126,19 @@ def _generation(root):
             _stamp(str(root) + "/session_index.jsonl"))
 
 
+_reported_columns = set()
+
+
+def _note_columns(path, missing):
+    key = path, _stamp(path), tuple(sorted(missing))
+    if key not in _reported_columns:
+        if len(_reported_columns) >= 32:
+            _reported_columns.clear()
+        _reported_columns.add(key)
+        import trouble
+        trouble.health("codex", "unknown", "send", "columns", key[2])
+
+
 def _threads(root, names, deadline, *, focus=False):
     path = _database(root, _stamp(root))
     if not path:
@@ -128,13 +159,16 @@ def _threads(root, names, deadline, *, focus=False):
         db.set_progress_handler(lambda: monotonic() >= deadline, 1000)
         db.execute("pragma trusted_schema=off")
         columns = {r[1] for r in db.execute("pragma table_info(threads)")}
-        if not {"id", "name", "cwd", "archived", "thread_source"} <= columns:
+        required = {"id", "name", "cwd", "archived", "thread_source"}
+        if not required <= columns:
+            _note_columns(path, ("threads",) if not columns else required - columns)
             raise sqlite3.DatabaseError()
         if focus:
             # A parked namesake can be resumed without a notification. Include
             # unnamed first messages and archived rows, even outside the picker.
             preview = "first_user_message" if "first_user_message" in columns else "title"
             if preview not in columns:
+                _note_columns(path, ("first_user_message", "title"))
                 raise sqlite3.DatabaseError()
             for sid, name, cwd, first in db.execute(
                     f"select id, name, cwd, case when coalesce(name,'')='' then substr({preview},1,2000) end from threads"):
@@ -269,16 +303,32 @@ def _lookup(roots, titles, deadline):
     return result, incomplete
 
 
+def _spoken(text):
+    """What the messages on the screen begin with, by speaker. The composer below them is no
+    message, and the other lines of a draft in it are indented, whatever they begin with."""
+    lines = [line for line in _nfc(text).splitlines() if line.strip().startswith(("• ", "› ")) or line.strip() == "›"]
+    edge = min((len(line) - len(line.lstrip()) for line in lines), default=0)
+    lines = [line.strip() for line in lines if len(line) - len(line.lstrip()) == edge]
+    composer = max((i for i, line in enumerate(lines) if line[0] == "›"), default=len(lines))
+    return {("assistant" if line[0] == "•" else "user", line[2:].strip()) for line in lines[:composer]}
+
+
 def _evidence(text, title, choices, roots, deadline, incomplete=False):
-    """An exact status path or a complete recent message, never recency alone."""
+    return _proof(text, title, choices, roots, deadline, incomplete)[0]
+
+
+def _proof(text, title, choices, roots, deadline, incomplete=False):
+    """The id by an exact status path or a complete recent message, never recency alone,
+    and all ids whose folder stands in the status line."""
+    nothing = None, ()
     # An unreadable namesake can share both the status path and the messages.
     if incomplete or not text or monotonic() >= deadline:
-        return
+        return nothing
     try:
         from history import BAD, Display, codex_log
         from prompts import codex_status_row
     except ImportError:
-        return
+        return nothing
 
     rows = [line.strip() for line in _nfc(text).rstrip().splitlines()]
     # Shortcuts and warnings occupy a separate row below the status.
@@ -291,26 +341,25 @@ def _evidence(text, title, choices, roots, deadline, incomplete=False):
     paths = {sid for sid, cwd in choices.items() if any(
         footer.endswith(" · " + _nfc(path) + " · " + title[0])
         for footer in footers for path in (cwd, display.path(cwd)))}
+    nothing = None, paths
     if len(paths) == 1:
-        return paths.pop()
+        return *paths, paths
     if any(_nfc(os.path.basename(cwd)) != title[1] for cwd in choices.values()):
-        return  # a project label or clipped folder needs an independent path
+        return nothing  # a project label or clipped folder needs an independent path
     # A draft in the last composer is not evidence. A common question in
     # several rollouts must not mask a distinguishing answer, or vice versa.
-    messages = {("assistant", s[2:].strip()) for s in rows if s.startswith("• ")}
-    users = [s[2:].strip() for s in rows if s.startswith("› ")]
-    messages.update(("user", s) for s in users[:-1])
+    messages = _spoken(text)
     matches = {}
     for sid in paths or choices:
         if not messages or monotonic() >= deadline:
-            return
+            return nothing
         try:
             path = _leaf(roots, sid)
             segment = codex_log(path, path.stat().st_size, display)
         except BAD:
-            return
+            return nothing
         if not segment:
-            return
+            return nothing
         for _, _, role, message in segment.messages[-2:]:
             line = _nfc(message).strip()
             if len(line) >= 12 and (role, line) in messages and line != title[0] and "[已隐藏]" not in line:
@@ -318,7 +367,8 @@ def _evidence(text, title, choices, roots, deadline, incomplete=False):
     if matches and monotonic() < deadline:
         common = set.intersection(*matches.values())
         if len(common) == 1:
-            return common.pop()
+            return common.pop(), paths
+    return nothing
 
 
 @dataclass
@@ -562,6 +612,42 @@ def _assign(panes, windows, screen, stores, now):
                 p["codex_pending"] = observed
             if w.choices:
                 p["feed_reason"] = "ambiguous"
+
+
+def _said(roots, sid):
+    from history import Display, codex_log
+    path = _leaf(roots, sid)
+    segment = codex_log(path, path.stat().st_size, Display(roots.home))
+    return {(role, line) for _, _, role, message in segment.messages if len(line := _nfc(message).strip()) >= 12}
+
+
+def namesake(p, sid, screen):
+    """The other conversation of this title that the window proves to show, or None."""
+    from readers import roots
+    title = _title(p)
+    if not title:
+        return
+    try:
+        deadline = monotonic() + .4
+        stores = _stores(roots, os.getenv("HOME"), os.getenv("CODEX_HOME"), os.getenv("HERDR_LINK_CODEX_ROOTS"))
+        found, incomplete = _lookup(stores, {title}, deadline)
+        choices = found.get(title) or {}
+        if len(choices) < 2 or title[0] in incomplete:
+            return
+        text = screen(p, bottom=True).text
+        shown, there = _proof(text, title, choices, stores, deadline)
+        if there and sid in choices and sid not in there:
+            return shown or min(there)  # the folder in the status line is another one
+        if not shown or shown == sid:
+            return
+        # What both have said proves nothing, nor does it when something of the wanted one stands there as well.
+        seen = _spoken(text)
+        wanted, other = (_said(stores, s) for s in (sid, shown))
+        if seen & (wanted - other) or seen & wanted and not seen & (other - wanted):
+            return
+    except Exception:
+        return  # no proof of anything
+    return shown
 
 
 def confirm(p, view):

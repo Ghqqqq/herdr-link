@@ -1,4 +1,5 @@
 import SwiftUI
+import UniformTypeIdentifiers
 
 extension View {
     /// The pictures of one message over the whole screen, beginning with the one that was tapped.
@@ -20,18 +21,33 @@ private struct LooksAtFiles: ViewModifier {
     }
 }
 
-/// A picture on its way to another app, made when it is really wanted.
-private struct PictureExport: Transferable {
-    let data: @Sendable () async throws -> Data
+/// A share can outlive the viewer, or the connection to the Mac.
+struct PictureExport: Transferable {
+    let data: Data
+    let type: UTType
+    private static let other: Set<UTType> = [.png, .gif, .webP, .heic]
+
+    func jpegBytes() throws -> Data {
+        if type == .jpeg { return data }
+        guard let converted = UIImage(data: data)?.jpegData(compressionQuality: 0.92) else { throw LinkIssue.unavailable }
+        return converted
+    }
+
     static var transferRepresentation: some TransferRepresentation {
-        DataRepresentation(exportedContentType: .jpeg) { export in
-            let data = try await export.data()
-            // Others take a JPEG everywhere. One that is none becomes one.
-            if data.starts(with: [0xFF, 0xD8]) { return data }
-            guard let new = UIImage(data: data)?.jpegData(compressionQuality: 0.92) else { throw LinkIssue.unavailable }
-            return new
-        }
-        .suggestedFileName("图片.jpg")
+        DataRepresentation(exportedContentType: .jpeg) { try $0.jpegBytes() }.exportingCondition { !Self.other.contains($0.type) }.suggestedFileName("图片.jpg")
+        DataRepresentation(exportedContentType: .png) { $0.data }.exportingCondition { $0.type == .png }.suggestedFileName("图片.png")
+        DataRepresentation(exportedContentType: .gif) { $0.data }.exportingCondition { $0.type == .gif }.suggestedFileName("图片.gif")
+        DataRepresentation(exportedContentType: .webP) { $0.data }.exportingCondition { $0.type == .webP }.suggestedFileName("图片.webp")
+        DataRepresentation(exportedContentType: .heic) { $0.data }.exportingCondition { $0.type == .heic }.suggestedFileName("图片.heic")
+    }
+
+    /// Re-decodes retained bytes when paging back inside the same viewer session, offline.
+    func decode() async throws -> CGImage {
+        let bytes = data
+        return try await Task.detached(priority: .userInitiated) {
+            guard let image = PictureRules.small(bytes, side: 4096) else { throw LinkIssue.unavailable }
+            return image
+        }.value
     }
 }
 
@@ -43,12 +59,24 @@ struct PictureViewer: View {
         /// What is there at once, until the large one has come.
         let first: @MainActor () -> CGImage?
         let data: @MainActor @Sendable () async throws -> Data
+
+        func load() async throws -> (image: CGImage, export: PictureExport) {
+            let bytes = try await data()
+            // The pixels and the bytes to share must come from the same read.
+            return try await Task.detached(priority: .userInitiated) {
+                guard let image = PictureRules.small(bytes, side: 4096),
+                      let source = CGImageSourceCreateWithData(bytes as CFData, nil),
+                      let type = CGImageSourceGetType(source).flatMap({ UTType($0 as String) }) else { throw LinkIssue.unavailable }
+                return (image, PictureExport(data: bytes, type: type))
+            }.value
+        }
     }
 
     let pages: [Page]
     /// The one that was tapped.
     let first: Page.ID
     @State private var at: Page.ID?
+    @State private var exports: [Page.ID: PictureExport] = [:]
     @Environment(\.dismiss) private var dismiss
 
     var body: some View {
@@ -58,7 +86,7 @@ struct PictureViewer: View {
                 ScrollView(.horizontal) {
                     LazyHStack(spacing: 0) {
                         ForEach(Array(pages.enumerated()), id: \.element.id) { index, page in
-                            PicturePage(page: page, label: "第 \(index + 1) 张，共 \(pages.count) 张") { dismiss() }
+                            PicturePage(page: page, export: $exports[page.id], label: "第 \(index + 1) 张，共 \(pages.count) 张") { dismiss() }
                                 .frame(width: proxy.size.width, height: proxy.size.height)
                         }
                     }
@@ -80,8 +108,8 @@ struct PictureViewer: View {
         .overlay(alignment: .topTrailing) {
             VStack(spacing: Space.s) {
                 IconButton(symbol: "xmark", label: "关闭", id: "closePicture") { dismiss() }.floating(in: Circle(), interactive: true)
-                if let page = pages.first(where: { $0.id == at }) {
-                    ShareLink(item: PictureExport(data: page.data), preview: SharePreview("图片")) { IconGlyph(symbol: "square.and.arrow.up") }
+                if let at, let export = exports[at] {
+                    ShareLink(item: export, preview: SharePreview("图片")) { IconGlyph(symbol: "square.and.arrow.up") }
                         .buttonStyle(.fade).accessibilityLabel("共享或存储").accessibilityIdentifier("sharePicture")
                         .floating(in: Circle(), interactive: true)
                 }
@@ -95,6 +123,7 @@ struct PictureViewer: View {
 
 private struct PicturePage: View {
     let page: PictureViewer.Page
+    @Binding var export: PictureExport?
     let label: String
     let close: () -> Void
     @State private var image: CGImage?
@@ -116,13 +145,17 @@ private struct PicturePage: View {
             }
             .task(id: tries) {
                 guard image == nil else { return }
+                if let existing = export {
+                    if let decoded = try? await existing.decode(), !Task.isCancelled { image = decoded }
+                    return
+                }
                 let late = Task { try? await Task.sleep(for: .milliseconds(500)); if !Task.isCancelled { isLate = true } }
                 defer { late.cancel(); isLate = false }
                 do {
-                    let data = try await page.data()
-                    // Large enough for four times the screen, and never as large as a whole photo.
-                    guard let new = await Task.detached(priority: .userInitiated, operation: { PictureRules.small(data, side: 4096) }).value else { problem = true; return }
-                    image = new
+                    let new = try await page.load()
+                    try Task.checkCancellation()
+                    image = new.image
+                    export = new.export
                 } catch is CancellationError {
                 } catch { problem = true }
             }

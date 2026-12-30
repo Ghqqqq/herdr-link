@@ -540,6 +540,7 @@ def collect(s,look=task_state):
 def word(p):
     """The state of a session in the words of the screen. A question is not a request to confirm."""
     if p.get("outcome"):return OUTCOMES[p["outcome"]]
+    if p["state"]=="needs_you" and p.get("optional"):return "可晚点答"
     if p["state"]=="needs_you" and p.get("prompt") and p["prompt"]["kind"] in ("choice","text"):return "问你"
     return LABELS[p["state"]]
 

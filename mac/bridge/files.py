@@ -341,8 +341,9 @@ class Files:
         with self.db:
             for key in keys:
                 row = self.db.execute("""SELECT day,name,kind,size,dev,ino,modified,changed,created
-                    FROM attachments WHERE token=? AND device=? AND used IS NULL""",
-                                      (digest(key), self.device)).fetchone()
+                    FROM attachments WHERE token=? AND device=? AND (used IS NULL OR used=?)""",
+                                      # A held message that was cut off while it took its files comes again.
+                                      (digest(key), self.device, operation)).fetchone()
                 require(row, "gone")
                 require(0 <= now() - row[-1] < DAY, "expired")
                 day, name, kind, length = row[:4]

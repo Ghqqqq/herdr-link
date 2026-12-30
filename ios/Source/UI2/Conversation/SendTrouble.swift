@@ -47,7 +47,7 @@ struct SendTrouble: Equatable {
             draft = refusal.draft.flatMap { $0.isEmpty ? nil : $0 }
             let ways = refusal.ways(item.deliveryCode)
             if !ways.isEmpty || !screen.isEmpty {
-                reason = Self.sentence(ways)
+                reason = (item.isFill ? "没有填进去。" : "没有发出去。") + Self.sentence(ways)
                 steps = (ways.isEmpty ? [.again(twice: item.mayDuplicate)] : ways.map(Step.go)) + [.putBack, .terminal]
                 return
             }
@@ -62,20 +62,22 @@ struct SendTrouble: Equatable {
         }
     }
 
-    static func warning(_ title: String) -> String {
-        "Mac 上可能已经有这一条。再发到「\(title)」可能会重复。"
+    static func warning(_ title: String, isFill: Bool = false) -> String {
+        "Mac 上可能已经有这一条。再\(isFill ? "填" : "发")到「\(title)」可能会重复。"
     }
 
     private static func sentence(_ ways: [SendWay]) -> String {
         switch ways.first {
-        case .sure: return "没有发出去。Mac 上现在不是平常的输入框"
-        case .close: return "没有发出去。Mac 上还开着一个页面"
-        case .join, .aside: return "没有发出去。Mac 的输入框里还有一段没发的话"
-        case nil: return "没有发出去。Mac 上有别的事要先处理"
+        case .sure: return "Mac 上现在不是平常的输入框"
+        case .close: return "Mac 上还开着一个页面"
+        case .join, .aside: return "Mac 的输入框里还有一段没发的话"
+        case nil: return "Mac 上有别的事要先处理"
         }
     }
 
-    static func title(_ step: Step, code: String?) -> String {
+    /// `isFill`: it was only to be written there, and another try does the same.
+    static func title(_ step: Step, code: String?, isFill: Bool = false) -> String {
+        if isFill, let word = fill(step) { return word }
         switch step {
         case .go(.sure): return "照样发送"
         case .go(.close): return "关掉它再发"
@@ -86,6 +88,19 @@ struct SendTrouble: Equatable {
         case .putBack: return "放回输入框"
         case .discard: return "丢弃"
         case .terminal: return "打开终端"
+        }
+    }
+}
+
+private extension SendTrouble {
+    static func fill(_ step: Step) -> String? {
+        switch step {
+        case .go(.sure), .anyway: return "仍然填入"
+        case .go(.close): return "关掉它再填"
+        case .go(.join): return "接在后面填入"
+        case .go(.aside): return "先放一边，填我的"
+        case .again: return "再填一次"
+        case .putBack, .discard, .terminal: return nil
         }
     }
 }

@@ -26,11 +26,18 @@ import UIKit
     /// where it is when the header grows or shrinks.
     @ObservationIgnored var top: CGFloat? {
         didSet {
-            guard let top, let oldValue, top != oldValue, !sticks, wanted == nil else { return }
+            guard let top, let oldValue, top != oldValue, wanted == nil else { return }
+            if sticks {
+                coming = scroll.map { ($0.bounds.height, top - oldValue) }
+                follow()
+                return DispatchQueue.main.async { [weak self] in self?.coming = nil; self?.follow() }
+            }
             scroll?.contentOffset.y += top - oldValue
             shift = (top - oldValue, CACurrentMediaTime())
         }
     }
+    /// The page gets its new height only after the header has moved, and tells nobody. The end has to be right in the same picture.
+    @ObservationIgnored private var coming: (height: CGFloat, less: CGFloat)?
     /// Not everything down to the newest message is laid out yet, so the end is not the end.
     @ObservationIgnored var isPart = false {
         didSet { if oldValue != isPart { report() } }
@@ -42,7 +49,11 @@ import UIKit
     private static let readingDistance: CGFloat = 90
     @ObservationIgnored private var anchor: String?
     @ObservationIgnored private var isMoving = false
+    /// The page follows its rows just now, and only some of them have said where they are.
+    @ObservationIgnored private var isShifting = false
     @ObservationIgnored private var marks: [String: WeakView] = [:]
+    /// The words that somebody looked for. One message can have them many times.
+    @ObservationIgnored private let words = NSHashTable<FeedProbe.ProbeView>.weakObjects()
     /// Where the rows are in the feed, and where the upper edge of the page was last.
     @ObservationIgnored private var rows: [String: CGRect] = [:]
     @ObservationIgnored private var edge: CGFloat = 0
@@ -119,7 +130,9 @@ import UIKit
         if anchor == row, let old = rows[row] {
             anchor = nil
             if wanted == nil, !sticks, abs(frame.minY - old.minY) > 0.5 {
+                isShifting = true
                 scroll?.contentOffset.y += frame.minY - old.minY
+                isShifting = false
             }
         }
         rows[row] = frame
@@ -131,6 +144,7 @@ import UIKit
     func forget(_ row: String) { rows[row] = nil }
     var hasRows: Bool { !rows.isEmpty }
     func height(of row: String) -> CGFloat { rows[row]?.height ?? 0 }
+    var room: CGFloat? { scroll?.bounds.height }
 
     private func settle() {
         guard let wanted, let scroll, let row = rows[wanted.row] else { return }
@@ -152,7 +166,30 @@ import UIKit
         #endif
     }
 
-    fileprivate func attach(_ view: UIView, as name: String) { marks[name] = WeakView(view: view) }
+    /// The one before can still be on its way out. So a mark that moves has the name of its row.
+    fileprivate func attach(_ view: UIView, as name: String) {
+        if marks[name] == nil { marks = marks.filter { $0.value.view != nil } }
+        marks[name] = WeakView(view: view)
+    }
+
+    fileprivate func attachWords(_ view: FeedProbe.ProbeView) { words.add(view) }
+
+    /// How far below the beginning of a marked row the words are that somebody looked for, the first ones that can be
+    /// seen. A long line of code moves sideways to them. nil: no text of it has them.
+    func depth(ofWordsIn name: String) -> CGFloat? {
+        guard let scroll, let row = marks[name]?.view, row.window != nil else { return nil }
+        let places = words.allObjects.filter { $0.isDescendant(of: scroll) }.map { (view: $0, y: $0.convert(CGPoint.zero, to: row).y) }
+        guard let first = places.min(by: { ($0.view.isBehind == true ? 1 : 0, $0.y) < ($1.view.isBehind == true ? 1 : 0, $1.y) }) else { return nil }
+        var view = first.view.superview
+        while let current = view, current !== scroll {
+            view = current.superview
+            guard let side = current as? UIScrollView else { continue }
+            let x = first.view.convert(CGPoint.zero, to: side).x
+            // The key that copies the code lies over the end of the line.
+            if x < side.bounds.minX || x > side.bounds.maxX - 80 { side.contentOffset.x = max(0, min(side.contentSize.width - side.bounds.width, x - side.bounds.width * 0.3)) }
+        }
+        return first.y
+    }
 
     /// Both ends can change in one pass. Only the movement of the
     /// retained row, not the change of total height, belongs above the eye.
@@ -179,12 +216,12 @@ import UIKit
         glide { self.end(scroll) } completion: { self.follow() }
     }
 
-    /// Brings a marked row to the top of the page. False: it is not laid out.
-    @discardableResult func show(_ name: String, animated: Bool = true) -> Bool {
+    /// Brings a marked row to the top of the page, or a place `below` its beginning. False: it is not laid out.
+    @discardableResult func show(_ name: String, below: CGFloat = 0, animated: Bool = true) -> Bool {
         guard let scroll, let view = marks[name]?.view, view.window != nil else { return false }
         let target = { [weak view] () -> CGFloat in
             guard let view else { return scroll.contentOffset.y }
-            let y = view.convert(CGPoint.zero, to: scroll).y - scroll.adjustedContentInset.top - Space.s
+            let y = view.convert(CGPoint.zero, to: scroll).y - scroll.adjustedContentInset.top - Space.s + below
             return min(max(-scroll.adjustedContentInset.top, y), self.end(scroll))
         }
         hold()
@@ -212,7 +249,8 @@ import UIKit
 
     private func end(_ scroll: UIScrollView) -> CGFloat {
         let top = -scroll.adjustedContentInset.top
-        let end = max(top, scroll.contentSize.height + scroll.adjustedContentInset.bottom - scroll.bounds.height)
+        let height = scroll.bounds.height - (coming?.height == scroll.bounds.height ? coming?.less ?? 0 : 0)
+        let end = max(top, scroll.contentSize.height + scroll.adjustedContentInset.bottom - height)
         guard let request, request.minY - 8 + top < end else { return end }
         return max(top, request.minY - 8 + top)
     }
@@ -237,7 +275,8 @@ import UIKit
         guard let scroll, scroll.window != nil else { return }
         if scroll.isDragging { wanted = nil }
         if scroll.bounds.width != width {
-            if width > 0 { keepWords() }
+            // Heard late, after a fold. The rows have said it themselves, or will do so.
+            if width > 0, !isShifting { keepWords() }
             width = scroll.bounds.width
         }
         edge = scroll.contentOffset.y + scroll.adjustedContentInset.top
@@ -274,16 +313,24 @@ struct FeedProbe: UIViewRepresentable {
     let keeper: FeedKeeper
     /// Marks a row that can be shown again. nil: the scroll view itself.
     var name: String?
+    /// Marks words that somebody looked for, and whether they cannot be seen there.
+    var isBehind: Bool?
 
-    func makeUIView(context: Context) -> ProbeView { ProbeView(keeper) }
+    func makeUIView(context: Context) -> ProbeView { ProbeView(keeper, isBehind: isBehind) }
     func updateUIView(_ view: ProbeView, context: Context) {
         if let name { keeper.attach(view, as: name) }
+        if isBehind != nil {
+            view.isBehind = isBehind
+            keeper.attachWords(view)
+        }
     }
 
     final class ProbeView: UIView {
         private let keeper: FeedKeeper
-        init(_ keeper: FeedKeeper) {
+        fileprivate(set) var isBehind: Bool?
+        init(_ keeper: FeedKeeper, isBehind: Bool? = nil) {
             self.keeper = keeper
+            self.isBehind = isBehind
             super.init(frame: .zero)
             isUserInteractionEnabled = false
             isAccessibilityElement = false
@@ -292,6 +339,8 @@ struct FeedProbe: UIViewRepresentable {
 
         override func didMoveToWindow() {
             super.didMoveToWindow()
+            // Words in code are inside of a second scroll view, and that is not the page.
+            guard isBehind == nil else { return }
             var view = superview
             while let current = view, !(current is UIScrollView) { view = current.superview }
             if let scroll = view as? UIScrollView { keeper.attach(scroll) }

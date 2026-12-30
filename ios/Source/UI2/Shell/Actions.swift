@@ -51,6 +51,7 @@ extension Pending {
         reopening = []
         unclear = nil
         ended = []
+        sweep = nil
     }
 
     /// Whether the turn on the screen is still the one that runs. Pure, tested.
@@ -92,6 +93,19 @@ extension Pending {
         guard let card, store.of(card.id).accepts, card.state != .needsYou, card.turn != .idle, !stopping.contains(card.id), chat.draftTarget == .same,
               FeedWords.turn(chat.turn, card, hasRecord: chat.unavailable == nil) == .working,
               !chat.draft.allSatisfy(\.isWhitespace), !History.isAsked(chat.draft), InputRule.issue(chat.draft, submit: true) == nil else { return false }
+        return CommandSearch.called(chat.draft, in: store.commands(in: card.id) ?? [])?.careful != true
+    }
+
+    /// The main turn runs, and the Mac can keep what is written until it has ended.
+    func canSendLater(_ card: SessionCard?, with chat: Conversation) -> Bool {
+        guard let card else { return false }
+        let mac = store.of(card.id), files = mac.files(in: card.id)
+        guard mac.accepts, mac.keepsForLater, card.canReceiveDraft, card.turn != .idle, card.state != .needsYou || card.worksMeanwhile && card.prompt?.freeText != true,
+              !stopping.contains(card.id), !chat.isPreparing, chat.draftTarget == .same,
+              FeedWords.turn(chat.turn, card, hasRecord: chat.unavailable == nil) == .working || card.worksMeanwhile,
+              !chat.draft.allSatisfy(\.isWhitespace) || !files.isEmpty || mac.desk.reading[card.id]?.isEmpty == false,
+              InputRule.issue(chat.draft, submit: true) == nil || chat.draft.isEmpty, FileRules.issue(files) == nil,
+              !AppStore.startsOver(chat.draft), !History.isAsked(chat.draft) else { return false }
         return CommandSearch.called(chat.draft, in: store.commands(in: card.id) ?? [])?.careful != true
     }
 
@@ -162,6 +176,121 @@ extension Pending {
             }
             closing.remove(id)
         }
+    }
+
+    // MARK: Several at once
+
+    /// Stays until somebody has seen what was left open.
+    private(set) var sweep: Sweep?
+    func sweepSeen() { sweep = nil }
+
+    /// Why this one is not closed together with others, asked of the newest list.
+    func obstacle(_ card: SessionCard) -> String? {
+        if closing.contains(card.id) || reopening.contains(card.id) { return "正在关闭或重新打开" }
+        let mac = store.of(card.id)
+        return Finished.obstacle(card, hasDraft: mac.drafts.contains(card.id) || mac.draftFiles[card.id] != nil, hasMessage: mac.holdsMessage(in: card.id))
+            // A check of the link is no outage. The order itself needs a Mac that answers.
+            ?? (mac.isSilent ? "没有连上它的 Mac" : mac.closesSeveral ? nil : "它的 Mac 要先更新，现在只能单独关闭")
+    }
+
+    /// The same for one that was chosen: another conversation in its terminal is not meant.
+    func obstacle(_ now: SessionCard, named seen: SessionCard) -> String? { now.goesOn(with: seen) ? obstacle(now) : "已经换成另一个对话" }
+
+    /// More than one could go. What was left open the last time can still be read.
+    var offersSweep: Bool { sweep != nil || store.sessions.lazy.filter { self.obstacle($0) == nil }.prefix(2).count == 2 }
+
+    /// `seen` are the cards that stood there by name. Each one is looked at again, and is closed with the
+    /// same guard as a single one that rests. One after the other on each Mac, so none has to wait there.
+    func closeTogether(_ seen: [SessionCard], from column: Column) {
+        guard sweep?.isOver != false, !seen.isEmpty else { return }
+        store.snags?.button(["sweep", String(column.rawValue)].hashValue)
+        Haptic.stop.play()
+        let sweep = Sweep(seen.map { Sweep.Row(card: $0, title: title($0)) })
+        self.sweep = sweep
+        UIAccessibility.post(notification: .announcement, argument: "正在关闭")
+        let skipped = Dictionary(seen.compactMap { card in store.card(card.id).flatMap { obstacle($0, named: card) }.map { (card.id, $0) } }) { first, _ in first }
+        for card in seen where skipped[card.id] == nil { closing.insert(card.id) }
+        let macs = seen.reduce(into: [AppStore]()) { list, card in
+            let mac = store.of(card.id)
+            if !list.contains(where: { $0 === mac }) { list.append(mac) }
+        }
+        for mac in macs {
+            let own = seen.filter { store.of($0.id) === mac }, pairing = mac.pairing
+            Task {
+                for card in own {
+                    guard pairing == mac.pairing, self.sweep === sweep else { return }
+                    let state = if let why = skipped[card.id] { Sweep.State.kept(why) } else { await closeOne(card, on: mac, in: sweep) }
+                    if state == .closed, mac.sessions.contains(where: { $0.id == card.id }) { release(card.id, on: mac) } else { closing.remove(card.id) }
+                    sweep.set(card.id, state)
+                }
+                if sweep.isOver { finish(sweep, in: column) }
+            }
+        }
+    }
+
+    private func closeOne(_ seen: SessionCard, on mac: AppStore, in sweep: Sweep) async -> Sweep.State {
+        let id = seen.id
+        func isListed() -> Bool { mac.sessions.contains { $0.id == id } }
+        guard let now = store.card(id) else { return .closed }
+        // It is marked as closing already, and that is no obstacle here.
+        closing.remove(id)
+        if let why = obstacle(now, named: seen) { return .kept(why) }
+        closing.insert(id)
+        ended.insert(id)
+        sweep.set(id, .closing)
+        // Only the Mac sees what stands in the editor there.
+        let pending = mac.close(seen, working: false, clean: true)
+        switch await pending.outcome() {
+        case .done, .sending:
+            // The list without it follows in a moment.
+            for _ in 0..<40 where isListed() { try? await Task.sleep(for: .milliseconds(50)) }
+            return .closed
+        case .rejected(let reason):
+            guard isListed() else { return .closed }
+            ended.remove(id)
+            return .kept(reason)
+        case .unknown:
+            if mac.hasConfirmedInbox, !isListed() { return .closed }
+            ask(about: id, on: mac, in: sweep)
+            return .unsure
+        }
+    }
+
+    /// Nobody has said what became of it. The next list that the Mac confirms does.
+    private func ask(about id: SessionID, on mac: AppStore, in sweep: Sweep) {
+        let last = mac.inboxAt
+        Task {
+            // Somebody may have put the whole answer away meanwhile, or forgotten the Mac.
+            while self.sweep === sweep, mac.inboxAt == last || !mac.hasConfirmedInbox {
+                await withCheckedContinuation { next in
+                    withObservationTracking { _ = mac.inboxAt; _ = mac.hasConfirmedInbox } onChange: { next.resume() }
+                }
+                await Task.yield()
+            }
+            guard self.sweep === sweep else { return }
+            sweep.set(id, mac.sessions.contains { $0.id == id } ? .kept("还开着") : .closed)
+            if !sweep.isWatched, sweep.isDone { self.sweep = nil }
+        }
+    }
+
+    /// The Mac says that it is closed and still lists it. Never leave a row that cannot be used.
+    private func release(_ id: SessionID, on mac: AppStore) {
+        let pairing = mac.pairing
+        Task {
+            try? await Task.sleep(for: .seconds(10))
+            if pairing == mac.pairing { closing.remove(id) }
+        }
+    }
+
+    private func finish(_ sweep: Sweep, in column: Column) {
+        guard self.sweep === sweep else { return }
+        if sweep.isDone { Haptic.success.play() } else { Haptic.failure.play() }
+        let open = sweep.kept + sweep.unsure
+        UIAccessibility.post(notification: .announcement, argument: ([sweep.words] + open.map { "\($0.title) \(Sweep.reason($0) ?? "")" }).joined(separator: "；"))
+        guard !sweep.isWatched else { return }
+        if let first = open.first {
+            toaster.show("\(sweep.words)：\(first.title) \(Sweep.reason(first) ?? "")", symbol: "exclamationmark.triangle", in: column)
+        } else { self.sweep = nil }
     }
 
     /// It has to be at rest for this. While it works the entry stays and says so.

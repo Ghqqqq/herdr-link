@@ -1,5 +1,6 @@
 """Read-only Antigravity and Codex crews. A working directory is never an ownership key."""
 from contextlib import closing, ExitStack
+from functools import lru_cache
 from pathlib import Path
 import re
 import sqlite3
@@ -33,12 +34,23 @@ def _owned(row, sid):
     return (root or (roots and roots[0])) == sid and (not roots or roots[0] == sid)
 
 
-def _index(data, sid):
+def _index(data):
     if type(data.get("version")) is not int or data["version"] != 1:
-        return ()
-    return tuple(row["id"] for row in map(obj, array(data.get("jobs")))
-                 if valid_id(row.get("id")) and _owned(row, sid)
-                 and string(row.get("status")) in _STATES)
+        return {}
+    owners = {}
+    for row in map(obj, array(data.get("jobs"))):
+        roots = array(row.get("conversationRoots"))
+        sid = roots[0] if roots else obj(row.get("conversation")).get("rootId")
+        if (valid_id(sid) and _owned(row, sid) and valid_id(row.get("id"))
+                and string(row.get("status")) in _STATES):
+            owners.setdefault(sid, []).append(row["id"])
+    return {sid: tuple(ids) for sid, ids in owners.items()}
+
+
+@lru_cache(maxsize=8)
+def _indexes(folder):
+    # One generation per plugin root on the crew thread. Never share job contents.
+    return _Cache()
 
 
 def _task(prompt, role):
@@ -413,8 +425,9 @@ class _Store:
         self.detail_cache = _Cache()
 
     def _jobs(self, files):
-        return files.read(self.folder / "index.json",
-                          lambda p: _index(files.json(p, 8 * _MB), self.sid)) or ()
+        path = self.folder / "index.json"
+        owners = _indexes(self.folder).cached(path, files.stamp(path), lambda p: _index(files.json(p, 8 * _MB)))
+        return (owners or {}).get(self.sid, ())
 
     def _children(self, files):
         return _sqlite(files, self.root / "conversation_summaries.db",
@@ -566,6 +579,10 @@ class CodexCrew(AgyCrew):
     """Read native children and codex-fugato jobs for one Codex host thread."""
     store_type = _CodexStore
     source = "codex"
+
+    @property
+    def catching_up(self):
+        return any(log.more for store in self._stores for log in store.native.logs.values())
 
     def poll(self):
         thread_ids = set()

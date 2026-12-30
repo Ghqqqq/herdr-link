@@ -9,7 +9,7 @@ import SwiftUI
         /// The Mac it was meant for, see `AppStore.pairing`.
         var pairing: UUID
         var kind: AgentKind
-        var like: SessionID?
+        /// As it is called on the screen.
         var folder: String
         var text: String
         /// Name of the old conversation that it goes on with.
@@ -27,11 +27,14 @@ import SwiftUI
         get { mac.taskDraft }
         set { if mac.taskDraft != newValue { mac.taskDraft = newValue } }
     }
-    /// The draft for the bar at the bottom of the inbox.
+    /// The draft for the bar at the bottom of the inbox: the one with which the panel opens.
     var draftLine: String? {
-        let line = RowText.flat(draft)
+        // Words for another assistant that nobody has touched are no draft yet.
+        let isHanded = handed.map { $0.draft == mac.task?.id && $0.text == draft } ?? false
+        let line = RowText.flat(isBlank(mac) || isHanded ? mac.otherTasks.first?.text ?? "" : draft)
         return line.isEmpty ? nil : line
     }
+    private func isBlank(_ mac: AppStore) -> Bool { mac.taskDraft.allSatisfy(\.isWhitespace) }
     @ObservationIgnored private let macs: Macs
     @ObservationIgnored private let defaults: UserDefaults
 
@@ -56,25 +59,135 @@ import SwiftUI
     }
 
     /// The panel opens. `owner`: a text went back to its Mac, or there is another reason for this
-    /// one. It counts before the session that is open. Otherwise a task from inside of a session begins on its Mac.
-    func begin(on owner: AppStore?, from id: SessionID?) {
+    /// one. It counts before the session that is open. A text that waits stays on its Mac, with its folder and its
+    /// assistant. Otherwise a task from inside of a session begins on its Mac.
+    /// `isNamed`: the user has named this session for it. A text that was put aside is not brought back for that.
+    func begin(on owner: AppStore?, from id: SessionID?, isNamed: Bool = false) {
         if let owner { target = owner.scope }
-        else if let id { turn(to: macs.of(id)) }
+        else if let id, isBlank(mac) { turn(to: macs.of(id)) }
         // From now on it is this one, also when another session comes to the front meanwhile.
         else { target = mac.scope }
+        if !isNamed, isBlank(mac), let next = mac.otherTasks.first { mac.changeTasks { $0.bringTask(next.id) } }
+        takeUp()
     }
 
-    /// What was written goes along, unless something is waiting there already.
+    // MARK: Drafts
+
+    /// The assistant of the text that is in the panel now.
+    private func takeUp() {
+        if !isBlank(mac), let plan = mac.taskPlan { agent = plan.kind }
+    }
+
+    /// What the text is meant for now. Nil: no folder is chosen, and the one from before stays in mind.
+    func mean(_ folder: Folder?) {
+        let mac = mac, old = mac.taskPlan
+        guard !isBlank(mac) else { if old != nil { mac.taskPlan = nil }; return }
+        let plan = TaskPlan(kind: agent, place: folder?.place ?? old?.place, engine: agent == .shell ? nil : engine(for: agent))
+        if plan != old { mac.taskPlan = plan }
+    }
+
+    /// Model and effort for the text in the panel, as they were chosen for it. Else what this phone uses.
+    func engine(for kind: AgentKind, on other: AppStore? = nil) -> EngineChoice {
+        let mac = other ?? mac, engines = engines(of: mac)
+        guard let plan = mac.taskPlan, plan.kind == kind, let own = plan.engine else { return engines.choice(for: kind) }
+        return engines.fitting(own, for: kind)
+    }
+    func choose(_ engine: EngineChoice, for kind: AgentKind) {
+        engines.choose(engine, for: kind)
+        if mac.taskPlan?.kind == kind { mac.taskPlan?.engine = engine }
+    }
+
+    /// A text that waits beside the one in the panel.
+    struct Other: Identifiable, Hashable {
+        /// Nil: it stands in the panel of another Mac.
+        var draft: TaskDraft.ID?
+        var mac: String
+        var line: String
+        var note: String
+        var id: String { mac + (draft ?? "now") }
+    }
+    var others: [Other] {
+        let now = mac
+        return macs.all.flatMap { one -> [Other] in
+            let owner = macs.several ? macs.title(one) : nil
+            func other(_ text: String, _ plan: TaskPlan?, _ id: String?) -> Other {
+                let place = plan?.place.map { Folder($0).title }
+                let note = [plan.map { Words.agent($0.kind) + (place.map { " 在 " + $0 } ?? "") }, owner]
+                return Other(draft: id, mac: one.scope, line: RowText.flat(text), note: note.compactMap { $0 }.joined(separator: "，"))
+            }
+            return (one === now || isBlank(one) ? [] : [other(one.taskDraft, one.taskPlan, nil)]) + one.otherTasks.map { other($0.text, $0.plan, $0.id) }
+        }
+    }
+
+    /// It stands in the panel now, and the one from there waits.
+    func bring(_ other: Other) {
+        guard let next = macs.all.first(where: { $0.scope == other.mac }), !next.isRestoring else { return }
+        if let id = other.draft { guard next.changeTasks({ $0.bringTask(id) }) else { return } }
+        target = next.scope
+        chose()
+        takeUp()
+    }
+
+    /// An empty panel, and the text waits.
+    func putAside() { mac.changeTasks { $0.putTaskAside() } }
+
+    /// The text goes to the Mac of the session that was named, whatever waits there.
+    func move(to next: AppStore) {
+        let old = mac
+        guard old !== next, !next.isRestoring, let task = old.task, send(task, from: old, to: next) else { return }
+        target = next.scope
+        chose()
+    }
+
+    /// First it lies there, then it goes here. A crash in between leaves two, never none.
+    /// The folder belongs to the other Mac, so what it was meant for does not go along.
+    private func send(_ task: TaskDraft, from old: AppStore, to next: AppStore) -> Bool {
+        guard next.changeTasks({ $0.takeUpTask(TaskDraft(id: task.id, text: task.text)) }) else { return false }
+        old.changeTasks { $0.dropTask(task.id, saying: task.text) }
+        if handed?.draft == task.id { handed?.mac = next.scope }
+        return true
+    }
+
+    /// The words for another assistant as they were put there, the Mac where they lie now, and the own
+    /// draft that had to make room for them, on its Mac.
+    private struct Handed {
+        let draft: TaskDraft.ID, text: String
+        var mac: String
+        let home: String, aside: TaskDraft.ID?
+    }
+    @ObservationIgnored private var handed: Handed?
+
+    /// Somebody else is to go on with this session. The text stands in the panel, and nothing starts by itself.
+    func handOn(_ text: String, from card: SessionCard) -> AppStore? {
+        let mac = macs.of(card.id), last = defaults.string(forKey: "lastAssistant").flatMap(AgentKind.init(rawValue:))
+        guard !mac.isRestoring, let kind = ([last] + [.claude, .codex, .agy]).compactMap({ $0 }).first(where: { $0 != card.agent && $0 != .shell }) else { return nil }
+        let words = TaskDraft(text: text, plan: TaskPlan(kind: kind, place: Folder(card).place, engine: engines(of: mac).choice(for: kind))), own = mac.task?.id
+        guard mac.changeTasks({ $0.takeUpTask(words) }) else { return nil }
+        handed = Handed(draft: words.id, text: text, mac: mac.scope, home: mac.scope, aside: own)
+        chose()
+        return mac
+    }
+
+    /// The panel closes. A text for another assistant that nobody has touched leaves nothing behind.
+    func end() {
+        guard let handed else { return }
+        self.handed = nil
+        // Another Mac may be the one in the panel by now.
+        func lies(on mac: AppStore) -> Bool { ([mac.task].compactMap { $0 } + mac.otherTasks).contains { $0.id == handed.draft && $0.text == handed.text } }
+        if let mac = macs.all.first(where: { $0.scope == handed.mac }), lies(on: mac) { mac.changeTasks { $0.dropTask(handed.draft, saying: handed.text) } }
+        if let own = handed.aside, let mac = macs.all.first(where: { $0.scope == handed.home }), isBlank(mac) { mac.changeTasks { $0.bringTask(own) } }
+    }
+
+    /// What was written goes along, unless something is waiting there already. That one comes with
+    /// its own assistant, before anything of this one could be saved with it.
     func turn(to next: AppStore) {
-        let old = mac, text = old.taskDraft
+        let old = mac
         guard !next.isRestoring else { return }
         target = next.scope
         guard old !== next else { return }
         choosesFor = nil
-        guard !text.isEmpty, next.taskDraft.isEmpty || next.taskDraft == text else { return }
-        // First it lies there, then it goes here. A crash in between leaves two, never none.
-        guard next.keepTask(text) else { return }
-        _ = old.keepTask("")
+        guard let task = old.task, isBlank(next) || next.task?.id == task.id else { return takeUp() }
+        _ = send(task, from: old, to: next)
     }
 
     @ObservationIgnored private var lists: [ObjectIdentifier: Engines] = [:]
@@ -91,6 +204,7 @@ import SwiftUI
     func forget() {
         lists.values.forEach { $0.forget() }
         lists = [:]
+        handed = nil
     }
 
     /// The Mac is forgotten: not even the name of its folder is left.
@@ -162,7 +276,7 @@ import SwiftUI
         if mac.isDemo { return demoFolder }
         guard let place = defaults.data(forKey: placeKey(mac)).flatMap({ try? JSONDecoder().decode(Place.self, from: $0) }),
               place.mac == mac.pairedAddress else { return nil }
-        return place.like == nil ? .home : Folder(name: place.name, like: place.like, path: place.path, folderKey: place.folderKey)
+        return place.like == nil && place.path == nil ? .home : Folder(name: place.name, like: place.like, path: place.path, folderKey: place.folderKey)
     }
 
     /// Every Mac has its last folder.
@@ -209,11 +323,12 @@ import SwiftUI
     /// `column`: where the panel was open. It comes back there when the folder has moved.
     /// `usesDraft`: false leaves the text of the panel where it is and only opens a session.
     /// `on`: what was shown to the user. Without it the Mac of the panel.
-    func start(_ kind: AgentKind, in folder: Folder, on shown: AppStore? = nil, from column: Column = .inbox, usesDraft: Bool = true,
-               access said: LaunchAccess? = nil, engine: EngineChoice? = nil, confirmed: FirstCommand? = nil, app: AppModel) -> String? {
+    /// `again`: the second and last time, because the Mac had a new name for the same folder.
+    func start(_ kind: AgentKind, in chosen: Folder, on shown: AppStore? = nil, from column: Column = .inbox, usesDraft: Bool = true,
+               access said: LaunchAccess? = nil, engine: EngineChoice? = nil, confirmed: FirstCommand? = nil, again: Bool = false, app: AppModel) -> String? {
         let mac = shown ?? mac
-        guard choosesFor != mac.pairing, Self.isThere(folder, mac.sessions) else {
-            choosesFor = mac.pairing
+        guard choosesFor != mac.pairing, let folder = Self.now(chosen, mac.sessions, recent: mac.recentFolders) else {
+            mustChoose(on: mac, because: Self.moved)
             return Self.moved
         }
         // Without a task the session is only opened, and the first words follow there.
@@ -221,20 +336,29 @@ import SwiftUI
         if !text.isEmpty, let question = question(kind, on: mac), question != confirmed {
             return "请先确认是否发送 \(question.command.name)"
         }
-        let before = app.router.route, era = app.era
-        let pending = mac.launch(kind, like: folder.like, path: folder.sent, folderKey: folder.folderKey,
-                                 text: text.isEmpty ? nil : text, access: said ?? access(for: kind, on: mac),
-                                 engine: kind == .shell ? EngineChoice() : engine ?? engines(of: mac).choice(for: kind))
+        let before = app.router.route, era = app.era, since = ContinuousClock.now, line = mac.line, draft = text.isEmpty ? nil : mac.task?.id
+        /// It is in the panel again, as it was ordered.
+        func isBack() -> Bool { text.isEmpty || mac.task?.id == draft }
+        let access = said ?? access(for: kind, on: mac), engine = kind == .shell ? EngineChoice() : engine ?? self.engine(for: kind, on: mac)
+        let plan = TaskPlan(kind: kind, place: folder.place, engine: kind == .shell ? nil : engine), words = text.isEmpty ? nil : text
+        let pending: Pending
+        if let recent = folder.isRecent ? Self.recent(folder, in: mac.recentFolders) : nil {
+            pending = mac.launch(kind, in: recent, text: words, access: access, engine: engine, plan: plan)
+        } else {
+            pending = mac.launch(kind, like: folder.like, path: folder.sent, folderKey: folder.folderKey, text: words, access: access, engine: engine, plan: plan)
+        }
         if case .rejected(let reason) = pending.state {
             Haptic.failure.play()
             guard pending.code == "changed" else { return reason }
-            choosesFor = mac.pairing
+            mustChoose(on: mac, because: Self.moved)
             return Self.moved
         }
-        Haptic.send.play()
+        if !again { Haptic.send.play() }
+        // It is somebody's order now, and may come back.
+        if let draft, handed?.draft == draft { handed = nil }
         if isBlank, usesDraft { mac.taskDraft = "" }
         remember(folder, on: mac)
-        let item = Item(pairing: mac.pairing, kind: kind, like: folder.like, folder: folder.name, text: text, mac: macs.several ? macs.title(mac) : nil)
+        let item = Item(pairing: mac.pairing, kind: kind, folder: folder.title, text: text, mac: macs.several ? macs.title(mac) : nil)
         items.append(item)
         Task {
             let outcome = await pending.outcome()
@@ -252,20 +376,28 @@ import SwiftUI
                 }
                 await watch(pending, id: id, on: mac, app: app)
             case .rejected, .unknown:
+                // The Mac has made new names for its folders, and nothing was created. The same one again, once,
+                // and only at once and on the same connection: after a gap somebody may have gone on without it.
+                if outcome != .unknown, pending.code == "gone", folder.isRecent, !again, line == mac.line, since.duration(to: .now) < .seconds(5), await mac.loadFolders(),
+                   line == mac.line, item.pairing == mac.pairing, era == app.era, isBack(), text.isEmpty || mac.taskDraft == text,
+                   start(kind, in: folder, on: mac, from: column, usesDraft: !text.isEmpty, access: access, engine: engine, confirmed: confirmed, again: true, app: app) == nil { return }
                 Haptic.failure.play()
-                // The session stood in another folder. The core has put the text back
-                // into the panel. Everything else has an issue in the inbox.
-                guard outcome != .unknown, pending.code == "changed" else { return }
-                choosesFor = mac.pairing
+                // The session stood in another folder, or the folder is not there any more. The core has put
+                // the text back. Everything else has an issue in the inbox.
+                let isLost = folder.isRecent && ["folder_gone", "gone"].contains(pending.code)
+                guard outcome != .unknown, pending.code == "changed" || isLost else { return }
+                let what = !isLost ? "这个会话换了目录" : pending.code == "gone" ? "没有找到 \(folder.told) 这个目录" : "\(folder.told) 这个目录不在了"
+                // A newer text in the panel has a folder of its own, and nothing is wrong with that one.
+                if isBack() { mustChoose(on: mac, because: what + "，请重新选") } else { lostReason = what + "，请重新选" }
                 // It opens again where it was, but not when the user has gone
                 // somewhere else or has begun something else.
                 if app.router.route == before {
-                    ask(for: mac, in: column)
+                    ask(for: mac, in: column, with: draft)
                     try? await Task.sleep(for: .milliseconds(80))
                     if comeback == nil { return }
                     comeback = nil
                 }
-                app.toaster.show(text.isEmpty ? "这个会话换了目录，没有新建" : "这个会话换了目录，任务没有开始。文字还在“新任务”里", symbol: "exclamationmark.triangle",
+                app.toaster.show(text.isEmpty ? what + "，没有新建" : what + "，任务没有开始。文字还在“新任务”里", symbol: "exclamationmark.triangle",
                                  in: app.router.route.session == nil ? .inbox : .session)
             }
         }
@@ -285,7 +417,8 @@ import SwiftUI
         let mac = mac
         guard mac.accepts, !mustChoose else { return nil }
         let last = defaults.string(forKey: "lastAssistant").flatMap(AgentKind.init(rawValue:)) ?? .claude
-        let folders = Self.folders(mac.sessions), folder = Self.start(folders, sessions: mac.sessions, here: nil, last: lastFolder)
+        let folders = Self.folders(mac.sessions, recent: mac.knowsFolders ? mac.recentFolders : [])
+        let folder = Self.start(folders, sessions: mac.sessions, here: nil, last: lastFolder)
         // Without looking, somebody means the folder of the last time. When that is not open any more, or
         // when nobody can say which one it is, the panel asks.
         guard !Self.isLost(lastFolder, folders), Self.unclear(folder, mac.sessions).isEmpty else { return nil }
@@ -348,19 +481,29 @@ import SwiftUI
     /// before the user has chosen again.
     var mustChoose: Bool { choosesFor == mac.pairing }
     func chose() { if choosesFor != nil { choosesFor = nil } }
+    private func mustChoose(on mac: AppStore, because reason: String) {
+        lostReason = reason
+        choosesFor = mac.pairing
+    }
+    /// Why, in words.
+    private(set) var lostReason = Launches.moved
     /// The next Mac has nothing to do with it.
     private var choosesFor: UUID?
 
     /// The column in which a panel is asked to open again.
     private(set) var comeback: Column?
     @ObservationIgnored private weak var asked: AppStore?
-    private func ask(for mac: AppStore, in column: Column) {
+    @ObservationIgnored private var returned: TaskDraft.ID?
+    private func ask(for mac: AppStore, in column: Column, with draft: TaskDraft.ID? = nil) {
         asked = mac
+        returned = draft
         comeback = column
     }
-    /// It opens now, for this Mac.
+    /// It opens now, for this Mac, with the text that came back.
     @discardableResult func resume() -> AppStore? {
         comeback = nil
+        if let mac = asked, let returned, mac.otherTasks.contains(where: { $0.id == returned }),
+           mac.changeTasks({ $0.bringTask(returned) }) { choosesFor = mac.pairing }
         return asked
     }
     /// Opens the panel, from a place that does not have it.
@@ -402,7 +545,8 @@ import SwiftUI
         let kept = items.filter { item in macs.all.contains { $0.pairing == item.pairing } }
         return kept + macs.all.flatMap { mac in
             mac.restoredStarts.sorted { $0.value.madeAt < $1.value.madeAt }.map { nonce, launch in
-                Item(id: nonce, pairing: mac.pairing, kind: launch.kind, like: launch.ref, folder: launch.path ?? "",
+                Item(id: nonce, pairing: mac.pairing, kind: launch.kind,
+                     folder: launch.plan?.place.map { Folder($0).title } ?? launch.path ?? (launch.ref == nil && launch.title == nil ? Folder.home.title : ""),
                      text: launch.text ?? "", title: launch.title, mac: macs.several ? macs.title(mac) : nil, checking: true)
             }
         }
@@ -436,9 +580,16 @@ import SwiftUI
         var folderKey: String?
         /// Written next to the name when several folders are called the same.
         var parent: String?
-        var id: String { like ?? "home" }
+        /// The Mac's own word for one from before, on this connection. It is never kept.
+        var ref: String?
+        var id: String { like ?? ref ?? path ?? "home" }
+        /// The same for every session in it, where that can be known.
+        var key: String { path ?? id }
+        var isHome: Bool { like == nil && path == nil }
+        /// The Mac knows it from an old conversation. Nobody has to be there.
+        var isRecent: Bool { like == nil && path != nil }
         /// The Mac calls it the same.
-        var title: String { like == nil || name == "~" ? "主目录" : name }
+        var title: String { isHome || name == "~" ? "主目录" : name }
         /// The same where there is no second line: “shop/api”.
         var told: String { parent.map { "\($0)/\(title)" } ?? title }
         static let home = Folder(name: "默认目录", like: nil)
@@ -459,23 +610,70 @@ import SwiftUI
             folderKey = card.folderKey
         }
 
-        func isSame(as other: Folder) -> Bool { name == other.name && path == other.path && folderKey == other.folderKey }
+        init(_ recent: RecentFolder) {
+            self.init(name: recent.name, like: nil, path: recent.path)
+            ref = recent.ref
+        }
+
+        init(_ place: TaskPlan.Place) {
+            self.init(name: place.name, like: place.like, path: place.path, folderKey: place.folderKey)
+            sent = place.sent
+        }
+        var place: TaskPlan.Place { TaskPlan.Place(name: name, like: like, path: path, sent: sent, folderKey: folderKey) }
+
+        /// Of a folder from before only the whole way is known.
+        func isSame(as other: Folder) -> Bool {
+            guard name == other.name, path == other.path else { return false }
+            // A way that was cut can belong to two folders.
+            if path?.hasPrefix("…") == true { return ref != nil && ref == other.ref }
+            return folderKey == other.folderKey || isRecent || other.isRecent
+        }
+
+        /// This way as it is written, or only its end.
+        fileprivate func isAt(_ way: String) -> Bool {
+            guard let path else { return false }
+            let isWhole = way.hasPrefix("~") || way.hasPrefix("/")
+            return path.compare(way, options: [.caseInsensitive, .diacriticInsensitive]) == .orderedSame
+                || !isWhole && path.range(of: "/" + way, options: [.caseInsensitive, .diacriticInsensitive, .anchored, .backwards]) != nil
+        }
     }
 
-    /// The folders of the sessions that exist, latest first. A task can only start
-    /// where the Mac has a session, or at home. Pure, tested.
-    nonisolated static func folders(_ sessions: [SessionCard]) -> [Folder] {
+    /// The folders of the sessions that exist, latest first, then home, then those that
+    /// the Mac knows from before. A task can only start there. Pure, tested.
+    nonisolated static func folders(_ sessions: [SessionCard], recent: [RecentFolder] = []) -> [Folder] {
         var folders: [Folder] = []
         for card in sessions.sorted(by: { ($0.lastAt ?? $0.stateAt) > ($1.lastAt ?? $1.stateAt) }) where !card.folder.isEmpty && card.folder != "~" {
             let next = Folder(card)
             // Clipped folders still need the session submenu to tell them apart.
             if !folders.contains(where: { $0.name == next.name && $0.path == next.path }) { folders.append(next) }
         }
+        let open = folders.count
+        for one in recent where one.path != "~" && !one.name.isEmpty && !one.path.isEmpty {
+            let next = Folder(one)
+            // A session there may say only the end of its way.
+            if !folders[..<open].contains(where: { $0.isSame(as: next) || one.open == true && $0.path == nil && $0.name == next.name }) { folders.append(next) }
+        }
         for index in folders.indices {
             let equal = folders.indices.filter { $0 != index && folders[$0].name == folders[index].name }.compactMap { folders[$0].path }
             if !equal.isEmpty, let path = folders[index].path { folders[index].parent = parent(path, besides: equal) }
         }
-        return folders + [.home]
+        folders.insert(.home, at: open)
+        return folders
+    }
+
+    /// The same folder as the Mac can be told of it now: by the session that was meant, by another one
+    /// there, or by a conversation from before. Nil: nobody can say where it is. Pure, tested.
+    nonisolated static func now(_ folder: Folder, _ sessions: [SessionCard], recent: [RecentFolder] = []) -> Folder? {
+        if folder.isRecent ? self.recent(folder, in: recent) != nil : isThere(folder, sessions) { return folder }
+        guard folder.path != nil else { return nil }
+        return folders(sessions).first(where: folder.isSame) ?? self.recent(folder, in: recent).map { Folder($0) }
+    }
+
+    /// The Mac's word for it: the one that was chosen, or after a new start of the Mac the only one with
+    /// this way. Two that look the same are not guessed between. Pure, tested.
+    nonisolated static func recent(_ folder: Folder, in list: [RecentFolder]) -> RecentFolder? {
+        let same = list.filter { $0.path == folder.path }
+        return same.first { $0.ref == folder.ref } ?? (same.count == 1 && folder.path?.hasPrefix("…") == false ? same[0] : nil)
     }
 
     /// The last task started in a folder that no session is in now. Pure, tested.
@@ -532,13 +730,36 @@ import SwiftUI
         // Somebody may paste a whole path.
         let name = text.split(separator: "/").last.map(String.init) ?? text
         let options: String.CompareOptions = [.caseInsensitive, .diacriticInsensitive]
-        let hits = folders.filter { $0.title.range(of: name, options: options) != nil }
+        var hits = folders.filter { $0.title.range(of: name, options: options) != nil }
+        // “shop” finds the api that is in shop.
+        if hits.isEmpty { hits = folders.filter { $0.parent?.range(of: name, options: options) != nil } }
         let first = hits.filter { $0.title.range(of: name, options: options.union(.anchored)) != nil }
         let list = first + hits.filter { hit in !first.contains(hit) }
-        guard text.contains("/") else { return list }
-        let way = text.hasSuffix("/") ? String(text.dropLast()) : text
-        let exact = list.filter { $0.path?.range(of: way, options: options.union([.anchored, .backwards])) != nil }
+        guard isWay(text) else { return list }
+        let exact = at(text, in: list)
         return exact.isEmpty ? list : exact
+    }
+
+    /// The folders that a written or pasted way leads to. The home of the Mac is told as “~”, and nobody says
+    /// here whose it is: “/Users/anna” stands for it only when nothing is called as it was written. Pure, tested.
+    nonisolated static func at(_ text: String, in folders: [Folder]) -> [Folder] {
+        var way = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        while way.count > 1, way.hasSuffix("/") { way.removeLast() }
+        let written = folders.filter { $0.isAt(way) }
+        let parts = way.split(separator: "/", omittingEmptySubsequences: false)
+        guard written.isEmpty, parts.count > 2, parts[0].isEmpty, parts[1].lowercased() == "users", !parts[2].isEmpty, parts[2].lowercased() != "shared" else { return written }
+        let home = (["~"] + parts.dropFirst(3)).joined(separator: "/")
+        return folders.filter { $0.isAt(home) }
+    }
+
+    /// A path and not a name.
+    nonisolated static func isWay(_ text: String) -> Bool { text.contains("/") }
+
+    /// Which line Return may take: the only one, and for a path only the one that is there. A folder
+    /// that is just called the same has to be tapped. Pure, tested.
+    nonisolated static func certain(_ text: String, in lines: [Folder]) -> Folder? {
+        let sure = isWay(text) ? at(text, in: lines) : lines
+        return sure.count == 1 ? sure[0] : nil
     }
 }
 
@@ -552,7 +773,7 @@ struct LaunchRow: View {
                 Text(launch.title ?? (launch.text.isEmpty ? Words.agent(launch.kind) : RowText.flat(launch.text))).role(.name).foregroundStyle(Tone.ink).lines(1)
                 Text(launch.checking ? "正在向 \(launch.mac ?? "Mac") 核对" : "正在 \(launch.mac ?? "Mac") 上\(launch.title == nil ? "新建" : "打开")").role(.live).foregroundStyle(Tone.dim)
                 if !launch.folder.isEmpty {
-                    Text("\(Words.agent(launch.kind)) 在 \(launch.like == nil && launch.title == nil ? Launches.Folder.home.title : launch.folder)").role(.note).foregroundStyle(Tone.quiet).lines(1)
+                    Text("\(Words.agent(launch.kind)) 在 \(launch.folder)").role(.note).foregroundStyle(Tone.quiet).lines(1)
                 }
             }
             Spacer(minLength: 0)

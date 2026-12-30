@@ -3,9 +3,11 @@ import Foundation
 /// What a command wrote, as a person would have seen it at the end: without
 /// colour codes, with progress lines that replaced each other. Pure, tested.
 enum OutputText {
-    static func clean(_ raw: String) -> String {
+    /// `isPage`: a part of something longer. Empty lines at its ends belong to it, only its last line end does not.
+    static func clean(_ raw: String, isPage: Bool = false) -> String {
+        func done(_ text: String) -> String { isPage ? text.hasSuffix("\n") ? String(text.dropLast()) : text : trimmed(text) }
         var bytes = Array(raw.utf8)
-        guard bytes.contains(where: { $0 < 32 && $0 != 10 }) || bytes.contains(127) || raw.unicodeScalars.contains("\u{9b}") else { return trimmed(raw) }
+        guard bytes.contains(where: { $0 < 32 && $0 != 10 }) || bytes.contains(127) || raw.unicodeScalars.contains("\u{9b}") else { return done(raw) }
         if raw.unicodeScalars.contains("\u{9b}") { bytes = Array(raw.replacingOccurrences(of: "\u{9b}", with: "\u{1b}[").utf8) }
         var out: [UInt8] = []
         out.reserveCapacity(bytes.count)
@@ -35,7 +37,7 @@ enum OutputText {
                 out.append(byte)
             }
         }
-        return trimmed(String(decoding: out, as: UTF8.self))
+        return done(String(decoding: out, as: UTF8.self))
     }
 
     /// Index after an escape sequence that begins before `start`.
@@ -74,6 +76,17 @@ enum OutputText {
         var lines = 0
         /// Something is cut: lines, or the end of very long ones.
         var isCut = false
+        /// Nobody has counted the lines between the two parts.
+        var isLong = false
+
+        /// The first page of an output, and its true end.
+        init(_ page: String, end: String?) {
+            self.init(page, head: end == nil ? 12 : 3, tail: 0)
+            let last = end.map { Preview($0, head: 0, tail: 9) }
+            tail = last.map { $0.tail.isEmpty ? $0.head : $0.tail } ?? ""
+            hidden = 0
+            (isCut, isLong) = (true, true)
+        }
 
         init(_ text: String, head first: Int = 3, tail last: Int = 9, columns: Int = 220) {
             let all = text.split(separator: "\n", omittingEmptySubsequences: false)

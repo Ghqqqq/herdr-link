@@ -42,6 +42,7 @@ from runtime import (
 )
 from settings_page import SettingsPage
 from sky import Sky
+from talk_page import Talks, TalkPage
 
 ERRORS = {"agent_pane_busy": "终端还没准备好，请再试一次",
           "shell_timeout": "新标签页已经打开，但终端还没准备好",
@@ -178,6 +179,8 @@ class Desk:
         self.lastref = ""
         self.previous = None    # the last visit, never the fallback for launches
         self.flows = []         # answers on their way
+        self.talks = Talks(self)        # and replies, with what is not sent yet
+        self.fields = False     # whether the terminal was asked to tell Return with Shift from Return
         self.outcomes = []      # answers that did not arrive, or perhaps did not, each with a number n
         self.told_of = 0
         self.answered = {}      # (terminal id, prompt id) that cannot be answered again -> "sent" or "unclear"
@@ -328,18 +331,20 @@ class Desk:
     def opened(self, pid):
         """The user went to this pane."""
         was, self.active = self.active, pid == PANE
-        if was != self.active:
-            self.shut()
-            self.dirty = True
-            self.follow()
         here = next((p for p in self.s.get("panes", []) if p.get("pane_id") == pid), None)
         if not self.active and here and not home(here):
             if self.lastref != pid:
                 self.place_ = None
             self.lastref = pid
             self.previous = here.get("who")     # a fresh snapshot gets its identities in build
-            if was:
-                self.clear()
+        if was != self.active:
+            self.shut()
+            self.dirty = True
+            if not self.active:
+                self.set_fields(False)
+                if was:
+                    self.clear()
+            self.follow()
         if self.active and not was:
             self.steered = False
 
@@ -626,7 +631,7 @@ class Desk:
         for store in (self.picks, self.queue, self.titles, self.ticked, self.inspected):
             for pid in [k for k in store if k not in panes]:
                 del store[pid]
-        for store in (self.states, self.crews, self.disputes):
+        for store in (self.states, self.crews, self.disputes, self.talks.read):
             for tid in [k for k in store if k not in terminals and k not in self.cards]:
                 del store[tid]
         for tid in [k for k, v in self.crews.items() if v[0] != self.cards.get(k, {}).get("key") or
@@ -700,7 +705,8 @@ class Desk:
             p["crew"] = {k: int(v) for k, v in (card.get("crew") or {}).items()} or None
             if card.get("title") and not p["named"]:
                 p["desk_title"] = clean(card["title"])
-        p["unread"] = p["unread"] and p["state"] in ("done", "idle")
+        p["unread"] = p["unread"] and p["state"] in ("done", "idle") and \
+            not (card and self.talks.read.get(tid) == self.talks.result(card))
         p["title"] = p["desk_title"] = self.titles.get(pid) or p["desk_title"]
         p["since"], p["at"] = self.times(p, card)
         # The next question of the same session is more useful than the receipt of the last one.
@@ -733,8 +739,12 @@ class Desk:
             if result in OUTCOMES:
                 p["unread"] = False
                 line = OUTCOMES[result]+("，"+line if line else "")
-        p["line"] = line
+        draft = self.talks.draft(tid)
+        p["line"] = "草稿："+draft if draft else line
         p["asks"] = " ".join(read(seal(p["prompt"])).summary.split()) if p["prompt"] else ""
+        before = self.row(pid) if self.live is False else None      # a short loss takes the prompts, not the order
+        p["optional"] = bool(p["prompt"] and p["prompt"].get("optional") is True or
+                             p["state"] == "needs_you" and before and before.get("optional"))
 
     def settle_pick(self, p):
         """A new prompt starts at its first option. Only a list whose box was just ticked keeps the place."""
@@ -806,7 +816,8 @@ class Desk:
         for p in (self.rows if everything else self.matches()):
             out[{"needs_you": 0, "working": 1}.get(p["state"], 2)].append(p)
         arrival = lambda p: self.queue[p["pane_id"]][1]
-        out[0].sort(key=arrival)      # first come, first shown: a new request never moves the one being read
+        # What holds up the work comes first, then what can wait. Within each of them first come, first shown.
+        out[0].sort(key=lambda p: (p["optional"], arrival(p)))
         out[1].sort(key=arrival)
         out[2].sort(key=lambda p: (-(p["at"] or 0), arrival(p)))
         return out
@@ -884,7 +895,8 @@ class Desk:
         ids = [p["pane_id"] for p in hits]
         before, held = self.picked, next((p for p in hits if p["pane_id"] == self.picked and p["flow"]), None)
         if not self.steered and not held and not self.renaming:
-            first = next((p for p in hits if p["state"] == "needs_you"), None)
+            first = next((p for p in hits if p["pane_id"] == before and self.being_read(p)), None) or \
+                next((p for p in hits if p["state"] == "needs_you"), None)
             last = next((p for p in hits if p["pane_id"] == self.lastref), None)
             self.picked = (first or last or (hits[0] if hits else {})).get("pane_id", "")
         elif self.picked not in ids:
@@ -894,15 +906,32 @@ class Desk:
         self.spot = ids.index(self.picked) if self.picked in ids else 0
         return hits
 
+    def being_read(self, p):
+        """A request that can wait and is spelled out before the user's eyes. One that comes first leaves it there."""
+        return bool(p["optional"] and p["prompt"] and self.visible() and self.face
+                    and self.face[0] == (p["who"], p["prompt"]["id"]) and self.face[2] is None)
+
     def follow(self):
         """Ask for workers only while somebody can see them: in the page that was drawn last, in front."""
-        if self.client:
+        if self.client and self.talking():
+            # Somebody can read it without the focus, but not behind another tab.
+            self.client.watch(self.subpage.tid if self.active is not False and not self.stale else None, whole=True)
+        elif self.client:
             row = self.page and self.page.crew_of and self.row(self.page.crew_of)
             self.client.watch(row["terminal_id"] if row and self.visible() else None)
+
+    def set_fields(self, on):
+        """Ask the terminal for extended keys only while the reply line is open, and leave it at once."""
+        on = bool(on)
+        if on != self.fields and self.out:
+            self.fields = on
+            self.out.write(ESC+(">1u" if on else "<u"))
+            self.out.flush()
 
     def clear(self):
         self.shut()
         self.subpage = None
+        self.set_fields(False)
         self.writing = None
         self.view = self.renaming = self.draft = self.query = self.filter_kind = self.msg = ""
         self.find = self.loading = False
@@ -910,6 +939,29 @@ class Desk:
         self.first = self.guide_row = 0
         self.validate_selection()
         self.dirty = True
+
+    def talking(self):
+        return isinstance(self.subpage, TalkPage)
+
+    def open_talk(self, row):
+        """The latest answer of a session, and a line to reply. The list behind it stays as it is."""
+        if not row:
+            return
+        if not row["kind"]:
+            self.notify("这里没有助手的回答，按 ↵ 打开" if row["other"] else "终端没有回答可看，按 ↵ 打开")
+            return
+        self.shut()
+        self.picked, self.steered, self.find = row["pane_id"], True, False
+        self.validate_selection()
+        self.msg = ""
+        self.view, self.subpage = "talk", TalkPage(self, row)
+
+    def close_talk(self):
+        self.shut()
+        self.gate.press(time.monotonic())   # a letter of the reply that is still held down answers nothing
+        self.view, self.subpage, self.msg = "", None, ""
+        self.set_fields(False)
+        self.build()
 
     def show(self, which):
         self.clear()
@@ -1064,15 +1116,21 @@ class Desk:
         self.writing = self.write_for = bound
         self.steered = True
 
+    def cut_off(self):
+        """The question that is being answered has gone, or another one stands in its place."""
+        return self.writing is not None and self.write_binding(self.row(self.picked)) != self.writing
+
     def edit_write(self, key, typed=None):
         if key == "esc":
             self.shut()
             self.writing = None
+        elif self.cut_off():
+            if key not in ("enter", "send_write"):
+                return False        # it stays as it was, to be read
+            self.notify("请求已更换，按 Esc 关闭")
         elif key in ("enter", "send_write"):
             row = self.row(self.picked)
-            if not row or self.write_binding(row) != self.writing:
-                self.notify("请求已更换，按 Esc 关闭")
-            elif not self.write_draft.strip():
+            if not self.write_draft.strip():
                 self.notify("请先填写回答")
             elif self.decide():
                 text = self.write_draft
@@ -1162,6 +1220,7 @@ class Desk:
             if self.picked == flow["pane"]:
                 self.shut()
                 self.steered = True
+        changed = self.talks.settle() or changed
         for item in list(self.renames):
             ticket, pid = item
             if ticket.state in ("done", "rejected", "unknown"):
@@ -1180,7 +1239,7 @@ class Desk:
         """The failed answer to the very request that this session shows, or to its last one."""
         if row["state"] != "needs_you":
             return None
-        return next((o for o in reversed(self.outcomes) if o["who"] == row["who"]
+        return next((o for o in reversed(self.outcomes) if o["who"] == row["who"] and o["id"] != "reply"
                      and (not row["prompt"] or o["id"] == row["prompt"]["id"])), None)
 
     def beside(self, outcome):
@@ -1211,6 +1270,7 @@ class Desk:
 
         self.leaving = True
         self.shut()
+        self.set_fields(False)
         self.hands.ask(name, work, *args, then=then, failed=self.failed, limit=limit, again=True, first=True, group="go")
 
     def arrive(self):
@@ -1454,7 +1514,7 @@ class Desk:
 
     def do(self, k):
         # A printable way back avoids the Escape delay of SSH terminals.
-        typing = self.writing or self.renaming or self.find or (isinstance(self.subpage, Remote) and self.subpage.stage == "manual")
+        typing = self.writing or self.renaming or self.find or self.talking() or (isinstance(self.subpage, Remote) and self.subpage.stage == "manual")
         if k in ("q", "Q") and not typing and (self.view or self.subpage or self.filtering()):
             k = "esc"
         cols, rows = size()
@@ -1495,6 +1555,10 @@ class Desk:
                 self.clear()
             else:
                 return False
+            return
+        if self.find and self.view != "dirs" and k in ("tab", "found"):
+            self.shut()
+            self.find = False       # the match stays, and keys mean what they always mean
             return
         if self.find and self.edit_text(k):
             return
@@ -1537,12 +1601,16 @@ class Desk:
                 return
             if k[8:] != self.picked:
                 self.shut()
-            self.picked, self.steered = k[8:], True
+            self.picked, self.steered, self.find = k[8:], True, False
             self.validate_selection()
         elif k.startswith("go:"):
             self.open_shown(self.known.get(k[3:]))
         elif k == "enter":
             self.open_shown(self.aim)
+        elif k in (" ", "talk"):
+            self.open_talk(self.shown(self.aim))
+        elif k.startswith("talk:"):
+            self.open_talk(self.shown(self.known.get(k[5:])))
         elif low in ("x", "noted"):
             self.noted(self.read)
         elif k.startswith("noted:"):
@@ -1676,12 +1744,13 @@ class Desk:
         page = self.page
         if page.spins:
             page = page.turn(self.frame)
-            if page.consent and not intact(page):
+            if page.consent and not page.says and not intact(page):
                 page.consent = None
         if not self.last or (page.hits, page.consent, page.paths, page.known) != \
                 (self.last.hits, self.last.consent, self.last.paths, self.last.known):
             self.frames += 1    # a click may mean something else than before
         page.paint(self.last, self.out)
+        self.set_fields(self.talking() and self.active is not False)
         self.last = self.landing = page
         self.drawn = time.monotonic()
         self.landed()
@@ -1721,7 +1790,8 @@ class Desk:
         """Some bytes from the terminal, which arrived at this time."""
         settled = self.gate.calm(now)
         self.silent, self.heard, self.gate.empty = now-self.heard >= 1, now, None
-        events = decoder.feed(raw, paste_limit=WRITE_BYTES+1) if self.writing else decoder.feed(raw)
+        decoder.fields = self.talking() or self.fields
+        events = decoder.feed(raw, paste_limit=WRITE_BYTES+1) if self.writing or decoder.fields else decoder.feed(raw)
         self.take_input(events, settled, decoder.older)
 
     def take_input(self, events, settled=False, older=0):
@@ -1731,7 +1801,7 @@ class Desk:
         if older is not None:
             self.settled = settled
         for i, event in enumerate(events):
-            if event[0] == "mouse" and moved:
+            if event[0] == "mouse" and moved and not (self.talking() and event[1][0] in (64, 65)):
                 continue        # it was meant for the page before the keys in front of it
             before, self.dirty = self.dirty, False
             try:
@@ -1772,11 +1842,16 @@ class Desk:
             if frame is None or frame != self.view_now() or not (0 <= x < self.last.w and 0 <= y < self.last.h):
                 return
             data = "up" if button == 64 else "down" if button == 65 else self.last.click(x, y) if button == 0 else None
+            if self.talking() and button in (64, 65):
+                data = "wheel"+data
         self.clicked = op == "mouse"
-        decides = data in ("enter", "send_write") if self.writing else isinstance(data, str) and (
+        if op == "alt" and self.talking():
+            op, data = "key", dict(enter="newline", back="wordback", b="wordleft", f="wordright").get(data)
+        decides = data in ("enter", "send_write", "send_note") if self.writing or self.talking() else isinstance(data, str) and (
             data in ANSWERS or data.startswith("pick:"))
         if op in ("key", "alt", "mouse") and decides:
-            self.quiet = self.gate.press(time.monotonic(), alone and settled)
+            # Every letter of a reply paints a new frame. For whom it is has been in view all the while.
+            self.quiet = self.gate.press(time.monotonic(), alone and (settled or self.talking()))
         elif op in ("key", "mouse") and data in MOVES and alone and self.silent:
             self.barred = False         # a hand is at work again
         if op == "alt" or time.monotonic() < self.handoff:
@@ -1791,6 +1866,8 @@ class Desk:
                 self.dirty = True
             elif self.writing:
                 self.edit_write("", typed=data)
+            elif self.talking():
+                self.subpage.typed(data)
             elif self.find or self.renaming:
                 self.edit_text("", typed=data)
             return
@@ -1852,8 +1929,7 @@ class Desk:
             self.hands.ask("watch", Watch, then=self.watching, failed=lambda _: None, drop=lambda watch: watch.close())
         self.read_files()
         for hand in self.usage_hands.values():
-            if hand.holds("usage"):
-                hand.take()
+            hand.take()         # also when nothing is open: a bell that nobody hears keeps the loop awake
         visible = self.visible() and self.view in ("", "accounts")
         for kind, age in self.usage_schedule.due(visible, now).items():
             self.refresh_usage(kind, age)
@@ -1936,23 +2012,36 @@ class Desk:
     def run(self):
         saved = termios.tcgetattr(0)
         decoder = Decoder(view=self.view_now)
-        # Wake select immediately on SIGWINCH even when Python restarts interrupted reads.
+        # Wake select immediately on signals even when Python restarts interrupted reads.
         wake_r, wake_w = os.pipe()
         os.set_blocking(wake_r, False)
         os.set_blocking(wake_w, False)
         oldfd = signal.set_wakeup_fd(wake_w)
-        signal.signal(signal.SIGWINCH, lambda *_: None)
+        stopping = False
+
+        def stop(*_):
+            nonlocal stopping
+            stopping = True
+
+        handlers = [(signal.SIGWINCH, lambda *_: None)]
+        for name in ("SIGTERM", "SIGHUP"):
+            if hasattr(signal, name):
+                handlers.append((getattr(signal, name), stop))
+        old_signals = [(sig, signal.signal(sig, fn)) for sig, fn in handlers]
         tty.setraw(0)
-        self.request(time.monotonic())      # the sessions first
-        self.hands.ask("preferences", preferences, then=self.prefer, failed=lambda _: None)
-        self.hands.ask("folders", usual_folders, then=self.settle_places, failed=lambda _: None)
         self.out = Output(1)
         os.set_blocking(1, False)
         try:
-            self.out.write(ESC+"?1049h"+ESC+"?25l"+ESC+"?7l"+ESC+"?1000h"+ESC+"?1006h"+ESC+"?1004h"+ESC+"?2004h"+ESC+"5 q")
-            self.out.flush()
-            while True:
+            if not stopping:
+                self.request(time.monotonic())      # the sessions first
+                self.hands.ask("preferences", preferences, then=self.prefer, failed=lambda _: None)
+                self.hands.ask("folders", usual_folders, then=self.settle_places, failed=lambda _: None)
+                self.out.write(ESC+"?1049h"+ESC+"?25l"+ESC+"?7l"+ESC+"?1000h"+ESC+"?1006h"+ESC+"?1004h"+ESC+"?2004h"+ESC+"5 q")
+                self.out.flush()
+            while not stopping:
                 wake = self.guarded(self.tick)
+                if stopping:
+                    break
                 if decoder.pending:
                     wake = min(wake, decoder.deadline)
                 if not select.select([0], [], [], 0)[0]:
@@ -1960,6 +2049,8 @@ class Desk:
                 sources = [0, wake_r, self.hands, *self.usage_hands.values()]+[x for x in (self.client, self.watch, self.link) if x is not None]
                 ready, writable, _ = select.select(sources, [1] if self.out.left else [], [],
                                                    max(.001, wake-time.monotonic()))
+                if stopping:
+                    break
                 now = time.monotonic()
                 if writable:
                     self.out.flush()
@@ -1991,14 +2082,29 @@ class Desk:
         finally:
             try:
                 self.close()
-                os.set_blocking(1, True)
-                self.out.write(ESC+"0 q"+ESC+"?2004l"+ESC+"?1004l"+ESC+"?1006l"+ESC+"?1000l"+ESC+"?7h"+ESC+"?25h"+ESC+"?1049l")
-                self.out.flush()
+                try:
+                    if self.out.left:
+                        self.out.left = bytearray()
+                        self.out.write(ESC+"?2026l")
+                    self.set_fields(False)
+                    self.out.write(ESC+"0 q"+ESC+"?2004l"+ESC+"?1004l"+ESC+"?1006l"+ESC+"?1000l"+ESC+"?7h"+ESC+"?25h"+ESC+"?1049l")
+                    end = time.monotonic()+.2
+                    while self.out.left and select.select([], [1], [], max(0, end-time.monotonic()))[1]:
+                        self.out.flush()
+                except OSError:
+                    pass
             finally:
+                for sig, old in old_signals:
+                    if old is not None:
+                        signal.signal(sig, old)
                 signal.set_wakeup_fd(oldfd)
                 os.close(wake_r)
                 os.close(wake_w)
-                termios.tcsetattr(0, termios.TCSADRAIN, saved)
+                try:
+                    os.set_blocking(1, True)
+                    termios.tcsetattr(0, getattr(termios, "TCSANOW", termios.TCSADRAIN), saved)
+                except (OSError, getattr(termios, "error", OSError)):
+                    pass
 
     def close(self):
         """The end. Nothing that was asked for starts any more."""

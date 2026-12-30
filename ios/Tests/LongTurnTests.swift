@@ -23,7 +23,11 @@ final class LongTurnTests: XCTestCase {
             XCTAssertEqual(request.before, "t\(number)-0")
             XCTAssertEqual(request.limit, 60)
             number += 1
-            if pages == 2, number == 2 { memory.toggle("group-t1-0") }
+            // All of its steps, or it is a few lines high and there is nothing to jump over.
+            if pages == 2, number == 2 {
+                memory.toggle("group-t1-0")
+                memory.showEarlier("group-t1-0", steps: Self.tools(1, count: 59))
+            }
             let found = number == pages
             let items = found ? [FeedItem(id: "ask", kind: .user, text: "花开了吗？")] + Self.tools(number, count: 1) : Self.tools(number)
             socket?.emit(.init(type: "feed.page", id: request.id, gen: request.gen, items: items, hasMore: !found, nonce: request.nonce))

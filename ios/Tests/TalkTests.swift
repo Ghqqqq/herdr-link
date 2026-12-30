@@ -139,14 +139,29 @@ final class TalkTests: XCTestCase {
 
     func testFileLinksBecomeNames() {
         let source = MarkdownSource.plainLinks
-        XCTAssertEqual(source("改好 [Cache.swift](/Users/anna/a/Cache.swift:42)。"), "改好 `Cache.swift:42`。")
-        XCTAssertEqual(source("[`a.ts`](src/a.ts#L7) [b.ts:3](b.ts:3)"), "`a.ts:7` `b.ts:3`")
-        XCTAssertEqual(source("see [the notes](docs/notes.md)"), "see the notes")
-        // Pages and pictures can be opened on the phone, so they stay links.
+        XCTAssertEqual(source("改好 [Cache.swift](/Users/anna/a/Cache.swift:42)。"), "改好 [Cache.swift:42](macfile://page?path=/Users/anna/a/Cache.swift&line=42)。")
+        XCTAssertEqual(source("[`a.ts`](src/a.ts#L7) [b.ts:3](b.ts:3)"), "[`a.ts:7`](macfile://page?path=src/a.ts&line=7) [b.ts:3](macfile://page?path=b.ts&line=3)")
+        XCTAssertEqual(source("see [the notes](docs/notes.md)"), "see [the notes](macfile://page?path=docs/notes.md)")
+        // Images stay links too, even with no label.
         XCTAssertEqual(source("![](shots/a.png)"), "[a.png](macfile://page?path=shots/a.png)")
         XCTAssertEqual(source("[top](#top)"), "top")
         for text in ["[a](https://a.b/c)", "[a](http://localhost:5173)", "[a](mailto:a@b.c)", "`[a](b.swift)`", "```\n[a](b.swift)\n```", "[a] (b)", "a[0](1", "[ ] task"] { XCTAssertEqual(source(text), text) }
-        XCTAssertEqual(source("```\n[a](b.c)\n```\n[a.c](b/a.c)"), "```\n[a](b.c)\n```\n`a.c`")
+        XCTAssertEqual(source("```\n[a](b.c)\n```\n[a.c](b/a.c)"), "```\n[a](b.c)\n```\n[a.c](macfile://page?path=b/a.c)")
+    }
+
+    func testMarkdownSourceTitlesAndRefusedLinks() {
+        let source = MarkdownSource.plainLinks
+        XCTAssertEqual(source(#"[src/main.py](backend/src/main.py "Backend")"#),
+                       "[src/main.py](macfile://page?path=backend/src/main.py)")
+        XCTAssertEqual(source(#"[src/main.py](<backend/src/main.py> 'Backend')"#),
+                       "[src/main.py](macfile://page?path=backend/src/main.py)")
+        XCTAssertEqual(source(#"[src/main.py](/etc/hosts)"#), "[src/main.py](/etc/hosts)")
+        for (sample, wantCode) in [(#"[src/main.py](/etc/hosts)"#, false), (#"[`src/main.py`](/etc/hosts)"#, true)] {
+            guard case .paragraph(let text)? = MarkdownPages.blocks(sample).first?.kind else { return XCTFail(sample) }
+            XCTAssertEqual(String(text.characters).replacingOccurrences(of: "\u{2060}", with: ""), "src/main.py", sample)
+            XCTAssertTrue(text.runs.allSatisfy { $0.link == nil }, sample)
+            XCTAssertEqual(text.runs.contains { $0.inlinePresentationIntent?.contains(.code) == true }, wantCode, sample)
+        }
     }
 
     func testMarkdownForTheScreen() {
@@ -163,6 +178,14 @@ final class TalkTests: XCTestCase {
         XCTAssertEqual(table.rows.map(\.count), [2, 2])
         XCTAssertEqual(String(table.rows[0][0].characters), "1\n2")
         XCTAssertNil(table.source)
+    }
+
+    func testMarkdownProseAngleBracketsStayVerbatim() {
+        for sample in ["Add #include <stdio.h>", "Usage: convert <input.json> <output.csv>"] {
+            guard case .paragraph(let text)? = MarkdownPages.blocks(sample).first?.kind else { return XCTFail(sample) }
+            XCTAssertEqual(String(text.characters), sample, sample)
+            XCTAssertTrue(text.runs.allSatisfy { $0.link == nil }, sample)
+        }
     }
 
     /// Review 2: 4,000 columns and 15,000 rows with one cell each, in 61 KB.

@@ -39,6 +39,12 @@ import SwiftUI
     /// Goes on behind other apps while something runs, see `Awake`.
     var staysAwake: Bool { didSet { defaults.set(staysAwake, forKey: "staysAwake") } }
     var notices: Herald.Choice { didSet { defaults.set(notices.rawValue, forKey: "notices") } }
+    /// What was read about lost abilities, by program, version and what is missing. The latest ones.
+    private(set) var healthRead: [String] { didSet { defaults.set(healthRead, forKey: "healthRead") } }
+    func readHealth(_ key: String) {
+        guard !healthRead.contains(key) else { return }
+        healthRead = healthRead.suffix(39) + [key]
+    }
     /// What is said again and again, in the order of the user.
     var phrases: [String] { didSet { defaults.set(phrases, forKey: Phrases.key) } }
     @ObservationIgnored private let defaults: UserDefaults
@@ -52,7 +58,8 @@ import SwiftUI
         paper = defaults.string(forKey: "paper").flatMap(Wallpaper.Choice.init(rawValue:)) ?? .mac
         touches = defaults.object(forKey: Haptic.key) as? Bool ?? true
         staysAwake = defaults.object(forKey: "staysAwake") == nil || defaults.bool(forKey: "staysAwake")
-        notices = defaults.string(forKey: "notices").flatMap(Herald.Choice.init(rawValue:)) ?? .waiting
+        notices = defaults.string(forKey: "notices").flatMap(Herald.Choice.init(rawValue:)) ?? .trouble
+        healthRead = defaults.stringArray(forKey: "healthRead") ?? []
         phrases = defaults.stringArray(forKey: Phrases.key) ?? Phrases.first
     }
 }

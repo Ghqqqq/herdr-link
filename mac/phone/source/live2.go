@@ -833,7 +833,7 @@ func (c *live2Conn) send(kind string, data []byte) {
 	}
 	fifo := &q.control
 	switch kind {
-	case "term.frame", "term.history", "feed.page", "feed.peek", "feed.detail", "feed.picture", "crew.detail", "look.picture":
+	case "term.frame", "term.history", "feed.page", "feed.found", "feed.around", "feed.peek", "feed.detail", "feed.picture", "crew.detail", "look.picture":
 		fifo = &q.bulk
 	}
 	space := v2QueueLimit - fifo.bytes - len(data)

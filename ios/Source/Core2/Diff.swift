@@ -38,9 +38,11 @@ enum Diff {
         var noNewline = false
     }
 
-    static func parse(_ source: String) -> [File] {
+    /// `start`: a page from the middle of a longer diff. Its first lines have no header, they go on here.
+    static func parse(_ source: String, from start: BodyPage.Start? = nil) -> [File] {
         var input = source
         var parser = Parser()
+        if let start, let old = start.old, let new = start.new { parser.goOn(in: start.file, old, new, id: source.utf8.count) }
         input.withUTF8 { (bytes: UnsafeBufferPointer<UInt8>) -> Void in
             guard let base = bytes.baseAddress else { return }
             var start = 0
@@ -49,6 +51,9 @@ enum Diff {
                 let end = lf.map { UnsafeRawPointer(base).distance(to: UnsafeRawPointer($0)) } ?? bytes.count
                 let count = end - start - (end > start && bytes[end - 1] == 13 ? 1 : 0)
                 if count > 0 {
+                    if parser.isOpen, Self.isHeader(bytes, start, end + 1, first: parser.isFresh) {
+                        if parser.isFresh { parser.finishHunk() } else { parser.finishFile() }
+                    }
                     parser.read(UnsafeBufferPointer(start: base + start, count: count), at: start)
                 }
                 start = end + 1
@@ -58,7 +63,26 @@ enum Diff {
         return parser.files
     }
 
+    /// In a hunk of unknown length “--- a/x” can also be a deleted line. The two lines below it tell.
+    private static func isHeader(_ bytes: UnsafeBufferPointer<UInt8>, _ start: Int, _ next: Int, first: Bool) -> Bool {
+        func begins(_ place: Int, _ word: StaticString) -> Bool {
+            place + word.utf8CodeUnitCount <= bytes.count && memcmp(bytes.baseAddress! + place, word.utf8Start, word.utf8CodeUnitCount) == 0
+        }
+        if begins(start, "--- ") {
+            // The page may end between them.
+            guard next < bytes.count else { return begins(start, "--- a/") || begins(start, "--- /") }
+            guard begins(next, "+++ ") else { return false }
+            guard let lf = memchr(bytes.baseAddress! + next, 10, bytes.count - next) else { return true }
+            let third = UnsafeRawPointer(bytes.baseAddress!).distance(to: UnsafeRawPointer(lf)) + 1
+            return third < bytes.count ? begins(third, "@@ ") : begins(start, "--- a/") || begins(start, "--- /")
+        }
+        return first && begins(start, "+++ ") && (next < bytes.count ? begins(next, "@@ ") : begins(start, "+++ b/") || begins(start, "+++ /"))
+    }
+
     private struct Parser {
+        /// The page began inside of a hunk, and nobody knows how long that one is.
+        var isOpen = false
+        var isFresh: Bool { hunk?.lines.isEmpty == true }
         var files: [File] = []
         var file = File(id: 0)
         var hunk: Hunk?
@@ -69,7 +93,18 @@ enum Diff {
         var hasFile = false
         var sawOldPath = false
 
+        mutating func goOn(in path: String?, _ old: Int, _ new: Int, id: Int) {
+            beginFile(id)
+            (file.oldPath, file.newPath) = (path, path)
+            (oldNumber, newNumber, oldLeft, newLeft) = (old, new, .max, .max)
+            hunk = Hunk(id: id, header: "", oldStart: old, oldCount: 0, newStart: new, newCount: 0)
+            isOpen = true
+        }
+
         mutating func finishHunk() {
+            if isOpen { (isOpen, oldLeft, newLeft) = (false, 0, 0) }
+            // A page can begin right at a header.
+            if hunk?.header.isEmpty == true, hunk?.lines.isEmpty == true { hunk = nil }
             guard var complete = hunk else { return }
             complete.isTruncated = oldLeft != 0 || newLeft != 0
             file.additions += complete.additions
@@ -79,8 +114,9 @@ enum Diff {
         }
 
         mutating func finishFile() {
+            let isEmpty = isOpen && isFresh
             finishHunk()
-            if hasFile { files.append(file) }
+            if hasFile, !isEmpty { files.append(file) }
             hasFile = false
             sawOldPath = false
         }

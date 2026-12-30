@@ -26,7 +26,7 @@ Words keep 4.5:1 on the ground, on the surface and over the picture. The ground 
 
 ## Marks
 
-`◆` waits for you · `●` running · `○` waiting or idle · `✓` done · `■` stopped · `✗` failed · `❯` you are here. All are in the user's font. `◐` is not: it came from another font, smaller and higher than its neighbours. A mark has a word near it, colour alone says nothing. Running marks breathe between two tones of the accent, they do not turn. Herdr draws its own marks: `●` in the colour of the state, `○` for idle.
+`◆` waits for you · `◇` asks too, but the work goes on · `●` running · `○` waiting or idle · `✓` done · `■` stopped · `✗` failed · `❯` you are here. All are in the user's font. `◐` is not: it came from another font, smaller and higher than its neighbours. A mark has a word near it, colour alone says nothing. Running marks breathe between two tones of the accent, they do not turn. Herdr draws its own marks: `●` in the colour of the state, `○` for idle.
 
 ## Space
 
@@ -40,6 +40,16 @@ Words keep 4.5:1 on the ground, on the surface and over the picture. The ground 
 - The phone layout keeps plain grounds, its fonts are unknown.
 - The QR code on the page 手机 is the one white thing: black on white with its margin, whole or not at all.
 - The strip of sky with its stars, the sun and the outlined animals stays as it was. The user likes it (2026-12-27). It is the one picture on the page, not a box: nothing else may have a ground like it.
+
+## The page of an answer
+
+Space on the home, or a click on what a session has said, opens its latest answer in full (`talk_page.py`). It is one column on the ground: the small animal and three rows about whose answer it is, the text, one row for what happens now, one hairline, the line to write in. No surface and no frame.
+
+- The text is at most 100 cells wide. From 132 columns on the other sessions stand at the left, in the places they have on the home.
+- It begins where the latest answer begins. A new answer moves the view only when the reader has not moved it. What was read stays above it.
+- Headings are bold ink, code and links lavender, an address behind a link quiet. A block of code has a hairline at its left, a table one below its head.
+- The row for what happens now is always there, so nothing shifts when the work ends. A refusal stands there in the tone for wrong, in words, until something is written.
+- Steps between two messages are one quiet row, `· 12 步，改了 3 个文件`.
 
 ## The animals
 

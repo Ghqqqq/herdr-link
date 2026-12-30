@@ -14,6 +14,9 @@ CLICK = .1          # a click arrives within this time, or it is dropped
 LIMIT = 256
 
 NAMES = {"\r": "enter", "\n": "enter", "\x7f": "back", "\b": "back", "\t": "tab", "\x15": "clearline", "\x03": "esc"}
+# What a text field needs besides. Only told while one is open, see Decoder.fields.
+EDITS = {"\x01": "home", "\x05": "end", "\n": "newline", "\x0f": "ctrl-o", "\x17": "wordback"}
+KEYS = {9: "tab", 13: "enter", 27: "esc", 127: "back"}
 ARROWS = {"A": "up", "B": "down", "C": "right", "D": "left", "H": "home", "F": "end"}
 MOUSE = re.compile(r"<(\d{1,4});(\d{1,5});(\d{1,5})")
 END = b"\x1b[201~"
@@ -36,6 +39,7 @@ class Decoder:
         self.began = (float("-inf"), None)      # when the current sequence began, and on which frame
         self.rescue = False     # an Escape of its own inside a paste
         self.told = False       # that this paste does not end
+        self.fields = False     # a text field is open: more keys mean something
         self.older = 0          # how many of the last events began in an earlier read. None: it still goes on
 
     @property
@@ -158,12 +162,40 @@ class Decoder:
                     self.control(self.args.decode("ascii"), c, out)
         elif b < 0x80:
             self.utf.reset()
-            if c in NAMES or b >= 0x20:
+            if self.fields and c in EDITS:
+                out.append(("key", EDITS[c]))
+            elif c in NAMES or b >= 0x20:
                 out.append(("key", NAMES.get(c, c)))
         else:
             text = self.utf.decode(bytes([b]))
             if text:
                 out.append(("key", text))
+
+    def told_apart(self, code, held, out):
+        """A key that a terminal reports together with what is held: Return with Shift is not Return."""
+        mods = held-1
+        if mods & 56:
+            if self.fields and code == 127 and mods & 63 == 8:
+                out.append(("key", "clearline"))
+            return
+        shift, alt, ctrl = (bool(mods & bit) for bit in (1, 2, 4))
+        if not self.fields:
+            if code == 27 or code == 99 and ctrl and not alt:
+                out.append(("key", "esc"))
+            return
+        name = KEYS.get(code)
+        if name:
+            if shift or alt or ctrl:
+                name = {"enter": "newline", "tab": "backtab", "back": "wordback" if alt or ctrl else "back"}.get(name, name)
+            out.append(("key", name))
+        elif ctrl and not alt and 97 <= code <= 122:
+            c = chr(code-96)
+            if c in EDITS or c in NAMES:
+                out.append(("key", EDITS.get(c) or NAMES[c]))
+        elif alt and not ctrl and 32 <= code < 127:
+            out.append(("alt", chr(code)))
+        elif not alt and not ctrl and 32 <= code < 0x110000 and chr(code).isprintable():
+            out.append(("key", chr(code).upper() if shift else chr(code)))
 
     def control(self, args, final, out):
         if final == "~":
@@ -174,6 +206,13 @@ class Decoder:
                 out.append(("key", "pageup" if args == "5" else "pagedown"))
             elif args in ("1", "4", "7", "8"):
                 out.append(("key", "home" if args in ("1", "7") else "end"))
+            elif found := re.fullmatch(r"27;(\d{1,3});(\d{1,7})", args):
+                self.told_apart(int(found[2]), int(found[1]), out)
+        elif final == "u":
+            if found := re.fullmatch(r"(\d{1,7})(?::\d*)*(?:;(\d{1,3})(?::[12])?)?", args):
+                self.told_apart(int(found[1]), int(found[2] or 1), out)
+        elif final == "Z" and self.fields:
+            out.append(("key", "backtab"))
         elif final in "Mm":
             found = MOUSE.fullmatch(args)
             at, frame = self.began
@@ -184,5 +223,6 @@ class Decoder:
                 self.state, self.skip = "skip", 3
         elif final in "IO" and not args:
             out.append(("focus", final == "I"))
-        elif final in ARROWS and re.fullmatch(r"(1;\d{1,2})?", args):
-            out.append(("key", ARROWS[final]))
+        elif final in ARROWS and (found := re.fullmatch(r"(?:1;(\d{1,3}))?", args)):
+            if not (found[1] and (int(found[1])-1) & 56):
+                out.append(("key", ARROWS[final]))

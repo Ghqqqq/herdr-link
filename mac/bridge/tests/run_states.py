@@ -20,7 +20,7 @@ from feeds import Feeds
 from inbox import Inbox
 from readers import Reader
 import run_feed as records
-from run_sessions import ASK, FakeBackend, TID, pane
+from run_sessions import ASK, FakeBackend, TID, pane, scrolled
 from sessions import target
 
 
@@ -546,6 +546,60 @@ class Cards(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(card.get("outcome"), expected)
             ends.add(card["end"])
         self.assertEqual(len(ends), 4)
+
+    async def test_terminal_only_question_stays_needs_you_while_browsing(self):
+        # Finding 1: a provider-reported terminal-only question stays needs_you
+        # even when the user is scrolled up reading history on the Mac.
+        self.window("codex", "working", seq=None)
+        server = SimpleNamespace(backends={}, changed=lambda tid: self.s.bind(server.backends.get(tid)),
+                                 wake=asyncio.Event())
+        conn = SimpleNamespace(unsupported=set(), rpc=AsyncMock())
+        driver = codex_server.CodexBackend(server, conn, target(self.p), "garden")
+        driver._events, driver._ready = None, True
+        browse = scrolled("browse")
+
+        def emit(method, **kwargs):
+            driver.event(method, dict(params=kwargs))
+
+        emit("turn/started", turn=dict(id="turn-1", status="inProgress", items=[]))
+        # Scrolling up with no open question stays working (no false needs_you).
+        self.s.observe(self.p, None, True, ("a", "", False), browse)
+        self.assertEqual(self.card()["state"], "working")
+
+        # Non-blocking secret question (isBlocking=False, isSecret=True): terminal-only.
+        driver.event(codex_server.INPUT, dict(
+            id=8, method=codex_server.INPUT,
+            params=dict(turnId="turn-1", isBlocking=False,
+                        questions=[dict(id="secret", question="Token?", isSecret=True)])))
+        emit("thread/status/changed", status=dict(type="active", activeFlags=["waitingOnUserInput"]))
+        self.assertTrue(driver.terminal_request)
+        self.assertEqual(driver.state, "needs_you")
+        self.assertTrue(self.s.unshown)
+        self.assertFalse(self.s.pending)
+        self.s.observe(self.p, None, True, ("b", "", False), browse)
+        card = self.card()
+        self.assertEqual(card["state"], "needs_you")
+        self.assertNotIn("screen", card)
+        self.assertNotIn("prompt", card)
+
+        # Once resolved, scrolling up returns to working.
+        emit("serverRequest/resolved", requestId=8)
+        emit("thread/status/changed", status=dict(type="active", activeFlags=[]))
+        self.s.observe(self.p, None, True, ("c", "", False), browse)
+        self.assertEqual(self.card()["state"], "working")
+
+        # Blocking secret question while scrolled up also stays needs_you.
+        driver.event(codex_server.INPUT, dict(
+            id=9, method=codex_server.INPUT,
+            params=dict(turnId="turn-1",
+                        questions=[dict(id="secret2", question="Secret?", isSecret=True)])))
+        emit("thread/status/changed", status=dict(type="active", activeFlags=["waitingOnUserInput"]))
+        self.s.observe(self.p, None, True, ("d", "", False), browse)
+        self.assertEqual(self.card()["state"], "needs_you")
+        emit("serverRequest/resolved", requestId=9)
+        emit("thread/status/changed", status=dict(type="active", activeFlags=[]))
+        self.s.observe(self.p, None, True, ("e", "", False), browse)
+        self.assertEqual(self.card()["state"], "working")
 
 
 if __name__ == "__main__":

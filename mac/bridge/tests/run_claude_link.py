@@ -784,6 +784,16 @@ class Link(unittest.IsolatedAsyncioTestCase):
             await fake.close()
             await until(lambda: not b.attached)
 
+    async def test_a_hook_that_stopped_the_message_has_the_last_word(self):
+        fake, b = await self.attach(held=False)
+        for more, final in ((dict(untaken=False), True), ({}, False)):
+            task = asyncio.create_task(b.send("Hello", (), "message1"))
+            sent = await fake.command()
+            fake.send(dict(type="result", id=sent["id"], code="unavailable", **more))
+            with self.subTest(final=final), self.assertRaisesRegex(Reject, "^unavailable$") as caught:
+                await task
+            self.assertEqual(type(caught.exception).__name__ == "Refused", final)
+
     async def test_a_message_dropped_after_all_is_named(self):
         fake, b = await self.attach(dropped=["message1"], status="busy", turn="turn1")
         self.assertEqual(b.dropped, ("message1",))

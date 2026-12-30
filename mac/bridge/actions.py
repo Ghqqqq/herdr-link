@@ -9,9 +9,9 @@ import herdr
 import ledger
 import looks
 from screen import ScreenAction, QUEUE_KEYS, Redraw, paste, steps, turn
-from sessions import SCREEN, SettledElsewhere
+from sessions import SCREEN, SettledElsewhere, elsewhere, target
 import trouble
-from wire import Reject, now, require, result
+from wire import Reject, WaitTurn, now, require, result
 
 
 # Preserve the input helpers imported by the recognizer and evidence suites.
@@ -37,14 +37,58 @@ class Action(ScreenAction):
         # The single SQLite thread serializes lookup and reservation. A
         # second request must not sit behind the whole first operation.
         self.driver = self.inbox.sessions.reserve(self)
+        # Before the first wait: it was written for what the window shows now.
+        self.meant = self.kept = getattr(self.live(), "conversation", None) if self.data.get("when") else None
         self.began = time.monotonic()
         try:
-            saved = await self.worker.persist("reserve", self.data, full)
+            # One step with the reservation, so that no restart finds only half of it.
+            saved = await self.worker.persist("reserve", self.data, full, *([self.meant] if self.meant else []))
         except Exception:
             return result(self.nonce, "unknown", "unavailable", self.target)
         if saved is not None:
+            if self.kind == "send.cancel" and saved.get("status") == "delivered":
+                target = self.data["target"]
+                held = getattr(self.worker, "held_sends", {}).get(target)
+                if held:
+                    held.cancelled.set()
+                    if held.slot:
+                        held.slot.set()
+                else:
+                    cancelled = vars(self.worker).setdefault("cancelled_holds", {})
+                    cancelled[target] = True
+                    while len(cancelled) > 256:
+                        del cancelled[next(iter(cancelled))]
             return saved
+        held_map = None
+        if self.data.get("when"):
+            held_map = vars(self.worker).setdefault("held_sends", {})
+            self.cancelled = asyncio.Event()
+            self.wake = asyncio.Event()
+            self.slot = None
+            self.dispatching = False
+            self.lost = self.refused = None
+            if self.nonce in getattr(self.worker, "cancelled_holds", ()):
+                self.worker.cancelled_holds.pop(self.nonce, None)
+                self.cancelled.set()
+            held_map[self.nonce] = self
         try:
+            if self.data.get("when"):
+                # One that comes again after a restart belongs where it did before.
+                self.meant = self.kept = await self.worker.persist("mean", self.nonce, self.meant)
+            if self.kind == "send.cancel":
+                self.worker.acting.discard(self)
+                tid = await self.worker.persist("recall_target", self.nonce)
+                require(tid, "busy")
+                self.tid = tid
+                self.driver = self.inbox.sessions.reserve(self)
+                require(self.driver is not SCREEN, "busy")
+                self.connected()
+                p = await self.worker.io(herdr.resolve, self.tid)
+                self.connected()
+                await self.driver.cancel(self, p)
+                # The same words, typed at the Mac later, are another message.
+                self.worker.feeds.retire(self.data["target"])
+                return await self.finish("delivered")
             if "reopen" in self.data:
                 from screen_reopen import reopen
                 async with AsyncExitStack() as activity:
@@ -87,11 +131,17 @@ class Action(ScreenAction):
             if self.first and self.target:
                 return await self.finish("delivered", "not_sent")
             code = str(exc) if isinstance(exc, Reject) else "unavailable"
+            if self.kind == "send.cancel" and not self.issued:
+                code = "offline" if self.serial != self.worker.serial else "busy"
+                return await self.finish("rejected", code)
             if self.kind == "send" and code == "unknown_command":
                 return await self.finish("rejected", code)
             if self.kind == "launch" and self.target and code == "busy":
                 return await self.finish("delivered", "busy")
             return await self.finish("unknown" if self.issued else "rejected", code)
+        finally:
+            if held_map is not None:
+                held_map.pop(self.nonce, None)
         return await self.finish("delivered")
 
     async def perform(self, activity):
@@ -106,6 +156,9 @@ class Action(ScreenAction):
                     arbiter.lock(marker, fcntl.LOCK_SH)
                 except BlockingIOError:
                     raise Reject("busy")
+        if self.data.get("when"):
+            await self.take_turn(activity, held=True)
+            return await self.send_next()
         if self.kind in ("send", "rename"):
             # Preserve the order of sends and renames without holding a
             # terminal lock or delaying an answer while the editor repaints.
@@ -131,8 +184,8 @@ class Action(ScreenAction):
         if self.kind in ("stop", "answer"):
             await self.driver.confirm(self, p, first)
 
-    async def take_turn(self, activity):
-        lines = vars(self.worker).setdefault("send_order", {})
+    async def take_turn(self, activity, *, held=False):
+        lines = vars(self.worker).setdefault("held_order" if held else "send_order", {})
         line = lines.setdefault(self.tid, [])
         turn = asyncio.Event()
         line.append(turn)
@@ -149,10 +202,17 @@ class Action(ScreenAction):
             self.worker.acting.discard(self)
             if self.kind == "send":
                 self.check_time()
+                if self.data.get("when"):
+                    self.slot = turn
+                    if held:
+                        await self.tell_waiting(result(self.nonce, "pending", "waiting")["message"])
                 try:
                     await asyncio.wait_for(turn.wait(), (self.data["madeAt"] + 43_200_001 - now()) / 1000)
                 except TimeoutError:
                     raise Reject("expired")
+                finally:
+                    self.slot = None
+                self.check_time()
             else:
                 await turn.wait()
             self.worker.acting.add(self)
@@ -170,10 +230,17 @@ class Action(ScreenAction):
 
     async def wait_for_screen(self, delay, change):
         self.worker.acting.discard(self)
-        left = min(delay, self.wait_until - ledger.elapsed(), self.data["madeAt"] + 43_200_001 - now())
+        left = min(delay, self.data["madeAt"] + 43_200_001 - now())
+        if self.wait_until is not None:
+            left = min(left, self.wait_until - ledger.elapsed())
         self.connected()
         self.check_time()
+        if self.data.get("when") and self.wake.is_set():
+            self.wake.clear()
+            return
         events = [self.worker.stop, self.inbox.resync, self.inbox.check_screens]
+        if self.data.get("when"):
+            events.extend((self.cancelled, self.wake))
         if change:
             events.append(change.finished)
         # The inbox owns these events and clears them itself. An old set
@@ -184,12 +251,119 @@ class Action(ScreenAction):
         finally:
             await cancel_waiters(*reads)
 
-    async def send_when_ready(self, activity):
-        delays = iter((60, 120, 250))
-        initial = None
+    def refresh_driver(self):
+        if self.untouched() and not self.dispatching:
+            self.driver = SCREEN if getattr(self, "screen_only", False) else self.inbox.sessions.reserve(self)
+
+    def short_loss(self):
+        """A held one that the provider has not taken: look again for up to a minute."""
+        if self.refused is None:
+            self.refused = ledger.elapsed()
+        return self.untouched() and ledger.elapsed() - self.refused < 60_000
+
+    def live(self):
+        session = self.inbox.sessions.panes.get(self.tid)
+        return session.driver if session else SCREEN
+
+    def check_meant(self, p):
+        """Hours can pass before a held message goes, and after /clear or /resume at the
+        Mac Herdr names the old conversation until the next message. Only the provider
+        knows what the window shows. Without it a short loss is waited for."""
+        if self.meant is None:
+            return
+        live = self.live()
+        if live is not SCREEN and (self.driver is not SCREEN or live.shows(p)):
+            self.lost = None
+            return
+        if self.lost is None:
+            self.lost = ledger.elapsed()
+        require(ledger.elapsed() - self.lost < 60_000, "changed")
+        if self.untouched():
+            raise WaitTurn("busy")
+        raise Reject("busy")
+
+    def check_next(self, p):
+        live = self.live()
+        if live is not SCREEN:
+            if self.meant is None:
+                self.meant = live.conversation
+            require(live.conversation == self.meant, "changed")
+        session = self.inbox.sessions.panes.get(self.tid)
+        backend = session.backend if session else None
+        queue = (self.driver is not SCREEN and p["kind"] == "codex" and session and session.has("queue")
+                 and bool(backend and backend.turn) and hasattr(backend, "send_next"))
+        running = backend and (backend.turn or backend.state == "working")
+        if self.driver is SCREEN or not session or not session.has("turn"):
+            running = running or turn(p)
+        # A question that can wait is open while the turn goes on. The queue does not take anything then.
+        asks = session and (session.pending or session.locked or session.unshown or backend and backend.requests)
+        if running and (not queue or asks):
+            self.lost = None
+            if self.untouched():
+                raise WaitTurn("busy")
+            raise Reject("busy")
+        self.check_meant(p)
+        require(p["agent_status"] != "blocked" and not (backend and (backend.requests or backend.state == "needs_you"))
+                and not (session and (session.pending or session.locked or session.unshown))
+                and (self.tid not in self.inbox.dialogs or self.data.get("close")
+                     or self.driver is not SCREEN and session and session.browsing(p)), "prompt_pending")
+
+    async def send_next(self):
+        # Only the head checks the turn. While it runs, ordinary sends,
+        # including /clear and /resume, have the whole input lane.
+        self.initial = None
         while True:
             self.connected()
             self.check_time()
+            self.wake.clear()
+            try:
+                try:
+                    p = await self.worker.io(herdr.resolve, self.tid)
+                except (OSError, herdr.ApiError):
+                    pass  # use the ordinary bounded retry below
+                else:
+                    self.check_recipient(p)
+                    if self.initial is None:
+                        self.initial = p
+                    else:
+                        self.check_target(self.initial, p)
+                    self.refresh_driver()
+                    self.check_next(p)
+                async with AsyncExitStack() as ready:
+                    await self.take_turn(ready)
+                    return await self.send_when_ready(ready, self.initial)
+            except WaitTurn:
+                require(self.untouched(), "busy")
+                await self.release_send()
+                if self.meant != self.kept:
+                    self.meant = self.kept = await self.worker.persist("mean", self.nonce, self.meant)
+                self.wait_until = None
+                self.last_view = self.last_draft = self.navigation = self.check_editor = None
+                await self.tell_waiting(result(self.nonce, "pending", "waiting")["message"])
+                await self.wait_for_screen(500, None)
+
+    async def release_send(self):
+        if self.dispatching:
+            req = asyncio.ensure_future(self.worker.persist("dispatch", self.nonce, True))
+            try:
+                ok = await asyncio.shield(req)
+            except asyncio.CancelledError:
+                try:
+                    await req
+                except Exception:
+                    pass
+                self.dispatching = False
+                raise
+            require(ok, "gone")
+            self.dispatching = False
+
+    async def send_when_ready(self, activity, initial=None):
+        delays = iter((60, 120, 250))
+        while True:
+            self.connected()
+            self.check_time()
+            if self.data.get("when"):
+                self.wake.clear()
             change = next((op for op in self.worker.engines.changes if op.tid == self.tid), None)
             checking = True
             try:
@@ -203,11 +377,47 @@ class Action(ScreenAction):
                     self.check_recipient(p)
                     if initial is None:
                         initial = p
+                        if self.data.get("when") and getattr(self, "initial", None) is None:
+                            self.initial = p
                     else:
                         self.check_target(initial, p)
                     require(not await self.worker.io(arbiter.engine_waiting, self.tid), "busy")
                     checking = False
-                    return await self.driver.send(self, p)
+                    if self.data.get("when"):
+                        self.refresh_driver()
+                        self.check_next(p)
+                        dispatched = asyncio.ensure_future(self.worker.persist("dispatch", self.nonce))
+                        try:
+                            ok = await asyncio.shield(dispatched)
+                        except asyncio.CancelledError:
+                            try:
+                                if await dispatched:
+                                    await self.worker.persist("dispatch", self.nonce, True)
+                            except Exception:
+                                pass
+                            raise
+                        require(ok, "gone")
+                        self.dispatching = True
+                    try:
+                        if self.data.get("when"):
+                            self.connected()
+                            self.check_time()
+                            self.check_next(p)
+                        if self.driver is SCREEN:
+                            # The provider knows the conversation also where Herdr names none.
+                            await elsewhere(self, p, getattr(self, "meant", None) or getattr(self.live(), "conversation", None)
+                                            or target(p).session_id)
+                        return await self.driver.send(self, p)
+                    except asyncio.CancelledError:
+                        if self.data.get("when") and self.dispatching and self.untouched():
+                            try:
+                                await self.worker.persist("dispatch", self.nonce, True)
+                            except Exception:
+                                pass
+                            self.dispatching = False
+                        raise
+            except WaitTurn:
+                raise
             except Reject as exc:
                 # Only the screen guard signals a passive refusal. In
                 # particular, never repeat a rejected provider dispatch.
@@ -218,6 +428,8 @@ class Action(ScreenAction):
                 if not checking or not self.untouched():
                     raise
                 self.wait_code = "unavailable"
+            if self.data.get("when"):
+                await self.release_send()
             if self.wait_until is None:
                 self.wait_until = ledger.elapsed() + 8000
                 activity.push_async_callback(cancel_waiters, asyncio.create_task(self.waiting_notice()))
@@ -238,6 +450,8 @@ class Action(ScreenAction):
         if self.text_issued and (status != "delivered" or code):
             self.worker.feeds.retire(self.nonce)
         extra = {}
+        if self.kind == "send" and status == "delivered" and getattr(self, "into", None) in ("turn", "queue", "new"):
+            code = self.into
         if self.kind == "engine.set" and status in ("delivered", "queued"):
             extra["engine"] = self.observed
             extra["agent"] = self.data["agent"]
@@ -250,7 +464,9 @@ class Action(ScreenAction):
         if self.kind == "look.set" and status == "delivered":
             record.update(look=self.look, reload=self.reload)
         try:
-            await self.worker.persist("complete", record, code, self.data)
+            saved = await self.worker.persist("complete", record, code, self.data)
+            if saved:
+                return saved
         except Exception:
             return result(self.nonce, "unknown", "unavailable", self.target)
         return record

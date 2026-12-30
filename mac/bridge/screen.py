@@ -15,12 +15,14 @@ import codex_host
 import codex_server
 from crews import activity
 import engine
+import health
 import screen_files as files
 import herdr
 import looks
 import prompts
+import trouble
 from ledger import elapsed
-from wire import AGENTS, FOCUSED, Reject, now, require, result, terminal_id, typed
+from wire import AGENTS, FOCUSED, Reject, WaitTurn, now, require, result, terminal_id, typed
 
 
 def paste(text):
@@ -222,6 +224,8 @@ class ScreenAction:
         self.connected()
         if self.kind == "send":
             self.check_time()
+            if self.data.get("when") and self.dispatching and getattr(self, "last_target", None):
+                self.check_next(self.last_target)
         if self.inbox is not None:
             session = self.inbox.sessions.panes.get(self.target or self.tid)
             if session:
@@ -246,6 +250,8 @@ class ScreenAction:
                 self.check_input()
             else:
                 self.connected()
+                if method in ("tab.create", "workspace.create") and ("folder" in self.data or "resume" in self.data):
+                    require(os.path.isdir(self.cwd), "folder_gone")
             if self.erase_until is not None:
                 require(elapsed() < self.erase_until, "draft")
             if method == "agent.start":
@@ -291,8 +297,21 @@ class ScreenAction:
             if method in ("tab.create", "workspace.create"):
                 # Resolve after both locks and the executor wait. Never use
                 # the phone's display path as a filesystem location.
-                p, self.previous = herdr.launch_location(None if self.tid == FOCUSED else self.tid,
-                                                         desktop="cwd" in params)
+                if "folder" in self.data:
+                    require(self.worker.history, "gone")
+                    cwd = self.worker.history.folder(self.data["folder"])
+                    snapshot = herdr.api("session.snapshot")["snapshot"]
+                    self.previous = {row.get(k) for row in snapshot["panes"] for k in ("terminal_id", "pane_id")}
+                    workspace = next((row["workspace_id"] for row in herdr._panes(snapshot).values()
+                                      if row["project"] == cwd
+                                      and isinstance(row.get("workspace_id"), str) and row["workspace_id"]),
+                                     snapshot.get("focused_workspace_id"))
+                    require(isinstance(workspace, str) and workspace, "gone")
+                    require(os.path.isdir(cwd), "folder_gone")
+                    p = dict(workspace_id=workspace, project=cwd)
+                else:
+                    p, self.previous = herdr.launch_location(None if self.tid == FOCUSED else self.tid,
+                                                             desktop="cwd" in params)
                 if p:
                     if "folderKey" in self.data:
                         require(arbiter.digest(p["project"]) == self.data["folderKey"], "folder_gone")
@@ -331,6 +350,8 @@ class ScreenAction:
         return not (self.issued or self.text_issued or self.viewer_keys or self.dismissing)
 
     def check_time(self):
+        if self.data.get("when"):
+            require(not self.cancelled.is_set(), "gone")
         require(-300_000 <= now() - self.data["madeAt"] <= 43_200_000, "expired")
         if self.wait_until is not None and self.untouched():
             require(elapsed() < self.wait_until, self.wait_code)
@@ -352,6 +373,8 @@ class ScreenAction:
         require(not expected or current["agent_session"] == expected, "changed")
         self.bound_session = current["agent_session"]
         require(not current["unsupported"] and (self.answered or not current["launch_pending"]), "busy")
+        if self.data.get("when") and self.dispatching:
+            self.check_next(current)
         if self.first and (not self.text_issued or self.answered) and current["agent_status"] != "blocked":
             require(self.editor_status(current), "busy")
 
@@ -687,6 +710,8 @@ class ScreenAction:
             except (OSError, herdr.ApiError) as exc:
                 if self.kind == "send" and self.untouched():
                     raise Redraw("unavailable") from exc
+                raise
+            except WaitTurn:
                 raise
             except Reject as exc:
                 if (self.kind == "send" and not self.issued and not self.check_editor
@@ -1404,6 +1429,8 @@ class ScreenAction:
                         stamp, prompts.navigation(kind, parsed, view, command=True)))
                     require(menu or not parsed and herdr.state(current) != "needs_you", "at_work")
                     stopped = herdr.state(current) == "stopped"
+                    # Several at once: only those with nothing left to lose.
+                    require(not self.data.get("clean") or stopped or child or not prompts.draft(kind, view), "draft")
                     if not menu and (pending or not (stopped or child or prompts.clear(kind, view)
                                                      or prompts.draft(kind, view))):
                         raise Redraw("at_work")
@@ -1458,7 +1485,7 @@ class ScreenAction:
         # read after reservation and never enter the request's digest.
         saved = {}
         if kind != "shell" and desktop is None and not {"model", "effort", "access"} <= self.data.keys():
-            saved = await self.worker.slow(looks.defaults, kind)
+            saved = await self.worker.io(looks.defaults, kind)
         self.full_access = kind != "shell" and self.data.get("access", saved.get("access", "full")) == "full"
         selected = engine.choice(self.data)
         if selected or engine.choice(saved):
@@ -1517,30 +1544,45 @@ class ScreenAction:
         deadline = time.monotonic() + 10
         args = []
         full_access = self.full_access
+        facts = None
         if kind == "claude":
             args = await self.worker.io(claude_link.switches)
+            if args and (version := claude_link.last_version()):
+                facts = dict(version=version)
         elif kind == "codex":
-            args = await self.worker.io(herdr.codex_switches)
-            address = args and await codex_host.start(self.cwd, self.pid, herdr.SOCKET, full_access)
-            old = full_access and "resume" in self.data
-            # A private Unix socket is remote to Codex. The terminal must
-            # name the same folder as the server, including on resume.
-            if address and (not old or await codex_server.grant(address, self.resume.sid, self.cwd)):
-                args = ["--remote", address, "--cd", self.cwd]
-                # Codex refuses to be told so again for an old conversation.
-                full_access = full_access and not old
+            flags = await self.worker.io(herdr.codex_flags)
+            args = ["--no-daemon"] if "--no-daemon" in flags else []
+            if flags & {"--no-daemon", "--remote"}:
+                address = await codex_host.start(self.cwd, self.pid, herdr.SOCKET, full_access)
+                old = full_access and "resume" in self.data
+                # A private Unix socket is remote to Codex. The terminal must
+                # name the same folder as the server, including on resume.
+                if address and (not old or await codex_server.grant(address, self.resume.sid, self.cwd)):
+                    args = ["--remote", address, "--cd", self.cwd]
+                    # Codex refuses to be told so again for an old conversation.
+                    full_access = full_access and not old
+                elif not address:
+                    if failure := codex_host.failed(self.pid):
+                        facts = dict(stage=failure[0], names=failure[1])
+                else:
+                    facts = dict(stage="grant", names=("thread/resume",))
+            elif await self.worker.io(herdr.codex_present):
+                facts = dict(stage="help", names=("--no-daemon", "--remote"))
+                trouble.health("codex", "unknown", "send", "help", ("--no-daemon", "--remote"))
         if full_access:
             args = [*args, FULL_ACCESS[kind]]
         args.extend(self.switches)
         if "resume" in self.data:
             flag = {"claude": "--resume", "codex": "resume", "agy": "--conversation"}[kind]
             args = [flag, self.resume.sid, *args]
-        await self.start_in_shell(args, deadline)
+        await self.start_in_shell(args, deadline, launch_facts=facts)
         self.launch_engine = self.start_choice
 
-    async def start_in_shell(self, args, deadline, *, guard=None):
+    async def start_in_shell(self, args, deadline, *, guard=None, launch_facts=None):
         kind = self.data["kind"]
         self.start_name = kind + "-" + secrets.token_hex(4)
+        if launch_facts:
+            health.remember(self.start_name, launch_facts)
         # However long preparation took, the start itself gets its try.
         self.start_deadline = max(deadline, time.monotonic() + 4)
         options = {"args": args} if args else {}

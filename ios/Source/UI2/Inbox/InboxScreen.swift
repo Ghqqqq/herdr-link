@@ -2,7 +2,7 @@ import SwiftUI
 
 /// The first screen. Requests on top, then running work, then the rest.
 struct InboxScreen: View {
-    private enum Sheet: String { case task, settings, usage, link, forget, add, rename, leftover, close }
+    private enum Sheet: String { case task, settings, usage, link, forget, add, rename, leftover, close, sweep }
 
     @Environment(AppModel.self) private var app
     @Environment(Pane.self) private var pane
@@ -12,7 +12,7 @@ struct InboxScreen: View {
     /// Whose connection the panel is about.
     @State private var mac: AppStore?
     @State private var renaming: SessionCard?
-    @State private var leaving: SessionID?
+    @State private var leaving: SessionCard?
     @State private var leftover: Leftover?
     /// Where “在这里开新任务” was chosen.
     @State private var here: SessionID?
@@ -57,8 +57,9 @@ struct InboxScreen: View {
             if let renaming { RenamePanel(card: renaming) { sheet = nil } }
         }
         .panel("关闭会话", isPresented: showing(.close), asks: true) {
-            if let leaving { ClosePanel(id: leaving, column: .inbox) { sheet = nil } }
+            if let leaving { ClosePanel(id: leaving.id, column: .inbox, seen: leaving) { sheet = nil } }
         }
+        .panel("关闭几个会话", isPresented: showing(.sweep), scrolls: false) { SweepPanel { sheet = nil } }
         .panel(leftover?.isUncertain == true ? "可能已经送到的文字" : "没有发出去的文字", isPresented: showing(.leftover)) {
             if let leftover { LeftoverPanel(leftover: leftover) { sheet = nil } }
         }
@@ -155,11 +156,12 @@ struct InboxScreen: View {
 
     private var bar: BarSet {
         // The gauge turns into a number when it is getting tight.
-        let low = UsageLevel.low(app.store.usage)
+        let low = UsageLevel.low(app.store.usage), sweeps = app.actions.offersSweep
         return BarSet(
             top: BarItem("gauge.with.dots.needle.33percent", low.map { "额度，还剩 \($0)%" } ?? "额度", id: "usage", alarm: low.map { "\($0)%" }) { sheet = .usage },
-            second: BarItem(menu: "ellipsis", "更多", id: "inboxMore", state: [app.store.several]) {
+            second: BarItem(menu: "ellipsis", "更多", id: "inboxMore", state: [app.store.several, sweeps]) {
                 Button("刷新", systemImage: "arrow.clockwise") { Task { await refresh() } }
+                if sweeps { Button("关闭几个会话", systemImage: "checklist") { sheet = .sweep } }
                 // Several stand in the settings, each with its connection.
                 if !app.store.several { Button("连接", systemImage: "info.circle") { mac = nil; sheet = .link } }
                 Button("设置", systemImage: "gearshape") { sheet = .settings }
@@ -211,6 +213,10 @@ struct InboxScreen: View {
                 if pane.leads, showsStrip {
                     LinkStrip(always: true) { mac = nil; sheet = .link }.padding(.horizontal, Margin.text).padding(.bottom, Space.xs)
                 }
+                ForEach(app.store.all, id: \.scope) { one in
+                    HealthLine(HealthNote(one.herdrLoss, on: app.store.several ? app.store.title(one) : nil), seen: app.phone.healthRead)
+                }
+                .padding(.horizontal, Margin.text)
                 if app.store.several {
                     ForEach(app.store.all, id: \.scope) { one in MacStrip(mac: one, dated: digest.missing != nil) { mac = one; sheet = .link } }
                         .padding(.horizontal, Margin.text).padding(.bottom, Space.xs)
@@ -243,7 +249,7 @@ struct InboxScreen: View {
         let stamp = digest.remembered.contains(card.id) ? app.store.of(card.id).inboxAt.map { MacWords.lastCheck($0) } ?? "上次的内容" : nil
         return ZStack(alignment: .top) {
             if let row {
-                InboxRow(card: app.store.withoutCleared(card), title: app.actions.title(card), unread: unread, draft: draft(card), stuck: stuck, frozen: app.frozenAt(card.id),
+                InboxRow(card: app.store.withoutCleared(card), title: app.actions.title(card), unread: unread, draft: draft(card), files: app.store.draftFiles[card.id] ?? 0, stuck: stuck, frozen: app.frozenAt(card.id),
                          selected: isOpen(card), stopping: app.actions.stopping.contains(card.id),
                          closing: app.actions.closing.contains(card.id), day: row.day, last: row.last) {
                     // It opens at the message that did not arrive.
@@ -327,7 +333,7 @@ struct InboxScreen: View {
     }
 
     private func close(_ card: SessionCard) {
-        leaving = card.id
+        leaving = card
         sheet = .close
     }
 

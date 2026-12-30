@@ -8,6 +8,8 @@ final class CloseUITests: WalkCase {
 
     override func setUpWithError() throws {
         try super.setUpWithError()
+        // HL_POSE wide: the same on the open Duo.
+        if hasHinge, ProcessInfo.processInfo.environment["HL_POSE"] == "wide" { pose(.wide) }
         host = try TalkHost()
         look = ProcessInfo.processInfo.environment["HL_LOOK"] ?? "dark"
         host.add(a, title: "Atlas site", items: [TalkHost.item("x", "assistant", ["text": "Done with the site."])])

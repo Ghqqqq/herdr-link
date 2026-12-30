@@ -67,6 +67,8 @@ import SwiftUI
         let herald = given ?? Herald()
         self.herald = herald
         herald.choice = { [phone = store.phone] in phone.notices }
+        herald.startedAt = store.front.clock.now.linkMilliseconds
+        herald.clockOffset = { [weak store] in store?.of($0).clockOffset ?? 0 }
         herald.opened = { [weak self] in self?.show($0) }
         herald.isInFront = { [weak self] in self?.isInFront == true }
         herald.showReason = { [weak self] words in
@@ -172,6 +174,8 @@ import SwiftUI
         guard let card = store.sessions.first(where: { $0.id == id }) else { return }
         called = nil
         herald.read(id)
+        // A question stands at the end anyway. A message that did not arrive may have left it.
+        if card.state != .needsYou, let stuck = store.stuck[id] { router.wantsMessage = stuck.first }
         // The question stands in the conversation, below a page and behind a terminal.
         let isThere = router.route.session == id && router.route.page == nil && (card.agent == .shell || !router.route.showsTerminal)
         if isThere { router.engage() } else { router.open(id) }
@@ -184,7 +188,8 @@ import SwiftUI
         let restoring = store.isRestoring
         let known = Set(store.all.filter(\.hasConfirmedInbox).flatMap { $0.sessions.map(\.id) })
         herald.follow(sessions) { known.contains($0) || !restoring && store.of($0).hasConfirmedInbox }
-        router.waiting(sessions.filter { $0.state == .needsYou && known.contains($0.id) && !herald.answered($0) })
+        if !restoring { herald.follow(store.lost) }
+        router.waiting(sessions.filter { $0.state == .needsYou && !$0.hasOptionalQuestion && known.contains($0.id) && !herald.answered($0) })
         return known
     }
 

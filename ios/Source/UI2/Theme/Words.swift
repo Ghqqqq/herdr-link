@@ -31,6 +31,7 @@ enum Words {
         }
         switch card.state {
         case .needsYou:
+            if card.hasOptionalQuestion { return "问你，可稍后答" }
             switch card.prompt?.kind {
             case .choice, .text, .menu: return "问你"
             default: return "等你确认"

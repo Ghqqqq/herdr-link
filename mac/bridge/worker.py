@@ -2,6 +2,7 @@
 import asyncio
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
+from contextvars import ContextVar
 from functools import partial
 import json
 import os
@@ -28,9 +29,12 @@ import trouble
 from wire import (ACTIONS, DOWN, MESSAGES, NONCE, UP, Reject, action, encode, error,
                   integer, nonce, now, require, result, terminal_id, token)
 
-BULK = {"term.frame", "term.history", "feed.page", "feed.peek", "feed.detail", "feed.picture", "crew.detail", "look.picture"}
+BULK = {"term.frame", "term.history", "feed.page", "feed.found", "feed.around", "feed.peek", "feed.detail", "feed.picture", "crew.detail", "look.picture"}
 TERM = {"term.open", "term.close", "term.size", "term.text", "term.key", "term.scroll", "term.history"}
-FEED = {"feed.open", "feed.close", "feed.detail", "feed.picture", "feed.before", "feed.peek"}
+FEED = {"feed.open", "feed.find", "feed.around", "feed.close", "feed.detail", "feed.picture", "feed.before", "feed.peek"}
+
+# True in an action and in every task that it starts.
+acting = ContextVar("acting", default=False)
 
 
 def unique(pairs):
@@ -64,7 +68,11 @@ class Worker:
         self.route = {}
         self.control = asyncio.Lock()
         self.locks = WeakValueDictionary()
+        # Slots of their own for actions, including opening their arbiter
+        # files and reading launch defaults. What takes seconds stays with
+        # the scanners. Both pools start their threads only when needed.
         self.pool = ThreadPoolExecutor(10, "herdr")
+        self.controls = ThreadPoolExecutor(8, "action")
         self.scanners = ThreadPoolExecutor(4, "scan")
         self.readers = ThreadPoolExecutor(1, "feed")
         self.background_readers = ThreadPoolExecutor(1, "feed-background")
@@ -93,7 +101,8 @@ class Worker:
         self.output = asyncio.Event()
 
     def io(self, operation, *args, **kwargs):
-        return self.loop.run_in_executor(self.pool, partial(operation, *args, **kwargs))
+        pool = self.controls if acting.get() else self.pool
+        return self.loop.run_in_executor(pool, partial(operation, *args, **kwargs))
 
     def slow(self, operation, *args):
         return self.loop.run_in_executor(self.scanners, operation, *args)
@@ -226,7 +235,7 @@ class Worker:
                     self.output.clear()
                 if (serial != self.serial
                         or (owner is not None and owner is not self.term and owner is not self.feeds.active)
-                        or (version is not None and not self.feeds.current(tid, version, page=kind == "feed.page"))):
+                        or (version is not None and not self.feeds.current(tid, version, page=kind in ("feed.page", "feed.around", "feed.detail")))):
                     self.flow()
                     continue
                 buf = memoryview(data)
@@ -299,7 +308,9 @@ class Worker:
             self.phone = bool(self.files.device)  # the phone host binds a paired device
             self.route = metrics
             features = ["feed", "prompt", "live", "term", "preview"]
+            features.extend(("send.next", "send.recall", "launch.folders", "close.clean"))
             features.extend(("history", "reopen", "commands", "send2", "menu", "engine", "feed.picture", "usage.refresh", "inbox.refresh"))
+            features.extend(("feed.find", "feed.detail.pages", "health"))
             if self.look:
                 features.extend(("look", "look.picture"))
             if self.files.device:
@@ -387,6 +398,7 @@ class Worker:
         return dict(type="look", nonce=key, **await looks.request(self))
 
     async def perform(self, op, full):
+        token = acting.set(True)
         try:
             record = await op.execute(full)
             if op.kind == "look.set" and self.serial == op.serial:
@@ -395,6 +407,7 @@ class Worker:
                                             and record.get("status") in ("delivered", "unknown", "rejected")):
                 self.send(record)
         finally:
+            acting.reset(token)
             self.acting.discard(op)
             if op.answering_question and self.serial == op.serial:
                 # The only changed inbox may have been ready before the
@@ -449,7 +462,7 @@ class Worker:
             ident, known = token(message.get("id")), message.get("stamp")
             require(known is None or isinstance(known, str) and known.isalnum() and len(known) <= 64)
             return self.spawn(serial, self.get_picture(key, ident, known), key)
-        if kind in ("history.list", "commands.list", "engine.list", "look.get", "usage.refresh"):
+        if kind in ("history.list", "folders", "commands.list", "engine.list", "look.get", "usage.refresh"):
             key = nonce(message.get("nonce"))
             require(len(self.pending) < 256, "busy")
             if kind == "usage.refresh":
@@ -458,7 +471,7 @@ class Worker:
                 return self.spawn(serial, self.get_look(key), key)
             if kind == "engine.list":
                 return self.spawn(serial, self.engines.list(message, key, serial), key)
-            if kind == "history.list":
+            if kind in ("history.list", "folders"):
                 if self.history is None:
                     from history import History
                     self.history = History(self)
@@ -510,6 +523,10 @@ class Worker:
                 self.feeds.close()
             else:
                 require(len(self.pending) < 256, "busy")
+                if kind == "feed.find":
+                    return self.spawn(serial, self.feeds.find(request, active), key)
+                if kind == "feed.around":
+                    return self.spawn(serial, self.produce(self.feeds.around, request, active), key)
                 if kind == "feed.picture":
                     return self.spawn(serial, self.pictures.request(self, request, active), key)
                 if kind == "feed.before":
@@ -613,7 +630,7 @@ class Worker:
                 await self.persist("close")
             except Exception:
                 pass
-            for pool in (self.readers, self.background_readers, self.scanners, self.pool, self.storage):
+            for pool in (self.readers, self.background_readers, self.scanners, self.pool, self.controls, self.storage):
                 pool.shutdown(wait=False, cancel_futures=True)
 
 

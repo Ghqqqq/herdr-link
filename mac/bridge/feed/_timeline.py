@@ -9,7 +9,7 @@ from dataclasses import dataclass
 import json
 import re
 
-from ._shared import obj, string
+from ._shared import Detail, obj, string
 
 
 SEARCH = 1024 * 1024
@@ -406,7 +406,7 @@ class Timeline:
                 # The previous offset is the exact end of a spanning row.
                 log = feed._logs[pos[0]]
                 end = boundary[1] if pos[0] == boundary[0] else log.end
-                line = log.line(pos[1]) if log.compressed else log.read(pos[1], end)
+                line = log.row(pos[1], end)
             boundary = pos
             event = feed._record(pos, line)
             line = None
@@ -572,7 +572,7 @@ class Timeline:
             self.pages.close()
             self.pages = None
 
-    def detail(self, feed, item_id):
+    def detail_pos(self, feed, item_id):
         key = item_id.removeprefix("@command/")
         command = key != item_id
         info = self.details.get(item_id)
@@ -580,14 +580,25 @@ class Timeline:
             for row in self.backwards(feed):
                 if row.data["id"] == key:
                     info = (row.command if command else row.detail), row.data["kind"] == "edit"
+                    if info[0]:
+                        remember(self.details, item_id, info, RECENT)
                     break
         if info and info[0]:
-            part = _part(feed, info[0], detail=True)
+            return info[0], info[1], command
+        return None
+
+    def detail(self, feed, item_id, *, page=False):
+        found = self.detail_pos(feed, item_id)
+        if found:
+            pos, is_edit, command = found
+            part = _part(feed, pos, detail=True)
             if part:
                 if command:
-                    return part.data.get("command", ""), False
-                return part.body, info[1]
-        return "", False
+                    return Detail(part.data.get("command", ""), False, False)
+                return Detail(part.body, is_edit, part.truncated)
+        if page:
+            raise LookupError
+        return Detail("", False, False)
 
     def _has_picture(self, feed):
         # Then the next one without words is a message of its own.

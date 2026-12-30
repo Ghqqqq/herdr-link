@@ -3,7 +3,7 @@ other than a message which was queued while Claude worked."""
 import json
 
 from ._pictures import collect
-from ._shared import (Event, Part, answers, array, change, file_label, human, notice, obj, state,
+from ._shared import (Event, Part, answers, array, change, file_label, human, notice, obj, prefix_only, state,
                       string, timestamp, tool)
 
 
@@ -146,6 +146,7 @@ def _result(display, part, result, detail, declined):
         if any(output):
             data["more"] = True
             if detail:
+                update.truncated = prefix_only(result) or prefix_only(part)
                 update.body = display.clean("\n".join(s for s in output if s))
     return update
 

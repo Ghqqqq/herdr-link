@@ -200,6 +200,7 @@ class Client:
     def __init__(self, sessions):
         self.online, self.sessions, self.usage = True, sessions, []
         self.watched, self.crews, self.sent, self.changed = None, {}, [], True
+        self.talks, self.whole, self.opened = {}, False, []     # terminal id -> its conversation, when it is read
 
     @property
     def sessions(self):
@@ -216,9 +217,19 @@ class Client:
         changed, self.changed = self.changed, False
         return changed
 
-    def watch(self, tid):
+    def watch(self, tid, whole=False):
         self.changed = self.changed or tid != self.watched and tid in self.crews    # the worker answers
-        self.watched = tid
+        if whole and tid and (tid, whole) != (self.watched, self.whole):
+            self.opened.append(tid)
+            self.changed = True
+        self.watched, self.whole = tid, whole
+
+    def talk(self, tid):
+        found = self.talks.get(tid) if self.whole and tid == self.watched else None
+        return found and dict(dict(id=tid, gen="g1", items=[], turn="idle", lines=[], more=False, none=False), **found)
+
+    def send(self, tid, agent, key, text):
+        return self._send("send", tid, agent, key, text)
 
     def crew(self, tid):
         return self.crews.get(tid) if tid == self.watched else None
@@ -513,6 +524,19 @@ class World:
                         return self.turn(f"\x1b[<0;{cx+1};{y+h//2+1}M\x1b[<0;{cx+1};{y+h//2+1}m".encode()).turn()
         raise AssertionError(f"no way to click {act}")
 
+    def paste(self, text):
+        later(.7)
+        return self.turn(b"\x1b[200~"+text.encode()+b"\x1b[201~").turn()
+
+    def wheel(self, steps):
+        for _ in range(abs(steps)):
+            later(.02)
+            self.turn(f"\x1b[<{65 if steps > 0 else 64};9;9M".encode())
+        return self.turn()
+
+    def replies(self):
+        return [s for s in self.client.sent if s[0] == "send"]
+
     def text(self):
         return "\n".join(self.desk.page.text())
 
@@ -553,6 +577,7 @@ def cells_of(piece):
 class Screen:
     """The few control sequences that the desk sends, applied to a grid like a terminal does."""
     TOKEN = re.compile(r"\x1b\[([?0-9;]*)([A-Za-z])|([^\x1b]+)", re.S)
+    KEYBOARD = re.compile(r"\x1b\[(>1|<)u")
 
     def __init__(self, w, h):
         self.w, self.h = w, h
@@ -561,11 +586,14 @@ class Screen:
         self.fg = self.bg = None
         self.attrs = 0
         self.shows_cursor = False
+        self.fields = False     # whether keys are reported with what is held
         self.raw = ""
 
     def feed(self, data):
         """Nothing before the last cleared screen can still be seen, so only the rest is worked through."""
-        self.raw += data
+        for mode in self.KEYBOARD.findall(data):
+            self.fields = mode == ">1"
+        self.raw += self.KEYBOARD.sub("", data)
         cut = self.raw.rfind("\x1b[2J")
         if cut > 0:
             self.raw = self.raw[cut:]

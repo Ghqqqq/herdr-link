@@ -13,12 +13,23 @@ import subprocess
 import threading
 import time
 
+from prose import answered
+
+
+SENT = 40           # seconds. The worker may wait for the editor and then check what it has pasted
+WHOLE = 200         # items of a conversation that is read. Workers alone need fewer
+OLDER = 5           # pages that are asked for to find what the person has said
+MOST = 1200         # items that are kept
+
 
 @dataclass
 class Ticket:
     state: str = "sending"
     message: str = ""
     id: str | None = None
+    code: str = ""
+    nonce: str = ""
+    patience: float = 15    # seconds after which nobody knows. A later result still counts
 
     def _unsent(self):
         self.message = "操作已过期或连接中断，未发送。"
@@ -61,6 +72,9 @@ class BridgeClient:
     A stable socketpair wakes select in either direction. The UI picks up
     complete, replacement snapshots, even if the worker has restarted.
     """
+    _whole = _all = False       # wanted, and open: the conversation itself and not only its workers
+    _talk = None
+    _page = None
 
     def __init__(self, bridge: Path | None = None, state: Path | None = None):
         self._env = os.environ.copy()
@@ -73,7 +87,7 @@ class BridgeClient:
         self.sessions: list[dict] = []
         self.usage: list[dict] = []
         self._view = (None, [], None)
-        self._latest = (0, [], [], self._view)
+        self._latest = (0, [], [], self._view, None)
         self._notified = False
         self._conn = 0
         self._wanted = None
@@ -103,14 +117,20 @@ class BridgeClient:
         # The supervisor coalesces updates until this point. A concurrent
         # publication after the reset sends another wakeup.
         self._notified = False
-        self._conn, self.sessions, self.usage, self._view = self._latest
+        self._conn, self.sessions, self.usage, self._view, self._talk = self._latest
         self.online = bool(self._conn)
         return True
 
-    def watch(self, tid: str | None):
-        if tid != self._wanted and not self._closed:
-            self._wanted = tid
+    def watch(self, tid: str | None, whole=False):
+        """Follow one session. whole: somebody reads it, so its answer and its live line are wanted too."""
+        if (tid, whole) != (self._wanted, self._whole) and not self._closed:
+            self._wanted, self._whole = tid, whole
             _wake(self._ui)
+
+    def talk(self, tid: str) -> dict | None:
+        """The conversation that is read: items, turn, lines, more, and none with the reason when there is no
+        record. None until something has come."""
+        return self._talk if self._talk and tid == self._wanted == self._talk["id"] else None
 
     def crew(self, tid: str) -> dict | None:
         return self._view[2] if tid == self._wanted == self._view[0] else None
@@ -118,18 +138,23 @@ class BridgeClient:
     def items(self, tid: str) -> list[dict]:
         return self._view[1] if tid == self._wanted == self._view[0] else []
 
-    def _action(self, kind, /, **data):
+    def _action(self, kind, /, patience=15, **data):
         if not self.online or self._closed:
-            return Ticket("rejected", "连接已断开。")
-        ticket = Ticket()
-        msg = dict(type=kind, nonce=secrets.token_urlsafe(16),
+            return Ticket("rejected", "连接已断开。", code="offline")
+        ticket = Ticket(nonce=secrets.token_urlsafe(16), patience=patience)
+        msg = dict(type=kind, nonce=ticket.nonce,
                    **{k: v for k, v in data.items() if v is not None})
         try:
             self._commands.put_nowait((self._conn, msg, ticket, _start()))
         except queue.Full:
-            return Ticket("rejected", "会话正忙，请稍后再试。")
+            return Ticket("rejected", "会话正忙，请稍后再试。", code="busy")
         _wake(self._ui)
         return ticket
+
+    def send(self, tid, agent, key, text) -> Ticket:
+        """A message for this conversation and no other. It is given to the worker once."""
+        return self._action("send", patience=SENT, id=tid, agent=agent, key=key, text=text, mode="submit",
+                            madeAt=int(time.time()*1000))
 
     def answer(self, tid, prompt, option=None, text=None, options=None) -> Ticket:
         return self._action("answer", id=tid, prompt=prompt.get("id"), fp=prompt.get("fp"),
@@ -165,15 +190,28 @@ class BridgeClient:
             _wake(self._io)
 
     def _publish(self, conn):
+        talk = None
+        if self._all and self._watch and (self._gen and not self._page or self._missing):
+            talk = dict(id=self._watch, gen=self._gen, items=self._items, turn=self._turn, lines=self._lines,
+                        more=self._more, none=self._missing and self._reason)
         self._latest = (conn if self._live else 0, self._sessions, self._usage,
-                        (self._watch, self._items, self._crew))
+                        (self._watch, self._items, self._crew), talk)
         self._notify()
 
     def _reset(self, tid=None):
         self._watch = tid
         self._items = []
-        self._crew = self._gen = None
-        self._missing = False
+        self._crew = self._gen = self._turn = self._page = None
+        self._missing = self._more = False
+        self._lines, self._pages, self._reason = [], 0, ""
+
+    def _older(self, conn):
+        """A long turn can have pushed the question out of the first page."""
+        if self._all and self._more and self._pages < OLDER and answered(self._items) is None and self._items:
+            self._pages += 1
+            self._page = secrets.token_urlsafe(16)
+            self._output.append((_line(conn, type="feed.before", id=self._watch, gen=self._gen, limit=WHOLE,
+                                       before=self._items[0]["id"], nonce=self._page), None, None))
 
     def _receive(self, conn, msg):
         if msg.get("conn") != conn:
@@ -200,6 +238,10 @@ class BridgeClient:
                 self._reset()
         elif kind in ("result", "error"):
             key = msg.get("nonce")
+            if kind == "error" and self._page and key == self._page:
+                self._page = None
+                self._publish(conn)
+                return
             entry = self._pending.get(key)
             if not entry:
                 return
@@ -211,13 +253,18 @@ class BridgeClient:
             if status == "pending":
                 if draft and msg.get("created") and msg.get("id"):
                     ticket.id = msg["id"]
-                    self._publish(conn)
+                elif msg.get("code") == "waiting":
+                    ticket.message = msg.get("message", "")
+                else:
+                    return
+                self._publish(conn)
                 return
             if key in self._recover:
                 del self._recover[key]
                 if status == "rejected" and msg.get("code") == "gone":
                     status = "unknown"
             ticket.message = msg.get("message", "")
+            ticket.code = msg.get("code", "")
             ticket.id = msg.get("id", ticket.id)
             ticket.state = "done" if status == "delivered" else status
             del self._pending[key]
@@ -229,16 +276,31 @@ class BridgeClient:
             self._crew = msg
         elif kind == "feed.none":
             self._reset(self._watch)
-            self._missing = True
+            self._missing, self._reason = True, msg.get("reason") or "no_record"
         elif kind == "feed.snapshot":
             if self._gen != msg["gen"]:
                 self._crew = None
-            self._gen = msg["gen"]
-            self._items = msg["items"][-60:]
+            self._gen, self._missing = msg["gen"], False
+            self._items = msg["items"][-(WHOLE if self._all else 60):]
+            self._turn, self._more = msg.get("turn"), bool(msg.get("hasMore"))
+            self._pages, self._page = 0, None
+            self._older(conn)
         elif kind == "feed.delta" and msg["gen"] == self._gen:
             items = {i["id"]: i for i in self._items}
             items.update((i["id"], i) for i in msg["items"])
-            self._items = list(items.values())[-60:]
+            self._items = list(items.values())[-(MOST if self._all else 60):]
+            self._turn = msg.get("turn", self._turn)
+            if self._turn != "working":
+                self._lines = []
+        elif kind == "feed.page" and self._page and msg.get("nonce") == self._page and msg["gen"] == self._gen:
+            here = {i["id"] for i in self._items}
+            added = [i for i in msg["items"] if i["id"] not in here]
+            self._items = added+self._items
+            self._page, self._more = None, bool(msg.get("hasMore"))
+            if added:
+                self._older(conn)
+        elif kind == "live" and self._all and self._lines != msg["lines"]:
+            self._lines = msg["lines"]
         else:
             return
         self._publish(conn)
@@ -263,7 +325,7 @@ class BridgeClient:
                 ticket.state = "rejected"
                 self._notify()
                 continue
-            draft = msg["type"] == "launch" and "text" in msg
+            draft = msg["type"] == "send" or msg["type"] == "launch" and "text" in msg
             output.append((raw, msg["nonce"], (ticket, start, draft)))
 
     def _serve(self, proc, conn):
@@ -293,13 +355,14 @@ class BridgeClient:
             if self._retry_at and _age(self._retry_at) >= .5 and self._recover:
                 self._retry_at = None
                 enqueue("outcome", nonces=list(self._recover))
-            wanted = self._wanted
-            if wanted != self._watch:
+            wanted, whole = self._wanted, self._whole
+            if wanted != self._watch or whole != self._all:
                 if wanted:
-                    enqueue("feed.open", id=wanted, limit=60)
+                    enqueue("feed.open", id=wanted, limit=WHOLE if whole else 60)
                 elif self._watch and not self._missing:
                     enqueue("feed.close", id=self._watch)
                 self._reset(wanted)
+                self._all = whole
             self._flush_commands(conn, output)
             # select uses elapsed time, while a sleep or a wall-clock jump
             # can expire tickets and the heartbeat without a socket wake.
@@ -319,7 +382,7 @@ class BridgeClient:
             if output and output[0][2]:
                 delay = min(delay, 15 - _age(output[0][2][1]))
             for key, (ticket, start, draft) in list(self._pending.items()):
-                if start and _age(start) >= 15:
+                if start and _age(start) >= ticket.patience:
                     ticket._unknown()
                     if draft:
                         self._pending[key] = ticket, None, True
@@ -327,7 +390,7 @@ class BridgeClient:
                         del self._pending[key]
                     self._notify()
                 elif start:
-                    delay = min(delay, 15 - _age(start))
+                    delay = min(delay, ticket.patience - _age(start))
             ready, writable, _ = select.select([self._io, proc.stdout], [proc.stdin] if output else [], [], max(0, delay))
             if self._io in ready and not self._io.recv(65536):
                 break

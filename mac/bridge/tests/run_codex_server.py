@@ -89,6 +89,7 @@ class Schema(unittest.TestCase):
         defs["v2"] = dict(reversed(list(defs["v2"].items())))
         self.assertEqual(cx._schema_digest(original), digest)
         for name in ("Leaf", "Node", "turn_steerResponse", "turn_startParams", "thread_queue_addResponse",
+                     "thread_queue_deleteParams", "thread_queue_deleteResponse",
                      "item_completedParams", "thread_name_updatedParams",
                      "item_permissions_requestApprovalResponse", "JSONRPCMessage"):
             changed = schema()
@@ -140,6 +141,8 @@ class Fake:
         self.threads = {SID: thread()}
         self.turns = {}
         self.queue = []
+        self.queues = {}
+        self.queue_seq = 0
         self.open = {}
         self.joined = {}
         self.seen = []
@@ -153,6 +156,11 @@ class Fake:
         self.no_resume = set()
         self.bad_accept = False
         self.replay_first = False
+
+    def _queue(self, sid):
+        if sid == SID and SID not in self.queues:
+            return self.queue
+        return self.queues.setdefault(sid, [])
 
     def calls(self, method):
         return [m["params"] for m in self.seen if m.get("method") == method]
@@ -190,6 +198,9 @@ class Fake:
         failure = self.fault.get(method)
         if isinstance(failure, list):
             failure = failure.pop(0) if failure else None
+        if callable(failure):
+            failure(w, msg)
+            return
         if isinstance(failure, dict):
             self.emit(dict(id=key, error=failure), w)
             return
@@ -229,14 +240,26 @@ class Fake:
             assert p["limit"] == 1 and p["deferImages"]
             result = dict(data=self.turns.get(sid, []))
         elif method == "thread/queue/list":
-            result = dict(data=self.queue)
+            assert p.keys() <= {"threadId", "cursor", "limit"}
+            result = dict(data=list(self._queue(sid)))
         elif method == "thread/queue/add":
             assert p.keys() == {"threadId", "input", "clientUserMessageId"}
-            row = dict(id=f"row-{len(self.queue)}", input=p["input"],
+            q = self._queue(sid)
+            row = dict(id=f"row-{self.queue_seq}", input=p["input"],
                        clientUserMessageId=p["clientUserMessageId"])
-            self.queue.append(row)
+            self.queue_seq += 1
+            q.append(row)
             self.emit(event("thread/queue/changed", sid))
             result = dict(queuedSubmission=row)
+        elif method == "thread/queue/delete":
+            assert p.keys() == {"threadId", "queuedSubmissionId"}
+            q = self._queue(sid)
+            before = len(q)
+            q[:] = [row for row in q if row["id"] != p["queuedSubmissionId"]]
+            deleted = len(q) != before
+            if deleted:
+                self.emit(event("thread/queue/changed", sid))
+            result = dict(deleted=deleted)
         elif method == "thread/unsubscribe":
             self.joined[w].discard(sid)
         elif method == "turn/start":

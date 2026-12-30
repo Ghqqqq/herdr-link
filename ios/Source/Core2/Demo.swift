@@ -228,7 +228,7 @@ enum DemoState: String, CaseIterable { case normal, calm, empty, full }
         case "hello":
             var batch = [HostMessage(type: "welcome", features: ["commands", "files"]), inbox]
             if let open = message.open { batch += snapshot(open.id, socket: socket) }
-            batch[0].features = (batch[0].features ?? []) + ["history", "engine", "look", "usage.refresh"]
+            batch[0].features = (batch[0].features ?? []) + ["history", "engine", "look", "usage.refresh", "feed.find", "feed.detail.pages"]
             return batch
         case "history.list": return [pastChats(message)]
         case "usage.refresh":
@@ -260,6 +260,8 @@ enum DemoState: String, CaseIterable { case normal, calm, empty, full }
             let end = rows.firstIndex { $0.id == message.before } ?? 0
             return [HostMessage(type: "feed.page", id: id, gen: "demo", items: Array(rows[..<end].suffix(60)),
                                 hasMore: end > 60, nonce: message.nonce)]
+        case "feed.find", "feed.around": return DemoReading.answer(message, in: feeds[id] ?? [])
+        case "feed.detail" where message.page == true && message.item == "test": return [DemoReading.page(message)]
         case "feed.detail":
             let diff = message.item == "edit"
             return [HostMessage(type: "feed.detail", id: id, gen: "demo", nonce: message.nonce, item: message.item,

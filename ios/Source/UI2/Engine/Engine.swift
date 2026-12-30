@@ -117,8 +117,11 @@ struct SessionEngine: Codable, Equatable {
     }
 
     /// Empty: as the Mac has it. Also for one that is not offered any more.
-    func choice(for kind: AgentKind) -> EngineChoice {
-        guard store.abilities.contains("engine"), let choice = chosen[kind.rawValue] else { return EngineChoice() }
+    func choice(for kind: AgentKind) -> EngineChoice { fitting(chosen[kind.rawValue], for: kind) }
+
+    /// The same for one that was chosen for a single text.
+    func fitting(_ choice: EngineChoice?, for kind: AgentKind) -> EngineChoice {
+        guard store.abilities.contains("engine"), let choice else { return EngineChoice() }
         guard let models = models[kind] else { return choice }
         guard choice.fits(models) else { return EngineChoice() }
         // The Mac's model may have changed since this phone chose only a level. The model stays.

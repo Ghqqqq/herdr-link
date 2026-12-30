@@ -24,7 +24,8 @@ from urllib.parse import urlsplit
 
 from backend import Answer, Option, Provider, Question, Queued, Request, Target, Uncertain
 from screen_files import plan
-from wire import MESSAGES, Reject, encode, nonce, require, token, typed
+import trouble
+from wire import MESSAGES, Refused, Reject, WaitTurn, encode, nonce, require, token, typed
 
 LIMIT = 2 * 1024 * 1024
 FILE_LIMIT = 1024 * 1024
@@ -407,6 +408,7 @@ class ClaudeBackend:
         self.queued = self.peer.queued
         self.echoes = self.peer.echoes
         self.dropped = self.peer.dropped
+        self.builtins = getattr(self.peer, "builtins", None)
         self.held = view.get("held") is True
         self.state = ("needs_you" if self.requests or self.status == "waiting" else
                       "working" if self.turn or self.status == "busy" else "idle")
@@ -428,6 +430,23 @@ class ClaudeBackend:
         # Only submissions still entering through this mod are known. There
         # is no complete queue or support for submitting media in this API.
         self.can = frozenset(can)
+        if status := self.target.health:
+            status.versioned(view.get("version"))
+            status.see("module", "send", True)
+            status.see("listener", "send", True)
+            status.see("handshake", "send", True)
+            status.see("state", "send", True)
+            if issue := getattr(self.peer, "status_issue", ()):
+                status.see("state", "ask", False, issue, key="status")
+            else:
+                status.see("state", "ask", True, key="status")
+            if view["engine"]:
+                status.see("commands", "model", True)
+            elif self.builtins is not None:
+                missing = tuple(n for n in ("model", "effort") if n not in self.builtins)
+                status.see("commands", "model", False, missing or ("command.list",))
+            else:
+                status.see("commands", "model", False, ("command.list",))
 
     def detach(self):
         self.attached = False
@@ -437,6 +456,7 @@ class ClaudeBackend:
         self.requests = OrderedDict()
         self.queued = self.dropped = ()
         self.echoes = {}
+        self.builtins = None
         self.held = False
 
     def plain(self, text):
@@ -445,16 +465,21 @@ class ClaudeBackend:
         path from a plugin, seen with the real one."""
         return text.lstrip()[:1] == "$"
 
-    async def send(self, text, files, nonce):
+    async def send_next(self, text, files, nonce):
+        return await self.send(text, files, nonce, defer=True)
+
+    async def send(self, text, files, nonce, *, defer=False):
         """Reject("terminal"): Claude has none of it, and the terminal can still carry it."""
         require(self.attached, "offline")
         require(not self.held and not any(PICTURE.search(path) for path in files), "terminal")
         require("send" in self.can, "prompt_pending")
+        if defer and (self.turn or self.state == "working" or self.queued):
+            raise WaitTurn("busy")
         if text or not files:
             typed(text)
         if files:
             text = "".join(part for part, _ in plan([(path, "") for path in files], text))
-        await self.peer.call("send", text=text, nonce=nonce)
+        return await self.peer.call("send", text=text, nonce=nonce, **({"when": "next"} if defer else {}))
 
     async def answer(self, request_id, answers):
         request = self.requests.get(request_id)
@@ -484,6 +509,8 @@ class _Peer:
         self.pending = {}
         self.session = self.pane = self.pid = self.group = None
         self.view = None
+        self.builtins = None
+        self.status_issue = ()
 
     def matches(self, target):
         # A window that moved to another workspace has another pane id. Its process keeps the old one.
@@ -506,12 +533,22 @@ class _Peer:
         turn = view["turn"]
         require(turn is None or token(turn))
         require(type(view["engine"]) is bool)
-        if view["status"] not in ("busy", "waiting", "idle") or (
-                view["status"] == "waiting" and view.get("waitingFor") not in WAITING):
+        status_issue = ()
+        if view["status"] not in ("busy", "waiting", "idle"):
             # Of a later Claude Code. Something is open, and the screen shows it.
+            status_issue = ("status",)
+            view.update(status="waiting", waitingFor="dialog open", requests=[])
+        elif view["status"] == "waiting" and view.get("waitingFor") not in WAITING:
+            status_issue = ("waitingFor",)
             view.update(status="waiting", waitingFor="dialog open", requests=[])
         elif view["status"] != "waiting":
             view["waitingFor"] = None
+        builtins = None
+        if "commands" in view:
+            raw_commands = view["commands"]
+            if (isinstance(raw_commands, list) and len(raw_commands) <= 256
+                    and all(isinstance(name, str) and name for name in raw_commands)):
+                builtins = frozenset(raw_commands)
         requests = OrderedDict()
         for raw in view["requests"]:
             if raw.get("kind") == "approval" and raw.get("via") == "hook":
@@ -528,6 +565,7 @@ class _Peer:
         require(len(echoes) <= 64 and len(dropped) <= 64)
         self.session, self.pane = session, pane
         self.view, self.requests, self.queued, self.echoes, self.dropped = view, requests, queued, echoes, dropped
+        self.builtins, self.status_issue = builtins, status_issue
 
     async def call(self, method, **params):
         require(not self.writer.is_closing(), "offline")
@@ -541,7 +579,7 @@ class _Peer:
             async with asyncio.timeout(TIMEOUT):
                 self.writer.write(data)
                 await self.writer.drain()
-                code = await future
+                code, into, untaken = await future
         except (OSError, TimeoutError, asyncio.CancelledError):
             # It could be in Claude's input queue. Never reissue via keys.
             raise Uncertain() from None
@@ -549,25 +587,30 @@ class _Peer:
             self.pending.pop(ident, None)
         if code == "unknown":
             raise Uncertain()
+        if code == "wait_turn" and params.get("when") == "next":
+            raise WaitTurn("busy")
         if code == "unavailable" and method == "send" and "held" not in self.view:
             code = "terminal"  # an older module, which says so only when Claude took nothing
         if code:
-            raise Reject(code)
+            # Claude did take this one, and a hook of the user stopped it there.
+            raise (Refused if untaken is False else Reject)(code)
+        if method == "send" and into in ("turn", "new"):
+            return into
 
     def result(self, message):
         code = message["code"]
-        require(code in ("", "unknown") or code in MESSAGES)
+        require(code in ("", "unknown", "wait_turn") or code in MESSAGES)
         if code and message.get("untaken") is True:
             code = "terminal"
         future = self.pending.get(token(message["id"]))
         if future is not None and not future.done():
-            future.set_result(code)
+            future.set_result((code, message.get("into"), message.get("untaken")))
 
     def close(self):
         self.writer.close()
         for future in self.pending.values():
             if not future.done():
-                future.set_result("unknown")
+                future.set_result(("unknown", None, None))
 
 
 def _private(directory):
@@ -639,6 +682,13 @@ def reopen_args(argv, sid, cwd):
     return kept
 
 
+_last_version = None
+
+
+def last_version():
+    return _last_version
+
+
 def switches():
     """--plugin-dir with a copy of claude-link for a session started here.
 
@@ -646,6 +696,9 @@ def switches():
     changes. So the copy is outside the signed app and named by its content: an
     update of Herdr Link never touches one that a running session uses.
     """
+    global _last_version
+    version = "unknown"
+    stage = None
     try:
         # The terminal's own PATH decides which one runs, so all have to do.
         chosen = os.getenv("HERDR_LINK_CLAUDE")
@@ -653,10 +706,20 @@ def switches():
                  (Path.home() / ".local/bin/claude", "/opt/homebrew/bin/claude")) if Path(p).exists()]
         if not found:
             return []
+        stage = "probe"
+        versions = []
         for path in set(found):
             info = path.stat()
-            if _version(str(path), info.st_mtime_ns, info.st_size) < MOD_NEEDS:
+            parsed = _version(str(path), info.st_mtime_ns, info.st_size)
+            if not parsed:
+                trouble.health("claude", "unknown", "send", "probe", ("--version",))
                 return []
+            versions.append(parsed)
+        version = ".".join(map(str, min(versions)))
+        _last_version = version
+        if min(versions) < MOD_NEEDS:
+            return []
+        stage = "module"
         source = Path(__file__).resolve().with_name("claude-link")
         files = {name: (source / name).read_bytes() for name in MOD_FILES}
         name = "mod-" + hashlib.sha256(repr(sorted(files.items())).encode()).hexdigest()[:12]
@@ -678,6 +741,8 @@ def switches():
                                                 for name, data in files.items()))
         return ["--plugin-dir", str(target)]
     except (OSError, ValueError, subprocess.SubprocessError, Reject):
+        if stage:
+            trouble.health("claude", version, "send", stage, ("--version",) if stage == "probe" else ())
         return []
 
 
@@ -715,6 +780,14 @@ def _same_user(sock):
     return struct.unpack("iii", sock.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))[1] == os.getuid()
 
 
+@lru_cache(maxsize=1)
+def _module_name():
+    """As `switches` calls it. Another bridge brings another one, so once is enough."""
+    source = Path(__file__).resolve().with_name("claude-link")
+    files = {name: (source / name).read_bytes() for name in MOD_FILES}
+    return "mod-" + hashlib.sha256(repr(sorted(files.items())).encode()).hexdigest()[:12]
+
+
 class ClaudeLink(Provider):
     def __init__(self, changed, *, directory=None, herdr_socket=None):
         self.changed = changed
@@ -729,6 +802,8 @@ class ClaudeLink(Provider):
         self.met = set()  # process and pane of every module that has ever come
         self.server = None
         self.tasks = set()
+        self.paused = None
+        self._waiters = {}
 
     async def __aenter__(self):
         try:
@@ -751,12 +826,36 @@ class ClaudeLink(Provider):
         if self.server:
             await self.server.wait_closed()
 
+    def _module_arg(self, target):
+        prefix = str(self.directory / "mod-")
+        for arg in target.argv:
+            if arg.startswith("--plugin-dir="):
+                arg = arg.split("=", 1)[1]
+            if arg.startswith(prefix):
+                return arg
+        return None
+
+    def _has_module(self, target):
+        return self._module_arg(target) is not None
+
+    def _older_module(self, target):
+        installed = self._module_arg(target)
+        return bool(installed and installed != str(self.directory / _module_name()))
+
+    def resume_missing(self, tid):
+        if event := self._waiters.get(tid):
+            event.set()
+
     def update(self, targets):
         current = {k: t for k, t in targets.items() if t.kind == "claude" and t.terminal_id == k}
         if current == self.targets:
             return
         old, self.targets = self.targets, current
         for tid in old.keys() | current.keys():
+            if (tid in current and (t := current[tid]).health and self._has_module(t)
+                    and (self.server is None or not self._older_module(t))):
+                t.health.see("module", "send", True)
+                t.health.see("listener", "send", self.server is not None)
             if not self._same(tid, old.get(tid)):
                 self.unavailable.pop(tid, None)
                 if tid in current:
@@ -774,10 +873,43 @@ class ClaudeLink(Provider):
 
     async def _missing(self, tid, target):
         """A session that was started without the module never gets it. Opened again it would."""
-        await asyncio.sleep(MISSING)
-        if (self._same(tid, target) and not self._came(target)
-                and not any(str(self.directory / "mod-") in arg for arg in target.argv)
-                and await asyncio.to_thread(switches) and self._same(tid, target) and not self._came(target)):
+        event = asyncio.Event()
+        self._waiters[tid] = event
+        try:
+            while True:
+                event.clear()
+                if self.paused and self.paused(tid):
+                    try:
+                        await asyncio.wait_for(event.wait(), min(1, MISSING))
+                    except TimeoutError:
+                        pass
+                    if not self._same(tid, target) or self._came(target):
+                        return
+                    continue
+                try:
+                    await asyncio.wait_for(event.wait(), MISSING)
+                except TimeoutError:
+                    if not self._same(tid, target) or self._came(target):
+                        return
+                    if self.paused and self.paused(tid):
+                        continue
+                    break
+                if not self._same(tid, target) or self._came(target):
+                    return
+        finally:
+            if self._waiters.get(tid) is event:
+                del self._waiters[tid]
+        given = await asyncio.to_thread(switches)
+        if not self._same(tid, target) or self._came(target):
+            return
+        installed = self._module_arg(target)
+        wanted = given[1] if len(given) >= 2 and given[0] == "--plugin-dir" else None
+        if installed and (not wanted or installed == wanted):
+            if target.health:
+                target.health.see("module", "send", True)
+                target.health.see("listener" if self.server is None else "state", "send", False)
+            return
+        if wanted:
             self.unavailable[tid] = "reopen"
             self.changed(tid)
 
@@ -803,6 +935,19 @@ class ClaudeLink(Provider):
             else:
                 continue
             self.changed(tid)
+
+    def _attribute(self, message, peer):
+        if peer.view is not None:
+            matches = [t for t in self.targets.values() if peer.matches(t)]
+        elif isinstance(message, dict) and isinstance(message.get("pane"), str):
+            pane, pid, group = message["pane"], message.get("pid"), message.get("group")
+            matches = [t for t in self.targets.values()
+                       if (t.pane_id == pane or pid and group and (t.pid, t.group) == (pid, group))
+                       and (not t.pid or not pid or t.pid == pid)
+                       and (not t.group or not group or t.group == group)]
+        else:
+            matches = []
+        return matches[0] if len(matches) == 1 else None
 
     async def _accept(self, reader, writer):
         task = asyncio.current_task()
@@ -832,7 +977,14 @@ class ClaudeLink(Provider):
                         break
                     if peer.view == message:
                         continue
-                    await peer.snapshot(message)
+                    try:
+                        await peer.snapshot(message)
+                    except (ValueError, TypeError, KeyError, AttributeError, Reject):
+                        if (target := self._attribute(message, peer)) and target.health and not self._older_module(target):
+                            target.health.versioned(message.get("version"))
+                            target.health.see("module", "send", True)
+                            target.health.see("state", "send", False)
+                        raise
                     self.met.add((peer.pid, peer.pane))
                     self._match(peer)
                 elif message["type"] == "result" and peer.view:

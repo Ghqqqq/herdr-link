@@ -37,7 +37,16 @@ def validate(message):
         request["limit"] = integer(message.get("limit", 60), 1, 200)
     if kind == "feed.open" and ("gen" in message or "cursor" in message):
         request.update(gen=token(message.get("gen")), cursor=token(message.get("cursor")))
-    if kind in ("feed.before", "feed.detail", "feed.picture"):
+    if kind == "feed.find":
+        query = message.get("query")
+        require(isinstance(query, str) and not re.search(r"[\ud800-\udfff]", query))
+        request.update(nonce=nonce(message.get("nonce")), gen=token(message.get("gen")), query=query)
+    if kind == "feed.detail" and "page" in message:
+        require(type(message["page"]) is bool)
+        request["page"] = message["page"]
+    if (kind == "feed.find" or request.get("page")) and "after" in message:
+        request["after"] = token(message["after"])
+    if kind in ("feed.before", "feed.detail", "feed.picture", "feed.around"):
         request.update(nonce=nonce(message.get("nonce")), gen=token(message.get("gen")))
         field = "before" if kind == "feed.before" else "item"
         value = message.get(field)
@@ -126,6 +135,7 @@ class Feeds:
         self.lines = None
         self.live_at = 0
         self.clear_timer = None
+        self.page_timer = None
         self.opened = asyncio.Event()
         self.opened.set()
         self.refresh = asyncio.Event()
@@ -133,6 +143,7 @@ class Feeds:
         self.expected = OrderedDict()
         self.sent = OrderedDict()
         self.labels = OrderedDict()
+        self.search = self.find_reader = self.context_reader = None
 
     def summary(self, p):
         reader = self.cache.get(p["terminal_id"])
@@ -172,6 +183,13 @@ class Feeds:
     def turn(self, tid, reader, fallback):
         session = self.session(tid, reader)
         return session.feed_turn(fallback) if session else fallback
+
+    def backend_changed(self, session):
+        # Unchanged questions are rebound even on another pane's snapshot.
+        reader = self.cache.get(session.tid)
+        if (not reader or (not reader.empty_gen and reader.echoes != session.echoes)
+                or reader.turn != session.feed_turn(getattr(reader, "record_turn", reader.turn))):
+            self.refresh.set()
 
     def label(self, ident, key):
         self.labels[ident] = key
@@ -385,11 +403,31 @@ class Feeds:
         self.versions[tid] = self.versions.get(tid, 0) + 1
 
     def current(self, tid, version, *, page=False):
+        if version is self.search and version is not None:
+            return True
         if page:
             return self.page_version == version
         return self.versions.get(tid, 0) == version
 
+    def stop_find(self):
+        if self.search:
+            self.search.stop()
+            self.search = None
+
+    def clear_pages(self, tid=None):
+        if self.page_timer:
+            self.page_timer.cancel()
+            self.page_timer = None
+        readers = [self.cache.get(tid)] if tid is not None else list(self.cache.values())
+        for reader in readers:
+            if reader and reader.handle:
+                clear = getattr(reader.handle, "clear_pages", None)
+                if clear:
+                    clear()
+
     def close(self):
+        self.stop_find()
+        self.clear_pages()
         if self.reading:
             self.reading.cancel()
         self.watch.close()
@@ -399,6 +437,9 @@ class Feeds:
         self.refresh.set()
 
     def open(self, message):
+        self.stop_find()
+        if self.active and self.active["id"] != message["id"]:
+            self.clear_pages(self.active["id"])
         # A reopen of the same pane can wait for its read. In particular a
         # queued page must see the final snapshot or the new owner first.
         if self.reading and (not self.active or self.active["id"] != message["id"]):
@@ -420,6 +461,9 @@ class Feeds:
         message = dict(type="feed.snapshot" if snapshot else "feed.delta", id=request["id"],
                        gen=batch.gen, cursor=batch.cursor, items=items, turn=turn or batch.turn)
         if snapshot:
+            if self.search and self.search.gen != batch.gen:
+                self.stop_find()
+            self.clear_pages(request["id"])
             message["hasMore"] = batch.has_more
             self.page_version += 1
             self.worker.crews.refresh.set()  # both clients clear the roster on a new generation
@@ -557,6 +601,8 @@ class Feeds:
                 if (isinstance(exc, feed.FeedUnavailable) and exc.reason == "no_record"
                         and self.waiting(p, reader, active, opening)):
                     return
+                if session := self.session(tid, reader):
+                    session.record_read({}, error=exc)
                 reader.card = {}
                 reader.recent = None
                 reader.empty_gen = None
@@ -581,6 +627,8 @@ class Feeds:
                 self.watch.bind(*reader.changes)
             previous_urls = reader.urls
             items = self.project(tid, reader, *data)
+            if session := self.session(tid, reader):
+                session.record_read(reader.card, unknown=getattr(reader.handle, "unknown_steps", 0))
             batch, snapshot = data[:2]
             if batch is None:
                 # A provider can report a new turn or exact echo before the
@@ -612,6 +660,12 @@ class Feeds:
                 self.clear_live()
             if self.send_batch(active, batch, items, snapshot, reader.turn, reader.revision):
                 self.published(reader, items, batch.cursor, snapshot)
+                if snapshot:
+                    session = self.session(tid, reader)
+                    # One that could not be looked up yet stays a difference,
+                    # so that the next read asks for it again.
+                    reader.echoes = {ident: key for ident, key in session.echoes.items() if not NONCE.fullmatch(key)
+                                     or key in self.sent or key in reader.verified} if session else {}
             else:
                 self.worker.send(error("too_long"))
                 self.close()
@@ -631,6 +685,79 @@ class Feeds:
             if self.worker.send(dict(type="feed.delta", id=tid, gen=reader.gen, cursor=cursor + reader.revision,
                                      items=changed, turn=turn), owner=active):
                 self.published(reader, changed, cursor)
+
+    def find(self, request, active):
+        from feed._history import Search
+        # Cancel synchronously, even when two requests arrive in one read.
+        query, gen = request["query"], request["gen"]
+        continued = "after" in request and query.strip()
+        if continued and self.search:
+            search = self.search
+            if (search.gen, search.query, search.after) == (gen, query, request["after"]):
+                search.advance()
+                return self._found(request, active, search, True)
+        self.stop_find()
+        require(not continued, "gone")
+        self.search = Search(gen, query)
+        return self._found(request, active, self.search, False)
+
+    async def _found(self, request, active, search, continued):
+        from feed import _history
+        tid, gen = request["id"], request["gen"]
+        if self.active is not active or self.search is not search:
+            return
+        reader = self.cache.get(tid)
+        if not reader or gen not in (reader.gen, reader.empty_gen):
+            if self.search is search:
+                self.search = None
+            require(False, "gone")
+        answer = dict(hits=[])
+        try:
+            if search.query.strip() and gen == reader.gen:
+                if not continued:
+                    view = await reader.run(_history.snapshot, reader, gen)
+                    if self.search is not search:
+                        return
+                    if not self.find_reader:
+                        self.find_reader = _history.Lane("feed-find")
+                    self.find_reader.run(search.scan, view)
+                answer = await asyncio.shield(asyncio.wrap_future(search.answer))
+        except (LookupError, OSError, feed.FeedUnavailable):
+            if self.search is search:
+                self.search = None
+                require(False, "gone")
+            return
+        if answer and self.search is search and self.active is active:
+            await self.worker.writable.wait()
+            if self.search is search and self.cache.get(tid) is reader:
+                if gen not in (reader.gen, reader.empty_gen):
+                    self.search = None
+                    require(False, "gone")
+                await self.worker.bulk_send(dict(type="feed.found", id=tid, gen=gen, nonce=request["nonce"],
+                                                 **answer), active, search)
+
+    async def around(self, request, active):
+        from feed import _history
+        tid, gen = request["id"], request["gen"]
+        if self.active is not active:
+            return
+        reader = self.cache.get(tid)
+        require(reader and reader.gen == gen, "gone")
+        version = self.page_version
+        try:
+            view = await reader.run(_history.snapshot, reader, gen)
+            if self.active is not active:
+                return
+            if not self.context_reader:
+                self.context_reader = _history.Lane("feed-around")
+            items = await asyncio.wrap_future(
+                self.context_reader.run(_history.around, view, request["item"], lambda: self.active is not active))
+        except (LookupError, OSError, feed.FeedUnavailable):
+            require(False, "gone")
+        if items is not None and self.active is active and self.cache.get(tid) is reader:
+            require(reader.gen == gen, "gone")
+            items = self.mark(tid, reader, gen, items, historical=True, recheck=True)
+            await self.worker.bulk_send(dict(request, items=items), active, version)
 
     async def more(self, request, active):
         tid = request["id"]
@@ -653,6 +780,18 @@ class Feeds:
                     self.refresh_session(tid, reader, active)
                 message.update(type="feed.page", cursor=batch.cursor + reader.revision,
                                items=items, hasMore=batch.has_more)
+            elif request.get("page"):
+                version = self.page_version
+                try:
+                    page = await reader.run(reader.handle.detail_page, request["item"], request.get("after"))
+                except (LookupError, OSError, feed.FeedUnavailable):
+                    require(False, "gone")
+                if self.page_timer:
+                    self.page_timer.cancel()
+                    self.page_timer = None
+                if "next" in page and self.active is active:
+                    self.page_timer = asyncio.get_running_loop().call_later(60, self.clear_pages, tid)
+                message.update(type="feed.detail", item=request["item"], **page)
             else:
                 detail = await reader.run(reader.handle.detail, request["item"])
                 raw = detail.body.encode()
@@ -660,7 +799,8 @@ class Feeds:
                                body=raw[:262144].decode("utf-8", "ignore"),
                                truncated=bool(detail.truncated or len(raw) > 262144))
             if self.active is active and self.cache.get(tid) is reader:
-                sent = await self.worker.bulk_send(message, active, request.get("version"))
+                sent = await self.worker.bulk_send(message, active,
+                                                   version if request.get("page") else request.get("version"))
                 if sent and message["type"] == "feed.page":
                     self.published(reader, items, batch.cursor)
 
@@ -747,11 +887,14 @@ class Feeds:
                         reader = self.cache.pop(tid)
                         reader.run(reader.close)
                         self.bump(tid)
-                for tid, p in panes.items():
-                    if not self.worker.inbox.online or panes is not self.worker.inbox.panes:
+                # A busy pane can replace the map during every read. Keep
+                # this pass's order but take each occupant from the latest map.
+                for tid in panes:
+                    if not self.worker.inbox.online:
                         break
+                    p = self.worker.inbox.panes.get(tid)
                     reader = self.cache.get(tid)
-                    if p["kind"] == "shell" or (self.active and self.active["id"] == tid):
+                    if not p or p["kind"] == "shell" or (self.active and self.active["id"] == tid):
                         continue
                     if not reader or reader.source != source(p) or reader.due <= time.monotonic():
                         await self.update(p)
@@ -787,11 +930,17 @@ class Feeds:
             self.lines = lines
 
     async def shutdown(self):
+        self.stop_find()
+        self.clear_pages()
         pending = list(self.inflight)
         for task in pending:
             task.cancel()
         await asyncio.gather(*pending, return_exceptions=True)
         closing = [reader.run(reader.close) for reader in self.cache.values()]
+        for lane in (self.find_reader, self.context_reader):
+            if lane:
+                lane.close()
+        self.find_reader = self.context_reader = None
         self.cache.clear()
         if closing:
             # A stalled filesystem read can outlive the worker. Its owner

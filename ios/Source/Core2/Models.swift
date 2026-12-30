@@ -25,6 +25,48 @@ struct Stuck: Equatable {
     var uncertain = 0
 }
 
+/// One of them, for a notice. Also of a session that has gone meanwhile.
+struct LostSend: Equatable {
+    var nonce: String
+    var text: String
+    var title: String?
+    var isUncertain = false
+}
+
+/// Where a delivered message went.
+enum Landing: String, Codable {
+    /// The running turn takes it, it waits for the end of that turn, or it has begun one.
+    case turn, queue, new
+    /// The terminal has it, and nobody can say more.
+    case terminal
+}
+
+/// What became of the wish to have a waiting message back.
+enum RecallEnd {
+    case back
+    /// It was read, or is about to be.
+    case gone
+    /// The assistant did not let go of it. That says nothing about where it is.
+    case refused
+    /// Nothing has happened. The next tap may try it again.
+    case offline
+    /// Nobody knows. The message says so itself.
+    case unsure
+    /// The phone could not store the wish, so the Mac was not asked.
+    case unsaved
+}
+
+/// A message that waits for the end of the turn on the Mac and is wanted back. The question
+/// keeps its name, so that it can be asked again after a lost answer.
+struct Recall: Codable, Equatable {
+    var nonce = UUID().uuidString
+    /// Not into the draft: it goes out at once.
+    var now = false
+}
+
+/// What Herdr itself does not give any more since an update.
+enum HerdrLoss: String, Codable { case sessions, events, screen }
+
 // Keep protocol timestamps as integer milliseconds, including across a disk round trip.
 extension Date {
     var linkMilliseconds: Int64 { Int64((timeIntervalSince1970 * 1000).rounded()) }
@@ -111,6 +153,13 @@ struct SessionCard: Codable, Equatable, Identifiable {
 
     enum Outcome: String, Codable { case failed, limit, stopped }
 
+    /// What the running version of an assistant does not offer, although others do.
+    struct Health: Codable, Equatable {
+        enum Loss: String, Codable, CaseIterable { case send, ask, model, queue, history }
+        var version: String
+        var lost: [Loss]
+    }
+
     enum Feed: String, WireValue {
         case ready, none
         static let fallback = Self.none
@@ -151,6 +200,7 @@ struct SessionCard: Codable, Equatable, Identifiable {
     var outcome: Outcome?
     var end: String?
     var background: Int?
+    var health: Health?
     /// For elapsed time and ordering only. Stop always names the Mac's original stateAt.
     var localStart: Int64?
     var began: Int64 { localStart ?? stateAt }
@@ -175,12 +225,17 @@ struct SessionCard: Codable, Equatable, Identifiable {
     var takesEveryTick: Bool { agent == .agy && prompt?.assurance != .bound }
 
     var hasOptionalQuestion: Bool { state == .needsYou && prompt?.optional == true }
+    /// It asks, and it does not wait for the answer.
+    var worksMeanwhile: Bool { hasOptionalQuestion && turn == .working }
 
     var canStopTurn: Bool {
         hasOptionalQuestion ? turn == .working : state == .working && turn != .idle && prompt == nil
     }
 
     var canReceiveDraft: Bool { agent != .shell && state != .shell && unsupportedAgent != true }
+
+    /// The conversation of a card that somebody has seen, also when it has got its lasting key since.
+    func goesOn(with seen: SessionCard) -> Bool { agent == seen.agent && (key == seen.key || replaces(seen.key, for: seen.agent)) }
 
     // Called only for the same terminal ID. A missing key is not evidence
     // that a newly reported conversation owns the previous draft.
@@ -226,6 +281,7 @@ extension SessionCard {
         else {
             feed = try c.decode(Feed.self, forKey: .feed)
             fallback = try? c.decode(Fallback.self, forKey: .fallback)
+            health = try? c.decode(Health.self, forKey: .health)
             turn = try? c.decode(Turn.self, forKey: .turn)
             if key != nil, let value = try? c.decode(String.self, forKey: .was), !value.isEmpty, value != key {
                 was = value
@@ -244,6 +300,17 @@ extension SessionCard {
            [counts.running, counts.waiting, counts.done, counts.failed].allSatisfy({ (0...1_000_000).contains($0) }) {
             crew = counts
         }
+    }
+}
+
+extension SessionCard.Health {
+    /// A later Mac can name something that this phone has no words for.
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        version = String(((try? c.decode(String.self, forKey: .version)) ?? "").prefix(40))
+        let named = Set(try c.decode([String].self, forKey: .lost))
+        lost = Loss.allCases.filter { named.contains($0.rawValue) }
+        guard !lost.isEmpty else { throw DecodingError.dataCorruptedError(forKey: .lost, in: c, debugDescription: "Nothing known") }
     }
 }
 
@@ -494,6 +561,16 @@ struct FeedItem: Codable, Equatable, Identifiable {
     var isCommand = false
     /// It leaves when the running turn has ended.
     var afterStop = false
+    /// It waits for the end of the turn by itself, on the Mac as soon as that has it.
+    var later = false
+    /// The Mac keeps it itself, or it lies in the queue of the assistant and has not begun: it can still be taken back.
+    var isHeld = false
+    /// It was written for after the turn, so it may also go at once.
+    var canHurry = false
+    var recall: Recall?
+    /// Written into the editor on the Mac, without Return.
+    var isFill = false
+    var into: Landing?
     /// When it reached the Mac. It may have been written long before, without a connection.
     var sentAt: Int64?
     // A recorded Mac row may still have an unconfirmed phone action.
@@ -501,6 +578,14 @@ struct FeedItem: Codable, Equatable, Identifiable {
     // The exact record may have left the visible snapshot.
     var nonceEcho = false
     var isLocal: Bool { delivery != nil && !recorded }
+    /// It will be read after this turn: kept for that, or in the queue of the assistant.
+    var waits: Bool { later || delivery == .delivered && into == .queue }
+    /// Only of a message that the record does not have: the turn before it was over. See `Conversation.markOpenings`.
+    var opens = false
+    /// The one meaning of where a turn begins. A message that came in the middle and has no record parts nothing.
+    var beginsTurn: Bool { kind == .user && (!isLocal || opens || into == .new) }
+    /// Said by the user, and not only written for later.
+    var isSaid: Bool { kind == .user && !waits }
 
     /// A sent command that this row came after.
     func follows(_ other: Self) -> Bool { other.isCommand && other.delivery == .delivered && (at ?? 0) >= (other.at ?? 0) }

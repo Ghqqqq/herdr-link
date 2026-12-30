@@ -1160,7 +1160,8 @@ class Sessions(unittest.IsolatedAsyncioTestCase):
         self.assertEqual({k: late[k] for k in ("nonce", "id", "status", "code", "late")},
                          dict(nonce=op.nonce, id=TID, status="rejected", code="dropped", late=True))
         self.assertIn("没有被读到", late["message"])
-        self.assertEqual(self.w.ledger.lookup(op.nonce), late)
+        # Whoever asks gets an ordinary result: a phone may never have heard that it was delivered.
+        self.assertEqual(self.w.ledger.lookup(op.nonce), {k: v for k, v in late.items() if k != "late"})
         self.assertEqual(self.w.ledger.dropped(), [late])  # again for a phone that comes back
         self.assertIsNone(self.w.ledger.drop(op.nonce))
 

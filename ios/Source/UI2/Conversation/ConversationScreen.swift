@@ -10,6 +10,8 @@ struct ConversationScreen: View {
     @State private var startsTask = false
     /// Set when the panel comes back for another reason than this session.
     @State private var startsOn: AppStore?
+    /// The panel has the words for another assistant.
+    @State private var handsOn = false
     @State private var closes = false
     @State private var reopens = false
     /// Where the crew strip stands. Measured, because large text and the
@@ -45,15 +47,20 @@ struct ConversationScreen: View {
                     WorkerPanel(id: worker, chat: chat) { memory.worker = nil; memory.reading = $0 }
                 }
             }
+            .panel("改过的文件", isPresented: flag(\.changes), fills: true) { if let last = memory.changes { ChangesPanel(last: last, chat: chat, memory: memory) } }
+            .panel("在对话里找", isPresented: Binding { memory.find.isOpen } set: { memory.find.isOpen = $0 }, fills: true) { FindPanel(find: memory.find, chat: chat, memory: memory) }
+            .panel("那时说的", isPresented: Binding { memory.find.around != nil } set: { if !$0 { memory.find.around = nil } }, fills: true) {
+                if let hit = memory.find.around { AroundPanel(hit: hit, chat: chat, memory: memory) }
+            }
             .panel(memory.reading?.title ?? "", isPresented: Binding { memory.reading != nil } set: { if !$0 { memory.reading = nil } }, fills: true) {
-                if let reading = memory.reading { ReaderPanel(reading: reading) { memory.quote($0, into: chat) } }
+                if let reading = memory.reading { ReaderPanel(reading: reading, chat: chat) { memory.quote($0, into: chat) } }
             }
             .panel("常用语", isPresented: Binding { memory.editsPhrases } set: { memory.editsPhrases = $0 }, fills: true) { PhrasesEditor() }
             .panel("重命名", isPresented: $renaming) { if let card { RenamePanel(card: card) { renaming = false } } }
             .panel("关闭会话", isPresented: $closes, asks: true) { ClosePanel(id: id, column: .session) { closes = false } }
             .panel("换成直接连接", isPresented: $reopens, asks: true) { ReopenPanel(id: id, column: .session) { reopens = false } }
-            .panel("新任务", isPresented: $startsTask, scrolls: false) { NewTaskPanel(here: id, on: startsOn) { startsTask = false } }
-            .reopensTask(isFree: !startsTask && !renaming && !closes && !reopens && memory.worker == nil && memory.reading == nil) { startsOn = $0; startsTask = true }
+            .panel(handsOn ? "交给另一个助手" : "新任务", isPresented: $startsTask, scrolls: false) { NewTaskPanel(here: id, on: startsOn, handsOn: handsOn) { startsTask = false } }
+            .reopensTask(isFree: !startsTask && !renaming && !closes && !reopens && memory.worker == nil && memory.reading == nil && !memory.find.isOpen && memory.changes == nil) { startsOn = $0; handsOn = false; startsTask = true }
             .opensPages(from: id, over: .session)
             .onChange(of: pane.isShown, initial: true) { _, isShown in
                 if isShown { app.store.snags?.shown(chat, rows: chat.items.count) }
@@ -77,14 +84,17 @@ struct ConversationScreen: View {
                 .accessibilitySortPriority(2)
                 .frame(height: sharesSky ? max(Size.touch, app.sky.height - pane.insets.top - 8) : nil, alignment: .top)
                 .padding(.top, pane.insets.top > 30 ? 0 : 8)
-            VStack(spacing: Space.s) {
-                if pane.leads { LinkStrip().padding(.horizontal, Space.s) }
-                if let crew, !crew.workers.isEmpty {
-                    // The open list floats above this place and has its own strip.
-                    Group {
-                        if memory.crewOpen { Color.clear.frame(height: 58) } else { CrewBar(crew: crew, memory: memory) }
+            VStack(spacing: 0) {
+                HealthLine(HealthNote(card), isWriting: memory.focus.isActive, isTall: memory.focus.isTall, seen: app.phone.healthRead).padding(.horizontal, Space.s)
+                VStack(spacing: Space.s) {
+                    if pane.leads { LinkStrip().padding(.horizontal, Space.s) }
+                    if let crew, !crew.workers.isEmpty {
+                        // The open list floats above this place and has its own strip.
+                        Group {
+                            if memory.crewOpen { Color.clear.frame(height: 58) } else { CrewBar(crew: crew, memory: memory) }
+                        }
+                            .onGeometryChange(for: CGFloat.self) { $0.frame(in: .named("session")).minY } action: { crewTop = $0 }
                     }
-                        .onGeometryChange(for: CGFloat.self) { $0.frame(in: .named("session")).minY } action: { crewTop = $0 }
                 }
             }
             .padding(.horizontal, Margin.bar).readingWidth()
@@ -155,8 +165,20 @@ struct ConversationScreen: View {
 
     /// Everything that decides about the entries below, and who is meant by them.
     private func state(of chat: Conversation, _ card: SessionCard?) -> [AnyHashable] {
-        [chat.canJumpToQuestion, !memory.focus.isMarked && app.actions.canInterrupt(card, with: chat), canFill(chat, card), app.store.isDemo,
+        [chat.canJumpToQuestion, chat.unavailable == nil, !memory.focus.isMarked && app.actions.canInterrupt(card, with: chat), !memory.focus.isMarked && app.actions.canSendLater(card, with: chat),
+         canFill(chat, card), app.store.isDemo,
          card.map(app.actions.canClose), card?.agent, card?.key, card?.stateAt, card?.fallback, app.tuning.isOffered(card), card.map(app.actions.canReopen)]
+    }
+
+    /// The panel of a new task with what is needed to go on here. Nothing starts by itself.
+    private func handOn(_ chat: Conversation, _ card: SessionCard) {
+        guard let text = HandOn.text(chat.items, from: card.agent) else { return app.toaster.show("还没有读到你的要求，等内容到了再试", in: .session) }
+        memory.focus.commit()
+        memory.focus.dismiss()
+        guard let mac = app.launches.handOn(text, from: card) else { return app.toaster.show(LinkIssue.storage.localizedDescription, in: .session) }
+        startsOn = mac
+        handsOn = true
+        startsTask = true
     }
 
     @ViewBuilder private func more(_ chat: Conversation, _ card: SessionCard?) -> some View {
@@ -165,13 +187,14 @@ struct ConversationScreen: View {
             } else if let fallback = card?.fallback { Text(fallback.words).role(.note).foregroundStyle(Tone.dim) }
             Button("跳到我上一句", systemImage: "arrow.up.message") { memory.jump += 1 }
                 .disabled(!chat.canJumpToQuestion)
-            Button("在这里开新任务", systemImage: "square.and.pencil") { startsOn = nil; startsTask = true }
-            Button("重命名", systemImage: "pencil") { renaming = true }
-            // Its key at the editor makes room for what is being written.
-            if app.tuning.isOffered(card) {
-                Button("换模型", systemImage: "cpu") { memory.focus.commit(); memory.focus.dismiss(); app.tuning.show(id) }
+            // What is about the words in the editor cannot wait, and with very large text the menu shows only its
+            // first entries. A held key shows its symbol then instead of its menu.
+            if !memory.focus.isMarked, app.actions.canSendLater(card, with: chat) {
+                Button("等这轮结束再发", systemImage: "clock") {
+                    guard app.decisions.isMessage(in: id) else { return app.toaster.show(Decisions.gone, in: .session) }
+                    if chat.sendLater() { Haptic.send.play() }
+                }
             }
-            // With very large text a held key shows its symbol instead of its menu.
             if let card, !memory.focus.isMarked, app.actions.canInterrupt(card, with: chat) {
                 Button("打断并发送", systemImage: "stop.circle") {
                     if app.decisions.isMessage(in: id) { _ = app.actions.interrupt(card, with: chat) } else { app.toaster.show(Decisions.gone, in: .session) }
@@ -179,6 +202,18 @@ struct ConversationScreen: View {
             }
             if canFill(chat, card) {
                 Button("只填入，不提交", systemImage: "text.cursor") { if chat.send(.fill) { Haptic.send.play() } }
+            }
+            Button("在这里开新任务", systemImage: "square.and.pencil") { startsOn = nil; handsOn = false; startsTask = true }
+            if let card, card.canReceiveDraft, chat.canJumpToQuestion {
+                Button("交给另一个助手", systemImage: "arrow.turn.up.right") { handOn(chat, card) }
+            }
+            Button("重命名", systemImage: "pencil") { renaming = true }
+            // Its key at the editor makes room for what is being written.
+            if app.tuning.isOffered(card) {
+                Button("换模型", systemImage: "cpu") { memory.focus.commit(); memory.focus.dismiss(); app.tuning.show(id) }
+            }
+            if chat.unavailable == nil {
+                Button("在对话里找", systemImage: "magnifyingglass") { memory.focus.commit(); memory.focus.dismiss(); memory.find.isOpen = true }
             }
             if app.store.isDemo { Button("模拟断线", systemImage: "wifi.slash") { app.store.simulateDemoDisconnect() } }
             if let card, app.actions.canClose(card) {

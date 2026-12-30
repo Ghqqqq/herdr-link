@@ -72,7 +72,22 @@ struct PageLink: Hashable {
     @ObservationIgnored private var lostSockets = false
     @ObservationIgnored private var missingPort: UInt16?
     @ObservationIgnored private var extraPort: UInt16?
-    @ObservationIgnored private var clippedText = false
+    struct MarkdownDocument: Equatable {
+        let page: MarkdownPages.Page
+        let path: String
+    }
+
+    enum Part { case head, headWithTail, tail }
+    private(set) var part: Part?
+    private(set) var markdownDocument: MarkdownDocument?
+    var markdown: MarkdownPages.Page? { markdownDocument?.page }
+    var source = false
+    @ObservationIgnored private var nextPart: Part?
+    @ObservationIgnored private var reading: Task<Void, Never>?
+    var downloaded: PageCopy?
+    @ObservationIgnored private var downloadLinks: Set<URL> = []
+    @ObservationIgnored private var downloading: WKDownload?
+    @ObservationIgnored private var incoming: (copy: PageCopy, length: Int64)?
     /// Where the page is going, or was going when something went wrong.
     private var goal: URL?
     /// There is no URL yet while the Mac is looking for this file.
@@ -94,6 +109,7 @@ struct PageLink: Hashable {
         var session: SessionID
         /// Path of the first page, as the Mac named it.
         var start: String
+        var startURL: URL
         var name: String
         /// Only good for the lease that it came with.
         var token: String
@@ -129,6 +145,12 @@ struct PageLink: Hashable {
     /// Nothing of it is needed any more.
     func end() {
         isOver = true
+        downloading?.cancel(nil)
+        downloading = nil
+        downloadLinks = []
+        incoming = nil
+        downloaded = nil
+        reading?.cancel()
         work?.cancel()
         noteEnd?.cancel()
         watches = []
@@ -174,12 +196,21 @@ struct PageLink: Hashable {
             }
         }
         guard let mount = mount(url) else { return url.absoluteString }
+        return filePath(for: url, in: mount)
+    }
+
+    private func filePath(for url: URL, in mount: Mount) -> String {
         let path = url.path(percentEncoded: true)
         guard path != mount.start else { return mount.file.path }
         // The part of the written path that the Mac serves is known by its end.
         let written = mount.file.path, start = mount.start.removingPercentEncoding ?? mount.start, now = url.path(percentEncoded: false)
         if written.hasSuffix(start) { return written.dropLast(start.count) + now }
         return written.hasPrefix("/") || written.hasPrefix("~") ? (written as NSString).deletingLastPathComponent + "/" + url.lastPathComponent : String(now.dropFirst())
+    }
+
+    private var committedFilePath: String? {
+        guard let url, let mount = mount(url) else { return nil }
+        return filePath(for: url, in: mount)
     }
 
     var isFile: Bool {
@@ -202,9 +233,46 @@ struct PageLink: Hashable {
 
     // MARK: Opening
 
+    private static func tail(of url: URL) -> String {
+        var result = ""
+        if let query = url.query(percentEncoded: true) { result += "?" + query }
+        if let fragment = url.fragment(percentEncoded: true) { result += "#" + fragment }
+        return result
+    }
+
+    /// A kept web page resumes where it was left; a kept file page is reused
+    /// only when it still stands on this very file and requested location.
+    func stands(on link: PageLink) -> Bool {
+        guard case .file(let file) = link.address else { return self.link == link }
+        guard self.link == link else { return false }
+        if let requestedFile { return url == nil && requestedFile == file && (self.link.session ?? origin) == link.session }
+        func matches(_ targetURL: URL) -> Bool {
+            guard let mount = mount(targetURL) else { return false }
+            return targetURL.path(percentEncoded: true) == mount.start
+                && Self.tail(of: targetURL) == Self.tail(of: mount.startURL)
+                && mount.file == file && mount.session == link.session
+        }
+        guard let url else { return goal.map(matches) ?? false }
+        if let goal, goal != url, !matches(goal) { return false }
+        guard matches(url) else { return false }
+        if file.line != nil, part == .tail || (markdownDocument != nil && !source) { return false }
+        return true
+    }
+
+    /// Resolve a relative file link against the rendered Markdown document's path
+    /// (or the committed file), regardless of what is loading meanwhile.
+    func resolved(_ address: PageAddress, beside base: String? = nil) -> PageAddress {
+        guard case .file(let file) = address,
+              let origin = base ?? markdownDocument?.path ?? committedFilePath,
+              let target = file.resolved(beside: origin) else { return address }
+        return .file(target)
+    }
+
     /// Goes there in this page. Everything that has to wait does so in `work`.
     func open(_ address: PageAddress) {
+        reading?.cancel()
         work?.cancel()
+        downloadLinks = []
         requestedFile = nil
         missingPort = nil
         extraPort = nil
@@ -233,7 +301,7 @@ struct PageLink: Hashable {
 
     private func open(_ file: MacFile, _ session: SessionID) async {
         guard await pages.reachMac(for: self), !Task.isCancelled else { return }
-        let answer = await pages.store.webFile(file.path, in: session)
+        let answer = await pages.store.webFile(file.requestPath, in: session)
         guard !Task.isCancelled else { return }
         switch answer {
         case .failure(let problem): fail(.file(problem, name: file.name))
@@ -243,7 +311,7 @@ struct PageLink: Hashable {
                 if !Task.isCancelled { fail(.file(.failed, name: file.name)) }
                 return
             }
-            files[port] = Mount(file: file, session: session, start: page.path, name: page.name.isEmpty ? file.name : page.name,
+            files[port] = Mount(file: file, session: session, start: page.path, startURL: url, name: page.name.isEmpty ? file.name : page.name,
                                 token: page.token, lease: pages.store.webLease)
             requestedFile = nil
             goal = url
@@ -286,6 +354,14 @@ struct PageLink: Hashable {
             }
             return
         }
+        // Keep the tail view on refresh instead of dropping its request header.
+        if part == .tail, mount(url) != nil {
+            reading?.cancel()
+            var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 30)
+            request.setValue("1", forHTTPHeaderField: "X-Herdr-Tail")
+            web.load(request)
+            return
+        }
         // Styles and scripts of the Mac as well, see `load`.
         if PageAddress.isLoopback(url.host ?? "") { web.reloadFromOrigin() } else { web.reload() }
     }
@@ -301,7 +377,9 @@ struct PageLink: Hashable {
     }
 
     func stop() {
+        reading?.cancel()
         work?.cancel()
+        downloadLinks = []
         requestedFile = nil
         web.stopLoading()
         isLoading = false
@@ -339,6 +417,115 @@ struct PageLink: Hashable {
         }
     }
 
+    func clearNote() {
+        noteEnd?.cancel()
+        note = nil
+    }
+
+    // MARK: Sharing
+
+    var canExport: Bool {
+        guard hasPainted, !isLoading, problem == nil, let url, PageAddress.isLoopback(url.host ?? "") else { return false }
+        return url.scheme == "http" || url.scheme == "https"
+    }
+
+    func fileCopy() async throws -> PageCopy {
+        guard canExport, part == nil, let url, let mount = mount(url), mount.token != "none", let lease = mount.lease,
+              lease == pages.store.webLease else { throw PageCopy.Issue.incomplete }
+        let copy = try await PageCopy.fetch(url, name: place)
+        guard !isOver, self.url == url, self.mount(url)?.token == mount.token, pages.store.webLease == lease else { throw LinkIssue.outdated }
+        return copy
+    }
+
+    func snapshot() async throws -> PageCopy {
+        guard canExport, !isFile, let url else { throw PageCopy.Issue.incomplete }
+        let cleanTitle = String(title.unicodeScalars.filter { $0.properties.generalCategory != .control }).trimmingCharacters(in: .whitespacesAndNewlines)
+        let name = FileRules.name(cleanTitle.isEmpty ? "网页" : cleanTitle, ext: "pdf")
+        let data = try await web.pdf()
+        guard !isOver, self.url == url, !data.isEmpty else { throw LinkIssue.outdated }
+        let copy = try PageCopy(name: name)
+        try await Task.detached { try data.write(to: copy.url, options: .atomic) }.value
+        try copy.check(length: Int64(data.count))
+        return copy
+    }
+
+    // MARK: Text on the Mac
+
+    func showEnd(_ end: Bool) {
+        guard let url = web.url, mount(url) != nil, end ? part == .headWithTail : part == .tail else { return }
+        reading?.cancel()
+        var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 30)
+        if end { request.setValue("1", forHTTPHeaderField: "X-Herdr-Tail") }
+        isLoading = true
+        web.load(request)
+    }
+
+    private func previewPart(_ response: URLResponse) -> Part? {
+        guard let http = response as? HTTPURLResponse, let url = http.url, mount(url) != nil,
+              http.value(forHTTPHeaderField: "X-Herdr-Truncated") == "1" else { return nil }
+        if url.pathExtension.lowercased() == "log" {
+            switch http.value(forHTTPHeaderField: "X-Herdr-Tail") {
+            case "available": return .headWithTail
+            case "1": return .tail
+            default: break
+            }
+        }
+        return .head
+    }
+
+    /// Use the text WebKit has already read, including for the source switch.
+    /// Never interpret any of the file as HTML or script.
+    private func readText() -> Bool {
+        guard let url = web.url, let mount = mount(url), url.path(percentEncoded: true) == mount.start else { return false }
+        let line = part == .tail ? nil : mount.file.line
+        let report = url.pathExtension.lowercased() == "md"
+        guard report || line != nil || part == .tail else { return false }
+        let path = mount.file.path
+        let epoch = Purge.epoch
+        reading = Task { [weak self, web] in
+            guard let self else { return }
+            defer { if !Task.isCancelled { self.isLoading = false; self.painted() } }
+            if self.part == .tail {
+                _ = try? await web.evaluateJavaScript("window.scrollTo(0, Math.max(document.body.scrollHeight, document.documentElement.scrollHeight))", in: nil, contentWorld: Self.world)
+                return
+            }
+            if let line {
+                let marked = try? await web.callAsyncJavaScript(Self.markLine, arguments: ["line": line], in: nil, contentWorld: Self.world)
+                guard !Task.isCancelled else { return }
+                if marked as? Bool != true {
+                    self.say(self.part != nil ? "前 1 MB 里没有第 \(line) 行。" : "这里没有第 \(line) 行。")
+                }
+            }
+            if report, let text = try? await web.evaluateJavaScript("document.body.textContent", in: nil, contentWorld: Self.world) as? String,
+               !Task.isCancelled, self.web.url == url, let page = await MarkdownPages.prepared(text, since: epoch),
+               !Task.isCancelled, self.web.url == url {
+                self.source = line != nil
+                self.markdownDocument = MarkdownDocument(page: page, path: path)
+            }
+        }
+        return true
+    }
+
+    private static let markLine = #"""
+    const pre = document.querySelector('pre');
+    if (!pre) return false;
+    const text = pre.textContent;
+    let start = 0;
+    for (let i = 1; i < line; i++) {
+      start = text.indexOf('\n', start) + 1;
+      if (!start) return false;
+    }
+    if (start >= text.length) return false;
+    const next = text.indexOf('\n', start), end = next < 0 ? text.length : next;
+    const mark = document.createElement('mark');
+    mark.style.cssText = 'color:inherit;background:color-mix(in srgb,currentColor 18%,transparent);outline:1px solid currentColor';
+    mark.textContent = text.slice(start, end);
+    if (start === end) mark.style.display = 'inline-block', mark.style.minWidth = '1ch', mark.style.height = '1em';
+    pre.replaceChildren(text.slice(0, start), mark, text.slice(end));
+    mark.scrollIntoView({block:'center', inline:'nearest'});
+    return true;
+    """#
+
     // MARK: Following the Mac
 
     /// A new lease: what has failed is tried again.
@@ -361,7 +548,7 @@ struct PageLink: Hashable {
             Task { [weak self] in
                 guard let self else { return }
                 // Without a word the Mac refuses, and then the page says why.
-                let answer = await self.pages.store.webFile(mount.file.path, in: mount.session)
+                let answer = await self.pages.store.webFile(mount.file.requestPath, in: mount.session)
                 // The port may be that of another page or another Mac by now.
                 guard !self.isOver, self.files[port]?.lease == lease, self.pages.store.webLease == lease else { return }
                 let token = (try? answer.get())?.token ?? "none"
@@ -507,13 +694,30 @@ extension WebPage: WKNavigationDelegate {
                  decisionHandler: @escaping @MainActor (WKNavigationActionPolicy, WKWebpagePreferences) -> Void) {
         preferences.preferredContentMode = isWide ? .desktop : .mobile
         guard let url = action.request.url else { decisionHandler(.cancel, preferences); return }
+        let isMain = action.targetFrame?.isMainFrame ?? true
+        if isMain {
+            let fromMac = action.sourceFrame.isMainFrame && Self.isOfTheMac(action) && Self.localDownload(url)
+            let isRedirect = action.navigationType == .other && !downloadLinks.isEmpty && Self.localDownload(url)
+            let isUserAction = action.navigationType == .linkActivated || action.navigationType == .formSubmitted
+            let allowsAttribute: Bool
+            if #available(iOS 18.2, *) { allowsAttribute = action.shouldPerformDownload } else { allowsAttribute = false }
+            if fromMac && (isUserAction || allowsAttribute) {
+                downloadLinks = [url]
+            } else if isRedirect {
+                downloadLinks.insert(url)
+            } else {
+                downloadLinks = []
+            }
+        }
         if action.shouldPerformDownload {
-            decisionHandler(.cancel, preferences)
-            if !webView.isLoading { isLoading = false }
-            say("手机上不能下载文件，请在 Mac 上下载。")
+            if isMain, downloadLinks.contains(url), downloading == nil, pages.shows(self) {
+                decisionHandler(.download, preferences)
+            } else {
+                decisionHandler(.cancel, preferences)
+                if isMain { say(downloading != nil ? "正在下载另一个文件，请稍候。" : "这个文件请在 Mac 上下载。") }
+            }
             return
         }
-        let isMain = action.targetFrame?.isMainFrame ?? true
         let address = PageAddress(url, hosts: pages.store.webHosts)
         switch address {
         case .local(let own):
@@ -560,10 +764,6 @@ extension WebPage: WKNavigationDelegate {
     private static func isOfTheMac(_ action: WKNavigationAction) -> Bool { PageAddress.isLoopback(action.sourceFrame.securityOrigin.host) }
 
     func webView(_ webView: WKWebView, decidePolicyFor response: WKNavigationResponse, decisionHandler: @escaping @MainActor (WKNavigationResponsePolicy) -> Void) {
-        if response.isForMainFrame {
-            clippedText = response.response.url.flatMap(mount) != nil &&
-                (response.response as? HTTPURLResponse)?.value(forHTTPHeaderField: "X-Herdr-Truncated") == "1"
-        }
         if response.isForMainFrame, let http = response.response as? HTTPURLResponse,
            let url = http.url, mount(url) != nil, http.statusCode >= 400 {
             decisionHandler(.cancel)
@@ -571,8 +771,14 @@ extension WebPage: WKNavigationDelegate {
             fail(.file(http.statusCode == 404 ? .missing : http.statusCode == 403 ? .access : .failed, name: url.lastPathComponent))
             return
         }
-        let disposition = (response.response as? HTTPURLResponse)?.value(forHTTPHeaderField: "Content-Disposition")?.lowercased() ?? ""
+        let disposition = (response.response as? HTTPURLResponse)?.value(forHTTPHeaderField: "Content-Disposition")?
+            .trimmingCharacters(in: .whitespaces).lowercased() ?? ""
         guard response.canShowMIMEType, !(response.isForMainFrame && disposition.hasPrefix("attachment")) else {
+            if response.isForMainFrame, let responseURL = response.response.url, downloadLinks.contains(responseURL),
+               downloading == nil, pages.shows(self) {
+                decisionHandler(.download)
+                return
+            }
             decisionHandler(.cancel)
             guard response.isForMainFrame else { return }
             isLoading = false
@@ -582,6 +788,7 @@ extension WebPage: WKNavigationDelegate {
             } else { fail(.unsupported(response.response.url)) }
             return
         }
+        if response.isForMainFrame { nextPart = previewPart(response.response) }
         decisionHandler(.allow)
     }
 
@@ -609,6 +816,7 @@ extension WebPage: WKNavigationDelegate {
 
     func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
         guard requestedFile == nil, !isEmpty(webView) else { return }
+        reading?.cancel()
         news = pages.news(of: self)
         isLoading = true
         problem = nil
@@ -616,12 +824,16 @@ extension WebPage: WKNavigationDelegate {
 
     func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
         guard !isEmpty(webView) else { return }
+        downloadLinks = []
         sockets = 0
         lostSockets = false
         missingPort = nil
         goal = nil
         note = nil
-        if clippedText { say("只显示前 1 MB，完整内容请在 Mac 上查看。") }
+        part = nextPart
+        nextPart = nil
+        markdownDocument = nil
+        source = false
         mix()
         guard !hasPainted else { return }
         // Documents without scripts never tell when they are painted.
@@ -633,8 +845,10 @@ extension WebPage: WKNavigationDelegate {
 
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
         guard requestedFile == nil, !isEmpty(webView) else { return }
-        isLoading = false
-        painted()
+        if !readText() {
+            isLoading = false
+            painted()
+        }
     }
 
     func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) { failed(error as NSError) }
@@ -648,6 +862,7 @@ extension WebPage: WKNavigationDelegate {
         guard requestedFile == nil, error.code != NSURLErrorCancelled, !(error.domain == "WebKitErrorDomain" && [102, 204].contains(error.code)) else {
             return
         }
+        downloadLinks = []
         let url = error.userInfo[NSURLErrorFailingURLErrorKey] as? URL ?? goal ?? self.url
         goal = url
         guard let url, PageAddress.isLoopback(url.host ?? ""), let port = url.port.flatMap(UInt16.init(exactly:)) else { return fail(.failure(error, at: url)) }
@@ -679,6 +894,84 @@ extension WebPage: WKNavigationDelegate {
         let now = Date()
         defer { lastCrash = now }
         if let lastCrash, now.timeIntervalSince(lastCrash) < 20 { fail(.crashed) } else { again() }
+    }
+}
+
+// MARK: - Downloads started by a tap on a local page
+
+extension WebPage: WKDownloadDelegate {
+    private static func localDownload(_ url: URL) -> Bool {
+        switch url.scheme?.lowercased() {
+        case "data": return true
+        case "blob":
+            guard let inner = URL(string: String(url.absoluteString.dropFirst(5))),
+                  ["http", "https"].contains(inner.scheme?.lowercased() ?? "") else { return false }
+            return PageAddress.isLoopback(inner.host ?? "") && PageAddress(inner)?.port != nil
+        default:
+            return PageAddress.isLoopback(url.host ?? "") && PageAddress(url)?.port != nil
+        }
+    }
+
+    func webView(_ webView: WKWebView, navigationAction: WKNavigationAction, didBecome download: WKDownload) { receive(download) }
+    func webView(_ webView: WKWebView, navigationResponse: WKNavigationResponse, didBecome download: WKDownload) { receive(download) }
+
+    private func receive(_ download: WKDownload) {
+        let allowed = downloadLinks
+        downloadLinks = []
+        guard !isOver, pages.shows(self), downloading == nil,
+              let requestURL = download.originalRequest?.url, allowed.contains(requestURL) else {
+            if !web.isLoading { isLoading = false }
+            download.cancel(nil)
+            return
+        }
+        if #available(iOS 18.2, *), !download.isUserInitiated {
+            if !web.isLoading { isLoading = false }
+            download.cancel(nil)
+            return
+        }
+        isLoading = false
+        goal = nil
+        downloading = download
+        download.delegate = self
+    }
+
+    func download(_ download: WKDownload, willPerformHTTPRedirection response: HTTPURLResponse, newRequest request: URLRequest,
+                  decisionHandler: @escaping @MainActor (WKDownload.RedirectPolicy) -> Void) {
+        decisionHandler(request.url.map(Self.localDownload) == true ? .allow : .cancel)
+    }
+
+    func download(_ download: WKDownload, decideDestinationUsing response: URLResponse, suggestedFilename: String,
+                  completionHandler: @escaping @MainActor (URL?) -> Void) {
+        guard !isOver, download === downloading else { completionHandler(nil); return }
+        do {
+            let length = try PageCopy.length(response, allowEncoded: true)
+            let copy = try PageCopy(name: suggestedFilename)
+            incoming = (copy, length)
+            completionHandler(copy.url)
+        } catch {
+            completionHandler(nil)
+            downloadFailed(download)
+        }
+    }
+
+    func downloadDidFinish(_ download: WKDownload) {
+        guard !isOver, download === downloading, let incoming else { return }
+        do {
+            try incoming.copy.check(length: incoming.length)
+            downloaded = incoming.copy
+            self.incoming = nil
+            downloading = nil
+            UIAccessibility.post(notification: .announcement, argument: "已下载 \(incoming.copy.url.lastPathComponent)")
+        } catch { downloadFailed(download) }
+    }
+
+    func download(_ download: WKDownload, didFailWithError error: Error, resumeData: Data?) { downloadFailed(download) }
+
+    private func downloadFailed(_ download: WKDownload) {
+        guard download === downloading else { return }
+        downloading = nil
+        incoming = nil
+        if !isOver { say("文件没有下载完整，请再试一次。") }
     }
 }
 

@@ -63,17 +63,38 @@ import XCTest
         XCTAssertFalse(digest.subtitle.contains("没有任务在跑"))
     }
 
+    func testAQuestionThatCanWaitDoesNotCountAsWaiting() throws {
+        func asks(_ id: String, optional: Bool, works: Bool) throws -> SessionCard {
+            var card = try finished("a")
+            (card.id, card.state, card.turn, card.end) = (id, .needsYou, works ? .working : .idle, nil)
+            card.prompt = Prompt(id: "p" + id, fp: "f", kind: .choice, title: "先做哪一件？", options: [.init(id: "1", label: "归档", role: .neutral)],
+                                 freeText: false, assurance: .bound, optional: optional ? true : nil)
+            return card
+        }
+        func words(_ cards: [SessionCard]) -> [String] { let digest = InboxDigest(cards); return [digest.title, digest.subtitle] }
+        let calm = try asks("a", optional: true, works: true), over = try asks("b", optional: true, works: false), blocks = try asks("c", optional: false, works: true)
+        XCTAssertEqual(words([calm]), ["1 个进行中", "另有 1 个问题可稍后答"])
+        XCTAssertEqual(words([over]), ["1 个问题可稍后答", "没有任务在跑"])
+        XCTAssertEqual(words([calm, blocks]), ["1 件事等你", "另有 1 个进行中，1 个问题可稍后答"])
+        XCTAssertEqual(words([blocks]), ["1 件事等你", "没有别的任务在跑"])
+        XCTAssertEqual(InboxDigest([calm, blocks]).waiting.count, 2, "Both stand on top as cards")
+        let scenes = [[calm], [over], [calm, blocks]].map { SceneModel(sessions: $0, link: .connecting) }
+        XCTAssertEqual(scenes.map(\.light), [.blue, .night, .sunset])
+        XCTAssertEqual(scenes[2].sun, SceneModel(sessions: [blocks], link: .connecting).sun)
+        XCTAssertEqual(scenes[2].animals.map(\.alert), [false, true])
+    }
+
     func testReplyIsNotTheEndOfBackgroundWork() throws {
         for state in [SessionCard.State.done, .idle] {
             var card = try finished("a", background: 1)
             card.state = state
-            XCTAssertEqual(Herald.notice(card, .all)?.text, "回复了，后台还有 1 个任务：旧回答")
+            XCTAssertEqual(Herald.notice(card, .all)?.text, "本轮已回复，后台还有 1 个任务：旧回答")
             XCTAssertEqual(Herald.notice(card, .all)?.buttons, [.reply])
             card.background = nil
             for running in [0, 1] {
                 let crew = CrewCounts(running: running, waiting: 1 - running, done: 2, failed: 0)
                 card.crew = crew
-                XCTAssertEqual(Herald.notice(card, .all)?.text, "回复了，" + Words.crew(crew) + "：旧回答")
+                XCTAssertEqual(Herald.notice(card, .all)?.text, "本轮已回复，" + Words.crew(crew) + "：旧回答")
             }
             card.crew?.running = 0
             XCTAssertEqual(Herald.notice(card, .all)?.text, "做完了：旧回答")

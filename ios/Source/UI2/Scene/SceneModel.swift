@@ -33,7 +33,7 @@ struct SceneModel: Equatable {
         var id: SessionID
         var kind: AgentKind
         var pose: SceneData.Pose
-        /// Exclamation mark. Only for a session that waits for the user.
+        /// Exclamation mark. Only for a session that waits for the user, not for a question that can wait.
         var alert: Bool
         /// Star above the head: a result that nobody has read yet.
         var star: Bool
@@ -53,8 +53,8 @@ struct SceneModel: Equatable {
     var animals: [Animal]
 
     init(sessions: [SessionCard], link: AppStore.Link, unread: Set<SessionID> = [], choice: Choice = .sessions, hour: Int = 12, paper: String? = nil) {
-        let waiting = sessions.filter { $0.state == .needsYou }.count
-        let working = sessions.contains { $0.state == .working }
+        let waiting = sessions.filter { $0.state == .needsYou && !$0.hasOptionalQuestion }.count
+        let working = sessions.contains { $0.state == .working || $0.worksMeanwhile }
         light = waiting > 0 ? .sunset : (working ? .blue : .night)
         sun = Self.sun(waiting)
         let chosen: Light? = switch choice {
@@ -90,7 +90,7 @@ struct SceneModel: Equatable {
             beat.combine(card.activity)
             beat.combine(card.lastItem)
             beat.combine(card.state.rawValue)
-            animals.append(Animal(id: card.id, kind: card.agent, pose: Self.pose(card), alert: waits,
+            animals.append(Animal(id: card.id, kind: card.agent, pose: Self.pose(card), alert: waits && !card.hasOptionalQuestion,
                                   star: isUnread && !waits && card.state != .working, followers: followers, beat: beat.finalize(),
                                   rank: waits ? 0 : card.state == .working ? 1 : isUnread ? 2 : card.agent == .shell ? 4 : 3))
         }
@@ -126,7 +126,8 @@ struct SceneModel: Equatable {
 
     static func pose(_ card: SessionCard) -> SceneData.Pose {
         switch card.state {
-        case .needsYou: return .look
+        // It asks over its shoulder and goes on.
+        case .needsYou: return card.worksMeanwhile ? .a : .look
         case .working: return .a
         case .done, .idle, .stopped, .shell: return .rest
         }

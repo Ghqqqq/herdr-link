@@ -113,7 +113,10 @@ enum FeedWords {
     static func failures(_ tools: [FeedItem]) -> String? {
         let refused = tools.filter { $0.state == .cancelled }.count, failed = tools.filter { $0.state == .failed }.count
         if tools.count == 1 { return failed == 1 ? "失败" : refused == 1 ? "没有运行" : nil }
-        return failed > 0 ? "\(failed) 个失败" : refused > 0 ? "\(refused) 个没有运行" : nil
+        guard failed > 0 else { return refused > 0 ? "\(refused) 个没有运行" : nil }
+        // How it ended counts, not every try on the way.
+        let left = failed - retried(tools).count
+        return left > 0 ? "\(left) 个失败" : "重试后都成功"
     }
 
     // MARK: Changes

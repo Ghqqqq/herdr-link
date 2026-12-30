@@ -65,12 +65,17 @@ import WebKit
         isOpen = true
         // A quick return can interrupt the slide before the watch ends.
         defer { if usesMac { macChanged() } }
-        if let current, current.link == link { return comeBack(current) }
-        if let old = current { keep(old) }
+        if let current {
+            if current.stands(on: link) { return comeBack(current) }
+            if current.link == link { current.end() } else { keep(current) }
+        }
         if let index = kept.firstIndex(where: { $0.link == link }) {
             let page = kept.remove(at: index)
-            current = page
-            return comeBack(page)
+            if page.stands(on: link) {
+                current = page
+                return comeBack(page)
+            }
+            page.end()
         }
         let page = WebPage(link, origin: link.session ?? session, web: takeWeb(), pages: self)
         current = page

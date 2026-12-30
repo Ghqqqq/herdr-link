@@ -12,6 +12,8 @@ import UIKit
     fileprivate(set) var overflows = false
     /// The commands stand above it.
     var listsCommands = false
+    /// It has the whole column.
+    var isTall = false
 
     func dismiss() { editor?.resignFirstResponder() }
 

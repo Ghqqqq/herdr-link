@@ -35,8 +35,9 @@ struct UserRow: View {
     private func bubble(_ ask: FeedWords.Ask) -> some View {
         let key = "ask-" + item.id, open = memory.isOpen(key)
         return VStack(alignment: .leading, spacing: 0) {
-            Text(LinkWords.text(ask.text, shown: PathWords.home)).role(.asked).foregroundStyle(Tone.ink).lineLimit(ask.isLong && !open ? 7 : nil)
-                .fixedSize(horizontal: false, vertical: true)
+            let words = LinkWords.text(ask.text, shown: PathWords.home)
+            Text(words).role(.asked).foregroundStyle(Tone.ink).lineLimit(ask.isLong && !open ? 7 : nil)
+                .fixedSize(horizontal: false, vertical: true).marksWords(words, .asked)
             if ask.isLong {
                 Button { memory.toggle(key) } label: {
                     Text(open ? "收起" : item.clipped == true ? "展开" : "全部显示").role(.liveStrong).foregroundStyle(Tone.dim).frame(minHeight: Size.touch).padding(.trailing, Space.l)
@@ -45,7 +46,8 @@ struct UserRow: View {
             }
         }
         .padding(.horizontal, 15).padding(.vertical, 9)
-        .background(Tone.raised, in: RoundedRectangle.soft(20))
+        // What waits for the end of the turn has not been said yet.
+        .background(Tone.raised.opacity(item.waits ? 0.5 : 1), in: RoundedRectangle.soft(20))
         .contentShape(.contextMenuPreview, RoundedRectangle.soft(20))
         .contextMenu { menu(ask) }
         // A long press is hard to find with VoiceOver.
@@ -61,36 +63,53 @@ struct UserRow: View {
     }
 
     @ViewBuilder private var status: some View {
+        // Until that is answered nothing else about it can be decided.
+        if item.recall != nil { line(DeliveryWords.arrived(item)) } else { way }
+    }
+
+    @ViewBuilder private var way: some View {
         switch item.delivery {
-        case .queued:
+        case .queued, .sending:
             let isLoading = app.store.of(chat.id).files(of: item, in: chat.id)?.files.contains { app.store.of(chat.id).desk.progress[$0.id] != nil } == true
-            line(item.deliveryMessage ?? (item.afterStop ? "正在打断，停下就发" : app.isOffline ? "等待发送，连上后自动送出" : isLoading ? "正在上传，传完自动送出" : "等待发送")) {
-                action("撤回", id: "withdraw") { withdraw() }
+            let isOffline = app.isOffline(chat.id)
+            line(DeliveryWords.moving(item, isOffline: isOffline, isLoading: isLoading)) {
+                if DeliveryWords.canTakeBack(item, isOffline: isOffline, isLoading: isLoading, fromQueue: false) { takeBack }
             }
-        case .sending: line(item.deliveryCode == "waiting" ? item.deliveryMessage ?? "发送中" : "发送中")
-        case .delivered: if last || !item.isCommand { line("已送达") }
+        case .delivered:
+            if last || !item.isCommand {
+                line(DeliveryWords.arrived(item, isOver: isOver)) {
+                    if DeliveryWords.canTakeBack(item, fromQueue: app.store.of(chat.id).recallsQueued) { takeBack }
+                }
+            }
         case .failed, .unknown:
             let card = app.store.card(chat.id)
             if let trouble = SendTrouble(item, recovery: item.nonce.flatMap(chat.recovery), fallback: card?.fallback) { problem(trouble, card) }
         case nil:
             // The Mac has echoed it. The line stays, so that nothing moves.
-            if last, item.nonce != nil { line("已送达") }
+            if last, item.nonce != nil { line(DeliveryWords.read(app.store.of(chat.id).landing(of: item.nonce, in: chat.id))) }
         }
     }
+
+    @ViewBuilder private var takeBack: some View {
+        action("撤回", id: "withdraw") { withdraw() }
+        if item.canHurry { action("现在发", id: "sendNow") { sendNow() } }
+    }
+
+    private var isOver: Bool { chat.unavailable != nil && app.store.card(chat.id).map { $0.state != .needsYou && $0.state != .working } == true }
 
     /// The Mac's own words, and a second question when the message may be there already.
     @ViewBuilder private func problem(_ trouble: SendTrouble, _ card: SessionCard?) -> some View {
         if let asking, trouble.steps.contains(asking.step), card?.agent == asking.card.agent, card?.key == asking.card.key {
-            line(SendTrouble.warning(app.actions.title(asking.card))) {
-                action("不发", id: "retryCancel") { self.asking = nil }
-                action("再发一次", id: "retryConfirm") { self.asking = nil; run(asking.step, asking.card, confirmed: true) }
+            line(SendTrouble.warning(app.actions.title(asking.card), isFill: item.isFill)) {
+                action(item.isFill ? "不填" : "不发", id: "retryCancel") { self.asking = nil }
+                action(item.isFill ? "再填一次" : "再发一次", id: "retryConfirm") { self.asking = nil; run(asking.step, asking.card, confirmed: true) }
             }
         } else if !trouble.screen.isEmpty || trouble.draft != nil {
-            RefusalCard(trouble: trouble, code: item.deliveryCode) { run($0, card) }
+            RefusalCard(trouble: trouble, code: item.deliveryCode, isFill: item.isFill) { run($0, card) }
         } else {
             line(trouble.reason, bad: !trouble.isQuiet) {
                 ForEach(Array(trouble.steps.enumerated()), id: \.offset) { _, step in
-                    action(SendTrouble.title(step, code: item.deliveryCode), id: step.id) { run(step, card) }
+                    action(SendTrouble.title(step, code: item.deliveryCode, isFill: item.isFill), id: step.id) { run(step, card) }
                 }
             }
         }
@@ -143,6 +162,7 @@ struct UserRow: View {
         // The words of open Pinyin first. The message and the draft then change
         // places in one step, so that a crash cannot lose both.
         memory.focus.commit()
+        if item.isHeld { return recall(nonce, now: false) }
         guard chat.withdraw(nonce, toDraft: true) else {
             // It left the phone, or the withdrawal could not be stored. The
             // bubble explains the second case itself.
@@ -151,6 +171,30 @@ struct UserRow: View {
             return
         }
         memory.focus.focus()
+    }
+
+    private func sendNow() {
+        guard let nonce = item.nonce else { return }
+        if !item.isHeld || app.store.of(chat.id).accepts { Haptic.send.play() }
+        recall(nonce, now: true)
+    }
+
+    /// The Mac has to let go of it first. It is asked once more after a lost answer.
+    private func recall(_ nonce: String, now: Bool) {
+        guard !item.isHeld || app.store.of(chat.id).accepts else { return app.toaster.show(now ? "连上后才能改" : "连上后才能撤回", in: .session) }
+        let isQueued = item.delivery == .delivered
+        chat.recall(nonce, now: now) { [app, memory] end in
+            switch end {
+            case .back: if !now { memory.focus.focus() }
+            // One that the Mac keeps goes out at this moment. That is what was wanted.
+            case .gone: if !now || isQueued { app.toaster.show(now ? "已经读到了，改不了了" : "已经发出，撤不回来了", in: .session) }
+            case .refused: app.toaster.show(now ? "这次没改成，可以再点一次" : "这次没撤回来，可以再点一次", in: .session)
+            case .offline: app.toaster.show(now ? "刚才断线了，还没改，可以再点一次" : "刚才断线了，还没撤回，可以再点一次", in: .session)
+            // The line below the message says it.
+            case .unsure: break
+            case .unsaved: app.toaster.show(now ? "手机没能保存，还没改" : "手机没能保存，还没撤回", in: .session)
+            }
+        }
     }
 
     private func resend(_ step: SendTrouble.Step) {
@@ -167,6 +211,7 @@ struct UserRow: View {
 private struct RefusalCard: View {
     let trouble: SendTrouble
     let code: String?
+    var isFill = false
     let run: (SendTrouble.Step) -> Void
     @State private var isWhole = false
 
@@ -189,12 +234,12 @@ private struct RefusalCard: View {
             } else { ScreenLines(lines: trouble.screen) }
             VStack(spacing: Space.s) {
                 ForEach(Array(main.enumerated()), id: \.offset) { place, step in
-                    Button(SendTrouble.title(step, code: code)) { run(step) }.buttonStyle(.pill(place == 0 ? .ink : .raised)).accessibilityIdentifier(step.id)
+                    Button(SendTrouble.title(step, code: code, isFill: isFill)) { run(step) }.buttonStyle(.pill(place == 0 ? .ink : .raised)).accessibilityIdentifier(step.id)
                 }
                 HStack(spacing: Space.s) {
                     ForEach(Array(rest.enumerated()), id: \.offset) { _, step in
                         Button { run(step) } label: {
-                            Text(SendTrouble.title(step, code: code)).role(.live).fontWeight(.medium).foregroundStyle(Tone.dim).frame(maxWidth: .infinity, minHeight: Size.touch)
+                            Text(SendTrouble.title(step, code: code, isFill: isFill)).role(.live).fontWeight(.medium).foregroundStyle(Tone.dim).frame(maxWidth: .infinity, minHeight: Size.touch)
                         }
                         .buttonStyle(.link).accessibilityIdentifier(step.id)
                     }

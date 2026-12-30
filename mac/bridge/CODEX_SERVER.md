@@ -47,8 +47,10 @@ explicit steer refusal for a missing or replaced turn, an ordinary send can
 start or steer the current turn once. A structured compaction or review refusal
 uses `thread/queue/add`. Codex 0.180's terminal holds its own rejected steers
 locally. The server's queue persists across reconnects and drains on idle.
-Link shows it via `thread/queue/list`. The terminal may only show the message
-when it runs. An interrupt can leave a queued message waiting.
+Link shows it via `thread/queue/list`. A queued phone send can be recalled by
+matching its client message ID in `thread/queue/list` and calling
+`thread/queue/delete`, without blocking ordinary sends. The terminal may only
+show the message when it runs. An interrupt can leave a queued message waiting.
 
 Only confirmed refusals allow resubmission. Before retrying a phone send,
 Link checks the live foreground group, title and conversation again. Every

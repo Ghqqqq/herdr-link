@@ -42,14 +42,33 @@ import SwiftUI
     private(set) var name: String?
     private(set) var leftovers: [Leftover] = []
     private(set) var stuck: [SessionID: Stuck] = [:]
+    /// The same one by one, also of sessions that are gone. The answer to a notice says so itself.
+    private(set) var lost: [SessionID: [LostSend]] = [:]
+    /// What Herdr does not give any more, as the Mac says it.
+    private(set) var herdrLoss: HerdrLoss?
     var taskDraft: String = "" {
         didSet {
             guard taskDraft != (record.taskDraft ?? "") else { return }
             record.taskDraft = taskDraft.isEmpty ? nil : taskDraft
+            if taskDraft.isEmpty { taskPlan = nil; record.taskID = nil } else { record.nameTask() }
             conversations[Self.legacyTask]?.setStoredDraft(taskDraft)
             scheduleDraftSave()
         }
     }
+    /// What it is meant for, and the texts that wait beside it. See `TaskPlan`.
+    var taskPlan: TaskPlan? {
+        didSet {
+            guard taskPlan != record.taskPlan else { return }
+            record.taskPlan = taskPlan
+            scheduleDraftSave()
+        }
+    }
+    private(set) var otherTasks: [TaskDraft] = []
+    /// The text in the panel with its name.
+    var task: TaskDraft? { record.task }
+    /// Folders of old conversations. True: said on this connection, so their names are still good.
+    private(set) var recentFolders: [RecentFolder] = []
+    private(set) var knowsFolders = false
     private static let legacyTask = "new task"
     @ObservationIgnored private var draftTimer: LinkTimer?
     @ObservationIgnored private var orphanedIDs = Set<SessionID>()
@@ -67,6 +86,8 @@ import SwiftUI
     /// What the Mac can do. What it said last counts while it is away.
     private(set) var abilities: Set<String> = []
     var hasHistory: Bool { abilities.contains("history") }
+    /// It looks for unsent text in the editor before it closes one of several.
+    var closesSeveral: Bool { isDemo || abilities.contains("close.clean") }
     var readsUsage: Bool { abilities.contains("usage.refresh") }
     /// Its settings, and what new sessions start with.
     private(set) var look: MacLook?
@@ -111,6 +132,8 @@ import SwiftUI
     /// Files of the drafts, and by nonce those of messages that have left.
     private(set) var chosen: [SessionID: [Attachment]] = [:]
     private(set) var sentFiles: [String: SentFiles] = [:]
+    /// How many files each draft has. Changes only with the number, for the list of sessions.
+    private(set) var draftFiles: [SessionID: Int] = [:]
     @ObservationIgnored private var sentExpiry: Int64?
     /// Nil until the Mac has said whether it takes files, now or the last time.
     private(set) var hasFiles: Bool?
@@ -195,6 +218,8 @@ import SwiftUI
     @ObservationIgnored private var incarnation = UUID()
     @ObservationIgnored private var inFlight: [SessionID: String] = [:]
     @ObservationIgnored private var queriedSends = Set<String>()
+    /// Who asked for a waiting message back, by the name of the message.
+    @ObservationIgnored private var recalls: [String: (RecallEnd) -> Void] = [:]
     @ObservationIgnored private var preparing = Set<String>()
     /// Being written to the disk before it goes out, for the first time or once more. The Mac cannot
     /// know these yet, so nobody may ask it what has become of them.
@@ -206,6 +231,10 @@ import SwiftUI
     @ObservationIgnored private var launchHandles: [String: Pending] = [:]
     @ObservationIgnored private var preparingLaunch = Set<String>()
     @ObservationIgnored private var checkingLaunch = Set<String>()
+    /// Orders of this connection that nobody has asked about yet: an answer to one of them is about the order itself.
+    @ObservationIgnored private var freshOrders = Set<String>()
+    /// Another one after every break.
+    var line: UUID { incarnation }
     @ObservationIgnored private var backoff: [String: Int] = [:]
     @ObservationIgnored private var writeVersion = 0
     /// Sessions that are being closed. Queued messages for them wait: when the
@@ -321,6 +350,7 @@ import SwiftUI
             if let oldTask, !oldTask.isEmpty, saved.taskDraft != oldTask {
                 saved.taskDraft = [oldTask, saved.taskDraft].compactMap { $0 }.joined(separator: "\n")
             }
+            saved.nameTask()
             let composing = Array((saved.returned ?? [:]).keys)
             for id in composing { saved.finishComposition(in: id) }
             // An old unbound or shell-bound row cannot authorize a new write.
@@ -349,7 +379,7 @@ import SwiftUI
             self.record = saved
             self.restoredStarts = (saved.launches ?? [:]).filter { !$0.value.created && $0.value.overdue != true }
             self.noteOutgoing()
-            self.taskDraft = saved.taskDraft ?? ""
+            self.updateTaskDraft()
             for nonce in (saved.answers ?? [:]).keys {
                 self.actions[nonce] = Pending()
                 self.watchAction(nonce)
@@ -568,6 +598,9 @@ import SwiftUI
         orphanedIDs.removeAll()
         leftovers = []
         stuck = [:]
+        lost = [:]
+        herdrLoss = nil
+        recalls = [:]
         incarnation = UUID()
         connection.stop()
         snags?.forgotten(self)
@@ -604,7 +637,9 @@ import SwiftUI
         pairedAddress = nil
         record = PhoneRecord(address: "")
         noteOutgoing()
-        taskDraft = ""
+        updateTaskDraft()
+        recentFolders = []
+        knowsFolders = false
         cache = InboxCache(address: "")
         focus = nil
         sessions = []
@@ -676,17 +711,16 @@ import SwiftUI
 
     /// Something of the user is only here: words, files, or an order that nobody has confirmed.
     var holdsWords: Bool {
-        !taskDraft.isEmpty || !drafts.isEmpty || !launchIssues.isEmpty || !leftovers.isEmpty || !record.outbox.isEmpty
+        !taskDraft.isEmpty || !otherTasks.isEmpty || !drafts.isEmpty || !launchIssues.isEmpty || !leftovers.isEmpty || !record.outbox.isEmpty
             || record.launches?.isEmpty == false || record.answers?.isEmpty == false || record.returned?.isEmpty == false || record.attached?.isEmpty == false
     }
 
-    /// The text of the panel for a new task goes from one Mac to another. True: this one has it on
-    /// disk, or has let go of it there. Nothing is in between.
-    func keepTask(_ text: String) -> Bool {
+    /// In one step on disk. True: there it is, and nothing is in between.
+    @discardableResult func changeTasks(_ change: (inout PhoneRecord) -> Void) -> Bool {
         var next = record
-        next.taskDraft = text.isEmpty ? nil : text
+        change(&next)
         guard commit(next) else { return false }
-        taskDraft = text
+        updateTaskDraft()
         return true
     }
 
@@ -949,6 +983,7 @@ import SwiftUI
             queryOutcomes([nonce])
         }
         for id in Set(record.outbox.filter(\.active).map(\.id)) { pump(id) }
+        for item in record.outbox where (item.isHeld || item.recall != nil) && !preparing.contains(item.nonce) { askHeld(item.nonce) }
         desk.advance()
         peekIfIdle()
     }
@@ -957,6 +992,7 @@ import SwiftUI
         for offset in stride(from: 0, to: outstanding.count, by: 128) {
             let batch = Array(outstanding.dropFirst(offset).prefix(128))
             for nonce in batch {
+                freshOrders.remove(nonce)
                 if record.launches?[nonce]?.created == true { checkingLaunch.insert(nonce) }
                 // The question can be lost just like the send. Only an answer belongs on disk.
                 if inFlight.values.contains(nonce) { queriedSends.insert(nonce) }
@@ -970,6 +1006,7 @@ import SwiftUI
         offersSnags = false
         snags?.disconnected(self)
         hasFreshInbox = false
+        knowsFolders = false
         inboxRequest = nil
         record.lostLaunchRecipients()
         nodeDeadline = nil
@@ -991,6 +1028,7 @@ import SwiftUI
         awaitingResult.removeAll()
         preparingLaunch.removeAll()
         checkingLaunch.removeAll()
+        freshOrders.removeAll()
         for nonce in Array(calls.keys) { finishCall(nonce, nil) }
         for nonce in Array(engineCalls.keys) { endEngine(nonce, nil) }
         feed?.suspend()
@@ -1005,6 +1043,8 @@ import SwiftUI
         switch event.type {
         case "inbox":
             if event.stale == true {
+                // The list is old. That Herdr cannot give it any more is not.
+                if let loss = event.health?.herdr, herdrLoss != loss { herdrLoss = loss }
                 if hasFreshInbox { snags?.lost(self, reason: .unavailable) }
                 hasFreshInbox = false
                 // A fallback list can fill an empty screen, but cannot confirm
@@ -1084,6 +1124,9 @@ import SwiftUI
                 if accepts { snags?.fresh(self) }
             }
             for id in successors { pump(id) }
+            if herdrLoss != event.health?.herdr { herdrLoss = event.health?.herdr }
+            followHeld()
+            followQueue()
             let changed = cache.inboxAt == nil || cache.sessions != sessions || cache.usage != usage
             let questions = cache.sessions.lazy.filter { $0.prompt != nil }
             let promptChanged = changed && (questions.contains { cardsByID[$0.id]?.prompt != $0.prompt }
@@ -1116,7 +1159,7 @@ import SwiftUI
             // its bounded cache entry, not a permanently retained conversation.
             let chat = conversations[id] ?? makeConversation(id)
             chat.receive(event)
-        case "feed.snapshot", "feed.delta", "feed.page", "feed.detail", "feed.picture", "feed.none", "live", "crew", "crew.detail":
+        case "feed.snapshot", "feed.delta", "feed.page", "feed.detail", "feed.picture", "feed.found", "feed.around", "feed.none", "live", "crew", "crew.detail":
             // Keep the old stream in order until we can ask again. One more
             // delta may already be on the wire behind the pong, ahead of the replay.
             if let interruptedFeed {
@@ -1141,7 +1184,7 @@ import SwiftUI
             if event.late == true { dropped(event); return }
             result(event)
             peekIfIdle()
-        case "history", "engine", "look.picture", "usage": finishCall(event.nonce, event)
+        case "history", "folders", "engine", "look.picture", "usage": finishCall(event.nonce, event)
         case "look":
             // Without a nonce nobody asked: it was changed on the Mac.
             if event.nonce == nil { keepLook(event) } else { finishCall(event.nonce, event) }
@@ -1158,7 +1201,7 @@ import SwiftUI
                 scheduleCheck(nonce, busy: true)
                 return
             }
-            feed?.reject(nonce, issue: .unavailable)
+            feed?.reject(nonce, issue: .unavailable, code: event.code)
         case "term.ready", "term.frame", "term.history", "term.closed", "term.echo":
             surface?.receive(event)
         case "commands": receivedCommands(event)
@@ -1424,7 +1467,7 @@ extension AppStore {
                 item.isCommand = true
             }
         }
-        record.outbox.append(item)
+        place(item)
         conversation(item.id).update(item)
         // An upload stays wanted throughout the move from draft to outbox.
         if item.files != nil { publishFiles() }
@@ -1438,14 +1481,16 @@ extension AppStore {
         scheduleExpiry()
     }
 
-    func cancel(_ nonce: String, in id: SessionID, toDraft: Bool) -> Bool {
+    /// `isBack`: the Mac had it and has let go of it, without having written anything.
+    func cancel(_ nonce: String, in id: SessionID, toDraft: Bool, isBack: Bool = false) -> Bool {
         guard let index = record.outbox.firstIndex(where: { $0.id == id && $0.nonce == nonce }),
               (record.outbox[index].delivery == .queued && record.outbox[index].attemptedAt == nil)
-                || preparing.contains(nonce) else { return false }
+                || preparing.contains(nonce) || isBack else { return false }
         if preparing.remove(nonce) != nil { inFlight[id] = nil }
         var next = record
         var item = next.outbox.remove(at: index)
         if let parent = item.afterClear { item.key = next.pendingClears?.first { $0.nonce == parent }?.from.key }
+        next.leaveQueue(nonce, in: id)
         let wasClear = next.pendingClears?.contains { $0.nonce == nonce } == true
         let stopped = next.finishClear(nonce, failure: "已取消发送")
         if toDraft {
@@ -1465,6 +1510,7 @@ extension AppStore {
             let reason = "无法保存撤回操作，已暂停发送。请检查手机存储"
             item.delivery = .failed(reason)
             item.attemptedAt = nil
+            item.recall = nil
             record.outbox[index] = item
             conversations[id]?.update(item)
             stopClear(nonce, reason: reason)
@@ -1479,7 +1525,7 @@ extension AppStore {
 
     func recovery(_ nonce: String, in id: SessionID) -> Conversation.Recovery? {
         guard let item = record.outbox.first(where: { $0.id == id && $0.nonce == nonce }),
-              record.launches?[nonce] == nil else { return nil }
+              record.launches?[nonce] == nil, item.recall == nil else { return nil }
         switch item.delivery {
         case .failed, .unknown: break
         default: return nil
@@ -1514,6 +1560,8 @@ extension AppStore {
         if clear { conversations[id]?.clearDraft() }
         var item = OutgoingItem(id: id, text: old.text, mode: old.mode, madeAt: clock.now.linkMilliseconds)
         if old.isUncertain { item.duplicateRisk = true }
+        // Only “现在发” changes when it goes. A Mac that cannot wait would send it into the running turn.
+        if keepsForLater { item.later = old.later }
         if let files = old.filesAgain {
             item.files = files
             record.sent?[old.nonce] = nil
@@ -1562,9 +1610,15 @@ extension AppStore {
         record.launches?.values.contains { $0.session == id && $0.awaitingSubmission == true && $0.overdue != true } == true
     }
 
+    /// Words of the user that have not reached this session for certain.
+    func holdsMessage(in id: SessionID) -> Bool {
+        holdsFirstMessage(in: id) || record.answers?.values.contains { $0.id == id } == true
+            || record.outbox.contains { $0.id == id && ($0.delivery != .delivered || $0.isQueued || $0.recall != nil) && $0.nonceEcho != true }
+    }
+
     func firstSend(in id: SessionID) -> String? {
         if holdsFirstMessage(in: id) { return nil }
-        return record.outbox.first { $0.id == id && $0.active }?.nonce
+        return record.outbox.first { $0.id == id && $0.active && !$0.isHeld }?.nonce
     }
 
     private func canStartSend(in id: SessionID) -> Bool {
@@ -1574,7 +1628,7 @@ extension AppStore {
 
     private func pump(_ id: SessionID) {
         guard canStartSend(in: id),
-              let index = record.outbox.firstIndex(where: { $0.id == id && $0.active }), record.outbox[index].afterStop != true else { return }
+              let index = record.outbox.firstIndex(where: { $0.id == id && $0.active && !$0.isHeld }), record.outbox[index].afterStop != true else { return }
         var item = record.outbox[index]
         guard item.afterClear == nil else { return }
         if let expiry = item.expiresAt, expiry <= clock.now.linkMilliseconds { expireMessages(); return }
@@ -1646,6 +1700,7 @@ extension AppStore {
             self.conversations[id]?.update(item)
             self.scheduleCheck(nonce)
             self.connection.send(item.message, ping: true)
+            if item.later == true { self.handOver(nonce, in: id) }
         }
     }
 
@@ -1763,7 +1818,7 @@ extension AppStore {
             guard item.id == id, !preparing.contains(item.nonce), let sent = item.attemptedAt else { return false }
             if let nonce = row.nonce { return nonce == item.nonce }
             if case .failed = item.delivery, !item.awaitsRecord { return false }
-            guard item.isLaunch != true, item.echoID == nil, item.delivery != .unknown, matchesFeed(item),
+            guard item.isLaunch != true, item.echoID == nil, item.delivery != .unknown, !item.needsName, matchesFeed(item),
                   !older || item.awaitsRecord else { return false }
             guard let at = row.at, at >= sent, let text = row.text else { return false }
             let said = item.files == nil ? text : FileMarks.words(text)
@@ -1789,6 +1844,9 @@ extension AppStore {
     private func matchEcho(_ row: FeedItem, at index: Int) -> String {
         let item = record.outbox[index], id = item.id
         noteRow(row, of: item)
+        noteLanding(row, of: item)
+        // The next turn has taken it, whether or not its card is here yet.
+        if item.isQueued { record.queues?[id, default: QueueStep()].head = item.nonce }
         // After a bridge restart even a previously labelled row can return
         // without its nonce. Never spend that row on another identical send.
         if let at = row.at {
@@ -1801,6 +1859,8 @@ extension AppStore {
             removeDelivery(at: index)
         } else {
             record.outbox[index].echoID = row.id
+            // It was read. Nothing can take it back any more.
+            if item.recall != nil { record.outbox[index].recall = nil; recalls.removeValue(forKey: item.nonce)?(.gone) }
             if row.nonce != nil { record.outbox[index].nonceEcho = true }
             if row.nonce != nil && item.active { record.outbox[index].checkingOutcome = true }
         }
@@ -1825,7 +1885,7 @@ extension AppStore {
     // cancel or replace it without a stale timeout resurrecting the action.
     private func isOutstanding(_ nonce: String) -> Bool {
         if actions[nonce] != nil || record.launches?[nonce] != nil || inFlight.values.contains(nonce) { return true }
-        return record.outbox.contains { $0.nonce == nonce && $0.checkingOutcome == true }
+        return record.outbox.contains { $0.nonce == nonce && ($0.checkingOutcome == true || $0.recall != nil) }
     }
 
     private func stopChecking(_ nonce: String) {
@@ -1842,6 +1902,7 @@ extension AppStore {
             self.awaitingResult[nonce] = nil
             guard self.delivers || self.connection.noticeReady(nonce), self.isOutstanding(nonce) else { return }
             self.backoff[nonce] = min(3, step + 1)
+            if self.record.outbox.contains(where: { $0.nonce == nonce && ($0.isHeld || $0.recall != nil) }) { return self.askHeld(nonce) }
             if busy, let item = self.record.outbox.first(where: { $0.nonce == nonce }),
                item.active, item.checkingOutcome != true, self.inFlight[item.id] == nonce {
                 if let expiry = item.expiresAt, expiry <= self.clock.now.linkMilliseconds {
@@ -1863,6 +1924,8 @@ extension AppStore {
         var item = record.outbox[index]
         guard item.isLaunch != true, item.delivery == .delivered, item.echoID == nil,
               item.nonceEcho != true, record.sent?[nonce]?.row == nil else { return }
+        // It was wanted back, and nobody will read it.
+        if item.recall != nil { return finishRecall(at: index, "delivered") }
         beginSend(item)
         let reason = "打断时它还在排队，没有被读到"
         item.delivery = .failed(reason)
@@ -1880,6 +1943,7 @@ extension AppStore {
     // After it, keep the copies that can be opened from the recorded message.
     private func removeDelivery(at index: Int) {
         let item = record.outbox.remove(at: index)
+        if item.recall != nil { stopChecking(item.nonce); recalls.removeValue(forKey: item.nonce)?(.gone) }
         guard let files = item.files else { return }
         let recorded = record.sent?[item.nonce]?.row != nil
         throwAway(files.filter { file in
@@ -1893,6 +1957,7 @@ extension AppStore {
     private func result(_ event: HostMessage) {
         if finishCall(event.nonce, event) { return }
         guard let nonce = event.nonce, let status = event.status else { return }
+        if let index = record.outbox.firstIndex(where: { $0.recall?.nonce == nonce }) { return finishRecall(at: index, status, event.code) }
         if let launch = record.launches?[nonce] {
             receiveLaunch(event, nonce: nonce, intent: launch)
             return
@@ -1903,11 +1968,18 @@ extension AppStore {
             return item.active || item.checkingOutcome == true || lateReply
         }
         if let index, let id = event.id, id != record.outbox[index].id { return }
+        // Nothing was written, and it was wanted back: that is the answer, whichever word comes first.
+        if let index, status == "rejected", record.outbox[index].recall != nil { return finishRecall(at: index, "delivered") }
         if status == "pending" {
             guard isOutstanding(nonce) else { return }
             if let index {
                 var changed = record.outbox[index].checkingOutcome != true
                 if changed { record.outbox[index].checkingOutcome = true }
+                if record.outbox[index].isHeld, record.outbox[index].kept != true {
+                    record.outbox[index].kept = true
+                    conversations[record.outbox[index].id]?.update(record.outbox[index])
+                    changed = true
+                }
                 if event.code == "waiting", record.outbox[index].delivery == .sending,
                    let message = event.message, !message.isEmpty, record.outbox[index].deliveryMessage != message {
                     record.outbox[index].deliveryCode = event.code
@@ -1917,6 +1989,8 @@ extension AppStore {
                     changed = true
                 }
                 if changed { persist() }
+                // It says when the turn is over. Nobody has to ask for that every few seconds.
+                if record.outbox[index].isHeld, turnRuns(in: record.outbox[index].id) { return stopChecking(nonce) }
             }
             scheduleCheck(nonce)
             return
@@ -1984,7 +2058,15 @@ extension AppStore {
             }
             record.rememberNotice(nonce, outcome, now: clock.now)
         }
-        if item.delivery == .delivered { item.deliveredAt = clock.now.linkMilliseconds }
+        if item.delivery == .delivered {
+            item.deliveredAt = clock.now.linkMilliseconds
+            // An older Mac says nothing about it, and then neither does the phone.
+            item.into = event.into.flatMap(Landing.init(rawValue:)) ?? (abilities.contains("send.next") ? .terminal : nil)
+            if record.landed?[id]?.nonce == nonce { record.landed?[id]?.into = item.into }
+            (item.kept, item.hasBegun) = (nil, nil)
+            // The same words from the Mac were not this one.
+            if item.needsName, item.nonceEcho != true { item.echoID = nil }
+        }
         if let start = record.pendingClears?.firstIndex(where: { $0.nonce == nonce }) {
             if let at = item.deliveredAt, item.delivery == .delivered {
                 if record.pendingClears?[start].successor != nil { record.finishClear(nonce) }
@@ -2003,6 +2085,9 @@ extension AppStore {
             if item.delivery != .delivered && item.nonceEcho != true { item.echoID = nil }
             record.outbox[index] = item
             conversations[id]?.update(item)
+            joinQueue(nonce)
+            // The receipt of the message is no answer to the wish to have it back.
+            if item.recall != nil { scheduleCheck(nonce) }
         }
         persist()
         scheduleExpiry()
@@ -2045,7 +2130,7 @@ extension AppStore {
         guard let issue = launchIssues.first(where: { $0.id == nonce }) else { return false }
         var next = record
         next.launchIssues?.removeAll { $0.id == nonce }
-        if toDraft { next.taskDraft = restoredTask(issue.text) }
+        if toDraft { next.takeUpTask(TaskDraft(id: issue.draft ?? issue.id, text: issue.text ?? "", plan: issue.plan)) }
         guard commit(next) else { return false }
         launchIssues = record.launchIssues ?? []
         updateTaskDraft()
@@ -2056,26 +2141,24 @@ extension AppStore {
         dismissLaunchIssue(nonce, toDraft: true)
     }
 
-    private func restoredTask(_ text: String?) -> String? {
-        guard let text, !text.isEmpty, taskDraft != text else { return record.taskDraft }
-        return taskDraft.isEmpty ? text : text + "\n" + taskDraft
-    }
-
     private func updateTaskDraft() {
-        let value = record.taskDraft ?? ""
+        let value = record.taskDraft ?? "", plan = record.taskPlan
         if taskDraft != value { taskDraft = value }
+        if taskPlan != plan { taskPlan = plan }
+        if otherTasks != record.otherTasks ?? [] { otherTasks = record.otherTasks ?? [] }
         conversations[Self.legacyTask]?.setStoredDraft(value)
     }
 
-    private func restoreTask(_ text: String?) {
-        guard let text, !text.isEmpty else { return }
-        record.taskDraft = restoredTask(text)
+    private func restoreTask(_ text: String?, _ plan: TaskPlan?) {
+        // What was refused at once has never left the panel.
+        guard let text, !text.isEmpty, text != taskDraft else { return }
+        record.giveBackTask(TaskDraft(text: text, plan: plan))
         updateTaskDraft()
         persist()
     }
 
     private func reportLaunch(_ intent: LaunchIntent, nonce: String, delivery: Delivery) {
-        let issue = LaunchIssue(id: nonce, kind: intent.kind, ref: intent.ref, text: intent.text, delivery: delivery, access: intent.access, title: intent.title)
+        let issue = LaunchIssue(id: nonce, kind: intent.kind, ref: intent.ref, text: intent.text, delivery: delivery, access: intent.access, title: intent.title, plan: intent.plan, draft: intent.draft)
         launchIssues.removeAll { $0.id == nonce }
         launchIssues.append(issue)
         record.launchIssues = launchIssues
@@ -2109,18 +2192,24 @@ extension AppStore {
         }
         // A changed reference creates no session. Any id in the rejection
         // belongs to the reference, never to a new conversation.
-        let moved = event.code == "changed" || (event.code == "folder_gone" && intent.folderKey != nil)
+        let moved = event.code == "changed" || (event.code == "folder_gone" && (intent.folderKey ?? intent.folder) != nil)
+            || (event.code == "gone" && intent.folder != nil && freshOrders.contains(nonce))
         if status == "rejected", moved, !intent.created, intent.reopen == nil {
             snags?.finish(nonce)
             let handle = actions[nonce]
             handle?.resumeLaunch()
-            handle?.settle(.rejected(rejection(event)), code: "changed")
+            if let folder = intent.folder {
+                // One that is not there is not offered again, and an unknown name means that all of them are old.
+                recentFolders.removeAll { $0.ref == folder && event.code == "folder_gone" }
+                if event.code == "gone" { knowsFolders = false }
+            }
+            handle?.settle(.rejected(rejection(event)), code: intent.folder == nil ? "changed" : event.code)
             let stillOwned = intent.overdue != true || launchIssues.contains { $0.id == nonce }
             launchIssues.removeAll { $0.id == nonce }
             record.launchIssues = launchIssues
             finishLaunch(nonce)
             if stillOwned {
-                record.taskDraft = restoredTask(intent.text)
+                record.giveBackTask(TaskDraft(id: intent.draft ?? nonce, text: intent.text ?? "", plan: intent.plan))
                 updateTaskDraft()
             }
             persist()
@@ -2162,8 +2251,11 @@ extension AppStore {
             launchHandles[nonce] = handle
             delivery = .delivered
         } else if status == "rejected" && !(event.code == "gone" && (launch.created || launch.overdue == true)) {
-            let reason = rejection(event)
-            handle?.settle(.rejected(reason), id: launch.session, code: event.code)
+            // The answer to a question: the Mac does not know the order, or its answer to it was lost.
+            // Nothing was created, and nobody gives the order again by itself.
+            let isUnheard = event.code == "gone" && launch.folder != nil
+            let reason = isUnheard ? "任务没有开始，请再试一次。" : rejection(event)
+            handle?.settle(.rejected(reason), id: launch.session, code: isUnheard ? nil : event.code)
             delivery = .failed(reason)
         } else {
             // The Mac may no longer retain the nonce. Recreating a launch
@@ -2249,23 +2341,49 @@ extension AppStore {
     /// Pass the folder shown when choosing the reference. A newer inbox may
     /// already have changed it before the tap reaches the store.
     func launch(_ kind: AgentKind, like ref: SessionID?, path: String?, folderKey: String? = nil, text: String? = nil, access: LaunchAccess? = nil,
-                engine: EngineChoice = EngineChoice()) -> Pending {
+                engine: EngineChoice = EngineChoice(), plan: TaskPlan? = nil) -> Pending {
         if let text, let issue = kind == .shell ? "请在终端中确认要执行的命令" : InputRule.issue(text, submit: true) {
-            restoreTask(text)
+            restoreTask(text, plan)
             let pending = Pending()
             pending.settle(.rejected(issue))
             return pending
         }
         let reference = ref.flatMap { card($0) }
         guard reference?.id == ref, reference?.path == path, reference?.folderKey == folderKey else {
-            restoreTask(text)
+            restoreTask(text, plan)
             let pending = Pending()
             pending.settle(.rejected(Self.referenceChanged), code: "changed")
             return pending
         }
         return perform(PhoneMessage(type: "launch", text: text, kind: kind, ref: ref, path: path, folderKey: folderKey,
                                     model: engine.model, effort: engine.effort, access: kind == .shell ? nil : access),
-                       reference: reference)
+                       reference: reference, plan: plan)
+    }
+
+    /// Where nobody is now. `plan`: how it is called, for as long as there is no session.
+    func launch(_ kind: AgentKind, in folder: RecentFolder, text: String? = nil, access: LaunchAccess? = nil,
+                engine: EngineChoice = EngineChoice(), plan: TaskPlan? = nil) -> Pending {
+        let pending = Pending()
+        if let text, let issue = kind == .shell ? "请在终端中确认要执行的命令" : InputRule.issue(text, submit: true) {
+            pending.settle(.rejected(issue))
+            return pending
+        }
+        guard isFolderKnown(folder.ref) else {
+            pending.settle(.rejected(Self.referenceChanged), code: "gone")
+            return pending
+        }
+        return perform(PhoneMessage(type: "launch", text: text, kind: kind, folder: folder.ref,
+                                    model: engine.model, effort: engine.effort, access: kind == .shell ? nil : access), plan: plan)
+    }
+
+    private func isFolderKnown(_ ref: String) -> Bool { knowsFolders && recentFolders.contains { $0.ref == ref } }
+
+    /// Asks for them. False: no answer, and those from before stay without counting.
+    @discardableResult func loadFolders() async -> Bool {
+        guard accepts, abilities.contains("launch.folders"), let list = await ask(PhoneMessage(type: "folders"))?.folders else { return false }
+        if recentFolders != list { recentFolders = list }
+        if !knowsFolders { knowsFolders = true }
+        return true
     }
 
     private func followReopenedFocus() {
@@ -2309,6 +2427,8 @@ extension AppStore {
             guard abilities.contains("reopen"), let current = card(old), canReopen(current) else { return false }
             return launch.referenceKey == current.key && launch.turnAt == current.stateAt
         }
+        // Without a connection that is the reason, not the folder.
+        if let folder = launch.folder { return !isOnline || isFolderKnown(folder) }
         guard let ref = launch.ref else { return true }
         guard let current = card(ref), current.path == launch.path, current.folderKey == launch.folderKey,
               current.agent == launch.referenceAgent else { return false }
@@ -2476,10 +2596,10 @@ extension AppStore {
         return pending
     }
 
-    private func perform(_ command: PhoneMessage, reference: SessionCard? = nil, title: String? = nil) -> Pending {
+    private func perform(_ command: PhoneMessage, reference: SessionCard? = nil, title: String? = nil, plan: TaskPlan? = nil) -> Pending {
         let pending = Pending()
         guard isOnline else {
-            if command.type == "launch" { restoreTask(command.text) }
+            if command.type == "launch" { restoreTask(command.text, plan) }
             pending.settle(.rejected(waitingReason ?? "尚未连接 Mac，请在恢复后重试"))
             return pending
         }
@@ -2488,7 +2608,7 @@ extension AppStore {
         request.nonce = nonce
         pending.nonce = nonce
         guard request.encoded() != nil else {
-            if command.type == "launch" { restoreTask(command.text) }
+            if command.type == "launch" { restoreTask(command.text, plan) }
             pending.settle(.rejected("内容过长，请缩短后重试"))
             return pending
         }
@@ -2501,11 +2621,15 @@ extension AppStore {
             let launch = LaunchIntent(kind: kind, reopen: old, turnAt: command.turnAt,
                                       followReopen: old.map { $0 == focus }, ref: command.ref, path: command.path, folderKey: command.folderKey,
                                       referenceAgent: reference?.agent, referenceKey: reference?.key,
-                                      text: command.text, madeAt: clock.now.linkMilliseconds, access: command.access, title: title)
+                                      text: command.text, madeAt: clock.now.linkMilliseconds, access: command.access, title: title,
+                                      folder: command.folder, plan: plan ?? (command.text == taskDraft ? taskPlan : nil),
+                                      draft: command.text == taskDraft ? record.taskID : nil)
             if record.launches == nil { record.launches = [:] }
             record.launches?[nonce] = launch
             if launch.text == taskDraft {
                 record.taskDraft = nil
+                record.taskPlan = nil
+                record.taskID = nil
                 updateTaskDraft()
             }
             preparingLaunch.insert(nonce)
@@ -2515,6 +2639,7 @@ extension AppStore {
                 let matches = self.matchesReference(launch)
                 if success && matches && self.isOnline {
                     self.scheduleCheck(nonce)
+                    self.freshOrders.insert(nonce)
                     if self.connection.send(request, ping: true) { return }
                 }
                 // No launch entered the socket. A later connection must not
@@ -2529,10 +2654,10 @@ extension AppStore {
                     self.reportLaunch(launch, nonce: nonce, delivery: .failed(reason))
                 } else {
                     reason = matches ? (self.waitingReason ?? "尚未连接 Mac，请在恢复后重试") : Self.referenceChanged
-                    self.record.taskDraft = self.restoredTask(launch.text)
+                    self.record.giveBackTask(TaskDraft(id: launch.draft ?? nonce, text: launch.text ?? "", plan: launch.plan))
                     self.updateTaskDraft()
                 }
-                pending.settle(.rejected(reason), code: success && !matches ? "changed" : nil)
+                pending.settle(.rejected(reason), code: success && !matches ? launch.folder == nil ? "changed" : "gone" : nil)
                 self.persist()
                 self.scheduleExpiry()
                 if let old { self.pump(old) }
@@ -2555,7 +2680,8 @@ extension AppStore {
     /// Ends the session on the Mac. `card` is the one the user confirmed on, and
     /// `working` says whether the user was told that running work ends with it.
     /// Sent once. After a reconnect only its outcome is asked for.
-    func close(_ card: SessionCard, working: Bool) -> Pending {
+    /// `clean`: not when something unsent stands in the editor on the Mac.
+    func close(_ card: SessionCard, working: Bool, clean: Bool = false) -> Pending {
         func refuse(_ reason: String, _ code: String? = nil) -> Pending {
             let pending = Pending()
             pending.settle(.rejected(reason), code: code)
@@ -2563,11 +2689,10 @@ extension AppStore {
         }
         guard isOnline else { return refuse(waitingReason ?? "尚未连接 Mac，请在恢复后重试") }
         guard let current = self.card(card.id) else { return refuse("这个会话已经不在了", "gone") }
-        guard current.unsupportedAgent != true, current.agent == card.agent,
-              current.key == card.key || current.replaces(card.key, for: card.agent) else { return refuse("这个会话刚刚变了，请再看一眼", "changed") }
+        guard current.unsupportedAgent != true, current.goesOn(with: card) else { return refuse("这个会话刚刚变了，请再看一眼", "changed") }
         guard working || !current.isBusy else { return refuse("它刚刚又开始工作了，没有关闭", "busy") }
         guard !closes.values.contains(where: { $0.id == card.id }) else { return refuse("已经在关闭了", "busy") }
-        return perform(PhoneMessage(type: "close", id: card.id, key: card.key, working: working, agent: card.agent))
+        return perform(PhoneMessage(type: "close", id: card.id, key: current.key, working: working, clean: clean ? true : nil, agent: card.agent))
     }
 
     private func endClose(_ nonce: String, isDone: Bool) {
@@ -2801,6 +2926,196 @@ extension AppStore {
     }
 }
 
+// MARK: - After this turn
+
+extension AppStore {
+    /// This Mac can keep a message until the running turn has ended.
+    var keepsForLater: Bool { abilities.contains("send.next") }
+
+    /// These begin another conversation. What is written after them belongs to that one, so they cannot wait.
+    static func startsOver(_ text: String) -> Bool { clears.values.contains { $0.contains(text.trimmingCharacters(in: .whitespacesAndNewlines)) } }
+
+    /// What waits for the end of the turn stands behind everything that does not. The queue of the assistant comes first.
+    private func place(_ item: OutgoingItem) {
+        let next = item.waits && item.active ? nil : record.outbox.firstIndex { $0.id == item.id && (item.waits ? $0.later == true && $0.active : $0.waits) }
+        record.outbox.insert(item, at: next ?? record.outbox.endIndex)
+    }
+
+    /// The assistant has put it into its queue, behind everything that it has confirmed before. Only what the Mac
+    /// keeps itself comes later.
+    private func joinQueue(_ nonce: String) {
+        guard let index = record.outbox.firstIndex(where: { $0.nonce == nonce && $0.isQueued }) else { return }
+        let item = record.outbox[index], id = item.id
+        let isFirst = !record.outbox.contains { $0.id == id && $0.isQueued && $0.nonce != nonce }
+        if record.queues?[id] == nil || isFirst && record.queues?[id]?.head == nil {
+            record.queues = (record.queues ?? [:]).merging([id: QueueStep(end: card(id)?.end)]) { $1 }
+        }
+        guard record.outbox[(index + 1)...].contains(where: { $0.id == id && !($0.later == true && $0.active) }) else { return }
+        record.outbox.remove(at: index)
+        conversations[id]?.removeLocal(nonce)
+        place(item)
+        conversations[id]?.update(item)
+    }
+
+    /// The Mac has it, or will be asked under the same name. The next message need not wait for it.
+    private func handOver(_ nonce: String, in id: SessionID) {
+        guard inFlight[id] == nonce, let index = record.outbox.firstIndex(where: { $0.nonce == nonce && $0.isHeld }) else { return }
+        record.outbox[index].checkingOutcome = true
+        // How long it waits says nothing about the way to the Mac.
+        snags?.cancel(nonce)
+        inFlight[id] = nil
+        conversations[id]?.update(record.outbox[index])
+        pump(id)
+    }
+
+    /// The same message under the same name: the Mac takes it up again, or says what became of it. One that is wanted
+    /// back is not asked for itself. In the queue of the assistant it counts as delivered, whatever became of it there.
+    private func askHeld(_ nonce: String) {
+        guard delivers, let index = record.outbox.firstIndex(where: { $0.nonce == nonce && ($0.isHeld || $0.recall != nil) }) else { return }
+        if record.outbox[index].isHeld { record.outbox[index].checkingOutcome = true }
+        scheduleCheck(nonce)
+        if let recall = record.outbox[index].recall { connection.send(PhoneMessage(type: "send.cancel", nonce: recall.nonce, target: nonce)) }
+        else { connection.send(record.outbox[index].message, ping: true) }
+    }
+
+    /// The end of the turn comes with the inbox as well. The word about the message may have been lost.
+    private func followHeld() {
+        for item in record.outbox where item.isHeld && awaitingResult[item.nonce] == nil && !preparing.contains(item.nonce) && !turnRuns(in: item.id) {
+            scheduleCheck(item.nonce)
+        }
+    }
+
+    private func turnRuns(in id: SessionID) -> Bool {
+        guard let card = card(id) else { return false }
+        return card.state == .needsYou || card.turn == .working || card.turn == nil && card.state == .working
+    }
+
+    /// The assistant gives back what lies in its queue.
+    var recallsQueued: Bool { abilities.contains("send.recall") }
+
+    /// With the next turn the first message of the queue has begun. The others stand behind that one now.
+    private func followQueue() {
+        let before = record.queues
+        for id in Set(record.outbox.filter(\.isQueued).map(\.id)).union((before ?? [:]).keys) {
+            guard let card = card(id) else { record.queues?[id] = nil; continue }
+            let queued = record.outbox.filter { $0.id == id && $0.isQueued && card.owns($0.recipient) }.map(\.nonce)
+            var step = before?[id] ?? QueueStep(end: card.end)
+            if card.turn == .working {
+                guard step.hasRested || card.end != nil && card.end != step.end else { continue }
+                // Its record can have been faster than the card. Then nobody else has begun.
+                if let head = step.head ?? queued.first, let index = record.outbox.firstIndex(where: { $0.nonce == head && $0.isQueued }) {
+                    record.outbox[index].hasBegun = true
+                    conversations[id]?.update(record.outbox[index])
+                }
+                step = QueueStep(end: card.end)
+            } else if card.state == .done || card.state == .idle {
+                step.hasRested = true
+                step.head = step.head ?? queued.first
+            } else { continue }
+            let isOver = step.head == nil && !record.outbox.contains { $0.id == id && $0.isQueued }
+            record.queues = (record.queues ?? [:]).merging([id: step]) { $1 }
+            if isOver { record.queues?[id] = nil }
+        }
+        if record.queues != before { persist() }
+    }
+
+    func recall(_ nonce: String, in id: SessionID, now: Bool, done: @escaping (RecallEnd) -> Void) {
+        guard let index = record.outbox.firstIndex(where: { $0.id == id && $0.nonce == nonce && ($0.later == true && $0.active || $0.isQueued && recallsQueued) }) else { return done(.gone) }
+        guard record.outbox[index].wait != nil, !preparing.contains(nonce) else {
+            // It has not left the phone.
+            guard now else { return done(cancel(nonce, in: id, toDraft: true) ? .back : .gone) }
+            sendNow(at: index)
+            return done(.back)
+        }
+        // One question, however often it is tapped.
+        guard record.outbox[index].recall == nil else { return }
+        // On the disk before the Mac hears of it. It can let go of the message while this app ends, and from then on
+        // only the phone has the words.
+        var next = record
+        next.outbox[index].recall = Recall(now: now)
+        guard commit(next) else { return done(.unsaved) }
+        recalls[nonce] = done
+        conversations[id]?.update(record.outbox[index])
+        scheduleExpiry()
+        askHeld(nonce)
+    }
+
+    private func finishRecall(at index: Int, _ status: String, _ code: String? = nil) {
+        let item = record.outbox[index], now = item.recall?.now == true
+        // Still under way: the same question goes out again after a while.
+        guard status == "delivered" || status == "rejected" || status == "unknown" else { return }
+        stopChecking(item.nonce)
+        let done = recalls.removeValue(forKey: item.nonce)
+        guard status == "delivered" else {
+            record.outbox[index].recall = nil
+            let end: RecallEnd
+            switch (status, item.wait) {
+            case ("unknown", .queued), ("unknown", .begun):
+                // It may be read or not. It never goes out again by itself.
+                end = .unsure
+                record.outbox[index].delivery = .unknown
+                record.outbox[index].deliveryCode = OutgoingItem.unsureRecall
+                record.outbox[index].deliveryMessage = "不确定有没有撤回，它可能还会被读到"
+            case ("unknown", _): end = .unsure
+            case _ where code == "offline": end = .offline
+            // It can still lie there. Only a turn that takes it says otherwise.
+            case (_, .queued): end = .refused
+            default: end = item.delivery == .unknown ? .unsure : .gone
+            }
+            conversations[item.id]?.update(record.outbox[index])
+            persist()
+            scheduleExpiry()
+            // Of one that the Mac keeps itself the next question is what became of it.
+            if item.isHeld { askHeld(item.nonce) }
+            done?(end)
+            return
+        }
+        // After a new start nobody listens any more, and the words come back all the same.
+        var isBack = true
+        if now { sendNow(at: index) } else { isBack = cancel(item.nonce, in: item.id, toDraft: true, isBack: true) }
+        done?(isBack ? .back : .gone)
+    }
+
+    /// An ordinary message from now on. The Mac knows the old name as taken back.
+    private func sendNow(at index: Int) {
+        let item = record.outbox.remove(at: index), id = item.id
+        if preparing.remove(item.nonce) != nil { inFlight[id] = nil }
+        record.leaveQueue(item.nonce, in: id)
+        stopChecking(item.nonce)
+        conversations[id]?.removeLocal(item.nonce)
+        var next = OutgoingItem(id: id, text: item.text, mode: item.mode, madeAt: clock.now.linkMilliseconds)
+        (next.agent, next.key, next.title) = (item.agent, item.key, item.title)
+        // Behind a “/clear” that has not gone out yet it has no recipient of its own.
+        next.afterClear = item.afterClear
+        (next.close, next.isCommand, next.duplicateRisk) = (item.close, item.isCommand, item.duplicateRisk)
+        if let files = item.filesAgain {
+            next.files = files
+            if let sent = record.sent?.removeValue(forKey: item.nonce) { record.sent?[next.nonce] = SentFiles(id: sent.id, files: files) }
+            publishFiles()
+            desk.again(files.map(\.id))
+        }
+        beginSend(next)
+        place(next)
+        conversations[id]?.update(next)
+        persist()
+        scheduleExpiry()
+        pump(id)
+    }
+
+    /// The line under the newest message stays as it is when the outbox lets go of it, and after a new start.
+    private func noteLanding(_ row: FeedItem, of item: OutgoingItem) {
+        guard (record.landed?[item.id]?.at ?? .min) <= row.at ?? .max else { return }
+        if record.landed == nil { record.landed = [:] }
+        record.landed?[item.id] = Landed(nonce: item.nonce, row: row.nonce == nil ? nil : row.id, at: row.at, into: item.into)
+        if let all = record.landed, all.count > Landed.most, let oldest = all.min(by: { ($0.value.at ?? 0) < ($1.value.at ?? 0) }) { record.landed?[oldest.key] = nil }
+    }
+
+    func landing(of nonce: String?, in id: SessionID) -> Landing? {
+        guard let last = record.landed?[id], last.nonce == nonce else { return nil }
+        return last.into
+    }
+}
+
 // MARK: - Stop first, then send
 
 extension AppStore {
@@ -2834,7 +3149,7 @@ extension AppStore {
         again.delivery = .queued
         (again.attemptedAt, again.echoID, again.nonceEcho) = (nil, nil, nil)
         (again.refusal, again.deliveryCode, again.deliveryMessage, again.replayKey) = (nil, nil, nil, nil)
-        (again.sure, again.close) = (nil, nil)
+        (again.sure, again.close, again.later) = (nil, nil, nil)
         again.mac = MacText(text: draft, do: .aside)
         if let files = record.sent?.removeValue(forKey: item.nonce) {
             record.sent?[again.nonce] = files
@@ -3159,13 +3474,23 @@ extension AppStore {
     /// The same for sessions that are still open. The message stands in its conversation, and the
     /// inbox says so. One that the Mac has recorded did arrive, whatever became of its receipt.
     private func refreshStuck() {
-        var next: [SessionID: Stuck] = [:]
-        for item in record.outbox where item.nonceEcho != true && !orphanedIDs.contains(item.id) && recoverable(item) && item.delivery != .queued {
+        var next: [SessionID: Stuck] = [:], lost: [SessionID: [LostSend]] = [:]
+        for item in record.outbox where item.nonceEcho != true && item.recall == nil && recoverable(item) {
+            let isGone = orphanedIDs.contains(item.id)
+            guard isGone || item.delivery != .queued else { continue }
+            // The notice action says itself what became of its words, except when they were thrown away after that.
+            let isTold = item.isNoticeReply == true && item.deliveredAt == nil
+            // One that could not be taken back for certain did arrive.
+            if !isTold, item.deliveryCode != OutgoingItem.unsureRecall {
+                lost[item.id, default: []].append(LostSend(nonce: item.nonce, text: item.text, title: item.title, isUncertain: item.delivery == .unknown))
+            }
+            guard !isGone else { continue }
             var stuck = next[item.id] ?? Stuck(first: item.nonce)
             if item.delivery == .unknown { stuck.uncertain += 1 } else { stuck.failed += 1 }
             next[item.id] = stuck
         }
         if stuck != next { stuck = next }
+        if self.lost != lost { self.lost = lost }
     }
 
     private func refreshLeftovers() {
@@ -3319,7 +3644,8 @@ extension AppStore {
 
     /// The nonce of a message that the record of the Mac shows without one.
     func sentNonce(_ row: FeedItem, in id: SessionID) -> String? {
-        record.sent?.first { nonce, sent in
+        if let last = record.landed?[id], last.row == row.id, last.at == row.at { return last.nonce }
+        return record.sent?.first { nonce, sent in
             guard sent.id == id, sent.row == row.id, sent.rowAt == row.at else { return false }
             guard let owner = record.sentRecipients?[nonce] else { return false }
             return card(id)?.owns(owner) == true
@@ -3370,6 +3696,8 @@ extension AppStore {
         let now = (record.attached ?? [:]).filter { !$0.value.isEmpty }, sent = record.sent ?? [:]
         let changed = Set(now.keys).symmetricDifference(chosen.keys)
         if chosen != now { chosen = now }
+        let counts = now.mapValues(\.count)
+        if draftFiles != counts { draftFiles = counts }
         if sentFiles != sent { sentFiles = sent }
         for id in changed { conversations[id]?.refreshTarget() }
         desk.advance()
@@ -3454,6 +3782,13 @@ private extension AppStore.Link {
 }
 
 private extension PhoneRecord {
+    /// It was taken back. Whoever stood behind it goes with the next turn.
+    mutating func leaveQueue(_ nonce: String, in id: SessionID) {
+        guard queues?[id]?.head == nonce else { return }
+        let next = outbox.first { $0.id == id && $0.isQueued && $0.nonce != nonce }?.nonce
+        if next == nil { queues?[id] = nil } else { queues?[id]?.head = next }
+    }
+
     /// A message that comes back brings its files, also when it has no words.
     mutating func returnFiles(of item: OutgoingItem) {
         guard let files = item.filesAgain else { return }

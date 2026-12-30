@@ -29,6 +29,8 @@ struct FeedView: View {
     @State private var isFollowing = false
     /// The row that the inbox has sent somebody to, for a moment, or until a finger comes.
     @State private var wanted: (row: String, since: TimeInterval)?
+    /// The words that were looked for are in this row.
+    @State private var found: (row: String, place: FoundPlace)?
     /// Lower edge of the visible part. Buttons of a long request stay above it.
     @State private var floor: CGFloat = .infinity
     @State private var phraseHeight: CGFloat = Size.touch
@@ -121,6 +123,7 @@ struct FeedView: View {
         }
         .onChange(of: deck.rows.count) { trim() }
         .onChange(of: memory.jump) { toAsk() }
+        .onChange(of: memory.found) { toFound() }
         .onChange(of: pane.isShown && !isCovered) { _, visible in if !visible { cancelJump() } }
         .onChange(of: app.router.wantsMessage, initial: true) { _, nonce in want(nonce, in: memory.dealer.deck(chat)) }
         // The Mac's own list can give it another place.
@@ -143,6 +146,7 @@ struct FeedView: View {
         let time: Int64?
         let gap: CGFloat
         var page: MarkdownPages.Page?
+        var changed: String?
         var id: String { row.id }
     }
 
@@ -154,7 +158,8 @@ struct FeedView: View {
         let lines = range.map { index in
             let row = deck.rows[index]
             let gap = FeedRowView.gap(row, after: index > range.lowerBound ? deck.rows[index - 1] : nil)
-            var line = Line(index: index, row: row, time: deck.times[row.id], gap: gap)
+            // The deck knows which row a turn has ended with.
+            var line = Line(index: index, row: row, time: deck.times[row.id], gap: gap, changed: deck.turns[row.id].map { TurnChanges.key($0, hasMore: chat.hasMore) })
             let text: String
             switch row {
             case .assistant(let item): text = item.text ?? ""
@@ -212,21 +217,23 @@ struct FeedView: View {
                 }
                 ForEach(shown) { line in
                     let row = line.row
-                    FeedRowView(row: row, time: line.time, page: line.page, chat: chat, memory: memory).equatable()
+                    FeedRowView(row: row, time: line.time, page: line.page, changed: line.changed, isPart: line.index == 0 && chat.hasMore, chat: chat, memory: memory).equatable()
+                        .environment(\.foundWords, row.id == found?.row ? found?.place.words ?? [] : [])
                         .background(alignment: .top) {
                             if line.index == ask {
                                 FeedProbe(keeper: memory.keeper, name: "ask").frame(height: 0).accessibilityHidden(true)
                                     .onGeometryChange(for: Bool.self) { $0.frame(in: .scrollView).minY < -8 } action: { askIsAbove = $0 }
                             }
-                            if row.id == wanted?.row { FeedProbe(keeper: memory.keeper, name: "wanted").frame(height: 0).accessibilityHidden(true) }
+                            if row.id == wanted?.row { FeedProbe(keeper: memory.keeper, name: "wanted-" + row.id).frame(height: 0).accessibilityHidden(true) }
                         }
+                        .background { if row.id == found?.row { FoundGlow() } }
                         .onGeometryChange(for: CGRect.self) { $0.frame(in: .named("feed")) } action: { memory.keeper.place(row.id, at: $0) }
                         .onDisappear { memory.keeper.forget(row.id) }
                         .padding(.top, line.gap)
                         .transition(.offset(y: 44).combined(with: .opacity))
                 }
                 if end == all {
-                    FeedTail(chat: chat, card: card, keeper: memory.keeper, last: last, plan: plan,
+                    FeedTail(chat: chat, card: card, memory: memory, last: last, plan: plan,
                              toStart: (ask.map { askIsAbove || first > $0 } ?? chat.hasMore) ? { toAsk() } : nil)
                         // The page goes to its new end at once, and the tail with it. On its own way
                         // it would run through the words that have just come.
@@ -450,6 +457,42 @@ struct FeedView: View {
         toWanted()
     }
 
+    /// Somewhere in what was said, from the list of what was found.
+    private func toFound() {
+        guard let words = memory.found else { return }
+        memory.found = nil
+        let deck = memory.dealer.deck(chat)
+        guard app.router.route.session == chat.id, let place = deck.place(of: words.item) else { return }
+        cancelJump()
+        let row = deck.rows[place]
+        // The rest of a long message is folded, and the words may be there.
+        if row.isAsk, let item = row.items.first, FeedWords.ask(item.text ?? "").isLong, !memory.isOpen("ask-" + item.id) { memory.toggle("ask-" + item.id) }
+        found = (row.id, words)
+        wanted = (row.id, CACurrentMediaTime())
+        toWanted()
+        let epoch = Purge.epoch
+        Task {
+            // Long code and tables are not all here. Then all of it opens, at the words.
+            guard case .assistant(let item) = row, let text = item.text, let page = await MarkdownPages.prepared(text, since: epoch),
+                  found?.place == words, app.router.route.session == chat.id, let all = FoundWords.hidden(words.words, in: page, of: text) else { return }
+            memory.reading = all
+        }
+        Task {
+            // Its light is out by then, and a row that comes back into sight must not shine again.
+            try? await Task.sleep(for: .milliseconds(2_500))
+            if found?.row == row.id { found = nil }
+        }
+    }
+
+    /// How far down in a row that is higher than the page. nil: that is not known yet.
+    private func depth(_ tries: Int) -> CGFloat? {
+        guard let found, found.row == wanted?.row else { return 0 }
+        let height = memory.keeper.height(of: found.row), place = memory.keeper.depth(ofWordsIn: "wanted-" + found.row)
+        guard height > room * 0.8 else { return 0 }
+        guard place != nil || tries > 5 || found.place.words.isEmpty else { return nil }
+        return max(0, (place ?? height * found.place.depth) - room * 0.3)
+    }
+
     private func placeOfWanted(_ deck: FeedDeck) -> Int? {
         guard let wanted, CACurrentMediaTime() - wanted.since < 3 else { return nil }
         return deck.rows.firstIndex { $0.id == wanted.row }
@@ -465,15 +508,17 @@ struct FeedView: View {
             return age < 3 && FingerWatch.rest > age ? memory.dealer.deck(chat).rows.firstIndex { $0.id == wanted.row } : nil
         }
         guard let place = here() else { self.wanted = nil; return }
-        guard place < deck.rows.count - 1 else { memory.keeper.toEnd(animated: false); return }
+        guard place < deck.rows.count - 1 || found?.row == wanted.row else { memory.keeper.toEnd(animated: false); return }
         memory.keeper.hold()
         if first(deck) > place || place >= first(deck) + (limit ?? Self.many) { jump(to: place, of: deck) }
         Task {
-            // It can still be on its way to its place.
-            for _ in 0..<14 {
+            // It can still be on its way to its place. A long message is prepared first.
+            var shown = 0
+            while shown < 14 {
                 try? await Task.sleep(for: .milliseconds(30))
                 guard here() == place else { return }
-                memory.keeper.show("wanted", animated: false)
+                if let depth = depth(shown) { memory.keeper.show("wanted-" + wanted.row, below: depth, animated: false) }
+                if found?.row != wanted.row || memory.keeper.height(of: wanted.row) > 0 { shown += 1 }
             }
         }
     }
@@ -581,7 +626,7 @@ private struct OlderLine: View {
 private struct FeedTail: View {
     let chat: Conversation
     let card: SessionCard?
-    let keeper: FeedKeeper
+    let memory: FeedMemory
     let last: FeedRow?
     /// The plan that the open request is about, as it was written.
     let plan: String?
@@ -589,6 +634,7 @@ private struct FeedTail: View {
     @Environment(AppModel.self) private var app
 
     var body: some View {
+        let keeper = memory.keeper
         VStack(spacing: 0) {
             if last == nil, chat.unavailable == nil {
                 Text(chat.isStale && !app.isOffline ? "正在取内容" : "说说要做什么。").role(.said).foregroundStyle(Tone.dim)
@@ -603,7 +649,8 @@ private struct FeedTail: View {
                 // Without a record the inbox still knows what is going on.
                 LiveRow(lines: chat.unavailable == nil ? chat.live : [card.activity].compactMap { $0 }, since: card.stateAt, frozen: app.frozenAt).padding(.top, Space.m)
             } else if let last, !last.isAsk, card?.isPage != true {
-                FeedFooter(at: last.items.last?.at, toStart: toStart).padding(.top, Space.m)
+                FeedFooter(at: last.items.last?.at, changed: memory.dealer.latest(chat).map { TurnChanges.key($0, hasMore: chat.hasMore) },
+                           showChanges: { memory.changes = last.items.last?.id }, toStart: toStart).padding(.top, Space.m)
             }
             if let card, card.isPage {
                 PageCard(card: card)

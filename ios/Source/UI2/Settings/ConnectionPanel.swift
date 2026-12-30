@@ -90,7 +90,7 @@ struct ConnectionPanel: View {
     }
 
     private var farewell: some View {
-        let drafts = mac.drafts.count + mac.leftovers.count + (mac.taskDraft.isEmpty ? 0 : 1)
+        let drafts = mac.drafts.count + mac.leftovers.count + (mac.taskDraft.isEmpty ? 0 : 1) + mac.otherTasks.count
         return VStack(alignment: .leading, spacing: Space.l) {
             VStack(alignment: .leading, spacing: Space.xs) {
                 Text(app.store.several ? "忘记 \(app.store.title(mac))？" : "忘记这台 Mac？").role(.section).foregroundStyle(Tone.ink).accessibilityAddTraits(.isHeader)

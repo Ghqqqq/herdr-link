@@ -9,6 +9,8 @@ struct DiffView: View {
     var limit = 40
     /// The Mac sent only a part of it.
     var isPart = false
+    /// This is the first page of a longer one.
+    var isLong = false
     /// Opens everything. Without it the diff grows in place.
     var open: (() -> Void)?
     @State private var width: CGFloat = 0
@@ -18,10 +20,11 @@ struct DiffView: View {
     var body: some View {
         let count = limit + more
         // Five hidden lines are not worth a button.
-        let shown = diff.rows.count > count + 5 ? Array(diff.rows.prefix(count)) : diff.rows
+        let shown = diff.rows.count > count + 5 || isLong ? Array(diff.rows.prefix(count)) : diff.rows
         VStack(alignment: .leading, spacing: 0) {
             SideScroll(ground: Tone.surface, open: open) {
-                VStack(alignment: .leading, spacing: 0) { ForEach(shown) { DiffLine(row: $0).equatable() } }
+                let gutter = DiffLine.gutter(diff, column: column)
+                VStack(alignment: .leading, spacing: 0) { ForEach(shown) { DiffLine(row: $0, gutter: gutter).equatable() } }
                     .frame(width: DiffLine.width(diff, column: column, least: width), alignment: .leading)
                     .padding(.vertical, Space.s)
             }
@@ -29,9 +32,9 @@ struct DiffView: View {
                 Text("这里只收到部分改动").role(.note).foregroundStyle(Tone.dim)
                     .padding(.horizontal, 14).padding(.vertical, Space.s).frame(maxWidth: .infinity, alignment: .leading).hairline(.top)
             }
-            if diff.rows.count > shown.count {
+            if diff.rows.count > shown.count || isLong {
                 Button { if let open { open() } else { more += 200 } } label: {
-                    Text(open == nil ? "再显示 \(min(200, diff.rows.count - shown.count)) 行" : (isPart ? "看收到的 " : "看全部 ") + "\(diff.rows.count) 行")
+                    Text(isLong ? "分页看全部" : open == nil ? "再显示 \(min(200, diff.rows.count - shown.count)) 行" : (isPart ? "看收到的 " : "看全部 ") + "\(diff.rows.count) 行")
                         .role(.liveStrong).foregroundStyle(Tone.ink).frame(maxWidth: .infinity, minHeight: Size.touch).hairline(.top)
                 }
                 .buttonStyle(.fade).accessibilityIdentifier("diffAll")
@@ -41,7 +44,7 @@ struct DiffView: View {
         .clipShape(RoundedRectangle.soft(Radius.code))
         .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { width = $0 }
         .accessibilityElement(children: .contain)
-        .accessibilityLabel("改动，新增 \(diff.added) 行，删除 \(diff.deleted) 行")
+        .accessibilityLabel(isLong ? "很长的改动" : "改动，新增 \(diff.added) 行，删除 \(diff.deleted) 行")
     }
 }
 
@@ -49,12 +52,18 @@ struct DiffView: View {
 struct DiffLine: View, Equatable {
     let row: DiffRows.Row
     var wraps = false
+    /// Room for the numbers. The same for all lines, or the signs would not stand below each other.
+    var gutter: CGFloat = 34
 
     /// The end of a longer line is marked with “…”.
     static let columns = 1_000
 
     static func width(_ diff: DiffRows, column: CGFloat, least: CGFloat) -> CGFloat {
-        max(least, 60 + CGFloat(min(diff.columns, Double(columns))) * column + 14)
+        max(least, gutter(diff, column: column) + 26 + CGFloat(min(diff.columns, Double(columns))) * column + 14)
+    }
+
+    static func gutter(_ diff: DiffRows, column: CGFloat) -> CGFloat {
+        max(34, CGFloat(String(diff.highest).count) * column + 8)
     }
 
     var body: some View {
@@ -77,7 +86,7 @@ struct DiffLine: View, Equatable {
 
     private var code: some View {
         HStack(alignment: .firstTextBaseline, spacing: 0) {
-            Text(row.number.map(String.init) ?? "").monospacedDigit().foregroundStyle(Tone.dim).frame(minWidth: 34, alignment: .trailing)
+            Text(row.number.map(String.init) ?? "").monospacedDigit().foregroundStyle(Tone.dim).frame(minWidth: gutter, alignment: .trailing)
             Text(row.isMore ? " " : row.kind == .added ? "+" : row.kind == .deleted ? "−" : " ").fontWeight(.semibold)
                 .foregroundStyle(row.kind == .added ? Tone.add : row.kind == .deleted ? Tone.bad : Tone.dim)
                 .frame(width: 26)

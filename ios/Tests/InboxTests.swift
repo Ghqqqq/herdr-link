@@ -244,9 +244,11 @@ final class InboxTests: XCTestCase {
         XCTAssertTrue(app.launches.running.isEmpty)
         let problem = try XCTUnwrap(app.launches.problems.first)
         app.launches.take(problem)
-        XCTAssertEqual(app.launches.draft, "把测试补上\ndas Nächste")
+        XCTAssertEqual(app.launches.draft, "把测试补上")
+        XCTAssertEqual(app.launches.others.map(\.line), ["das Nächste"], "Two texts are never made one")
         XCTAssertTrue(app.launches.problems.isEmpty)
-        XCTAssertEqual(rig.disk.record?.taskDraft, "把测试补上\ndas Nächste")
+        XCTAssertEqual(rig.disk.record?.taskDraft, "把测试补上")
+        XCTAssertEqual(rig.disk.record?.otherTasks?.map(\.text), ["das Nächste"])
     }
 
     /// The reviewer's second sequence: forget the Mac while a task is on its way,

@@ -24,7 +24,7 @@ DESK_FILES = ("VERSION", ".zshenv", "desk.py", "bridge_client.py", "asks.py", "f
               "phone_page.py", "phone_link.py", "qr.py", "shown_file.py",
               "gate.py", "keys.py", "hands.py", "glyphs.py",
               "layout.py", "runtime.py", "paint.py", "accounts.py", "mobile.py", "remote.py",
-              "look.py", "settings_page.py", "wallpaper/Ghostty.icns", "wallpaper/herdr-pasture.png",
+              "look.py", "settings_page.py", "talk_page.py", "prose.py", "wallpaper/Ghostty.icns", "wallpaper/herdr-pasture.png",
               "wallpaper/herdr-pasture-dusk.png", "wallpaper/herdr-pasture-dawn.png",
               "bridge/worker.py", "bridge/codex_host.py", "assets/scene.json",
               *("bridge/claude-link/" + name for name in (".claude-plugin/plugin.json", "hooks/hooks.json",

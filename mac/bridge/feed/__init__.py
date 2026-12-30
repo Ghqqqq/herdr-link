@@ -114,10 +114,7 @@ class Feed:
             self.close()
             raise
         self.gen = token_hex(12)
-        self._workers = Workers(self._log.path, self._display) if self._claude else None
-        self._decode = (partial(claude.decode, workers=self._workers) if self._claude else
-                        partial(codex.decode, workers=_rollout.Rollout(self._logs, self._display)))
-        self._titles = claude.Titles(self._log.sid, self._display) if self._claude else None
+        self._decoder()
         self._index_stamp = self._index_title = self._first_title = None
         if not self._claude:
             _, ref, roots = self._request
@@ -132,6 +129,12 @@ class Feed:
         self._last_turn = "idle"
         self.engine = {}
         self._engine_at = {}
+
+    def _decoder(self):
+        self._workers = Workers(self._log.path, self._display) if self._claude else None
+        self._decode = (partial(claude.decode, workers=self._workers) if self._claude else
+                        partial(codex.decode, workers=_rollout.Rollout(self._logs, self._display)))
+        self._titles = claude.Titles(self._log.sid, self._display) if self._claude else None
 
     def _record(self, pos, line, detail=False):
         try:
@@ -387,8 +390,51 @@ class Feed:
     def detail(self, item_id: str) -> Detail:
         if self._timeline is None:
             self.snapshot(self._limit)
-        body, diff = self._timeline.detail(self, item_id)
-        return Detail(clip(body, 256 * 1024), diff, len(body.encode("utf-8", "replace")) > 256 * 1024)
+        detail = self._timeline.detail(self, item_id)
+        return Detail(clip(detail.body, 256 * 1024), detail.diff,
+                      detail.truncated or len(detail.body.encode("utf-8", "replace")) > 256 * 1024)
+
+    def _page_body(self, item):
+        if self._timeline is None:
+            raise LookupError
+        found = self._timeline.detail_pos(self, item)
+        if found and not found[2]:
+            from ._large import LargeJsonBody
+            streamed = LargeJsonBody.open(self, found[0], found[1])
+            if streamed is not None:
+                return streamed
+        return self._timeline.detail(self, item, page=True)
+
+    def _page_origin(self, item, body):
+        origin = self._timeline.details.get(item) if self._timeline else None
+        if origin is not None:
+            self._timeline.details.move_to_end(item)
+        return origin
+
+    def _page_unchanged(self, item, origin, stamp):
+        if not self._timeline or not origin or self._timeline.details.get(item) != origin:
+            return False
+        if len(self._logs) != len(stamp):
+            return False
+        for log, (ident, size, modified, changed) in zip(self._logs, stamp):
+            old = log.stat
+            if (log.path.is_symlink() or ident != identity(old) or size < old.st_size
+                    or (size == old.st_size and (modified, changed) != (old.st_mtime_ns, old.st_ctime_ns))
+                    or (size > old.st_size and (log is not self._log or log.compressed
+                        or log.fingerprint(log.end) != self._boundary))):
+                return False
+        self._timeline.details.move_to_end(item)
+        return True
+
+    def clear_pages(self):
+        if hasattr(self, "_pages"):
+            self._pages.clear()
+
+    def detail_page(self, item, after=None):
+        from ._pages import Pages
+        if not hasattr(self, "_pages"):
+            self._pages = Pages()
+        return self._pages.read(self, item, after)
 
     def _first_message(self, end):
         # Use the same origin, injection and tool-result filters as the feed.
@@ -475,6 +521,9 @@ class Feed:
             return None
 
     def close(self) -> None:
+        if hasattr(self, "_pages"):
+            self._pages.clear()
+            del self._pages
         if self._timeline:
             self._timeline.close()
         self._timeline = None

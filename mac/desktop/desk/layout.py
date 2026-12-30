@@ -9,6 +9,7 @@ from functools import lru_cache
 import time
 from typing import NamedTuple
 
+from accounts import LOW, resumes
 from asks import hint_of, label, options, read, refusal, seal, spelled, verb
 from frame import ACCESS, access, hints, meter, page
 import mobile
@@ -23,6 +24,7 @@ RUNS = MARKS["working"]
 SHORT = {"codex": "Codex", "claude": "Claude", "agy": "Agy", "": "终端"}
 GROUPS = ("需要你", "进行中", "最近")
 WORDS = dict(running="在跑", waiting="在等主会话", done="已交回", failed="没做完", stopped="已停止")
+LATER = "◇"             # it waits too, but the work goes on
 WORKER_MARKS = dict(running=RUNS, waiting="○", done="✓", failed="✗", stopped="■")
 
 # From roomy to tight. air: blank row after a heading. gap: between groups.
@@ -165,7 +167,7 @@ def head(d, row, w, left, on, num, decided, spelled_out):
     tight = left < 9
     rows = [[Piece(1, HERE if on else " ", ACCENT, True),
              Piece((2 if tight else 3), num),
-             Piece((4 if tight else 6), mark, ACCENT if mark == RUNS else INK if decided else LAMP, turns=mark == RUNS),
+             Piece((4 if tight else 6), mark if decided or not row["optional"] else LATER, ACCENT if mark == RUNS else INK if decided else LAMP, turns=mark == RUNS),
              Piece(left, fit(title, w-left-5-width(side)), INK, True, claim="title" if whole else None)]]
     x = w-2-width(side)
     if beside:
@@ -175,6 +177,9 @@ def head(d, row, w, left, on, num, decided, spelled_out):
         if spelled_out:
             rows += exactly(left, place, w-left-3, "who")
     return rows, need
+
+
+GOES_ON = "还在做"
 
 
 def request(d, row, w, on, level, num, cap=None, *, write_only=False):
@@ -204,8 +209,10 @@ def request(d, row, w, on, level, num, cap=None, *, write_only=False):
         elif note:
             block.text(fit("! "+note["text"], room), BAD)
         else:
-            sign = [Piece(left, "⚠", LAMP)] if ask and ask.warning else []
-            x = left+2*len(sign)
+            sign = [Piece(left, GOES_ON, QUIET)] if row["optional"] else []
+            x = left+len(sign)*(width(GOES_ON)+2)
+            sign += [Piece(x, "⚠", LAMP)] if ask and ask.warning else []
+            x += 2*bool(ask and ask.warning)
             if ask and ask.lead and ask.body and ask.kind != "plan":
                 block.add(*sign, Piece(x, ask.lead),
                           Piece(x+width(ask.lead)+2, fit(" ".join(ask.body.split()), left+room-x-width(ask.lead)-2)))
@@ -225,6 +232,8 @@ def request(d, row, w, on, level, num, cap=None, *, write_only=False):
 
     body, alarm = spell(seal(prompt), left, room)
     state = d.answering(row)
+    if row["optional"] and not flow:
+        body = (*body, [Piece(left, "不急，它还在继续做", QUIET)])
     if cap is None:
         block.rows += [*body, *warning]
         block.note = warning and note
@@ -507,20 +516,36 @@ def controls(d, row, block, prompt, state, lost, blank, write_only=False):
         block.ask = dict(pane=pid, prompt=prompt, picks=[] if write_only else [o["id"] for o in picks])
 
 
+def tail(value, room):
+    """The end of a text, where it is being written."""
+    out = []
+    for text, size in reversed(clusters(value)):
+        if size > room:
+            break
+        out.append(text)
+        room -= size
+    return "".join(reversed(out))
+
+
+def unsent(c, d, x, y, w, bg=BG):
+    """An answer that cannot be sent any more, or not now: its question ended, changed, or has no room here."""
+    lost = d.live is False or d.stale
+    why = d.msg or ("正在重新连接" if lost else "这个问题已经结束" if d.cut_off() else "窗口再大一些才能发送")
+    if not d.msg:
+        why = why+"，没有发送" if w >= 64 else "没有发送"
+    end = c.put(x, y, why, INK, bg, True, n=w-10)
+    at = c.right(x+w, y, "Esc 收起", DIM, bg)
+    c.hit(at, y, 8, 1, "esc")
+    c.put(end+2, y, tail(d.write_draft, at-end-5), DIM, bg, under=True)
+
+
 def write_field(value, left, w):
     """The controls give their row to the input. Keep the end of the answer at the cursor."""
     send, close = "↵ 发送", "Esc 关闭"
     right = w-(1 if w < 32 else 3)-width(close)
     at = right-(1 if w < 32 else 2)-width(send)
     start = left+6 if at-left >= 18 else left
-    room = at-start-2
-    tail = []
-    for text, size in reversed(clusters(value)):
-        if size > room:
-            break
-        tail.append(text)
-        room -= size
-    shown = "".join(reversed(tail))
+    shown = tail(value, at-start-2)
     field = [Piece(left, "回答", DIM)] if start > left else []
     if shown:
         field.append(Piece(start, shown, INK, True))
@@ -666,6 +691,8 @@ def session(c, d, row, x, y, w, on, side):
     if row["crew"] and not (w < 70 and pid in c.locations):
         # The count opens the list of workers, the rest of the row opens the session.
         c.hit(at, y, min(width(line), stop-at), 1, "pickrow:"+pid)
+    elif row["kind"] and row["line"] and line is not place:
+        c.hit(at, y, min(width(line), stop-at), 1, "talk:"+pid)     # what it has said leads to all of it
 
 
 def crew_rows(crew, room):
@@ -874,7 +901,8 @@ def notices(c, d, x, y, w):
         lines = fold(o["text"], w-(end-x)-12)
         for i, line in enumerate(lines[:2]):
             c.put(end+2, y+i, line if i == 0 or len(lines) == 2 else fit(" ".join(lines[1:]), w-(end-x)-12), BAD)
-        c.hit(x, y, w-10, min(2, len(lines)), "go:"+o["pane"] if d.row(o["pane"]) else f"noted:{o['n']}")
+        way = "talk:" if o["id"] == "reply" else "go:"
+        c.hit(x, y, w-10, min(2, len(lines)), way+o["pane"] if d.row(o["pane"]) else f"noted:{o['n']}")
         c.notes.append(o["n"])
         y += min(2, len(lines))
     if rows:
@@ -895,7 +923,7 @@ def folded(c, d, row, x, y, w, num, on):
         c.put(x+1, y, HERE, ACCENT, bg, True)
     c.hit(x, y, w, 1, "pickrow:"+pid)
     c.put(x+3, y, num, DIM, bg)
-    c.put(x+6, y, "◆" if not flow else "✓" if flow["phase"] == "done" else RUNS,
+    c.put(x+6, y, (LATER if row["optional"] else "◆") if not flow else "✓" if flow["phase"] == "done" else RUNS,
           LAMP if not flow else INK if flow["phase"] == "done" else ACCENT, bg)
     names = 24 if w >= 96 else 22 if w >= 70 else max(14, w*2//5)
     c.put(x+9, y, row["title"], INK, bg, True, n=names)
@@ -903,6 +931,8 @@ def folded(c, d, row, x, y, w, num, on):
     at = x+11+names
     text = sent(flow) if flow else "! "+note["text"] if note else \
         read(seal(row["prompt"])).summary if row["prompt"] else unread_prompt(d, row)
+    if not flow and not note and row["optional"]:
+        at = c.put(at, y, GOES_ON, QUIET, bg)+2
     if not flow and not note and row["prompt"] and read(seal(row["prompt"])).warning:
         at = c.put(at, y, "⚠", LAMP, bg)+1
     c.put(at, y, text, BAD if note and not flow else DIM, bg, n=end-at-2)
@@ -975,7 +1005,8 @@ def column(c, d, x, y, w, bottom):
     y += 2
     accounts = quota(d)
     shown = sorted(accounts, key=lambda r: not r[0]["active"])[:max(3, min(5, bottom-y-9))]
-    kept = 3+3+(2+len(shown)+1 if shown else 3)
+    shorts = {(a["key"], name): d.manager.short(a, name, left) for a, name, left in shown if a["active"]}
+    kept = 3+3+(2+len(shown)+sum(map(bool, shorts.values()))+1 if shown else 3)
     for i, (name, path) in enumerate(d.places()[:max(1, min(5, bottom-y-kept))]):
         here = str(path) == d.place()
         c.put(x, y, HERE if here else " ", ACCENT, bold=True)
@@ -993,7 +1024,7 @@ def column(c, d, x, y, w, bottom):
         c.put(x, y, "正在刷新" if d.manager.refreshing else "还没有用量数据", QUIET)
         y += 1
     for a, name, left in shown:
-        low = left is not None and left < 15
+        low = left is not None and left < LOW
         many = len(accounts) > 1
         if many and a["active"]:
             c.put(x, y, HERE, ACCENT, bold=True)
@@ -1004,6 +1035,13 @@ def column(c, d, x, y, w, bottom):
         meter(c, end+2, y, at-end-4, left)
         c.hit(x, y, w, 1, "usage:"+a["key"])
         y += 1
+        if short := shorts.get((a["key"], name)):       # the week has plenty, and still nothing goes on
+            hours, due = short
+            end = c.put(x+2*many, y, "5 小时", DIM)
+            c.put(end+2, y, resumes(due) if due else "", DIM)
+            c.right(at+width(text), y, f"{hours}%", BAD, bold=True)
+            c.hit(x, y, w, 1, "usage:"+a["key"])
+            y += 1
     y += 1
     c.put(x, y, "手机", INK, bold=True)
     c.key(x+w-6, y, "M", "远控", "remote")
@@ -1030,7 +1068,7 @@ def strip(c, d, x, y, w, rows):
         at += gap
     access(c, d, at, y, x+w-at)
     phone = standing(d.link, d.connection)
-    low = any(a["active"] and left is not None and left < 15 for a, _, left in quota(d))
+    low = d.manager.low()
     gap = 1 if w < 66 else 2 if w < 85 else 3
     at = x if w < 85 else x+4+gap
     handset = "手机"+(phone.short if w >= 70 else "")
@@ -1056,17 +1094,22 @@ def footer(c, d, x, y, w):
         at = c.right(x+w, y, "Esc 结束", DIM)
         c.hit(at, y, 8, 1, "esc")
         return
+    if d.writing and not c.offers("send_write"):
+        return unsent(c, d, x, y, w)
     if d.msg:
         c.put(x, y, d.msg, INK, bold=True, n=w-(17 if w >= 70 else 8))
     elif d.find:
         c.put(x, y, "/", INK, bold=True)
-        at = c.put(x+2, y, fit(d.query, w-28) or "", INK, bold=True)
+        done = "Tab 停在这里   " if d.query else ""
+        at = c.put(x+2, y, fit(d.query, w-28-width(done)) or "", INK, bold=True)
         c.cursor = (at, y)
         if not d.query:
             c.put(at+1, y, "找名称、目录或助手", QUIET)
-        at = c.right(x+w, y, "↵ 打开   Esc 取消", DIM)
+        at = c.right(x+w, y, "↵ 打开   "+done+"Esc 取消", DIM)
         c.hit(at, y, 6, 1, "enter")
-        c.hit(at+9, y, 8, 1, "clear")
+        if done:
+            c.hit(at+9, y, 12, 1, "found")
+        c.hit(at+9+width(done), y, 8, 1, "clear")
         return
     elif d.renaming:
         c.put(x, y, "输入新名称", DIM)
@@ -1077,13 +1120,12 @@ def footer(c, d, x, y, w):
     elif d.writing:
         return
     else:
-        every = ("Esc", "显示全部", "clear") if d.filtering() else ("B", "只看需要你", "alert")
-        items = [("↑↓", "选择", "down"), ("↵", "打开", "enter"), ("/", "搜索", "find"), every,
+        every = ("Esc", "显示全部", "clear") if d.filtering() else ("B", "只看需要你" if w >= 90 else "需要你", "alert")
+        items = [("↑↓", "选择", "down"), ("↵", "打开", "enter"), ("空格", "看回答" if w >= 60 else "看", "talk"),
+                 ("/", fit(d.query, 12) or "搜索", "find"), every,
                  ("V", "列表" if d.mode == "board" else "看板", "toggle"), ("R", "改名", "rename")]
-        if w < 70:
+        if w < 90:
             items = items[1:]
-        if w < 60:
-            items[2] = (*items[2][:1], items[2][1][-3:] if not d.filtering() else "全部", items[2][2])
         gap = 3
         room = w-(17 if w >= 70 else 8)
         while gap > 1 and sum(width(a+b)+1+gap for a, b, _ in items) > room:
@@ -1152,6 +1194,8 @@ def board(c, d, x, y, w, bottom):
             line = ("新结果，" if row["unread"] and row["line"] else "")+row["line"]
             if body > 1:
                 c.put(cx+6, cy+1, line or where(row, size < 40), DIM if line else QUIET, n=size-8)
+                if line and row["kind"]:
+                    c.hit(cx+6, cy+1, min(width(line), size-8), 1, "talk:"+pid)
             if body > 2 and line:
                 c.put(cx+6, cy+2, where(row, size < 40), QUIET, n=size-8)
             cy += body
@@ -1277,7 +1321,7 @@ def folder_browser(c, d):
 KEYLIST = (
     ("回答请求", (("Y", "批准，或选定当前选项"), ("N", "拒绝"), ("← →", "换一个选项。放宽权限的选项还要按 W 确认"),
               ("↵", "打开会话，在里面看或回答"))),
-    ("会话", (("↑ ↓  Tab", "选择"), ("↵  1–9", "打开"), ("退格", "回到刚才的会话"), ("/", "搜索"), ("R", "改名"),
+    ("会话", (("↑ ↓  Tab", "选择"), ("↵  1–9", "打开"), ("空格", "看它的回答，在那里直接回复"), ("退格", "回到刚才的会话"), ("/", "搜索"), ("R", "改名"),
             ("B", "只看需要你的"), ("V", "看板与列表"), ("X", "收起没有送到的回答"))),
     ("新开", (("C  A  G", "Codex、Claude Code、Antigravity。这个目录里已有的会话会直接打开"),
             ("Shift+字母", "另开一个"), ("T", "终端"), ("O", "换一个目录"),
@@ -1357,6 +1401,8 @@ def layout(d, cols, rows):
     if wants and whole:
         c.consent = wants
         c.place = (c.proof and c.proof[:4], *[h for h in c.hits if h[4] in DECIDES or h[4].startswith("pick:")])
+    if c.says and not d.leaving:
+        c.consent = c.says
     lift(c)
     return c
 
@@ -1384,6 +1430,10 @@ def compose(d, cols, rows):
         return c
     if mobile.phone_layout(c, d):
         mobile.render(c, d)
+        if d.writing and not (d.view or c.offers("send_write")):
+            c.told = True
+            c.bar(1, max(0, c.h-2), cols-2, 1, CARD)
+            unsent(c, d, 2, max(0, c.h-2), cols-4, CARD)
         if d.msg and not c.told:
             y = max(0, c.h-2)
             c.bar(1, y, cols-2, 1, CARD)

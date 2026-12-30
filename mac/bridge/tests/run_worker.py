@@ -719,6 +719,8 @@ class Phone:
             env["TEST_MONITOR"] = "1"
         if self.server.test_hooks:
             env["TEST_HOOKS"] = "1"
+        if getattr(self.server, "anywhere", False):
+            env["TEST_ANYWHERE"] = "1"  # folders below the temporary one count as usual ones
         if self.server.crew_missing:
             env["FAKE_NO_CREW"] = "1"
         if self.server.custom_fugato:
@@ -2547,7 +2549,8 @@ def crew_background():
             time.sleep(.1)
         phone.wait_card(OTHER, state="idle", crew=dict(running=0, waiting=0, done=1, failed=0))
         times = [t for t, x in server.crew_calls if x["op"] == "poll"]
-        assert len(times) == 2 and times[1] - times[0] >= 1.999
+        # Two seconds from start to start. The first one arrives here later, after the reader was made (crews.poll).
+        assert len(times) == 2 and times[1] - times[0] >= 1.7, times[1] - times[0]
         assert not any(m["type"] == "crew" for _, m in phone.received)
         phone.send("conn.close")
         time.sleep(2.2)
@@ -3358,10 +3361,11 @@ def main():
     from launch_cases import cases as launches
     from look_cases import cases as settings
     from load_cases import cases as load
+    from tap_cases import tap_latency, launch_scans, busy_window, feed_sweep, passive_progress
     from daily_cases import cases as daily
     cases = [launch_timeout, randomized, open_dialog, scrolled_send, record_timeout, busy_timeout, busy_with_draft,
              interrupted_choices, confirmation, quick_confirmation, timeout, launch_redraw, dialog_race, launch_dialog, between_steps,
-             *load, arbiter, launch_crash,
+             *load, tap_latency, launch_scans, busy_window, feed_sweep, passive_progress, arbiter, launch_crash,
              latency, shell_redraw, blank_timeout, redraw_checks, picker_redraw, launch_settled,
              crew_background, crew_cards, crew_messages, events,
              reconnect, safety, recheck, sends, ledger, crash,
@@ -3382,6 +3386,7 @@ def main():
     # These hold the bridge to tenths of a second. Among sixteen others they
     # would measure the crowd, so they run afterwards, a few at a time.
     timed = {"send_drafts", "child_menus", "close_limits", "foreground", "coalescing", "dormant",
+             "tap_latency", "launch_scans", "busy_window", "feed_sweep", "passive_progress",
              "cold_fast", "cold_slow", "cold_unreachable", "first_screens", "hung_screen", "reconnect_lost",
              "unavailable", "turn", "resize",
              "incomplete_question", "cut_editor", "aged_limit", "latency", "blank_timeout", "launch_dialog",
@@ -3430,6 +3435,9 @@ if __name__ == "__main__":
         import codex_server
         codex_host.start, codex_server.grant = start_codex, grant
         if sys.argv[1:] == ["--real-worker"]:
+            if "TEST_ANYWHERE" in os.environ:
+                import history
+                history.TEMPORARY = ()
             runpy.run_path(str(BRIDGE / "worker.py"), run_name="__main__")
             sys.exit()
         sys.modules["crew"] = None if "FAKE_NO_CREW" in os.environ else SimpleNamespace(Crew=Crew)

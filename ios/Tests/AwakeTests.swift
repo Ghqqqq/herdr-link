@@ -969,12 +969,14 @@ import SwiftUI
             herald.leave([card(rig, .working)])
             herald.follow([done])
             rig.clock.advance(3000)
-            XCTAssertEqual(board.shown.count, choice == .all ? 1 : 0)
+            // By default it only stands in the list.
+            let isListed = choice == .all || choice == .trouble
+            XCTAssertEqual(board.shown.map(\.voice), isListed ? [choice == .all ? .sound : .quiet] : [])
             // One more round that was too short to be seen.
             done.stateAt = 20
             herald.follow([done])
             rig.clock.advance(3000)
-            XCTAssertEqual(board.posts, choice == .all ? 2 : 0)
+            XCTAssertEqual(board.posts, isListed ? 2 : 0)
             herald.follow([card(rig, .needsYou, prompt: "p")])
             XCTAssertTrue(board.shown.isEmpty)
             rig.clock.advance(3000)

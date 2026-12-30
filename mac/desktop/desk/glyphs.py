@@ -166,28 +166,45 @@ CLOSING = frozenset("，。、；：？！）」』》”…,.;:?!)")
 OPENING = frozenset("（「『《“")
 
 
-def _wrap(s, n, outside):
-    """(line, whether it goes on) for one line of text. Together the lines are the text, with every blank.
+def lines(parts, n, outside=0):
+    """(line, whether it goes on) for the characters of one line: (what to print, cells, and whatever the caller
+    adds). Together the lines are the characters, with every blank.
 
     outside: how many blanks may stand behind the n cells at the end of a line.
     """
     n = max(2, n)
     line, size, gap, solid = [], 0, 0, False        # gap: where the line can be broken
-    for text, k in clusters(s):
+    for part in parts:
+        text, k = part[:2]
         if size+k > n+(outside if text == " " else 0):
-            if not gap or sum(w for _, w in line[gap:]) > n*3//5:
+            if not gap or sum(p[1] for p in line[gap:]) > n*3//5:
                 # Chinese text may break anywhere, but no line starts with closing punctuation.
                 gap = len(line)-1 if text in CLOSING and len(line) > 1 else len(line)
-            yield "".join(t for t, _ in line[:gap]), True
+            yield line[:gap], True
             line = line[gap:]
-            size, gap, solid = sum(w for _, w in line), 0, bool(line)
+            size, gap, solid = sum(p[1] for p in line), 0, bool(line)
         # A name of a file between Chinese words begins where it can stay whole.
         word = k == 1 and line and line[-1][1] == 2 and line[-1][0] not in OPENING and text not in CLOSING and text != " "
-        line.append((text, k))
+        line.append(part)
         size += k
         solid = solid or text != " "
         gap = len(line) if text == " " and solid else 0 if k == 2 else len(line)-1 if word else gap
-    yield "".join(t for t, _ in line), False
+    yield line, False
+
+
+def _wrap(s, n, outside):
+    for line, more in lines(clusters(s), n, outside):
+        yield "".join(t for t, _ in line), more
+
+
+def places(s):
+    """(what to print, cells, begin, end) for every character of one line, as a cursor goes through them."""
+    out, i = [], 0
+    while i < len(s):
+        text, size, end = _next(s, i)
+        out.append((text, size, i, end))
+        i = end
+    return out
 
 
 @kept(1024)

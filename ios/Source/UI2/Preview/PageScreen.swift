@@ -10,6 +10,8 @@ struct PageScreen: View {
     @Environment(\.colorScheme) private var scheme
     @Environment(\.dynamicTypeSize) private var type
     @State private var isLate = false
+    @State private var export: PageExport?
+    @State private var copying: Task<Void, Never>?
     private var isEditing: Bool { page.isEditing }
 
     /// Height of the buttons, and the room that they take away from the page.
@@ -18,7 +20,8 @@ struct PageScreen: View {
     /// Above a keyboard while the address is edited. For a form in the page the
     /// bar stays below the keyboard, and the page has all of the room.
     private var barBottom: CGFloat { isEditing && pane.keyboard > 0 ? pane.keyboard + Space.s : barRest }
-    private var paint: WebPage.Paint? { page.problem == nil && page.hasPainted ? page.paint : nil }
+    private var paint: WebPage.Paint? { page.problem == nil && page.hasPainted && !formatted ? page.paint : nil }
+    private var formatted: Bool { page.markdown != nil && !page.source }
     private var ground: Color { paint.map { Color(uiColor: $0.ground) } ?? Tone.ground }
     private var ink: ColorScheme { paint.map { $0.isDark ? .dark : .light } ?? scheme }
 
@@ -35,6 +38,14 @@ struct PageScreen: View {
             try? await Task.sleep(for: .milliseconds(450))
             if !Task.isCancelled { isLate = true }
         }
+        .sheet(item: $export) { item in
+            if item.save { item.ignoresSafeArea() }
+            else { item.ignoresSafeArea().presentationDetents([.medium, .large]) }
+        }
+        .onChange(of: app.router.pages.isOpen) { _, open in
+            if !open { copying?.cancel(); copying = nil }
+        }
+        .onDisappear { copying?.cancel(); copying = nil }
         .accessibilityElement(children: .contain)
         .accessibilityAction(.escape) { app.router.closePage() }
     }
@@ -66,13 +77,51 @@ struct PageScreen: View {
     // MARK: Page
 
     private var content: some View {
-        ZStack {
-            WebHolder(web: page.web)
-                .opacity(page.hasPainted && page.problem == nil ? 1 : 0)
-                .animation(.easeOut(duration: 0.16), value: page.hasPainted)
-                .accessibilityHidden(!page.hasPainted || page.problem != nil || isEditing)
-            if let problem = page.problem { trouble(problem) }
+        VStack(spacing: 0) {
+            if page.problem == nil, page.part != nil || page.markdown != nil { textBar }
+            ZStack {
+                WebHolder(web: page.web)
+                    .opacity(page.hasPainted && page.problem == nil && !formatted ? 1 : 0)
+                    .animation(.easeOut(duration: 0.16), value: page.hasPainted)
+                    .accessibilityHidden(!page.hasPainted || page.problem != nil || isEditing || formatted)
+                if let report = page.markdownDocument, formatted, page.problem == nil {
+                    ScrollView {
+                        MarkdownView(text: "", prepared: report.page)
+                            .environment(\.showsAllCode, true)
+                            .textSelection(.enabled)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(Space.l).readingWidth()
+                    }
+                    .environment(\.openURL, OpenURLAction { url in
+                        guard let link = app.router.pages.link(url, session: page.origin) else { return .systemAction }
+                        page.open(page.resolved(link.address, beside: report.path))
+                        return .handled
+                    })
+                }
+                if let problem = page.problem { trouble(problem) }
+            }
         }
+    }
+
+    private var textBar: some View {
+        HStack(spacing: Space.s) {
+            if let part = page.part {
+                Text(part == .tail ? "只显示末尾 1 MB" : "只显示开头 1 MB").role(.note).foregroundStyle(Tone.dim)
+                    .accessibilityIdentifier("pagePart")
+                if part != .head {
+                    Button(part == .tail ? "看开头" : "看末尾") { page.showEnd(part != .tail) }
+                        .disabled(page.isLoading).accessibilityIdentifier("pageEnd")
+                }
+            }
+            Spacer(minLength: 0)
+            if page.markdown != nil {
+                Button(page.source ? "排版" : "源码") { page.source.toggle() }
+                    .accessibilityIdentifier("pageSource")
+            }
+        }
+        .buttonStyle(.link).role(.liveStrong).foregroundStyle(Tone.ink)
+        .padding(.horizontal, Space.l).frame(minHeight: Size.touch)
+        .background(Tone.surface).hairline(.bottom)
     }
 
     /// The line between page and buttons. It grows while a slow page is loading.
@@ -140,13 +189,69 @@ struct PageScreen: View {
     }
 
     private var moreItem: BarItem {
-        BarItem(menu: "ellipsis", "网页选项", id: "pageMore", state: [page.isFile, page.outside, page.address, page.isWide]) {
+        BarItem(menu: "ellipsis", "网页选项", id: "pageMore", state: [page.isFile, page.outside, page.address, page.isWide, page.canExport, copying != nil]) {
             Button(page.isFile ? "拷贝路径" : "拷贝网址", systemImage: "doc.on.doc", action: copy)
             if let url = page.outside { Button("用 Safari 打开", systemImage: "safari") { UIApplication.shared.open(url) } }
             if let url = page.outside { ShareLink(item: url) { Label("分享", systemImage: "square.and.arrow.up") } }
-            else { ShareLink(item: page.address) { Label("分享", systemImage: "square.and.arrow.up") } }
+            else if page.canExport {
+                if page.isFile {
+                    fileActions { save in prepare(save: save) }
+                } else {
+                    Button("分享网页 PDF", systemImage: "square.and.arrow.up") { prepare(save: false) }
+                        .disabled(copying != nil)
+                }
+            }
             Toggle("按电脑宽度显示", systemImage: "macwindow", isOn: Binding { page.isWide } set: { page.setWide($0) })
         }
+    }
+
+    @ViewBuilder private func fileActions(_ use: @escaping (Bool) -> Void) -> some View {
+        Button("分享文件", systemImage: "square.and.arrow.up") { use(false) }.disabled(copying != nil)
+        Button("存到“文件”", systemImage: "folder") { use(true) }.disabled(copying != nil)
+    }
+
+    private func prepare(save: Bool) {
+        guard copying == nil else { return }
+        if page.part != nil { page.say("只取到了部分内容，完整文件请在 Mac 上打开。"); return }
+        let isFile = page.isFile
+        copying = Task {
+            let late = Task {
+                try? await Task.sleep(for: .milliseconds(450))
+                if !Task.isCancelled { page.say("正在准备文件…") }
+            }
+            defer { late.cancel(); copying = nil }
+            do {
+                let copy = try await (isFile ? page.fileCopy() : page.snapshot())
+                late.cancel()
+                guard !Task.isCancelled, app.router.pages.shows(page) else { return }
+                page.clearNote()
+                export = PageExport(copy: copy, save: save) { if export?.id == copy.url { export = nil } }
+            } catch PageCopy.Issue.truncated {
+                if !Task.isCancelled { page.say("只取到了部分内容，完整文件请在 Mac 上打开。") }
+            } catch {
+                if !Task.isCancelled { page.say(isFile ? "没取到完整文件，请刷新后再试。" : "没生成网页 PDF，请再试一次。") }
+            }
+        }
+    }
+
+    private func downloaded(_ copy: PageCopy) -> some View {
+        HStack(spacing: Space.s) {
+            Menu {
+                fileActions { save in
+                    export = PageExport(copy: copy, save: save) { if export?.id == copy.url { export = nil } }
+                }
+            } label: {
+                Label(copy.url.lastPathComponent, systemImage: "arrow.down.circle")
+                    .role(.liveStrong).lineLimit(1).truncationMode(.middle).frame(minHeight: Size.touch)
+            }
+            .accessibilityIdentifier("pageDownload")
+            IconButton(symbol: "xmark", label: "关闭下载", id: "downloadClose") { page.downloaded = nil }
+        }
+        .foregroundStyle(Tone.ink).padding(.leading, Space.l)
+        .background(Tone.surface, in: Capsule())
+        .overlay { Capsule().strokeBorder(Tone.edge, lineWidth: 0.5) }
+        .shadow(color: .black.opacity(0.18), radius: 14, y: 4)
+        .transition(.opacity)
     }
 
     private var rail: BarSet { BarSet(top: closeItem, second: moreItem, first: reloadItem) }
@@ -154,6 +259,7 @@ struct PageScreen: View {
     private var bar: some View {
         VStack(spacing: Space.s) {
             Spacer(minLength: 0)
+            if !isEditing, let copy = page.downloaded { downloaded(copy) }
             if let note = page.note {
                 Text(note).role(.live).foregroundStyle(Tone.ink).multilineTextAlignment(.center)
                     .padding(.horizontal, Space.l).padding(.vertical, 10)
@@ -175,6 +281,7 @@ struct PageScreen: View {
         .animation(.easeOut(duration: 0.12), value: pane.keyboard > 0)
         .accessibilityHidden(pane.keyboard > 0 && !isEditing)
         .motion(.strip, value: page.note)
+        .motion(.strip, value: page.downloaded?.url)
         .motion(.strip, value: page.canGoForward)
         .environment(\.colorScheme, ink)
     }
@@ -255,7 +362,7 @@ private struct AddressField: View {
     var body: some View {
         VStack(alignment: .leading, spacing: Space.s) {
             if isWrong {
-                Text("这不是网址，也不是网页文件的路径。").role(.note).foregroundStyle(Tone.bad)
+                Text("这不是网址，也不是可打开的文件路径。").role(.note).foregroundStyle(Tone.bad)
                     .padding(.horizontal, Space.m).padding(.vertical, 6).background(Tone.surface, in: Capsule())
                     .accessibilityIdentifier("addressProblem")
             }
@@ -286,13 +393,15 @@ private struct AddressField: View {
         .onChange(of: text) { isWrong = false }
     }
 
-    private func go() {
-        guard let address = PageAddress.typed(text, hosts: app.store.webHosts) else {
+    private func go(_ raw: String) {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed == page.address { done(); page.reload(); return }
+        guard let address = PageAddress.typed(trimmed, hosts: app.store.webHosts, beside: page.isFile ? page.address : nil) else {
             isWrong = true
             return
         }
         done()
-        if text == page.address { page.reload() } else { page.open(address) }
+        page.open(address)
     }
 }
 
@@ -302,7 +411,7 @@ private struct AddressField: View {
 private struct AddressInput: UIViewRepresentable {
     @Binding var text: String
     let start: String
-    let go: () -> Void
+    let go: (String) -> Void
     let leave: () -> Void
 
     final class Field: UITextField {
@@ -329,7 +438,9 @@ private struct AddressInput: UIViewRepresentable {
         init(_ input: AddressInput) { self.input = input }
         @objc func changed(_ field: UITextField) { input.text = field.text ?? "" }
         func textFieldShouldReturn(_ field: UITextField) -> Bool {
-            input.go()
+            let current = field.text ?? ""
+            input.text = current
+            input.go(current)
             return false
         }
     }
@@ -390,4 +501,110 @@ private struct WebHolder: UIViewRepresentable {
     }
 
     func updateUIView(_ view: Holder, context: Context) { view.hold(web) }
+}
+
+/// The name belongs to the file. A private folder makes two equal names safe.
+/// Releasing the last owner (including the system sheet) discards the copy.
+final class PageCopy: Sendable {
+    enum Issue: Error, Equatable { case incomplete, truncated }
+
+    static let folder: URL = {
+        let folder = URL.temporaryDirectory.appending(path: "HerdrLink-exports", directoryHint: .isDirectory)
+        // A process that was killed could not discard its copies.
+        try? FileManager.default.removeItem(at: folder)
+        return folder
+    }()
+
+    let url: URL
+
+    init(name: String) throws {
+        let last = (name.replacingOccurrences(of: "\\", with: "/") as NSString).lastPathComponent
+        guard !last.isEmpty, !last.hasPrefix("."), last != "/", !last.unicodeScalars.contains(where: { $0.properties.generalCategory == .control }) else {
+            throw Issue.incomplete
+        }
+        let dir = Self.folder.appending(path: UUID().uuidString, directoryHint: .isDirectory)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        url = dir.appending(component: last, directoryHint: .notDirectory)
+    }
+
+    deinit { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
+
+    func check(length: Int64) throws {
+        let info = try url.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey])
+        guard info.isRegularFile == true, let size = info.fileSize, length < 0 || length == size else { throw Issue.incomplete }
+    }
+
+    static func length(_ response: URLResponse, allowEncoded: Bool = false) throws -> Int64 {
+        if let http = response as? HTTPURLResponse {
+            if http.value(forHTTPHeaderField: "X-Herdr-Truncated") != nil { throw Issue.truncated }
+            guard http.statusCode == 200, http.value(forHTTPHeaderField: "Content-Range") == nil else { throw Issue.incomplete }
+            if let encoding = http.value(forHTTPHeaderField: "Content-Encoding")?.trimmingCharacters(in: .whitespaces).lowercased(),
+               !encoding.isEmpty, encoding != "identity" {
+                guard allowEncoded else { throw Issue.incomplete }
+                return -1
+            }
+        }
+        return response.expectedContentLength
+    }
+
+    private final class NoRedirect: NSObject, URLSessionTaskDelegate {
+        func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
+                        newRequest request: URLRequest, completionHandler: @escaping @Sendable (URLRequest?) -> Void) {
+            completionHandler(nil)
+        }
+    }
+
+    /// Fetch the mounted file to disk, without WebKit's cache, PDF ranges or a
+    /// text conversion. The Mac always gives a length, including for empty text.
+    static func fetch(_ url: URL, name: String) async throws -> PageCopy {
+        guard url.scheme == "http", url.host == "localhost", url.port != nil else { throw Issue.incomplete }
+        let config = SecureChannel.configuration()
+        config.timeoutIntervalForRequest = 30
+        config.timeoutIntervalForResource = 300
+        let session = URLSession(configuration: config)
+        defer { session.invalidateAndCancel() }
+        var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 30)
+        request.setValue("no-store", forHTTPHeaderField: "Cache-Control")
+        request.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
+        let (temp, response) = try await session.download(for: request, delegate: NoRedirect())
+        defer { try? FileManager.default.removeItem(at: temp) }
+        guard response is HTTPURLResponse else { throw Issue.incomplete }
+        let length = try length(response, allowEncoded: false)
+        guard length >= 0 else { throw Issue.incomplete }
+        try Task.checkCancellation()
+        let copy = try PageCopy(name: name)
+        try FileManager.default.moveItem(at: temp, to: copy.url)
+        try copy.check(length: length)
+        return copy
+    }
+}
+
+/// Both system controllers receive the same local file URL.
+private struct PageExport: UIViewControllerRepresentable, Identifiable {
+    let copy: PageCopy
+    let save: Bool
+    let done: () -> Void
+    var id: URL { copy.url }
+
+    final class Coordinator: NSObject, UIDocumentPickerDelegate {
+        let done: () -> Void
+        init(_ done: @escaping () -> Void) { self.done = done }
+        func documentPicker(_ controller: UIDocumentPickerViewController, didPickDocumentsAt urls: [URL]) { done() }
+        func documentPickerWasCancelled(_ controller: UIDocumentPickerViewController) { done() }
+    }
+
+    func makeCoordinator() -> Coordinator { Coordinator(done) }
+
+    func makeUIViewController(context: Context) -> UIViewController {
+        if save {
+            let picker = UIDocumentPickerViewController(forExporting: [copy.url], asCopy: true)
+            picker.delegate = context.coordinator
+            return picker
+        }
+        let share = UIActivityViewController(activityItems: [copy.url], applicationActivities: nil)
+        share.completionWithItemsHandler = { _, _, _, _ in done() }
+        return share
+    }
+
+    func updateUIViewController(_ controller: UIViewController, context: Context) {}
 }

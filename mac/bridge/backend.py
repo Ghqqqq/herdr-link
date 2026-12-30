@@ -37,6 +37,7 @@ class Target:
     # Herdr's word for it: working, blocked, done, idle or "". It changes all the time
     # and says nothing about who this is, so it takes no part in comparisons.
     agent_status: str = field(default="", compare=False)
+    health: Any = field(default=None, compare=False, repr=False)
 
 
 @dataclass(frozen=True)

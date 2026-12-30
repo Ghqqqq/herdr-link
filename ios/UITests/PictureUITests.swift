@@ -108,7 +108,14 @@ final class PictureUITests: WalkCase {
         capture("picture-named")
         item("picture-y//a/before.png").tap()
         wait("closePicture", 4)
+        wait("sharePicture")
+        XCTAssertEqual(host.pictureAsks.filter { $0["size"] as? String == "full" && $0["path"] as? String == "/a/before.png" }.count, 1)
         XCTAssertTrue(app.staticTexts["1 / 2"].appears(within: 3) || labelled("第 1 张，共 2 张").exists)
+        item("closePicture").tap()
+        gone("closePicture")
+        item("picture-y//a/before.png").tap()
+        wait("sharePicture")
+        XCTAssertEqual(host.pictureAsks.filter { $0["size"] as? String == "full" && $0["path"] as? String == "/a/before.png" }.count, 2)
     }
 
     /// macOS has not been asked yet, or somebody has said no. The way out is said, and nothing moves.

@@ -1735,8 +1735,9 @@ extension Core2Tests {
         XCTAssertFalse(store.recoverLaunchIssue(nonce))
         XCTAssertTrue(store.launchIssues.isEmpty)
         XCTAssertEqual(rig.disk.record?.launchIssues, [])
-        XCTAssertEqual(rig.disk.record?.taskDraft, "新任务\n另一个任务")
-        XCTAssertEqual(rig.make().taskDraft, "新任务\n另一个任务")
+        XCTAssertEqual(rig.disk.record?.taskDraft, "新任务")
+        XCTAssertEqual(rig.make().taskDraft, "新任务")
+        XCTAssertEqual(rig.disk.record?.otherTasks?.map(\.text), ["另一个任务"], "Two texts are never made one")
     }
 
     @MainActor func testNotSentAndQuoteWaitForMarkedTextAndMergeOnlyOnce() throws {
@@ -2247,7 +2248,9 @@ extension Core2Tests {
             else { rig.current.acceptingWrites = false }
             completion(true)
             guard case .rejected = pending.state else { return XCTFail("Refused launch left pending") }
-            XCTAssertEqual(store.taskDraft, "第一条\n另一条")
+            XCTAssertEqual(store.taskDraft, "另一条")
+            XCTAssertEqual(store.otherTasks.map(\.text), ["第一条"])
+            XCTAssertEqual(rig.disk.record?.otherTasks, store.otherTasks)
             XCTAssertEqual(rig.disk.record?.taskDraft, store.taskDraft)
             XCTAssertEqual(rig.disk.record?.launches?.count, 0)
             XCTAssertTrue(rig.current.sent("launch").isEmpty)
@@ -2454,8 +2457,10 @@ extension Core2Tests {
             guard case .rejected = pending.state else { return XCTFail("Launched after \(change)") }
             XCTAssertEqual(pending.code, "changed")
             XCTAssertTrue(rig.current.sent("launch").isEmpty)
-            XCTAssertEqual(store.taskDraft, "ORIG\nOTHER")
+            XCTAssertEqual(store.taskDraft, "OTHER")
+            XCTAssertEqual(store.otherTasks.map(\.text), ["ORIG"])
             XCTAssertEqual(rig.disk.record?.taskDraft, store.taskDraft)
+            XCTAssertEqual(rig.disk.record?.otherTasks, store.otherTasks)
             XCTAssertEqual(rig.disk.record?.launches?.count, 0)
             XCTAssertTrue(store.launchIssues.isEmpty)
             rig.clock.advance(2000)
@@ -2501,8 +2506,10 @@ extension Core2Tests {
                 XCTAssertEqual(pending.state, .rejected("目录已改变"))
                 XCTAssertEqual(pending.code, "changed")
             }
-            XCTAssertEqual(store.taskDraft, "ORIG\nOTHER")
+            XCTAssertEqual(store.taskDraft, "OTHER")
+            XCTAssertEqual(store.otherTasks.map(\.text), ["ORIG"], "Once")
             XCTAssertEqual(rig.disk.record?.taskDraft, store.taskDraft)
+            XCTAssertEqual(rig.disk.record?.otherTasks, store.otherTasks)
             XCTAssertNil(rig.disk.record?.launches?[nonce])
             XCTAssertTrue(store.launchIssues.isEmpty)
             XCTAssertTrue(store.conversation(ref.id).items.isEmpty)
@@ -2530,10 +2537,12 @@ extension Core2Tests {
         let issue = try XCTUnwrap(store.launchIssues.first)
         XCTAssertTrue(store.recoverLaunchIssue(issue.id))
         XCTAssertFalse(store.recoverLaunchIssue(issue.id))
-        XCTAssertEqual(store.taskDraft, "ORIG\nOTHER")
+        XCTAssertEqual(store.taskDraft, "ORIG")
+        XCTAssertEqual(store.otherTasks.map(\.text), ["OTHER"])
         XCTAssertTrue(store.launchIssues.isEmpty)
         XCTAssertEqual(rig.disk.record?.launchIssues, [])
-        XCTAssertEqual(rig.make().taskDraft, "ORIG\nOTHER")
+        XCTAssertEqual(rig.make().taskDraft, "ORIG")
+        XCTAssertEqual(rig.make().otherTasks.map(\.text), ["OTHER"])
     }
 
     @MainActor func testUnknownOrRecordedLeftoverNeverMovesOrLosesEvidence() throws {

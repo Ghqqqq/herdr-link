@@ -7,6 +7,7 @@ from frame import access,meter
 from phone_page import PhonePage
 from remote import Remote, DESCR, command, wrap
 from settings_page import SettingsPage
+from talk_page import TalkPage
 
 def text(c,y,s,fg=DIM,bg=BG):
     if 0<=y<c.h:c.put(1,y,fit(s,c.w-2),fg,bg)
@@ -114,7 +115,7 @@ def duo_controls(c,d,cut):
 
 def compact_usage(c,d,x,y,w):
     hint="刷新 " if w>=34 else ""
-    c.key(x,y,"F",fit(hint+d.manager.summary(w-2-width(hint)),w-2),"refresh",tone=MINT)
+    c.key(x,y,"F",fit(hint+d.manager.summary(w-2-width(hint)),w-2),"refresh",tone=PEACH if d.manager.low() else MINT)
 
 def question(c, d, item, w, room):
     from layout import LEVELS, request
@@ -134,6 +135,7 @@ def paint_question(c, block, x, y, item):
     return paint_block(c, block, x, y, True, 0, "pickrow:"+pid)
 
 def duo(c,d,cut):
+    from layout import LATER
     w,h=c.w,c.h
     for y in range(h):c.put(cut,y,"│",RULE)
     y=duo_controls(c,d,cut)
@@ -163,7 +165,7 @@ def duo(c,d,cut):
         c.bar(left,py,lw,rh,bg,"pickrow:"+pid if not sel else "go:"+pid)
         c.put(left+1,py,c.number(pid),color,bg,True)
         c.put(left+4,py,fit(p["desk_title"],lw-8,True),INK,bg,sel)
-        c.put(left+lw-2,py,MARKS[st],HUES[st],bg)
+        c.put(left+lw-2,py,LATER if p["optional"] else MARKS[st],HUES[st],bg)
         if rh==2:c.put(left+4,py+1,fit(word(p)+" · "+p['folder'],lw-5),HUES[st],bg)
     block = question(c, d, items[idx], rw, bottom-y) if n else None
     if block:
@@ -186,7 +188,12 @@ def duo(c,d,cut):
         c.bar(rx,r,rw-10,1,accent,"go:"+pid)
         c.put(rx+1,r,fit("↵ 切回",rw-11),BG,accent,True)
         c.button(rx+rw-9,r," R 命名 ","edit:"+pid,INK,CARD)
-        r+=2
+        r+=1
+        if item["kind"]:
+            c.bar(rx,r,rw,1,CARD,"talk:"+pid)
+            c.put(rx+1,r,fit("空格 看回答，直接回复" if rw>=24 else "空格 看回答",rw-2),INK,CARD,True)
+            r+=1
+        r+=1
     else:
         c.put(rx,y,fit("选择上方助手或新建终端",rw),DIM);r=y+2
     rows=sorted(d.manager.weekly(),key=lambda row:not row[0]["active"])
@@ -196,7 +203,8 @@ def duo(c,d,cut):
         c.key(rx+rw-6,r,"F","刷新","refresh")
         if not rows and d.manager.refreshing:c.put(rx,r+1,"正在刷新",DIM)
         for i,(account,name,remain) in enumerate(rows[:bottom-r-1]):
-            at=c.right(rx+rw,r+1+i,d.manager.updated(account),DIM)
+            short=account["active"] and d.manager.short(account,name,remain)
+            at=c.right(rx+rw,r+1+i,f"5 小时 {short[0]}%" if short else d.manager.updated(account),PEACH if short else DIM)
             at=c.right(at-1,r+1+i,pct(remain) if remain is not None else "—",INK)
             end_at=c.put(rx,r+1+i,name,MINT if account["active"] else DIM,n=at-rx-1)
             meter(c,end_at+1,r+1+i,at-end_at-2,remain)
@@ -212,7 +220,7 @@ def duo(c,d,cut):
 
 
 def home(c,d):
-    from layout import place_name
+    from layout import LATER, place_name
     w,h=c.w,c.h
     if d.trouble:
         c.put(1,0,fit(d.trouble,w-13),QUIET)
@@ -223,7 +231,7 @@ def home(c,d):
         if hasroute:c.put(w-26,0,fit(route(d),14),MINT)
     if w>=54:
         c.button(w-12,0," D ","duo",LILAC,CARD)
-    if d.find or d.renaming or d.only_alert or d.filter_kind or d.lane is not None:end(c,0," ‹ 返回 ","esc")
+    if d.listing():end(c,0," ‹ 返回 ","esc")
     else:end(c,0," / 搜索 ","find")
     size=2 if h>=10 else 1
     widths=[.22,.27,.31,.2] if w>=48 else [.24,.26,.25,.25]
@@ -248,13 +256,21 @@ def home(c,d):
         text(c,y+2,"输入名称后回车 · Esc 取消" if d.rename_target() else "这个会话已经关闭 · Esc 结束",DIM)
         end(c,h-1," Esc 取消 ","esc")
         return
-    if d.find or d.only_alert or d.filter_kind or d.lane is not None:
-        text(c,y,fit("搜索 "+d.query+"▏" if d.find else "已筛选",w-14),MINT);end(c,y," Esc 全部 ","clear")
+    if d.filtering() or d.find:
+        done=" Tab 停在这里 " if d.find and d.query and w>=46 else ""
+        text(c,y,fit("搜索 "+d.query+("▏" if d.find else "") if d.find or d.query else "已筛选",w-14-width(done)),MINT);end(c,y," Esc 全部 ","clear")
+        if done:c.button(w-12-width(done),y,done,"found",INK,CARD)
     else:
         at=c.put(1,y,"会话 "+str(len(d.rows)),INK)+2
-        right=" B 需要你 "+str(len(d.attention()))+" " if d.attention() else " ↑↓ 选择  ↵ 切换 " if w>=43 else ""
+        right=" B 需要你 "+str(len(d.attention()))+" " if d.attention() else " ↵ 切换 " if w>=43 else ""
         if right:end(c,y,right,"alert" if d.attention() else "enter",GOLD if d.attention() else BLUE)
-        access(c,d,at,y,w-width(right)-2-at)
+        edge=w-width(right)-2
+        look=" 空格 看回答 "
+        if edge-width(look)-at>=9 and d.rows:
+            edge-=width(look)
+            c.button(edge,y,look,"talk",BLUE,CARD)
+            edge-=1
+        access(c,d,at,y,edge-at)
     y+=1
     items=d.filtered()
     bottom=warnings(c,d,h-1)
@@ -277,7 +293,9 @@ def home(c,d):
         label=p["desk_title"]
         if w>=54 and p['kind'] in NAMES and NAMES[p['kind']]!=label:label+=" · "+NAMES[p['kind']]
         c.put(5,sy,fit(label,w-18,True),INK,bg,idx==i)
-        c.put(w-11,sy,MARKS[st]+" "+word(p),tone,bg)
+        draft=st in ("done","idle") and d.talks.draft(p.get("terminal_id"))
+        c.put(w-11,sy,(LATER if p["optional"] else MARKS[st])+" "+("有草稿" if draft else word(p)),tone,bg)
+        if p["kind"]:c.hit(w-11,sy,10,1,"talk:"+pid)
     if not items:
         text(c,y,"没有匹配的会话" if d.find else "点上方助手或按字母启动",DIM)
     if block:
@@ -380,10 +398,10 @@ def render(c,d):
         text(c,1,"放大后再用" if not (d.view or d.subpage) else "Esc 返回",DIM)
     elif isinstance(d.subpage,Accounts):quota(c,d.subpage)
     elif isinstance(d.subpage,Remote):connections(c,d.subpage)
-    elif isinstance(d.subpage,(PhonePage,SettingsPage)):d.subpage.draw(c,small=True)
+    elif isinstance(d.subpage,(PhonePage,SettingsPage,TalkPage)):d.subpage.draw(c,small=True)
     elif d.view=="help":
         title(c,"快捷操作")
-        for i,s in enumerate(["Q  返回    D  单栏 / 双栏","C / A / G  切换助手","Shift + 字母  新开助手","U 账号   M 远控   I 手机   , 设置","T 终端    O 目录    / 查找","Ctrl+B 回车  首页","Ctrl+B q  分离","↑↓ 选择    回车切换"][:c.h-2]):
+        for i,s in enumerate(["Q  返回    D  单栏 / 双栏","C / A / G  切换助手","Shift + 字母  新开助手","U 账号   M 远控   I 手机   , 设置","T 终端    O 目录    / 查找","↑↓ 选择    回车切换","空格  看回答，直接回复","Ctrl+B 回车  首页","Ctrl+B q  分离"][:c.h-2]):
             text(c,i+1,s,INK if i%2==0 else DIM)
     elif d.view=="dirs":
         title(c,"打开项目",d.find)

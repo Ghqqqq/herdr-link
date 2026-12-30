@@ -29,6 +29,8 @@ final class WebLab: @unchecked Sendable {
         var status = 200
         var headers: [String: String] = [:]
         var body = Data()
+        /// When set, declare the full Content-Length then close after this many bytes.
+        var truncate: Int? = nil
         static func html(_ text: String, status: Int = 200) -> Response { Response(status: status, headers: ["Content-Type": "text/html; charset=utf-8"], body: Data(text.utf8)) }
         static func text(_ text: String, _ kind: String = "text/plain", _ more: [String: String] = [:]) -> Response {
             Response(headers: ["Content-Type": kind].merging(more) { $1 }, body: Data(text.utf8))
@@ -299,6 +301,12 @@ final class WebLab: @unchecked Sendable {
                 let response = handler(request)
                 var head = "HTTP/1.1 \(response.status) X\r\nContent-Length: \(response.body.count)\r\n"
                 for (name, value) in response.headers { head += "\(name): \(value)\r\n" }
+                if let cut = response.truncate, request.method != "HEAD" {
+                    // A part arrives, and only then the line breaks. An end that is only announced never left this side.
+                    write(Data((head + "\r\n").utf8) + response.body.prefix(cut))
+                    lab?.queue.asyncAfter(deadline: .now() + 0.3) { [link] in link.cancel() }
+                    return
+                }
                 write(Data((head + "\r\n").utf8) + (request.method == "HEAD" ? Data() : response.body))
             }
             if isDone { write(Data(), isLast: true) } else { read() }

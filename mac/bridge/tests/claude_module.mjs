@@ -60,7 +60,12 @@ class Host {
       plugin: {root: '/link/mod-0123456789ab'},
       env: {get: call(name => env[name])},
       session: {id: call(() => this.id), info: call(() => ({state: this.state}))},
-      command: {list: call(() => ['model', 'effort'].map(name => ({name, source: 'builtin'})))},
+      command: {list: call(() => {
+        if (this.cut.commands === 'rejected') throw new Error()
+        if (this.cut.commands === 'changed') return {items: []}
+        if (this.cut.commands === 'pending') return new Promise(() => {})
+        return ['model', 'effort'].map(name => ({name, source: 'builtin'}))
+      })},
 
       prompt: {submit: call(({text}) => new Promise((ok, no) => this.submits.push({text, ok, no})))},
       clock: {sleep: call(ms => new Promise((ok, no) => {
@@ -240,6 +245,17 @@ async function session(cut) {
 const open = {}
 
 const scenarios = {
+  async 'command metadata is optional, even if listing never settles'() {
+    for (const commands of ['rejected', 'changed', 'pending']) {
+      const h = await session({commands})
+      equal('engine', h.view?.engine, false)
+      await h.send('1')
+      h.submits[0].ok({text: 'text of 1'})
+      await settle()
+      equal('still delivered', h.results('1'), [''])
+    }
+  },
+
   // A
   async 'a request that nobody draws is given up, also without a bridge'() {
     for (const bridge of [false, true]) {

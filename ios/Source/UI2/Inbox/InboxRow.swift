@@ -8,6 +8,8 @@ struct InboxRow: View, Equatable {
     let title: String
     let unread: Bool
     var draft: String?
+    /// Chosen for the next message.
+    var files = 0
     var stuck: Stuck?
     let frozen: Date?
     let selected: Bool
@@ -18,7 +20,7 @@ struct InboxRow: View, Equatable {
     let open: () -> Void
 
     nonisolated static func == (a: Self, b: Self) -> Bool {
-        a.card == b.card && a.title == b.title && a.unread == b.unread && a.draft == b.draft && a.stuck == b.stuck && a.frozen == b.frozen
+        a.card == b.card && a.title == b.title && a.unread == b.unread && a.draft == b.draft && a.files == b.files && a.stuck == b.stuck && a.frozen == b.frozen
             && a.selected == b.selected && a.stopping == b.stopping && a.closing == b.closing && a.day == b.day && a.last == b.last
     }
 
@@ -28,7 +30,7 @@ struct InboxRow: View, Equatable {
     private var isLive: Bool { card.state == .working }
 
     var body: some View {
-        let text = RowText(card, title: title, unread: unread, draft: draft, stuck: stuck, day: day)
+        let text = RowText(card, title: title, unread: unread, draft: draft, files: files, stuck: stuck, day: day)
         Button(action: open) {
             HStack(alignment: .top, spacing: Space.m) {
                 AnimalView(kind: card.agent, pose: SceneModel.pose(card), fog: frozen != nil, beat: beat).padding(.top, 2)
@@ -42,8 +44,8 @@ struct InboxRow: View, Equatable {
                     }
                     if stopping || closing {
                         Text(closing ? "正在关闭" : "正在停止").role(.live).foregroundStyle(Tone.dim)
-                    } else if let line = text.line {
-                        Text("\(draftMark(text))\(line)").role(.live).foregroundStyle(Tone.dim).lines(1)
+                    } else if text.line != nil || text.isDraft {
+                        Text("\(draftMark(text))\(text.line ?? "")").role(.live).foregroundStyle(Tone.dim).lines(1)
                     }
                     if let mac = card.mac {
                         HStack(alignment: .firstTextBaseline, spacing: Space.s) {
@@ -68,17 +70,27 @@ struct InboxRow: View, Equatable {
     }
 
     private func draftMark(_ text: RowText) -> Text {
-        text.isDraft ? Text("草稿 ").fontWeight(.semibold).foregroundStyle(Tone.ink) : Text("")
+        guard text.isDraft else { return Text("") }
+        let word = Text("草稿 ").fontWeight(.semibold).foregroundStyle(Tone.ink)
+        return text.files == 0 ? word : Text("\(word)\(clip(text.files)) ")
     }
+
+    private func clip(_ count: Int) -> Text { Text("\(Image(systemName: "paperclip")) \(count)") }
 
     /// A new result is a word in the colour of the text, not a coloured dot.
     private func footer(_ text: RowText) -> Text {
+        // While it works the line above says what it does.
+        if text.files > 0, !text.isDraft { return Text("\(clip(text.files))  \(bare(text))") }
+        return bare(text)
+    }
+
+    private func bare(_ text: RowText) -> Text {
         guard let lead = text.alert ?? (text.isNew ? "新结果" : nil) else { return Text(text.footer) }
         return Text("\(Text(lead).fontWeight(.semibold).foregroundStyle(text.alert == nil ? Tone.ink : Tone.bad))\(String(text.footer.dropFirst(lead.count)))")
     }
 
     private func value(_ text: RowText) -> String {
-        [closing ? "正在关闭" : stopping ? "正在停止" : nil, text.isDraft ? "草稿" : nil, text.line, Words.whole(card), stamp ?? text.time].compactMap { $0 }.joined(separator: "，")
+        [closing ? "正在关闭" : stopping ? "正在停止" : nil, text.isDraft ? "草稿" : nil, text.files > 0 ? "\(text.files) 个文件" : nil, text.line, Words.whole(card), stamp ?? text.time].compactMap { $0 }.joined(separator: "，")
     }
 
     private func time(_ stamp: String?) -> some View {

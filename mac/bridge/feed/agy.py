@@ -11,6 +11,7 @@ from zlib import crc32
 
 from . import Batch, Feed, _fugato
 from ._files import FeedUnavailable, digest, identity, valid_id
+from ._large import LargeBody, _lines
 from ._pictures import MAX_BYTES, decode, header
 from ._proto import Message, require
 from ._shared import Detail, Display, change, clip, file_label, human, notice, obj, questions, string, tool
@@ -97,9 +98,7 @@ def _edit(display, payload, detail):
         return item, ""
     before = after = 0
     lines = []
-    for line in block.child(3).many(3, 65536):
-        code = line.number(2)
-        require(code in (1, 2, 3))
+    for code, line in _lines(block):
         before += code != 1
         after += code != 2
         lines.append("+- "[code - 1] + line.text(1) + "\n")
@@ -187,8 +186,14 @@ def _call(display, call, turn, state, result, detail, large):
                     body = display.clean(output)
     elif name in ("edit_file", "write_file"):
         if large:
-            label = file_label(display.filename(path), 48)
-            item = dict(kind="edit", tool="edit", label=label + "（改动过长，已省略详情）")
+            target = payload.text(2, 4096) if payload is not None and 2 in payload else ""
+            ready = (payload is not None and payload.number(1) in (1, 2, 3) and
+                     bool(target) and 3 in payload and payload.child(3).number(1) < 2**31 and
+                     3 in payload.child(3))
+            label = file_label(display.filename(target if ready else path), 48)
+            item = dict(kind="edit", tool="edit", label=label + "（改动过长）")
+            if ready:
+                item["more"] = True
         elif payload is not None:
             item, body = _edit(display, payload, detail)
         else:
@@ -472,7 +477,10 @@ class Antigravity(Feed):
             raise
 
     def _check(self):
-        require(self._db.execute("pragma user_version").fetchone() == (1,))
+        if self._db.execute("pragma user_version").fetchone() != (1,):
+            error = FeedUnavailable("unsupported")
+            error.fields = ("user_version",)
+            raise error
         info = self._db.execute("pragma table_info(steps)").fetchall()
         columns = {r[1]: r[2].upper() for r in info}
         require([r[1] for r in info if r[5]] == ["idx"])  # blobopen uses rowid
@@ -834,7 +842,52 @@ class Antigravity(Feed):
                 raw = blob[start:end]
                 return decode(raw) if encoded else raw
 
+    def _step_checksum(self, idx):
+        with _reading():
+            row = self._db.execute(
+                "select step_type,status,length(step_payload) from steps where idx=?", (idx,)
+            ).fetchone()
+            if not row or self._path.is_symlink() or identity(self._path.stat()) != self._identity:
+                return None
+            kind, status, length = row
+            if type(length) is not int or length < 0:
+                return None
+            with self._db.blobopen("steps", "step_payload", idx, readonly=True) as blob:
+                if len(blob) != length:
+                    return None
+                checksum = 0
+                while chunk := blob.read(2 * _CHUNK):
+                    checksum = crc32(chunk, checksum)
+            return crc32(f"{kind}:{status}:{length}".encode(), checksum)
+
+    def _page_origin(self, item_id, body):
+        idx = self._details.get(item_id)
+        return (idx, self._steps[idx].checksum) if idx is not None and idx in self._steps else None
+
+    def _page_unchanged(self, item_id, origin, stamp):
+        if not origin or self._details.get(item_id) != origin[0]:
+            return False
+        idx, checksum = origin
+        if self._path.is_symlink() or stamp[0] != self._identity:
+            return False
+        if stamp[1] == self._version:
+            return idx in self._steps and self._steps[idx].checksum == checksum
+        if self._step_checksum(idx) != checksum:
+            return False
+        with _reading():
+            return self._version_now() == stamp[1]
+
+    def clear_pages(self):
+        if hasattr(self, "_pages"):
+            self._pages.clear()
+
+    def _page_body(self, item_id):
+        return self._detail(item_id, True)
+
     def detail(self, item_id: str) -> Detail:
+        return self._detail(item_id, False)
+
+    def _detail(self, item_id, page):
         if not self._last:
             self._refresh()
         if item_id in self._details:
@@ -844,6 +897,19 @@ class Antigravity(Feed):
                     "select step_type,status,length(step_payload) from steps where idx=?", (idx,)
                 ).fetchone()
                 if row and identity(self._path.stat()) == self._identity:
+                    if not item_id.startswith("@command/") and row[0] == GENERIC:
+                        diff = self._items[item_id]["kind"] == "edit"
+                        large = row[2] > _LARGE
+                        if large and (page or diff) or page and diff and row[2] >= 128 * 1024:
+                            if self._version != self._version_now():
+                                step, _ = self._read(idx, *row)
+                                if step.checksum != self._steps[idx].checksum:
+                                    if page:
+                                        raise LookupError
+                                    return Detail("", False, False)
+                            if page:
+                                return LargeBody(idx, self._steps[idx].checksum, diff)
+                            return Detail("改动过长，已省略详情", False, True)
                     step, body = self._read(idx, *row, detail=True)
                     if step.checksum == self._steps[idx].checksum:
                         if item_id.startswith("@command/"):
@@ -852,7 +918,11 @@ class Antigravity(Feed):
                             diff = False
                         else:
                             diff = self._items[item_id]["kind"] == "edit"
+                        if page:
+                            return Detail(body, diff, False)
                         return Detail(clip(body, _CHUNK), diff, len(body.encode()) > _CHUNK)
+        if page:
+            raise LookupError
         return Detail("", False, False)
 
     def title(self) -> str | None:
@@ -863,6 +933,9 @@ class Antigravity(Feed):
         return self._title
 
     def close(self) -> None:
+        if hasattr(self, "_pages"):
+            self._pages.clear()
+            del self._pages
         if self._db is not None:
             self._db.close()
             self._db = None

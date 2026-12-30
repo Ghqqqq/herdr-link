@@ -8,10 +8,14 @@ struct FeedRowView: View, Equatable {
     /// Time above the row, after a pause.
     var time: Int64?
     let page: MarkdownPages.Page?
+    /// The turn has ended with this row, and so many files are other than before.
+    var changed: String?
+    /// What came before it is still on the Mac.
+    var isPart = false
     let chat: Conversation
     let memory: FeedMemory
 
-    nonisolated static func == (a: Self, b: Self) -> Bool { a.row == b.row && a.time == b.time && (a.page == nil) == (b.page == nil) }
+    nonisolated static func == (a: Self, b: Self) -> Bool { a.row == b.row && a.time == b.time && (a.page == nil) == (b.page == nil) && a.changed == b.changed && a.isPart == b.isPart }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -20,6 +24,8 @@ struct FeedRowView: View, Equatable {
                     .frame(maxWidth: .infinity).padding(.bottom, Space.l)
             }
             content
+            // Just where the line stood while this was the last turn, so a new message moves nothing.
+            if let changed { FeedFooter(at: row.items.last?.at, changed: changed, showChanges: { memory.changes = row.items.last?.id }).padding(.top, Space.m).transition(.identity) }
         }
     }
 
@@ -32,6 +38,7 @@ struct FeedRowView: View, Equatable {
         case .activity(let items): ActivityRow(id: row.id, items: items, chat: chat, memory: memory)
         case .edit(let item): EditRow(items: [item], chat: chat, memory: memory)
         case .edits(let items): EditRow(items: items, chat: chat, memory: memory)
+        case .work(let work): WorkRow(id: row.id, work: work, isPart: isPart, chat: chat, memory: memory)
         case .question(let item): QuestionRow(item: item)
         case .plan(let item):
             if let page { PlanRow(item: item, page: page, memory: memory) }
@@ -64,7 +71,7 @@ private extension FeedRow {
     /// One quiet line that can be opened. It brings its own space for the finger.
     var isLine: Bool {
         switch self {
-        case .activity, .edit, .edits, .dispatch, .worker, .reports: return true
+        case .activity, .edit, .edits, .work, .dispatch, .worker, .reports: return true
         case .user, .assistant, .question, .plan, .notice: return false
         }
     }
@@ -230,15 +237,40 @@ struct LiveRow: View {
     }
 }
 
-/// Stands below the last answer: when it came, and the way to its beginning.
+/// Stands below the last answer: when it came, what it changed, and the way to its beginning.
 struct FeedFooter: View {
     let at: Int64?
+    /// “改了 4 个文件”
+    var changed: String?
+    var showChanges: () -> Void = {}
     /// nil: the beginning can be seen already.
-    let toStart: (() -> Void)?
+    var toStart: (() -> Void)?
+    @Environment(\.dynamicTypeSize) private var type
 
     var body: some View {
-        HStack(spacing: Space.s) {
-            if let at { Text(FeedWords.time(at)).monospacedDigit().foregroundStyle(Tone.quiet) }
+        // Never by what fits: a line that breaks when “从头看” comes would move the page, see below.
+        if type.isAccessibilitySize, changed != nil {
+            VStack(alignment: .leading, spacing: Space.m) { key; line }.role(.note).padding(.vertical, -6)
+        } else { line.role(.note).frame(minHeight: 32).padding(.vertical, -6) }
+    }
+
+    @ViewBuilder private var key: some View {
+        if let changed {
+            Button(action: showChanges) {
+                HStack(spacing: 5) {
+                    Text(changed).monospacedDigit().lineLimit(1)
+                    Chevron()
+                }
+                .fontWeight(.medium).foregroundStyle(Tone.dim).padding(.trailing, Space.s).frame(minHeight: Size.touch)
+            }
+            .buttonStyle(.fade).padding(.vertical, -6).accessibilityHint("列出文件").accessibilityIdentifier("turnChanges")
+        }
+    }
+
+    private var line: some View {
+        HStack(spacing: Space.m) {
+            if let at { Text(FeedWords.time(at)).monospacedDigit().foregroundStyle(Tone.quiet).lineLimit(1) }
+            if !type.isAccessibilitySize { key }
             Spacer(minLength: 0)
             if let toStart {
                 Button(action: toStart) {
@@ -253,6 +285,5 @@ struct FeedFooter: View {
                 .buttonStyle(.fade).padding(.vertical, -6).accessibilityLabel("从头看这次回复").accessibilityIdentifier("toStart")
             }
         }
-        .role(.note).frame(minHeight: 32).padding(.vertical, -6)
     }
 }

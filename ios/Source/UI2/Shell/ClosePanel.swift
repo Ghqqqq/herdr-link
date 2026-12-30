@@ -24,9 +24,11 @@ struct CloseNote: Equatable {
         case .done, .idle, .stopped, .shell: break
         }
         if workers > 0 { words.append(words.isEmpty ? "后台还有 \(workers) 个 worker 在跑，关闭后会一起停下。" : "后台的 \(workers) 个 worker 也会停下。") }
+        // The Mac does not count these as work. A turn that begins now is still no part of what is said here.
+        let tasks = card.background.flatMap { $0 > 0 ? Words.background($0) + "，关闭后可能会中断。" : nil }
         if unclear, words.isEmpty { words.append("不确定它是否还在工作。继续关闭，没做完的工作也会停下。") }
         stopsWork = !words.isEmpty
-        sentences = words + ["对话记录会留在 Mac 上，以后在“接着以前的”里就能找到。"]
+        sentences = words + [tasks].compactMap { $0 } + ["对话记录会留在 Mac 上，以后在“接着以前的”里就能找到。"]
     }
 }
 
@@ -35,9 +37,13 @@ struct CloseNote: Equatable {
 struct ClosePanel: View {
     let id: SessionID
     let column: Column
+    /// The card that was chosen. Nil: the one with which the panel opens.
+    var seen: SessionCard?
     let done: () -> Void
     @Environment(AppModel.self) private var app
     @Environment(\.dynamicTypeSize) private var type
+    /// The conversation that the user means. Another one in this terminal is not closed.
+    @State private var named: SessionCard?
     /// Nobody can have read words that are newer than this.
     @State private var isFresh = false
 
@@ -45,11 +51,14 @@ struct ClosePanel: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: Space.l) {
-            if let card {
+            if let card, card.goesOn(with: named ?? seen ?? card) {
                 let unclear = app.actions.needsCloseWarning(card)
                 let note = CloseNote(card, unclear: unclear)
                 VStack(alignment: .leading, spacing: Space.s) {
-                    Text(app.actions.title(card)).role(.name).foregroundStyle(Tone.ink).lines(2).accessibilityAddTraits(.isHeader)
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text(app.actions.title(card)).role(.name).foregroundStyle(Tone.ink).lines(2).accessibilityAddTraits(.isHeader)
+                        Text(Words.whole(card)).role(.note).foregroundStyle(Tone.quiet).lines(1)
+                    }
                     Text(note.text).role(.said).foregroundStyle(Tone.dim).fixedSize(horizontal: false, vertical: true)
                         .accessibilityIdentifier("closeNote")
                 }
@@ -70,10 +79,22 @@ struct ClosePanel: View {
                 .onChange(of: note.stopsWork) { _, stops in
                     if stops { UIAccessibility.post(notification: .announcement, argument: note.text) }
                 }
+            } else if let was = named ?? seen, card != nil {
+                VStack(alignment: .leading, spacing: Space.s) {
+                    Text(app.actions.title(was)).role(.name).foregroundStyle(Tone.ink).lines(2).accessibilityAddTraits(.isHeader)
+                    Text("这个窗口里刚刚换成了另一个对话，没有关闭。要关的话，请重新选一次。").role(.said).foregroundStyle(Tone.dim)
+                        .fixedSize(horizontal: false, vertical: true).accessibilityIdentifier("closeNote")
+                }
+                Button("好", action: done).buttonStyle(.pill(.raised)).accessibilityIdentifier("closeCancel")
             } else {
                 Text("这个会话已经不在了。").role(.said).foregroundStyle(Tone.dim)
                 Button("好", action: done).buttonStyle(.pill(.raised)).accessibilityIdentifier("closeCancel")
             }
+        }
+        // Its lasting key can come while the question stands here.
+        .onChange(of: card, initial: true) { _, card in
+            guard let card, named.map(card.goesOn) ?? seen.map(card.goesOn) ?? true else { if named == nil { named = seen }; return }
+            named = card
         }
     }
 }

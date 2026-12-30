@@ -40,17 +40,23 @@ struct NoticeTarget: Codable, Equatable {
 extension Notice {
     func offered(on card: SessionCard, before: [Trail.Step]) -> Self {
         guard card.canReceiveDraft, let key = card.key, !key.isEmpty else { return self }
-        var notice = self
+        var notice = self, body = text
         if isEnd {
             guard card.end?.isEmpty == false, card.outcome != .limit, !text.contains("[已隐藏]"),
                   !Self.hasHiddenCharacters(text) else { return self }
             notice.buttons = [.reply]
         } else {
             guard let prompt = card.prompt, let offer = Self.question(prompt, card.agent, before) else { return self }
+            body = offer.text
             notice.text = offer.text
+            if card.hasOptionalQuestion {
+                guard Self.fits(Herald.later + body) else { return self }
+                notice.text = Herald.later + body
+            }
             notice.buttons = offer.buttons
         }
-        let fields = [title, place ?? "", notice.text] + notice.buttons.flatMap { [$0.id, $0.label, String($0.destructive)] }
+        // Neither how urgent it is nor a second session with the same name changes what is answered.
+        let fields = [title, card.mac ?? "", body] + notice.buttons.flatMap { [$0.id, $0.label, String($0.destructive)] }
         guard let bytes = try? JSONEncoder().encode(fields) else { return self }
         notice.target = NoticeTarget(session: id, agent: card.agent, key: key, prompt: isEnd ? nil : card.prompt?.id,
                                      fp: isEnd ? nil : card.prompt?.fp, end: isEnd ? card.end : nil,

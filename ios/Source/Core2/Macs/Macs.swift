@@ -290,8 +290,10 @@ import SwiftUI
     }
 
     var drafts: Set<SessionID> { all.count == 1 ? all[0].drafts : all.reduce(into: []) { $0.formUnion($1.drafts) } }
+    var draftFiles: [SessionID: Int] { all.count == 1 ? all[0].draftFiles : all.reduce(into: [:]) { $0.merge($1.draftFiles) { first, _ in first } } }
     var leftovers: [Leftover] { all.flatMap(\.leftovers) }
     var stuck: [SessionID: Stuck] { all.count == 1 ? all[0].stuck : all.reduce(into: [:]) { $0.merge($1.stuck) { first, _ in first } } }
+    var lost: [SessionID: [LostSend]] { all.count == 1 ? all[0].lost : all.reduce(into: [:]) { $0.merge($1.lost) { first, _ in first } } }
     var launchIssues: [LaunchIssue] { all.flatMap(\.launchIssues) }
     var usage: [Usage] { all.filter(\.hasFreshInbox).flatMap(\.usage) }
     var hasHistory: Bool { all.contains(where: \.hasHistory) }

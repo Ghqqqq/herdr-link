@@ -27,7 +27,7 @@ from feed._proto import Message
 from feed._shared import Display
 import files as attachments
 from readers import failure
-from wire import Reject, encode, integer, nonce as check_nonce, require, token, typed
+from wire import Reject, WaitTurn, encode, integer, nonce as check_nonce, require, token, typed
 
 
 _SERVICE = "/exa.language_server_pb.LanguageServerService/"
@@ -40,6 +40,31 @@ _DISPLAY = Display("")
 _AGY = {"agy", "antigravity-cli"}
 _ERRORS = (OSError, ValueError, TypeError, LookupError, AttributeError, RecursionError, OverflowError,
            asyncio.IncompleteReadError, subprocess.SubprocessError, FeedUnavailable, Reject)
+_versions = {}
+
+
+def _server_version(server):
+    path = getattr(server, "path", None)
+    stamp = getattr(server, "stamp", None)
+    return _versions.get((path, stamp)) if path and stamp else None
+
+
+class _ShapeError(ValueError):
+    def __init__(self, *fields):
+        self.fields = fields
+
+
+class _TerminalOnly(ValueError):
+    """Intentionally left to the terminal (unsupported interaction kind or over our limits)."""
+
+
+_TERMINAL_INTERACTIONS = frozenset((
+    "filePermission", "runCommand", "sendCommandInput", "confirmCommand",
+    "mcp", "mcpTool", "mcpElicitation", "mcpAuthentication", "elicitation",
+    "artifactReview", "planReview", "reviewArtifact", "reviewChanges", "notifyUser",
+    "confirmBrowserSetup", "openBrowserUrl", "browserAction",
+))
+_TERMINAL_ACTIONS = frozenset(("browser", "mcp", "read_file", "delete_file"))
 
 
 def _check(ok):
@@ -159,15 +184,27 @@ def _credential(endpoint, local):
         if address not in owned or f"{address}->127.0.0.1:{local}" in owned or time.monotonic() > end:
             break
         time.sleep(.002)
-    _check(_name(endpoint.pid) in _AGY and address in owned and f"{address}->127.0.0.1:{local}" in owned)
+    if not (_name(endpoint.pid) in _AGY and address in owned and f"{address}->127.0.0.1:{local}" in owned):
+        raise ConnectionError()
     fd = os.open(endpoint.path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     with os.fdopen(fd, "rb") as stream:
-        _check(_stamp(os.fstat(fd)) == endpoint.stamp)
-        record = json.loads(stream.read(65536))
-        _check(_stamp(os.fstat(fd)) == endpoint.stamp)
-    _check(record["pid"] == endpoint.pid and record["httpPort"] == endpoint.port)
+        try:
+            if _stamp(os.fstat(fd)) != endpoint.stamp:
+                raise ConnectionError()
+            record = json.loads(stream.read(65536))
+            if _stamp(os.fstat(fd)) != endpoint.stamp:
+                raise ConnectionError()
+        except ValueError:
+            raise ConnectionError() from None
+    if record["pid"] != endpoint.pid or record["httpPort"] != endpoint.port:
+        raise ConnectionError()
     value = record["csrfToken"]
     _check(isinstance(value, str) and re.fullmatch(r"[!-~]{1,4096}", value))
+    if isinstance(version := record.get("lsVersion"), str):
+        key = endpoint.path, endpoint.stamp
+        _versions[key] = version
+        if len(_versions) > 64:
+            del _versions[next(iter(_versions))]
     return value.encode("ascii")
 
 
@@ -226,10 +263,14 @@ async def _post(endpoint, method, data, *, stream=False, before_write=None):
             code = int(lines[0].split()[1])
             if stream and code in (404, 405, 501):
                 raise _NoStream
-            _check(code == 200)
+            if code in (404, 405, 501):
+                raise _ShapeError(method)
+            if code != 200:
+                raise ConnectionError()
             headers = {k.lower(): v.strip().lower() for k, _, v in
                        (line.partition(b":") for line in lines[1:] if line)}
-            _check(headers.get(b"content-type", b"").split(b";")[0] == content.encode())
+            if headers.get(b"content-type", b"").split(b";")[0] != content.encode():
+                raise _ShapeError(method)
         yield _body(reader, headers)
     finally:
         writer.close()
@@ -247,6 +288,19 @@ async def _rpc(endpoint, method, data, before_write=None):
         return result
 
 
+def _unimplemented(error):
+    if isinstance(error, dict):
+        code = error.get("code")
+        if isinstance(code, str) and code.lower() == "unimplemented":
+            return True
+        message = error.get("message")
+        if isinstance(message, str) and "unimplemented" in message.lower():
+            return True
+    elif isinstance(error, str) and "unimplemented" in error.lower():
+        return True
+    return False
+
+
 async def _updates(endpoint, sid):
     params = dict(conversationId=sid, subscriberId=secrets.token_hex(16))
     async with _post(endpoint, "StreamAgentStateUpdates", params, stream=True) as chunks:
@@ -254,8 +308,17 @@ async def _updates(endpoint, sid):
         async for part in chunks:
             buf.extend(part)
             while len(buf) >= 5:
+                flag = buf[0]
                 size = int.from_bytes(buf[1:5], "big")
-                _check(buf[0] == 0 and 0 < size <= _MAX)
+                if flag == 2:
+                    _check(0 <= size <= _MAX)
+                    if len(buf) < size + 5:
+                        break
+                    end = await asyncio.to_thread(json.loads, buf[5:5+size]) if size else {}
+                    if isinstance(end, dict) and _unimplemented(end.get("error")):
+                        raise _ShapeError("StreamAgentStateUpdates")
+                    raise ConnectionError()
+                _check(flag == 0 and 0 < size <= _MAX)
                 if len(buf) < size + 5:
                     break
                 message = await asyncio.to_thread(json.loads, buf[5:5+size])
@@ -281,7 +344,9 @@ def _question(i, q):
     title = _text(q["question"])
     multi = q.get("isMultiSelect", False)
     options = q["options"]
-    _check(type(multi) is bool and isinstance(options, list) and 2 <= len(options) <= 64)
+    _check(type(multi) is bool and isinstance(options, list) and len(options) >= 2)
+    if len(options) > 64:
+        raise _TerminalOnly()
     rows = tuple(Option(token(o["id"]), _text(o["text"])) for o in options)
     _check(len({o.id for o in rows}) == len(rows))
     return Question(str(i), title, rows, multi=multi, free_text=True)
@@ -291,11 +356,11 @@ def _permission(value, step):
     resource = value["resource"]
     action, target = resource["action"], resource["target"]
     detail = _text(target)
-    _check(detail == target and len(detail.encode()) <= 4096)
+    if action in _TERMINAL_ACTIONS:
+        raise _TerminalOnly()
     args = step["generic"]["args"]
     note = _DISPLAY.clean(args.get("toolSummary") or value.get("actionDescription"))
     warning = _DISPLAY.clean(value.get("warning"))
-    _check(len(note.encode()) <= 1024 and len(warning.encode()) <= 1024)
     diff = ""
     options = []
     if action == "command":
@@ -343,9 +408,12 @@ def _permission(value, step):
             diff += (f"@@ -{int(bool(removed))},{len(removed)} +{int(bool(added))},{len(added)} @@\n"
                      + "".join("-" + line + "\n" for line in removed)
                      + "".join("+" + line + "\n" for line in added))
-            _check(len(diff.encode()) <= 32 * 1024)
+            if len(diff.encode()) > 32 * 1024:
+                raise _TerminalOnly()
     else:
         raise ValueError()
+    if detail != target or len(detail.encode()) > 4096 or len(note.encode()) > 1024 or len(warning.encode()) > 1024:
+        raise _TerminalOnly()
     options.append(Option("deny", no, "reject", _SCOPE + "ONCE"))
     return Question("1", title, tuple(options), detail=detail, free_text=True, note=note, warning=warning, diff=diff)
 
@@ -362,7 +430,9 @@ def _request(step, index, trajectory, cwd):
     if "askQuestion" in interaction:
         _check(step["type"] == "CORTEX_STEP_TYPE_ASK_QUESTION")
         rows = interaction["askQuestion"]["questions"]
-        _check(isinstance(rows, list) and 1 <= len(rows) <= 64)
+        _check(isinstance(rows, list) and len(rows) >= 1)
+        if len(rows) > 64:
+            raise _TerminalOnly()
         kind = "choice"
         questions = tuple(_question(i, q) for i, q in enumerate(rows, 1))
     elif "permission" in interaction:
@@ -372,6 +442,9 @@ def _request(step, index, trajectory, cwd):
     else:
         # FilePermission, MCP, elicitation, runCommand and artifact review
         # are different protocols. Never guess their response oneofs.
+        key, body = next(iter(interaction.items()))
+        if key in _TERMINAL_INTERACTIONS and isinstance(body, dict):
+            raise _TerminalOnly()
         raise ValueError()
     execution = token(step["metadata"]["executionId"])
     completed = len(previous)
@@ -550,6 +623,8 @@ class _Conversation:
         if step["status"] == _WAIT:
             try:
                 request = _request(step, index, self.trajectory, self.target.cwd)
+            except _TerminalOnly:
+                self._waiting[index] = False  # Intentionally left to the terminal.
             except _ERRORS:
                 self._waiting[index] = None  # Only this question needs the screen.
             else:
@@ -569,15 +644,27 @@ class _Conversation:
                     del self._seen[min(self._seen)]
 
     def apply(self, update, streaming=True):
-        _check(update["conversationId"] == self.conversation and update["trajectoryId"] == self.trajectory)
-        status = _status(update["status"])
-        chunk = update.get("mainTrajectoryUpdate", {}).get("stepsUpdate")
-        if not self.can:
-            _check(chunk and "totalLength" in chunk)
+        if (not isinstance(update, dict) or update.get("conversationId") != self.conversation
+                or update.get("trajectoryId") != self.trajectory):
+            raise _ShapeError("trajectoryId")
+        try:
+            status = _status(update["status"])
+        except (KeyError, ValueError, TypeError):
+            raise _ShapeError("status") from None
+        main = update.get("mainTrajectoryUpdate")
+        if main is not None and not isinstance(main, dict):
+            raise _ShapeError("mainTrajectoryUpdate")
+        chunk = (main or {}).get("stepsUpdate")
+        if not self.can and not (isinstance(chunk, dict) and "totalLength" in chunk):
+            raise _ShapeError("mainTrajectoryUpdate" if main is None else "stepsUpdate")
         if chunk is not None:
+            if not isinstance(chunk, dict):
+                raise _ShapeError("stepsUpdate")
             size, rows = _delta(chunk, "steps")
             # A gap or rewind invalidates pending indices and message echoes.
-            _check(size >= self._size and sum(i >= self._size for i, _ in rows) == size - self._size)
+            if size < self._size:
+                raise ConnectionError()
+            _check(sum(i >= self._size for i, _ in rows) == size - self._size)
             self._size = size
             for i, step in rows:
                 self._step(i, step)
@@ -586,7 +673,10 @@ class _Conversation:
             size, rows = _delta(update["pendingAgentMessagesUpdate"], "pendingAgentMessages")
             self._pending = {i: item for i, item in self._pending.items() if i < size}
             for i, item in rows:
-                self._pending[i] = _pending(item)
+                try:
+                    self._pending[i] = _pending(item)
+                except (ValueError, KeyError, TypeError, FeedUnavailable, Reject):
+                    raise _ShapeError("step_payload") from None
             _check(len(self._pending) == size)
         queued = tuple(item for _, (item, _) in sorted(self._pending.items()))
         requests = {r.id: r for _, r in sorted(self._waiting.items()) if r}
@@ -626,6 +716,14 @@ class _Conversation:
             self._check_queue(pending)
         if previous:
             self.dropped = tuple(n for n in previous if n in self._checked)
+        if health := self.target.health:
+            health.versioned(_server_version(self.server))
+            health.see("stream" if streaming else "poll", "send", True, key="stream")
+            health.see("stream", "queue", streaming, () if streaming else ("StreamAgentStateUpdates",), key="queue")
+            if any(v is None for v in self._waiting.values()):
+                health.see("requests", "ask", False, ("requestedInteraction",))
+            else:
+                health.see("requests", "ask", True)
         if changed or previous != self.dropped:
             self._notify()
 
@@ -817,7 +915,10 @@ class _Conversation:
                     return summary
             raise Reject("prompt_pending")
 
-    async def send(self, text, files, nonce):
+    async def send_next(self, text, files, nonce):
+        return await self.send(text, files, nonce, defer=True)
+
+    async def send(self, text, files, nonce, *, defer=False):
         require(isinstance(text, str) and (text or files))
         check_nonce(nonce)
         if text:
@@ -837,6 +938,8 @@ class _Conversation:
 
             def check():
                 require(self.state != "needs_you", "prompt_pending")
+                if defer and (active or self.state == "working" or self.queued):
+                    raise WaitTurn("busy")
                 require(nonce not in self.echoes and not any(q.nonce == nonce for q in self.queued), "mismatch")
                 if "send" not in self.can or active and "queue" not in self.can:
                     raise _WaitForSend("unavailable")
@@ -908,7 +1011,8 @@ class _Conversation:
                         else:
                             data.pop("deliveryStrategy", None)
                         receipt = _Receipt(offset, sha256(encode((cleaned, hashes))).digest())
-                        return await self._write("SendUserCascadeMessage", data, nonce, check, confirm, observe, receipt)
+                        await self._write("SendUserCascadeMessage", data, nonce, check, confirm, observe, receipt)
+                        break
                     except _WaitForSend:
                         # Only a refusal before reserve can get here. The
                         # connection has closed, so wait outside the RPC.
@@ -922,13 +1026,15 @@ class _Conversation:
                 if self._observe and not taken:
                     try:
                         if await last_read():
-                            return
+                            taken = True
                     except _ERRORS:
                         pass
                 if not taken:
                     raise
             finally:
                 self._observe = None
+            # The next invocation belongs to the turn that is running: its answer takes the message in.
+            return "turn" if active else "new"
 
     async def answer(self, request_id, answers):
         async with self._lock:
@@ -1119,6 +1225,11 @@ class AgyLink(Provider):
             if sid := self._look(tid, target.pid):
                 self.shown[tid] = sid
                 wanted[tid] = replace(target, session_id=sid)
+                if target.health:
+                    target.health.see("lock", "send", True, key="lock")
+            elif target.health and target.session_id and self._locks.get(tid, (None, None, -1, 0))[3] > 0:
+                if _name(target.pid) in _AGY:
+                    target.health.see("lock", "send", False, key="lock")
         for past in (self._locks, self._pause):
             for tid in past.keys() - self._given.keys():
                 past.pop(tid, None)
@@ -1155,11 +1266,23 @@ class AgyLink(Provider):
         found = []
         for server, result in zip(servers, results):
             summaries = result.get("trajectorySummaries", {})
-            _check(isinstance(summaries, dict) and (not result or "trajectorySummaries" in result))
+            if not isinstance(summaries, dict) or (result and "trajectorySummaries" not in result):
+                raise _ShapeError("trajectorySummaries")
             if row := summaries.get(target.session_id):
-                token(row["trajectoryId"])
-                integer(row["stepCount"])
-                _status(row["status"])
+                if not isinstance(row, dict):
+                    raise _ShapeError("trajectorySummaries")
+                try:
+                    token(row["trajectoryId"])
+                except (KeyError, ValueError, TypeError, Reject):
+                    raise _ShapeError("trajectoryId") from None
+                try:
+                    integer(row["stepCount"])
+                except (KeyError, ValueError, TypeError, Reject):
+                    raise _ShapeError("stepCount") from None
+                try:
+                    _status(row["status"])
+                except (KeyError, ValueError, TypeError):
+                    raise _ShapeError("status") from None
                 summary = {key: row.get(key) for key in ("trajectoryId", "stepCount", "status")}
                 summary["waitingSteps"] = row.get("waitingSteps", [])
                 summary["executionId"] = row.get("executorMetadata", {}).get("executionId")
@@ -1181,12 +1304,17 @@ class AgyLink(Provider):
                     continue  # it went on meanwhile, and that has woken us again
                 try:
                     if isinstance(found, BaseException):
+                        if isinstance(found, _ShapeError) and target.health:
+                            target.health.see("trajectory", "send", False, found.fields, key="trajectory")
                         self._lose(tid, "local server unavailable")
                         continue
                     if len(found) != 1:
                         self._lose(tid, "multiple servers" if found else "no matching server")
                         continue
                     (server, summary), = found
+                    if target.health:
+                        target.health.versioned(_server_version(server))
+                        target.health.see("trajectory", "send", True, key="trajectory")
                     trajectory = summary["trajectoryId"]
                     current = self._watchers.get(tid)
                     if (current and not current[1].done()
@@ -1228,6 +1356,7 @@ class AgyLink(Provider):
 
     async def _watch(self, backend):
         tid = backend.target.terminal_id
+        mode = "stream"
         try:
             try:
                 async with aclosing(_updates(backend.server, backend.conversation)) as stream:
@@ -1236,13 +1365,18 @@ class AgyLink(Provider):
                     async for update in stream:
                         backend.apply(update)
             except _NoStream:
+                mode = "poll"
                 # Older servers may only have the unary API. Read every open
                 # interaction anew before announcing the backend.
                 while True:
                     result = await _rpc(backend.server, "GetCascadeTrajectory",
                                         dict(cascadeId=backend.conversation))
-                    trajectory = result["trajectory"]
-                    rows = trajectory["steps"]
+                    trajectory = result.get("trajectory")
+                    if not isinstance(trajectory, dict):
+                        raise _ShapeError("GetCascadeTrajectory")
+                    rows = trajectory.get("steps")
+                    if not isinstance(rows, list):
+                        raise _ShapeError("steps")
                     size = integer(result["numTotalSteps"])
                     _check(len(rows) == size)
                     delta = dict(indices=list(range(size)), steps=rows, totalLength=size)
@@ -1250,7 +1384,14 @@ class AgyLink(Provider):
                                        executorMetadata=result.get("executorMetadata", {}),
                                        status=result["status"], mainTrajectoryUpdate=dict(stepsUpdate=delta)), False)
                     await asyncio.sleep(.4 if backend.turn else 2)
-        except _ERRORS:
+        except _ERRORS as exc:
+            if health := backend.target.health:
+                if isinstance(exc, _ShapeError):
+                    health.see(mode, "send", False, exc.fields, key="stream")
+                elif isinstance(exc, (ValueError, TypeError, KeyError, AttributeError)):
+                    health.see(mode, "send", False,
+                               ("GetCascadeTrajectory",) if mode == "poll" else ("StreamAgentStateUpdates",),
+                               key="stream")
             if tid in self._watchers and self._watchers[tid][0] is backend:
                 # What fails at once will fail again. One that worked for a
                 # while is worth an early look.

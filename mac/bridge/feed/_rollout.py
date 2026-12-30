@@ -60,9 +60,13 @@ class Rollout:
         offset = self.through[index]
         if offset >= end:
             return
-        file = self.logs[index].file
+        log = self.logs[index]
+        check = getattr(log, "check", None)
+        file = log.file
         file.seek(offset)
         while offset < end:
+            if check:
+                check()
             base = offset
             block = file.read(min(end - offset, LIMIT))
             if not block:
@@ -73,6 +77,8 @@ class Rollout:
                 block += tail
                 offset += len(tail)
                 while offset < end and not tail.endswith(b"\n"):
+                    if check:
+                        check()
                     tail = file.readline(min(end - offset, LIMIT))
                     if not tail:
                         raise FeedUnavailable("no_record")

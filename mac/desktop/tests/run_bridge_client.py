@@ -362,6 +362,50 @@ def replacement():
     assert client.crew(OTHER) is None
 
 
+def hold_incomplete_page():
+    # An incomplete first page is held while feed.before is in flight, and an error clears _page.
+    client = BridgeClient.__new__(BridgeClient)
+    client._reset(OTHER)
+    client._wanted = OTHER
+    client._all = True
+    client._live = True
+    client._sessions = []
+    client._usage = []
+    client._pending = {}
+    client._recover = {}
+    client._output = bridge_client.deque()
+    client._notify = lambda: None
+    orig = BridgeClient._publish
+    def publish(conn):
+        orig(client, conn)
+        client._talk = client._latest[4]
+    client._publish = publish
+
+    page1 = [dict(id=f"t{i}", kind="tool") for i in range(198)] + [
+        dict(id="a1", kind="assistant", text="Done"), dict(id="u2", kind="user", text="Follow-up")]
+    client._receive(1, dict(type="feed.snapshot", conn=1, id=OTHER, gen="A", items=page1, hasMore=True))
+    assert client._page and client.talk(OTHER) is None
+    req = json.loads(client._output[0][0])
+    assert req["type"] == "feed.before"
+    client._receive(1, dict(type="feed.page", conn=1, id=OTHER, gen="A", nonce=req["nonce"],
+                            items=[dict(id="u1", kind="user", text="Ask")], hasMore=False))
+    assert client._page is None and client.talk(OTHER) is not None
+    assert bridge_client.answered(client.talk(OTHER)["items"]) == 0
+    # A snapshot with hasMore=False replaces an in-flight page request instead of hanging.
+    client._receive(1, dict(type="feed.snapshot", conn=1, id=OTHER, gen="B", items=page1, hasMore=True))
+    assert client._page and client.talk(OTHER) is None
+    client._receive(1, dict(type="feed.snapshot", conn=1, id=OTHER, gen="C",
+                            items=[dict(id="u1", kind="user", text="Ask"), dict(id="a1", kind="assistant", text="Ans")],
+                            hasMore=False))
+    assert client._page is None and client.talk(OTHER) is not None
+    # An error for feed.before clears _page and publishes.
+    client._receive(1, dict(type="feed.snapshot", conn=1, id=OTHER, gen="D", items=page1, hasMore=True))
+    nonce = client._page
+    assert nonce and client.talk(OTHER) is None
+    client._receive(1, dict(type="error", conn=1, nonce=nonce, code="gone", message="gone"))
+    assert client._page is None and client.talk(OTHER) is not None
+
+
 def clock_with_sleep():
     wall = SimpleNamespace(offset=0, monotonic=time.monotonic, monotonic_ns=time.monotonic_ns)
     wall.time = lambda: time.time() + wall.offset
@@ -463,8 +507,126 @@ def unsent():
             db.close()
 
 
+def record(home, tid=OTHER):
+    path = home / ".claude/projects/test"
+    path.mkdir(parents=True, exist_ok=True)
+    return path / (tid + ".jsonl")
+
+
+def said(uuid, text, before=None, role="user", tid=OTHER, **more):
+    content = text if role == "user" else [dict(type="text", text=text)] if isinstance(text, str) else text
+    return line(dict(type=role, uuid=uuid, parentUuid=before, sessionId=tid, message=dict(role=role, content=content),
+                     timestamp=datetime.now(timezone.utc).isoformat()) | more)
+
+
+def reading():
+    """Only the session that is opened is read, from what the person has said on, with its live line."""
+    with fixture() as (client, server, home):
+        opened = []
+        encode = bridge_client._line
+
+        def observe(conn, **data):
+            opened.append(data)
+            return encode(conn, **data)
+
+        with patch.object(bridge_client, "_line", observe):
+            file = record(home)
+            rows = [said("u0", "Earlier"), said("a0", "Old answer", "u0", "assistant"), said("u1", "The question", "a0")]
+            before = "u1"
+            for i in range(230):        # one long turn. The question is far above the first page
+                rows += [said(f"c{i}", [dict(type="tool_use", id=f"t{i}", name="Bash", input=dict(command=f"echo {i}"))], before, "assistant"),
+                         said(f"r{i}", [dict(type="tool_result", tool_use_id=f"t{i}", content="ok")], f"c{i}")]
+                before = f"r{i}"
+            rows.append(said("a1", "# Done\n\nAll of it", before, "assistant"))
+            file.write_bytes(b"".join(rows))
+            time.sleep(.6)
+            pump(client)
+            assert client.talk(OTHER) is None and not [m for m in opened if m["type"].startswith("feed.")]
+            client.watch(OTHER, whole=True)
+            wait(client, lambda: (client.talk(OTHER) or {}).get("items") and bridge_client.answered(client.talk(OTHER)["items"]) is not None)
+            talk = client.talk(OTHER)
+            at = bridge_client.answered(talk["items"])
+            assert talk["items"][at]["text"] == "The question" and "All of it" in talk["items"][-1]["text"]
+            assert len(talk["items"]) > 200 and client.talk(TID) is None
+            kinds = [m["type"] for m in opened if m["type"].startswith("feed.")]
+            assert kinds == ["feed.open", "feed.before"], kinds
+            assert {m["id"] for m in opened if m["type"].startswith("feed.")} == {OTHER}
+            server.change(OTHER, "working", "busy")
+            with file.open("ab") as out:
+                out.write(said("u2", "Next one", "a1"))
+            wait(client, lambda: client.talk(OTHER)["items"][-1].get("text") == "Next one")
+            assert client.talk(OTHER)["turn"] == "working"
+            client.watch(None)
+            wait(client, lambda: client.talk(OTHER) is None)
+            eventually(lambda: opened[-1]["type"] == "feed.close")
+        assert not server.effects
+
+
+def sending():
+    """A reply goes to the conversation on the card. Every refusal has its code, and nothing was written."""
+    with fixture() as (client, server, home):
+        file = record(home)
+        file.write_bytes(said("u1", "First")+said("a1", "Answer", "u1", "assistant"))
+        client.watch(OTHER, whole=True)
+        wait(client, lambda: len((client.talk(OTHER) or {}).get("items", ())) == 2)
+        key = card(client)["key"]
+        ticket = done(client, client.send(OTHER, "claude", key, "接着写"))
+        assert ticket.code == "" and ticket.nonce
+        assert [(m, p.get("text") or p.get("keys")) for m, p, _ in server.effects] == \
+            [("pane.send_text", "\x1b[200~接着写\x1b[201~"), ("pane.send_keys", ["enter"])]
+        with file.open("ab") as out:
+            out.write(said("u2", "接着写", "a1"))
+        wait(client, lambda: client.talk(OTHER)["items"][-1].get("nonce") == ticket.nonce)
+        written = len(server.effects)
+        for agent, wrong in (("claude", "another"), ("codex", key), ("shell", key)):
+            assert done(client, client.send(OTHER, agent, wrong, "never"), "rejected").code == "changed"
+        server.change(OTHER, "idle", "an editor that nobody knows")
+        ticket = client.send(OTHER, "claude", key, "never")
+        wait(client, lambda: ticket.message)
+        assert ticket.state == "sending" and "正在等" in ticket.message, ticket
+        wait(client, lambda: ticket.state != "sending", timeout=12)
+        assert (ticket.state, ticket.code) == ("rejected", "unavailable") and "正在等" not in ticket.message, ticket
+        server.change(OTHER, "blocked", frame("claude-bash"))
+        wait(client, lambda: "prompt" in card(client))
+        assert done(client, client.send(OTHER, "claude", key, "never"), "rejected").code == "prompt_pending"
+        assert len(server.effects) == written
+
+
+def unclear():
+    """The editor does not show what was pasted, so nobody presses Enter and nobody claims anything."""
+    with fixture() as (client, server, home):
+        record(home).write_bytes(said("u1", "First")+said("a1", "Answer", "u1", "assistant"))
+        wait(client, lambda: card(client).get("feed") == "ready")
+        ticket = client.send(OTHER, "claude", card(client)["key"], "第一行\n第二行")
+        wait(client, lambda: ticket.state != "sending", timeout=12)
+        assert ticket.state == "unknown" and "未确认" in ticket.message
+        assert [(m, p["text"]) for m, p, _ in server.effects] == [("pane.send_text", "\x1b[200~第一行\n第二行\x1b[201~")]
+
+
+def send_recover():
+    """The worker ends in the middle. What may have been written is unknown, and nobody writes it again."""
+    with fixture() as (client, server, home):
+        record(home).write_bytes(said("u1", "First")+said("a1", "Answer", "u1", "assistant"))
+        wait(client, lambda: card(client).get("feed") == "ready")
+        server.stall = True
+        ticket = client.send(OTHER, "claude", card(client)["key"], "single submission")
+        assert server.entered.wait(3)
+        child = client._proc
+        child.kill()
+        wait(client, lambda: ticket.state == "unknown")
+        server.allow.set()
+        wait(client, lambda: client.online and client._proc is not child and not client._recover)
+        assert ticket.state == "unknown" and ticket.message
+        assert sum(m == "pane.send_text" for m, _, _ in server.effects) <= 1, server.effects
+        # A result that was only late still counts.
+        ticket = bridge_client.Ticket(state="unknown")
+        client._pending["late"] = ticket, None, True
+        client._receive(client._conn, dict(type="result", conn=client._conn, nonce="late", status="delivered"))
+        assert ticket.state == "done"
+
+
 def main():
-    cases = [slow, quiet_wait, launch_pending, replacement, heartbeat, unsent, recover_launch, restart, news, dialog, changed_write_in, two_workers, late_ref,
+    cases = [sending, unclear, reading, send_recover, slow, quiet_wait, launch_pending, replacement, hold_incomplete_page, heartbeat, unsent, recover_launch, restart, news, dialog, changed_write_in, two_workers, late_ref,
              stale, stale_stop]
     if len(sys.argv) == 2:
         case = next(c for c in cases if c.__name__ == sys.argv[1])

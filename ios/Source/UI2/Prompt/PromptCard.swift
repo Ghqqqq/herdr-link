@@ -34,6 +34,8 @@ struct PromptCard: View {
         case .sending, .delivered, .elsewhere: return false
         }
     }
+    /// Warm is only what waits. A question that the assistant works past stands on a calm card.
+    private var isCalm: Bool { card.hasOptionalQuestion }
 
     var body: some View {
         let shown = app.decisions.shown(card)
@@ -54,7 +56,8 @@ struct PromptCard: View {
         .padding(.horizontal, Space.l).padding(.top, 14).padding(.bottom, place == .brief ? 14 : Space.l)
         .frame(maxWidth: .infinity, alignment: .leading)
         // Only the light fades. The words change in the same frame as the tap.
-        .background { RoundedRectangle.soft(Radius.card).fill(isLit ? Tone.lit : Tone.surface).motion(.lamp, value: isLit) }
+        .background { RoundedRectangle.soft(Radius.card).fill(isLit && !isCalm ? Tone.lit : Tone.surface).motion(.lamp, value: isLit && !isCalm) }
+        .environment(\.isCalmRequest, isCalm)
         .onGeometryChange(for: CGFloat.self) { $0.frame(in: .global).minY } action: { _ in watch.wake() }
         // A column that was hidden comes back without any change of its own.
         .onChange(of: pane.isShown) { watch.wake() }
@@ -109,16 +112,16 @@ struct PromptCard: View {
     private func header(_ shown: SessionCard) -> some View {
         HStack(alignment: .top, spacing: Space.m) {
             if place == .session {
-                MarkView(mark: isLit ? .waiting : .seen).padding(.top, 2)
+                MarkView(mark: !isLit ? .seen : card.worksMeanwhile ? .working : isCalm ? .idle : .waiting, frozen: app.frozenAt(card.id) != nil).padding(.top, 2)
             } else {
-                AnimalView(kind: card.agent, pose: isLit ? .look : .rest)
+                AnimalView(kind: card.agent, pose: isLit ? SceneModel.pose(card) : .rest)
             }
             VStack(alignment: .leading, spacing: 1) {
                 HStack(alignment: .firstTextBaseline, spacing: Space.s) {
                     Text(place == .session ? Words.state(shown) : app.actions.title(card)).role(.name).foregroundStyle(Tone.ink)
                         .lineLimit(place == .session ? nil : 2)
                     Spacer(minLength: 0)
-                    ElapsedText(start: shown.began, frozen: app.frozenAt(card.id), prefix: "等了 ").role(.note).monospacedDigit().foregroundStyle(Tone.dim)
+                    ElapsedText(start: shown.began, frozen: app.frozenAt(card.id), prefix: isCalm ? "" : "等了 ").role(.note).monospacedDigit().foregroundStyle(Tone.dim)
                         .layoutPriority(1)
                 }
                 HStack(alignment: .firstTextBaseline, spacing: Space.s) {
@@ -139,7 +142,11 @@ struct PromptCard: View {
 
     /// Below the name.
     private func second(_ shown: SessionCard) -> String {
-        guard place == .brief else { return Words.place(card) }
+        guard place == .brief else {
+            guard isCalm, isLit else { return Words.place(card) }
+            return place == .session ? card.worksMeanwhile ? "它先继续做，不等这个回答" : "这一轮已经结束，不答也能接着发消息" : "可稍后答，" + Words.place(card)
+        }
+        if isCalm, let prompt = shown.prompt { return Herald.later + Ask(prompt, agent: card.agent).summary }
         return shown.prompt.map { $0.kind == .menu ? $0.title : Ask($0, agent: card.agent).summary } ?? Words.state(card)
     }
 

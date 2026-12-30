@@ -4,7 +4,7 @@ import json
 import re
 
 from ._pictures import collect
-from ._shared import (Event, Part, answers, array, change, file_label, human, notice, obj, questions, state,
+from ._shared import (Event, Part, answers, array, change, file_label, human, notice, obj, prefix_only, questions, state,
                       string, timestamp, tool)
 
 
@@ -159,6 +159,7 @@ def _item(item, display, detail, started):
             if output:
                 data["more"] = True
                 if detail:
+                    part.truncated = prefix_only(item)
                     part.body = display.clean(output)
         if result.get("isError"):
             code = 1
@@ -200,6 +201,7 @@ def _fallback(payload, display, detail):
         if output:
             data["more"] = True
         return Part(data, key, result=True, fallback=True, pictures=pictures,
+                    truncated=prefix_only(payload) or prefix_only(parsed) or prefix_only(obj(parsed.get("metadata"))),
                     body=display.clean(output) if detail else "")
     return None
 

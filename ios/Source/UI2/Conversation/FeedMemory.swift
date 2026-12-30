@@ -17,6 +17,8 @@ struct ReadingPlace: Equatable {
         case loading
         case output(String, OutputText.Preview, isPart: Bool)
         case diff(DiffRows, isPart: Bool)
+        /// The first page of something longer.
+        case long(ShownPage)
         case failed(String)
     }
 
@@ -34,6 +36,12 @@ struct ReadingPlace: Equatable {
         set { selection = newValue.map { WorkerSelection(id: $0) } }
     }
     var crewOpen = false
+    /// The last item of the turn whose changed files are listed.
+    var changes: String?
+    /// The search in this conversation. It stays while the screen lives, so that the way back leads to the same list.
+    let find = ChatFind()
+    /// Set by a tap on something that was found, taken by the feed.
+    var found: FoundPlace?
     var editsPhrases = false
     /// Something is written in the editor. Here so that the menus of all messages do not follow every letter.
     var hasDraft = false
@@ -67,6 +75,39 @@ struct ReadingPlace: Equatable {
         keeper.hold(expanding: true)
         Motion.expand.run {
             withMutation(keyPath: \.[open: id]) { if open.remove(id) == nil { open.insert(id) } }
+        }
+    }
+
+    /// First step that an open group shows, by the key of the group.
+    @ObservationIgnored private var starts: [String: String] = [:]
+    private subscript(start key: String) -> String? { starts[key] }
+
+    func start(of group: String) -> String? {
+        access(keyPath: \.[start: group])
+        return starts[group]
+    }
+
+    /// A group of steps opens with the last ones, and stands still while more come. When a step stands
+    /// alone, it is what opens. It stays open, or closed, once others have joined it.
+    func toggle(_ group: String, steps: [FeedItem]) {
+        let opens = !open.contains(group)
+        if opens { starts[group] = StepWindow.start(steps) }
+        toggle(group)
+        if steps.count == 1 { set("step-" + steps[0].id, isOpen: opens) }
+        // Lines that have become one were opened each by itself, and close together.
+        if !opens { for step in steps { set(step.id, isOpen: false) } }
+    }
+
+    private func set(_ id: String, isOpen: Bool) {
+        guard open.contains(id) != isOpen else { return }
+        withMutation(keyPath: \.[open: id]) { if isOpen { open.insert(id) } else { open.remove(id) } }
+    }
+
+    func showEarlier(_ group: String, steps: [FeedItem]) {
+        // Always more than a few lines, so the page stays where the finger is.
+        keeper.hold()
+        Motion.expand.run {
+            withMutation(keyPath: \.[start: group]) { starts[group] = StepWindow.start(steps, before: starts[group]) }
         }
     }
 
@@ -113,15 +154,17 @@ struct ReadingPlace: Equatable {
         let gen = chat.request.gen, key = Self.key(item, in: chat), epoch = Purge.epoch
         follow(gen)
         switch details[key] {
-        case .loading, .output, .diff: return
+        case .loading, .output, .diff, .long: return
         case .failed, nil: break
         }
         self[detail: key] = .loading
         Task {
             do {
-                let detail = try await chat.detail(item)
+                let first = chat.pagesBodies ? try await chat.page(of: item) : nil
+                let detail = if let first { ItemDetail(body: first.body, diff: first.diff, truncated: first.truncated) } else { try await chat.detail(item) }
                 // A quarter of a megabyte is not prepared while a finger moves.
                 let shown = await Task.detached(priority: .userInitiated) { () -> Detail in
+                    if let first, first.next != nil { return .long(ShownPage(first, number: 1)) }
                     if detail.diff { return .diff(DiffRows.parsed(detail.body, since: epoch), isPart: detail.truncated) }
                     let text = OutputText.clean(detail.body)
                     return .output(text, OutputText.Preview(text), isPart: detail.truncated)

@@ -12,10 +12,11 @@ import tempfile
 
 import fakes
 import look
-from fakes import World, busy, later, pile, quiet, session, approve
+from fakes import MIN, World, approve, busy, choose, later, now, pile, quiet, session
 
 CHROME = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
 CW, CH = 8.5, 21
+PROFILE = tempfile.mkdtemp(prefix="desk-chrome-")       # never the browser of the user
 
 PAGE = """<!doctype html><meta charset=utf-8><style>body{margin:0;background:#1b1c30}canvas{display:block}</style>
 <canvas id=c></canvas><script>
@@ -45,7 +46,7 @@ def shoot(world, path):
     page.write_text(PAGE % (data, CW, CH, base64.b64encode(paper.read_bytes()).decode(),
                             0 if now["wallpaper"] == "plain" else look.opacity(now)))
     size = f"{round(s.w*CW+36)},{round(s.h*CH+24)}"
-    subprocess.run([CHROME, "--headless=new", "--disable-gpu", "--hide-scrollbars", "--force-device-scale-factor=2",
+    subprocess.run([CHROME, "--user-data-dir="+PROFILE, "--no-first-run", "--headless=new", "--disable-gpu", "--hide-scrollbars", "--force-device-scale-factor=2",
                     f"--window-size={size}", "--virtual-time-budget=2500", f"--screenshot={path}", page.as_uri()],
                    check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=60)
 
@@ -86,6 +87,100 @@ def crew(w, h):
     return World(w=w, h=h).key("down", "down").settle()
 
 
+ANSWER = """三条意见都已回复，正文和回复信同步改好了。
+
+## 改了什么
+
+1. **基线太弱**：补了 `HanLP` 和 `LTP` 两组对照，结论不变，差距从 3.1 缩到 2.4 个点。
+2. **样本量**：第 4.2 节写明了 1,280 句的来源，附上抽样脚本 [sample.py](/work/paper-draft/scripts/sample.py#L12)。
+3. **可复现**：代码和权重放在 [项目页面](https://example.org/afterglow)，固定了随机种子。
+
+| 方法 | 准确率 | 速度 |
+|---|---:|---:|
+| jieba | 94.6% | 3.0× |
+| HanLP | 96.7% | 1.0× |
+| 我们的 | **97.0%** | 2.2× |
+
+重新生成表格只要一条命令：
+
+```bash
+make tables SEED=17 OUT=build/tables   # 约 4 分钟
+```
+
+## 还要你决定
+
+- 审稿人二建议把消融实验移到附录，我倾向留在正文，因为第 5 节要引用它。
+- 回复信的语气偏正式，要不要再软一点？
+
+> 截止时间是周五 23:59，今天定下来就来得及。"""
+
+
+def talks():
+    n = now()
+    step = lambda i, **more: dict(id=f"t{i}", kind="tool", label="运行 pytest", state="ok") | more
+    say = lambda i, text, minutes=1, kind="assistant": dict(id=i, kind=kind, at=n-minutes*MIN, text=text)
+    done = [say("u1", "把三位审稿人的意见都回复掉，缺实验就补，改动同步到正文", 51, "user"), say("a0", "先通读三份意见，再看哪些需要补实验。", 50),
+            *map(step, range(14)), step(14, kind="edit", files=[dict(path="reply.md", add=40, op="update")]),
+            step(15, kind="edit", files=[dict(path="s4.tex", add=4, op="update")]), say("a1", ANSWER, 42)]
+    works = [say("u1", "把搜索的 P95 降到 150 毫秒以内，先看瓶颈在哪里，不要动接口", 12, "user"),
+             say("a1", "瓶颈在分词：同一句话在一次请求里被切了三遍。我先把结果缓存下来，再合并两次查询。", 11), *map(step, range(9)),
+             step(9, kind="edit", files=[dict(path="search.py", add=12, op="update")]),
+             say("a2", "缓存已经接上，冷启动从 `480 ms` 降到 `142 ms`。接着跑完整的测试，看有没有别的地方依赖旧的顺序。", 3), *map(step, range(10, 13))]
+    return dict(term_rev=dict(items=done), term_seg=dict(items=done), term_srch=dict(items=works, turn="working", lines=["Working (3m 12s · esc to interrupt)"]))
+
+
+def talk(tid="rev", text="", then=None):
+    """The latest answer of a session, with something written below it."""
+    def scene(w, h):
+        world = World(w=w, h=h)
+        world.client.talks.update(talks())
+        world.desk.picked, world.desk.steered = "w1:"+tid, True
+        world.desk.build()
+        world.turn().turn().key(" ").settle(1)
+        if text:
+            world.paste(text)
+        if then:
+            then(world)
+        return world.settle(1)
+    return scene
+
+
+def sent(code="", state=""):
+    def then(world):
+        world.key("enter")
+        ticket = world.replies()[-1][-1]
+        ticket.code, ticket.state = code, state or ticket.state
+    return then
+
+
+def another(world):
+    """A new conversation began in the window meanwhile."""
+    next(r for r in world.sessions if r["id"] == "term_rev").update(key="key-new")
+    world.client.talks["term_rev"] = dict(items=[dict(id="u", kind="user", at=now(), text="另起一个话题：封面图用哪张？"),
+                                                 dict(id="a", kind="assistant", text="我会用第二张：留白多，标题放得下。")])
+    world.client.changed = True
+
+
+def can_wait(*keys):
+    return lambda w, h: World([session("opt", "codex", "写发布说明", "atlas", "needs_you", 9, prompt=choose(
+        "发布说明用哪一版？", [("短的", "三行"), ("长的", "带截图")], "opt", optional=True)), *busy()], w, h).key(*keys).settle(.5)
+
+
+def interrupted(w, h):
+    world = World(w=w, h=h).key("e", *"先用 jieba，月底再换")
+    del world.sessions[1]["prompt"]
+    world.sessions[1].update(state="working", activity="继续改分词")
+    return world.news().settle(.5)
+
+
+def short(w, h):
+    world = World(quiet(), w, h)
+    row = next(r for r in world.desk.manager.rows if r["active"] and r["provider"] == "codex")
+    row["usage"] = row["usage"] | dict(fiveHourRemainingPercent=0)
+    world.desk.dirty = True
+    return world.turn()
+
+
 LONG = " && ".join(f"kubectl --context production rollout restart deployment/service-{i} --namespace shop" for i in range(44))
 
 
@@ -118,6 +213,8 @@ def chosen(make, *keys, **more):
 
 HOME = lambda w, h: World(w=w, h=h)
 CALM = lambda w, h: World(quiet(), w, h)
+DRAFT = "消融实验留在正文，按你说的。\n回复信再软一点：第二条开头先谢谢他，然后再讲结论。"
+REPLY = "留在正文。语气软一点就好"
 NEW = {"claude.model": "opus", "claude.effort": "xhigh", "codex.access": "ask"}
 
 SCENES = {
@@ -133,6 +230,11 @@ SCENES = {
     "rename": lambda w, h: World(quiet(), w, h).key("r", "新"),
     "accounts": page_of("u"), "accounts-confirm": page_of("u", "down", "enter"), "remote": page_of("m"),
     "remote-confirm": page_of("m", "enter"), "iphone": page_of("i"), "help": page_of("?"),
+    "read": talk(), "read-working": talk("srch"), "read-asks": talk("seg"), "read-draft": talk(text=DRAFT), "read-sending": talk(text=REPLY, then=sent()),
+    "read-refused": talk(text=REPLY, then=sent("draft", "rejected")), "read-unknown": talk(text=REPLY, then=sent("", "unknown")),
+    "read-another": talk(text=REPLY, then=another), "draft": talk(text=REPLY, then=lambda world: world.key("esc")),
+    "optional": can_wait(), "optional-open": can_wait("down", "down"), "interrupted": interrupted, "short": short,
+    "found": lambda w, h: World(w=w, h=h).key("/", "发", "布", "tab"),
     "folders": folders, "phone": phone, "empty": lambda w, h: World([], w, h),
     **{f"{paper}-{much}{end}": chosen(make, wallpaper=paper, strength=much) for paper in look.PAPERS for much in look.STRENGTHS
        for end, make in (("", HOME), ("-calm", CALM))},
@@ -142,6 +244,8 @@ SCENES = {
     "settings-phone": chosen(phone, ",", "down"),
 }
 SIZES = [(160, 44), (132, 40), (100, 30), (80, 24), (60, 20)]
+DAILY = [(58, 25), (80, 24), (116, 30), (160, 44), (220, 60)]       # the windows in which it is really used
+NEWER = "read", "draft", "optional", "interrupted", "short", "found", "search"
 PHONES = [(46, 26), (92, 20)]
 
 if __name__ == "__main__":
@@ -149,7 +253,7 @@ if __name__ == "__main__":
     out.mkdir(parents=True, exist_ok=True)
     wanted = sys.argv[2:]
     for name, make in SCENES.items():
-        for w, h in PHONES if name.endswith("phone") else SIZES[:3:2] if name.startswith(tuple(look.PAPERS)) else SIZES:
+        for w, h in PHONES if name.endswith("phone") else DAILY if name.startswith(NEWER) else SIZES[:3:2] if name.startswith(tuple(look.PAPERS)) else SIZES:
             full = f"{name}-{w}x{h}"
             if wanted and not any(v in (name, full, f"{w}x{h}") for v in wanted):
                 continue

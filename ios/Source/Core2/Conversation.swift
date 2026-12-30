@@ -21,6 +21,7 @@ import Observation
     @ObservationIgnored private var settled: (ids: Set<String>, through: Int64)?
     @ObservationIgnored private(set) var changedFrom: Int?
     private(set) var revision = 0
+    /// What waits for the end of the turn does not count: nobody has read it, and this turn is not about it.
     var hasUser: Bool { _ = revision; return users > 0 }
 
     private(set) var items: [FeedItem] {
@@ -33,11 +34,12 @@ import Observation
             recordedEnd = 0
             delivered.removeAll(keepingCapacity: true)
             lazy var firstSend = store?.firstSend(in: id)
+            markOpenings(from: 0)
             for (index, row) in content.enumerated() {
                 if !row.isLocal { positions[row.id] = index; recordedEnd = index + 1 }
-                if row.kind == .user { users += 1 }
+                if row.isSaid { users += 1 }
                 if row.delivery == .queued {
-                    let message = row.nonce != nil && row.nonce == waiting?.item.nonce ? "正在读取照片…" : row.nonce == firstSend ? nil : "等上一条发出"
+                    let message = row.nonce != nil && row.nonce == waiting?.item.nonce ? "正在读取照片…" : row.nonce == firstSend ? nil : Self.behind
                     if row.deliveryMessage != message { content[index].deliveryMessage = message }
                 }
                 if row.isLocal, row.delivery == .delivered, !row.isCommand { delivered.append(row) }
@@ -90,6 +92,10 @@ import Observation
     @ObservationIgnored private var details: [String: (item: String, resume: CheckedContinuation<ItemDetail, Error>, timer: LinkTimer)] = [:]
     @ObservationIgnored private var pictures: [String: (resume: CheckedContinuation<Data, Error>, timer: LinkTimer)] = [:]
     @ObservationIgnored private var workerDetails: [String: (worker: String, resume: CheckedContinuation<WorkerDetail, Error>, timer: LinkTimer)] = [:]
+    /// Questions with one answer that only the asker reads, by nonce.
+    @ObservationIgnored private var questions: [String: (asked: PhoneMessage, answer: String, resume: CheckedContinuation<HostMessage, Error>, timer: LinkTimer)] = [:]
+    /// The newest item of the record each time when a turn had ended. A message that is written then begins the next one.
+    @ObservationIgnored private var rests: Set<String> = []
     @ObservationIgnored private var receivedCrew = false
     @ObservationIgnored private var retired = false
     @ObservationIgnored private var trimmed = false
@@ -120,6 +126,8 @@ import Observation
             rows = feed.items
             moreAvailable = feed.hasMore
             turn = feed.turn
+            rests = []
+            if turn == .idle, let last = rows.last?.id { rests.insert(last) }
         }
         for item in locals where store?.shows(item) != false {
             if item.echoID != nil, store?.matchesFeed(item) != false, let index = rows.firstIndex(where: item.matches) {
@@ -133,7 +141,7 @@ import Observation
 
     var request: FeedRequest { needsPictures || cursor == nil ? FeedRequest(id: id) : FeedRequest(id: id, gen: gen, cursor: cursor) }
     var canAskPictures: Bool { store?.abilities.contains("feed.picture") == true || store?.isDemo == true }
-    var loading: Bool { isStale || page != nil || !details.isEmpty || !workerDetails.isEmpty }
+    var loading: Bool { isStale || page != nil || !details.isEmpty || !workerDetails.isEmpty || !questions.isEmpty }
     var expectsLargeReply: Bool { loading || !pictures.isEmpty }
 
     var saved: SavedFeed? {
@@ -196,8 +204,10 @@ import Observation
         return store?.adoptDraft(in: id) ?? false
     }
 
+    nonisolated static let behind = "等上一条发出"
+
     struct SendCheck {
-        enum Action { case message, fill, interrupt, answer }
+        enum Action { case message, fill, interrupt, later, answer }
         let action: Action
         let card: SessionCard
         let text: String
@@ -225,7 +235,7 @@ import Observation
               store.draftTarget(in: id) == .same,
               store.uncertainDraft(in: id), selection(store) == check.files,
               card.agent == check.card.agent, card.key == check.card.key, card.prompt == check.card.prompt,
-              check.action != .interrupt || card.stateAt == check.card.stateAt else { return false }
+              check.action != .interrupt && check.action != .later || card.stateAt == check.card.stateAt else { return false }
         confirmed = check.action
         sendCheck = nil
         defer { confirmed = nil }
@@ -242,15 +252,21 @@ import Observation
         send(.submit, afterStop: true)
     }
 
-    private func send(_ mode: SendMode, afterStop: Bool) -> String? {
+    /// Not before the running turn has ended. The Mac waits for that, not the phone.
+    @discardableResult func sendLater() -> Bool {
+        send(.submit, afterStop: false, later: true) != nil
+    }
+
+    private func send(_ mode: SendMode, afterStop: Bool, later: Bool = false) -> String? {
         if !afterStop { store?.snags?.button([id, mode.rawValue].hashValue) }
         guard let store, waiting == nil, !isComposing, store.draftTarget(in: id) == .same else { return nil }
         let files = store.files(in: id), reading = store.desk.reading[id] ?? []
         guard !draft.isEmpty || !files.isEmpty || !reading.isEmpty,
-              accepts(afterStop ? .interrupt : mode == .fill ? .fill : .message) else { return nil }
+              accepts(afterStop ? .interrupt : later ? .later : mode == .fill ? .fill : .message) else { return nil }
         var item = OutgoingItem(id: id, text: draft, mode: mode, madeAt: store.clock.now.linkMilliseconds)
         if store.uncertainDraft(in: id) { item.duplicateRisk = true }
         if afterStop { item.afterStop = true }
+        if later { item.later = true }
         store.desk.clearNote(id)
         if reading.isEmpty { enqueue(item, files, store) }
         else {
@@ -313,6 +329,16 @@ import Observation
     }
 
     func cancelQueued(_ nonce: String) -> Bool { withdraw(nonce, toDraft: false) }
+
+    /// Takes a message back that waits for the end of the turn, into the draft or to send it at once.
+    /// The Mac may have to agree.
+    func recall(_ nonce: String, now: Bool, done: @escaping (RecallEnd) -> Void = { _ in }) {
+        if waiting?.item.nonce == nonce {
+            if now { waiting?.item.later = nil; if let waiting { update(waiting.item) } } else { cancelPreparation() }
+            return done(.back)
+        }
+        store?.recall(nonce, in: id, now: now, done: done)
+    }
 
     enum Recovery { case retry, retarget, draftOnly }
 
@@ -400,6 +426,8 @@ import Observation
         let asked = time.asked ?? 0
         let late = delivered.filter { row in
             guard let at = row.sentAt ?? row.at else { return false }
+            // It waits for the end of the turn, however long that takes. Only a later message that was read ends that.
+            if row.into == .queue { return turn == .idle && asked >= at + Self.patience }
             // While Claude works a message can wait to be read. A later one that was read ends that,
             // and so does time: a turn can go on for hours without a word of the user in sight.
             return (turn == .idle ? newest : asked) >= at + Self.patience || newest >= at + Self.longest
@@ -412,7 +440,9 @@ import Observation
         #endif
         var rows = items
         rows.removeAll { names.contains($0.id) }
-        for row in late {
+        for var row in late {
+            // It went by without the record naming it.
+            if row.into == .queue { row.into = .terminal }
             let place = rows.lastIndex { other in
                 names.contains(other.id) || !other.isLocal && other.at.map { $0 <= row.sentAt ?? row.at ?? 0 } == true
             }
@@ -420,6 +450,29 @@ import Observation
         }
         if rows != items { items = rows }
         if let through = late.compactMap({ $0.sentAt ?? $0.at }).max() { settled = (names, through) }
+    }
+
+    /// The end of a turn, for `opens`. When it goes on although nobody has written, it was none.
+    private func noteRest() {
+        guard recordedEnd > 0 else { return }
+        let last = content[recordedEnd - 1].id
+        if turn == .working {
+            if recordedEnd == content.count { rests.remove(last) }
+        } else if rests.insert(last).inserted, markOpenings(from: recordedEnd) {
+            changedFrom = recordedEnd
+            revision += 1
+        }
+    }
+
+    /// Tells the messages without a record whether they begin a turn. False: nothing is different.
+    @discardableResult private func markOpenings(from start: Int) -> Bool {
+        var last = content[..<start].last { !$0.isLocal }?.id, isNew = false
+        for index in start..<content.count {
+            guard content[index].isLocal else { last = content[index].id; continue }
+            let opens = content[index].kind == .user && last.map(rests.contains) != false
+            if content[index].opens != opens { content[index].opens = opens; isNew = true }
+        }
+        return isNew
     }
 
     // The clocks of the phone and the Mac need not agree to the second.
@@ -498,6 +551,39 @@ import Observation
         }
     }
 
+    var canAsk: Bool { store?.canRequest(id) == true && gen != nil && unavailable == nil }
+    func offers(_ feature: String) -> Bool { store?.abilities.contains(feature) == true }
+
+    /// Sends one question about this record and waits for its answer, see `Finding`. One that nobody waits for any more is forgotten.
+    func ask(_ message: PhoneMessage, answer: String) async throws -> HostMessage {
+        guard let store, canAsk else { throw LinkIssue.disconnected }
+        try Task.checkCancellation()
+        let nonce = UUID().uuidString
+        var message = message
+        (message.id, message.gen, message.nonce) = (id, gen, nonce)
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { resume in
+                let timer = store.clock.after(12) { [weak self] in self?.reject(nonce, issue: .timeout) }
+                questions[nonce] = (message, answer, resume, timer)
+                if !store.write(message) { reject(nonce, issue: .disconnected) }
+            }
+        } onCancel: {
+            Task { @MainActor [weak self] in
+                guard let question = self?.questions.removeValue(forKey: nonce) else { return }
+                question.resume.resume(throwing: CancellationError())
+                self?.store?.peekIfIdle()
+            }
+        }
+    }
+
+    /// Says something about this record that has no answer.
+    func tell(_ message: PhoneMessage) {
+        guard let store, canAsk else { return }
+        var message = message
+        (message.id, message.gen, message.nonce) = (id, gen, UUID().uuidString)
+        store.write(message)
+    }
+
     /// One picture of an item, as a JPEG.
     func picture(_ item: FeedItem.ID, _ number: Int, _ size: PictureSize) async throws -> Data {
         guard let store, store.canRequest(id) else { throw LinkIssue.disconnected }
@@ -546,8 +632,10 @@ import Observation
         for reader in current.readers.values { reader.resume(returning: hasCome) }
     }
 
-    func reject(_ nonce: String, issue: LinkIssue) {
+    func reject(_ nonce: String, issue: LinkIssue, code: String? = nil) {
         if page?.nonce == nonce { finishPage() }
+        // These know a way on when the record is another one now.
+        questions.removeValue(forKey: nonce)?.resume.resume(throwing: code == "gone" ? .outdated : issue)
         details.removeValue(forKey: nonce)?.resume.resume(throwing: issue)
         workerDetails.removeValue(forKey: nonce)?.resume.resume(throwing: issue)
         pictures.removeValue(forKey: nonce)?.resume.resume(throwing: issue)
@@ -562,6 +650,9 @@ import Observation
         workerDetails.removeAll()
         for request in pictures.values { request.resume.resume(throwing: issue) }
         pictures.removeAll()
+        let open = questions.values
+        questions.removeAll()
+        for question in open { question.resume.resume(throwing: issue) }
     }
 
     func suspend() {
@@ -628,6 +719,13 @@ import Observation
 
     func receive(_ event: HostMessage, awaitingReplay: Bool = false) {
         guard event.id == id else { return }
+        if let nonce = event.nonce, let question = questions[nonce] {
+            guard event.type == question.answer, event.gen == gen, event.item == question.asked.item else { return }
+            questions[nonce] = nil
+            question.resume.resume(returning: event)
+            store?.peekIfIdle()
+            return
+        }
         switch event.type {
         case "feed.snapshot", "feed.delta", "feed.peek":
             guard let nextGen = event.gen, let nextCursor = event.cursor,
@@ -661,11 +759,13 @@ import Observation
                 receivedCrew = false
             }
             cursor = nextCursor
+            if nextGen != gen { rests = [] }
             merge(batch, snapshot: snapshot, sameGeneration: nextGen == gen)
             gen = nextGen
             self.turn = turn
             settle()
             if turn == .idle { live = [] }
+            noteRest()
             unavailable = nil
             isStale = awaitingReplay || event.type == "feed.peek"
             if !isStale { store?.snags?.rows(self, count: content.count) }
@@ -782,10 +882,10 @@ import Observation
             #endif
             if row.kind == .user {
                 if row.nonce == nil { row.nonce = store?.sentNonce(row, in: id) }
-                users += 1
             }
+            if row.isSaid { users += 1 }
             if let index = positions[row.id] {
-                if content[index].kind == .user { users -= 1 }
+                if content[index].isSaid { users -= 1 }
                 if let settled, let at = content[index].at, at <= settled.through { self.settled = nil }
                 content[index] = row
                 first = min(first, index)
@@ -799,6 +899,7 @@ import Observation
         }
         if !batch.isEmpty {
             recordedEnd = insertion
+            if locals > 0 { markOpenings(from: insertion) }
             noteTimes(from: first)
             changedFrom = first
             revision += 1
@@ -904,5 +1005,6 @@ import Observation
         if let page { for reader in page.readers.values { reader.resume(returning: false) } }
         for request in details.values { request.resume.resume(throwing: LinkIssue.disconnected) }
         for request in workerDetails.values { request.resume.resume(throwing: LinkIssue.disconnected) }
+        for question in questions.values { question.resume.resume(throwing: LinkIssue.disconnected) }
     }
 }

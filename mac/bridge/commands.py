@@ -407,4 +407,11 @@ class Commands:
             key = target()
             catalog = await self.worker.slow(self.read, key)
             require(target() == key, "changed")
+            session = self.worker.inbox.sessions.panes.get(tid)
+            builtins = getattr(getattr(session, "backend", None), "builtins", None)
+            if builtins is not None:
+                items = [item for item in catalog["items"]
+                         if item.get("source") != "builtin" or item["name"].lstrip("/") in builtins or item["name"] in builtins]
+                if items != catalog["items"]:
+                    catalog = dict(rev=hashlib.sha256(encode(items)).hexdigest()[:24], items=items)
             return dict(type="commands", nonce=nonce, id=tid, **catalog)

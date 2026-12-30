@@ -409,6 +409,7 @@ class Reader:
                     i.get("state") == "running" and i["kind"] == "tool" for i in batch.items):
                 self.background = background_calls(self.handle, batch)
             turn, last, kind, _ = card.get("_record", (None, None, None, False))
+            progress = card.get("_progress")
             error = None
             for item in batch.items:
                 if item["kind"] == "user" and first == "":
@@ -423,6 +424,8 @@ class Reader:
                         card["lastAt"] = item["at"]
                     else:
                         card.pop("lastAt", None)
+                    if item["kind"] != "user":
+                        progress = item.get("turn"), ident, item.get("notice") or item["kind"]
                 if (fresh or ident == last) and (item["kind"] in ("assistant", "user")
                                                or item.get("notice") in ("error", "interrupted")):
                     turn, previous = item.get("turn"), turn
@@ -465,6 +468,8 @@ class Reader:
                 if timeline.state == "idle" and kind in (None, "user"):
                     kind = "complete"  # task_complete need not have a visible reply
             card["_record"] = turn, last, kind, batch.turn == "idle"
+            if progress:
+                card["_progress"] = progress
             if batch.turn != "working":
                 self.active.clear()
             elif self.active:

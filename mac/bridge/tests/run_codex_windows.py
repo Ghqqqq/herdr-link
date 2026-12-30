@@ -7,6 +7,7 @@ from pathlib import Path
 import sys
 import tempfile
 import time
+from types import SimpleNamespace
 import unittest
 from unittest.mock import AsyncMock, patch
 
@@ -97,9 +98,10 @@ class Windows(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.snapshot()["agent_session"]["value"], SID)
         return self.server.backends[TID]
 
-    async def send(self):
-        data = action(dict(type="send", id=TID, nonce=f"fruit_{len(self.calls):04}", text="Water",
-                           madeAt=now(), mode="submit", agent="codex", key=herdr.recipient(self.snapshot())))
+    async def send(self, mode="submit"):
+        self.count = getattr(self, "count", 0) + 1
+        data = action(dict(type="send", id=TID, nonce=f"fruit_{self.count:04}", text="Water",
+                           madeAt=now(), mode=mode, agent="codex", key=herdr.recipient(self.snapshot())))
         op = Action(self.w, data)
         with patch.object(op, "send", AsyncMock()) as keys:
             reply = await op.execute()
@@ -114,6 +116,86 @@ class Windows(unittest.IsolatedAsyncioTestCase):
         self.rows[OTHER] = thread(OTHER)
         self.assertEqual(await self.send(), ("delivered", 1))
         self.assertFalse(self.writes)
+
+    async def test_keys_stay_away_from_a_namesake_that_the_window_shows(self):
+        """Codex goes to another conversation of the same title without a word, and Herdr still says the old id."""
+        self.current["agent_session"] = dict(kind="id", value=SID)
+        await self.join()
+        store(self.root, OTHER, "Orchard", "/garden")
+        for sid in (SID, OTHER):
+            rollout(self.root, sid, "/garden", name="Orchard")
+        for shown, want in ((OTHER, ("rejected", 0)), (SID, ("delivered", 1)), ("elsewhere", ("delivered", 1))):
+            with self.subTest(shown=shown), patch.object(herdr, "screen", return_value=SimpleNamespace(
+                    text=f"• Look in section {shown} for ripe peaches.\n› ")):
+                self.assertEqual(await self.send(), want)
+                # The same when the keys are meant from the beginning.
+                self.assertEqual(await self.send("fill"), want)
+        self.assertFalse(self.writes)
+
+    async def test_herdr_needs_no_id_for_that(self):
+        await self.join()
+        self.assertIsNone(self.current["agent_session"])
+        store(self.root, OTHER, "Orchard", "/garden")
+        for sid in (SID, OTHER):
+            rollout(self.root, sid, "/garden", name="Orchard")
+        with patch.object(herdr, "screen", return_value=SimpleNamespace(
+                text=f"• Look in section {OTHER} for ripe peaches.\n› ")):
+            self.assertEqual(await self.send("fill"), ("rejected", 0))
+
+    async def test_a_draft_is_no_proof_for_the_wanted_one(self):
+        self.current["agent_session"] = dict(kind="id", value=SID)
+        await self.join()
+        store(self.root, OTHER, "Orchard", "/garden")
+        path = rollout(self.root, SID, "/garden", name="Orchard")
+        append(path, item("UserMessage", "next", content="Water all the trees again."),
+               item("AgentMessage", "done", content="Done."))
+        rollout(self.root, OTHER, "/garden", name="Orchard")
+        with patch.object(herdr, "screen", return_value=SimpleNamespace(
+                text=f"• Look in section {OTHER} for ripe peaches.\n› Water all the trees again.")):
+            self.assertEqual(await self.send(), ("rejected", 0))
+
+    async def test_a_draft_of_several_lines_proves_nothing_either(self):
+        await self.join()
+        store(self.root, OTHER, "Orchard", "/garden")
+        for sid in (SID, OTHER):
+            rollout(self.root, sid, "/garden", name="Orchard")
+        for draft in (f"• Look in section {OTHER} for ripe peaches.", f"› Hm\n  • Look in section {OTHER} for ripe peaches."):
+            with self.subTest(draft=draft), patch.object(herdr, "screen", return_value=SimpleNamespace(
+                    text=f"› Next\n• Done.\n\n› It says\n  {draft}\n\n  gpt-6.3-astra low · /garden · Orchard")):
+                self.assertEqual(await self.send("fill"), ("delivered", 1))
+
+    async def test_two_others_in_another_folder_of_the_same_name(self):
+        """The status line rules the wanted one out, whichever of the two it is."""
+        self.current["agent_session"] = dict(kind="id", value=SID)
+        await self.join()
+        third = OTHER[:-1] + ("0" if OTHER[-1] != "0" else "1")
+        for sid, reply in ((SID, "All the trees are watered."), (OTHER, "All the trees are watered."), (third, "Nothing to do here.")):
+            folder = "/garden" if sid == SID else "/east/garden"
+            store(self.root, sid, "Orchard", folder)
+            rollout(self.root, sid, folder, name="Orchard", reply=reply)
+        for text in ("• All the trees are watered.", "• Something else."):
+            for folder, want in (("/east/garden", ("rejected", 0)), ("/garden", ("delivered", 1))):
+                with self.subTest(text=text, folder=folder), patch.object(herdr, "screen", return_value=SimpleNamespace(
+                        text=f"{text}\n\n› Next\n\n  gpt-6.3-astra low · {folder} · Orchard")):
+                    self.assertEqual(await self.send(), want)
+
+    async def test_what_both_namesakes_have_said_proves_nothing(self):
+        await self.shared_words("/garden")
+
+    async def test_nor_does_it_in_another_folder_of_the_same_name(self):
+        await self.shared_words("/east/garden")
+
+    async def shared_words(self, folder):
+        self.current["agent_session"] = dict(kind="id", value=SID)
+        await self.join()
+        store(self.root, OTHER, "Orchard", folder)
+        # The wanted one has said it earlier and goes on with something short, the other one ends with it.
+        path = rollout(self.root, SID, "/garden", name="Orchard", reply="All the trees are watered.")
+        append(path, item("UserMessage", "next", content="Next"), item("AgentMessage", "done", content="Done."))
+        rollout(self.root, OTHER, folder, name="Orchard", reply="All the trees are watered.")
+        with patch.object(herdr, "screen", return_value=SimpleNamespace(
+                text="› Which fruit is ripe?\n• All the trees are watered.\n› Next\n• Done.\n› ")):
+            self.assertEqual(await self.send(), ("delivered", 1))
 
     async def test_old_session_report_is_no_exception_to_the_inventory(self):
         self.current["agent_session"] = dict(kind="id", value=SID)

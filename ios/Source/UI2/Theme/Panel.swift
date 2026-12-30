@@ -61,6 +61,7 @@ private struct PanelHost<Panel: View>: ViewModifier {
                 }
             }
         }
+        .overlayPreferenceValue(PanelLead.self, alignment: .topLeading) { $0 }
         .frame(maxWidth: Size.reading, maxHeight: fills ? .infinity : nil, alignment: .top)
         .background {
             UnevenRoundedRectangle(topLeadingRadius: Radius.panel, topTrailingRadius: Radius.panel, style: .continuous)
@@ -110,6 +111,16 @@ private struct PanelHost<Panel: View>: ViewModifier {
         UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
         isPresented = false
     }
+}
+
+/// What a panel puts beside its title. The place is free, so nothing below makes room for it.
+private struct PanelLead: PreferenceKey {
+    static var defaultValue: AnyView? { nil }
+    static func reduce(value: inout AnyView?, nextValue: () -> AnyView?) { value = value ?? nextValue() }
+}
+
+extension View {
+    func panelLead(_ view: (some View)?) -> some View { preference(key: PanelLead.self, value: view.map { AnyView($0.frame(minHeight: 56)) }) }
 }
 
 /// Gives a scroll view the height of its content, but never more than there is.

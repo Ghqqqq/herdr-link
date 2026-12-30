@@ -48,6 +48,7 @@ class Ledger:
         self.db = None
         self.unflushed = {}
         self.looks = OrderedDict()
+        self.early = OrderedDict()  # thrown away before the answer to the send
         try:
             self.open(root)
         except BaseException:
@@ -93,8 +94,14 @@ class Ledger:
                 self.db.execute("INSERT INTO retention VALUES (?,?)", (self.stamp, self.tick))
             self.db.execute("UPDATE actions SET status='unknown',code='unavailable',updated=? "
                             "WHERE status IN ('reserved','submitting','queued')", (self.time(),))
+            # Only a digest was held. The phone must supply the same send
+            # again, and only one copy may take ownership after a restart.
+            self.db.execute("UPDATE actions SET status='paused' WHERE status='held'")
             # Public model/effort evidence only. No screen or draft in SQLite.
             self.db.execute("CREATE TABLE IF NOT EXISTS engines (nonce TEXT PRIMARY KEY, value TEXT)")
+            # The conversation that a held message was written for. After a
+            # restart nothing else says which one the window showed then.
+            self.db.execute("CREATE TABLE IF NOT EXISTS holds (nonce TEXT PRIMARY KEY, conversation TEXT NOT NULL)")
             # The new terminal exists. Only the submitting transition grants
             # permission to write the text, so a pending draft is recoverable.
             self.db.execute("UPDATE actions SET status='delivered',code='not_sent',updated=? "
@@ -109,10 +116,11 @@ class Ledger:
         self.stamp += max(0, tick - self.tick)
         self.tick = tick
         self.db.execute("UPDATE retention SET stamp=?,tick=?", (self.stamp, self.tick))
-        self.db.execute("DELETE FROM actions WHERE updated < ? AND status IN ('delivered','rejected','unknown') "
+        self.db.execute("DELETE FROM actions WHERE updated < ? AND status IN ('delivered','rejected','unknown','paused') "
                         "AND rowid NOT IN (SELECT rowid FROM actions ORDER BY rowid DESC LIMIT 5000)",
                         (self.time() - RETENTION,))
         self.db.execute("DELETE FROM engines WHERE nonce NOT IN (SELECT nonce FROM actions)")
+        self.db.execute("DELETE FROM holds WHERE nonce NOT IN (SELECT nonce FROM actions WHERE status IN ('held','paused','reserved'))")
         self.next_prune = self.time() + 60_000
 
     def lookup(self, nonce, digest=None):
@@ -132,6 +140,8 @@ class Ledger:
             return dict(result(nonce, "pending", tid=tid), created=True)
         if status == "reserved":
             return result(nonce, "pending", tid=tid)
+        if status in ("held", "paused"):
+            return result(nonce, "pending", "waiting", tid)
         if kind in ("engine.set", "launch") and status in ("queued", "delivered"):
             saved = self.db.execute("SELECT value FROM engines WHERE nonce=?", (nonce,)).fetchone()
             if saved:
@@ -154,22 +164,87 @@ class Ledger:
             action = {k: v for k, v in action.items() if k != "access"}
         return hmac.digest(self.key, encode(action), "sha256")
 
-    def reserve(self, action, full=False):
+    def _queued_send(self, target):
+        if target in self.unflushed:
+            record, code, _ = self.unflushed[target]
+            if record.get("status") == "delivered" and code == "queue" and record.get("into") == "queue":
+                return record.get("id")
+            return None
+        row = self.db.execute(
+            "SELECT target, result_id FROM actions WHERE nonce=? AND kind='send' AND status='delivered' AND code='queue'",
+            (target,)).fetchone()
+        return (row[1] or row[0]) if row else None
+
+    def recall_target(self, nonce):
+        row = self.db.execute("SELECT target FROM actions WHERE nonce=? AND kind='send.cancel'", (nonce,)).fetchone()
+        return row[0] if row and row[0] != "@cancel" else None
+
+    def mean(self, nonce, conversation):
+        """Keep the first one. Returns the one that counts."""
+        with self.db:
+            if conversation:
+                self.db.execute("INSERT OR IGNORE INTO holds VALUES (?,?)", (nonce, conversation))
+            row = self.db.execute("SELECT conversation FROM holds WHERE nonce=?", (nonce,)).fetchone()
+        return row[0] if row else None
+
+    def reserve(self, action, full=False, conversation=None):
         nonce = action["nonce"]
         digest = self.digest(action)
         with self.db:
             old = self.lookup(nonce, digest)
             if old:
+                if action.get("when") and old.get("code") == "waiting":
+                    if full:
+                        if self.db.execute("SELECT 1 FROM actions WHERE nonce=? AND status='paused'",
+                                           (nonce,)).fetchone():
+                            return error("busy", nonce)
+                    else:
+                        claimed = self.db.execute("UPDATE actions SET status='held',updated=? "
+                                                  "WHERE nonce=? AND status='paused'", (self.time(), nonce))
+                        if claimed.rowcount:
+                            return None
                 return old
-            if full:
+            cancel = action["type"] == "send.cancel"
+            if full and not cancel:
                 return error("busy", nonce)
             stamp = self.time()
             if stamp >= self.next_prune:
                 self.prune()
-            self.db.execute("INSERT INTO actions VALUES (?,?,?,?, 'reserved','',?,?,?)",
-                            (nonce, action.get("id") or action["ref"], action["type"], digest,
-                             stamp, stamp, action.get("id")))
+            status, code = ("held" if action.get("when") else "reserved"), ""
+            row_target = action.get("id") or action["ref"]
+            if cancel:
+                # Both outcomes commit together. Compete with dispatch on
+                # the ledger thread, never with an in-flight terminal write.
+                target = action["target"]
+                cancelled = target not in self.unflushed and self.db.execute(
+                    "UPDATE actions SET status='rejected',code='gone',updated=? "
+                    "WHERE nonce=? AND kind='send' AND status IN ('held','paused')", (stamp, target)).rowcount
+                if cancelled:
+                    status, code = "delivered", ""
+                else:
+                    queued = self._queued_send(target)
+                    if queued is not None:
+                        if full:
+                            return error("busy", nonce)
+                        row_target = queued
+                        cancel = False
+                    else:
+                        status, code = "rejected", "busy"
+            if conversation and status == "held":
+                self.db.execute("INSERT OR IGNORE INTO holds VALUES (?,?)", (nonce, conversation))
+            self.db.execute("INSERT INTO actions VALUES (?,?,?,?,?,?,?,?,?)",
+                            (nonce, row_target, action["type"], digest,
+                             status, code, stamp, stamp, action.get("id")))
+            if cancel:
+                return result(nonce, status, code)
         return None  # commit has returned before any terminal input is permitted
+
+    def dispatch(self, nonce, release=False):
+        old, new = ("reserved", "held") if release else ("held", "reserved")
+        with self.db:
+            return self.db.execute("UPDATE actions SET status=?,updated=? "
+                                   "WHERE nonce=? AND kind='send' AND status=?",
+                                   (new, self.time(), nonce, old)).rowcount == 1
 
     def stage(self, nonce, tid, submitting=False):
         previous, stage = ("pending_text", "submitting") if submitting else ("reserved", "pending_text")
@@ -189,7 +264,7 @@ class Ledger:
                 self.looks.popitem(last=False)
         with self.db:
             updated = self.db.execute("UPDATE actions SET status=?,code=?,updated=?,result_id=? "
-                                      "WHERE nonce=? AND status IN ('reserved','pending_text','submitting','queued')",
+                                      "WHERE nonce=? AND status IN ('reserved','held','pending_text','submitting','queued')",
                                       (record["status"], code, self.time(), record.get("id"), record["nonce"]))
             if updated.rowcount != 1:
                 raise RuntimeError("missing reservation")
@@ -198,26 +273,43 @@ class Ledger:
                                 (record["nonce"], json.dumps(record["engine"])))
 
     def drop(self, nonce):
-        """The assistant had only queued this message and threw it away."""
+        """The assistant had only queued this message and threw it away.
+        Only what nobody asked for is `late`: it follows a delivered result."""
         with self.db:
             updated = self.db.execute("UPDATE actions SET status='rejected',code='dropped',updated=? "
                                       "WHERE nonce=? AND kind='send' AND status='delivered'", (self.time(), nonce))
-        return self.lookup(nonce) if updated.rowcount else None
+            if not updated.rowcount and (nonce in self.unflushed or self.db.execute(
+                    "SELECT 1 FROM actions WHERE nonce=? AND kind='send' AND status='reserved'", (nonce,)).fetchone()):
+                # It came and went before the answer to the send. That answer must not say delivered.
+                self.early[nonce] = True
+                if len(self.early) > 64:
+                    self.early.popitem(last=False)
+        return dict(self.lookup(nonce), late=True) if updated.rowcount else None
 
     def dropped(self):
         """For a phone that was away when it happened."""
-        return [self.lookup(n) for n, in self.db.execute(
+        return [dict(self.lookup(n), late=True) for n, in self.db.execute(
             "SELECT nonce FROM actions WHERE status='rejected' AND code='dropped' AND updated>? ORDER BY rowid",
             (self.time() - 86_400_000,)).fetchall()]
 
     def complete(self, record, code, action):
         digest = self.digest(action)
+        if action.get("when"):
+            saved = self.lookup(record["nonce"], digest)
+            if saved and saved["status"] != "pending":
+                return saved  # send.cancel won while the last guard was running
+        early = self.early.pop(record["nonce"], None) and record["status"] == "delivered"
+        if early:
+            code = "dropped"
+            record = result(record["nonce"], "rejected", code, record.get("id"), kind="send")
         if action["type"] == "engine.set" and record["status"] == "queued":
             # Queued results have no wire code. Keep the agent for replay
             # of the same waiting message until the final result arrives.
             code = action["agent"]
         self.unflushed[record["nonce"]] = record, code, digest
         self.flush(record, code)
+        if early:
+            return record
 
     def flush(self, record, code):
         try:

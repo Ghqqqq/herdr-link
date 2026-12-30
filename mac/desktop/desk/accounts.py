@@ -21,6 +21,8 @@ NAMES=("Codex","Antigravity")
 PLANS={"pro":"Pro","promax":"Pro Max","pro_max":"Pro Max","business_premium":"Business Premium","plus":"Plus","business":"Business","free":"Free"}
 WEEK_ONLY={"pro","promax","pro_max","business_premium"}
 
+LOW=15      # percent. Below this an allowance is what one has to know about
+
 def weekly_only(row):
     return (row.get("provider")=="codex" and row.get("plan") in WEEK_ONLY and
             number(row["usage"].get("remainingPercent")) is not None and
@@ -83,6 +85,9 @@ def age(ts):
     if mins<60:return str(mins)+" 分钟前"
     if mins<1440:return str(mins//60)+" 小时前"
     return str(mins//1440)+" 天前"
+
+def resumes(due):
+    return dt.datetime.fromtimestamp(due).strftime("%H:%M")+" 恢复"
 
 def identity(value):
     try:return str(UUID(str(value)))
@@ -166,8 +171,16 @@ class Manager:
             for label,group in quotas.groups(a["usage"]):
                 due=stamp(group.get("resetsAt"))
                 left=None if due and due<=time.time() else number(group.get("remainingPercent"))
-                if label=="Gemini" or left is not None and left<100:rows.append((a,label,left))
+                if label=="Gemini" or left is not None and left<100 or self.short(a,label,left):rows.append((a,label,left))
         return rows
+    def short(self,a,label,left):
+        """(percent, when it starts anew) of the five hours, if they and not the week are what stops the work."""
+        usage=a["usage"] if a["provider"]=="codex" else next((g for name,g in quotas.groups(a["usage"]) if name==label),{})
+        n,due=number(usage.get("fiveHourRemainingPercent")),stamp(usage.get("fiveHourResetsAt"))
+        if n is None or n>=LOW or due and due<=time.time() or left is not None and left<=n:return None
+        return n,due
+    def low(self):
+        return any(a["active"] and (left is not None and left<LOW or self.short(a,label,left)) for a,label,left in self.weekly())
     def summary(self,room):
         rows=[r for r in self.weekly() if r[0]["active"]]
         if not rows:return "正在刷新" if self.refreshing else "额度"
@@ -176,11 +189,14 @@ class Manager:
         parts=[]
         for a,label,left in rows:
             name="Codex" if a["provider"]=="codex" else label
-            parts.append((name,"GPT" if name=="Claude 和 GPT" else name[0],pct(left) if left is not None else "—"))
-        short=" ".join(abbr+value for _,abbr,value in parts)
-        full=" ".join(name+" "+value for name,_,value in parts)
+            hours,due=self.short(a,label,left) or (None,0)
+            parts.append((name,"GPT" if name=="Claude 和 GPT" else name[0],pct(left) if left is not None else "—",hours,due))
+        short=" ".join(abbr+value+(f" 5h{hours}%" if hours is not None else "") for _,abbr,value,hours,_ in parts)
+        full=" ".join(name+" "+value+(f" 5 小时 {hours}%" if hours is not None else "") for name,_,value,hours,_ in parts)
+        until=" ".join(name+" "+value+(f" 5 小时 {hours}%"+(f" {resumes(due)}" if due else "") if hours is not None else "")
+                       for name,_,value,hours,due in parts)
         compact=short.replace("GPT","Claude/GPT")
-        forms=(full+" "+when,compact+" "+when,short+" "+when,short+when.replace(" ",""),full)
+        forms=(until+" "+when,full+" "+when,compact+" "+when,short+" "+when,short+when.replace(" ",""),full)
         return next((s for s in forms if width(s)<=room),short)
 
     def poll(self):

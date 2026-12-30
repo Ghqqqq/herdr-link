@@ -26,7 +26,8 @@ from backend import ABILITIES, Answer, Option, Question, Queued, Request, Target
 import codex_host
 import codex_sessions
 from codex_sessions import caption
-from wire import NONCE, Reject, encode, require
+import trouble
+from wire import NONCE, Reject, WaitTurn, encode, require
 
 LIMIT = 8 << 20
 TIMEOUT = 5
@@ -211,10 +212,14 @@ def _clipped(target):
     return "…" in title or name.endswith("...") or folder.endswith("...")
 
 
-def _folder(target, thread):
+def _folder_match(target, thread):
     folder = _caption(target).rpartition(" | ")[2]
     cwd = thread.get("cwd") or ""
-    return codex_sessions.folder_matches(cwd, folder)
+    return codex_sessions.folder_match(cwd, folder)
+
+
+def _folder(target, thread):
+    return _folder_match(target, thread) is True
 
 
 def _named(target, thread):
@@ -554,17 +559,84 @@ EVENTS = {
 WRITES = frozenset({"send", "files", "answer", "stop", "engine"})
 CALLS = {
     "initialize", "thread/loaded/list", "thread/read", "thread/resume", "thread/unsubscribe",
-    "thread/turns/list", "thread/queue/list", "thread/queue/add", "thread/settings/update", "turn/start", "turn/steer",
-    "turn/interrupt",
+    "thread/turns/list", "thread/queue/list", "thread/queue/add", "thread/queue/delete",
+    "thread/settings/update", "turn/start", "turn/steer", "turn/interrupt",
 }
 # Generated with codex-cli 0.180.0 and --experimental. See CODEX_SERVER.md.
-SCHEMA_DIGEST = "c2b5682e594eba35febe5be150c8641743888b2c7bd7ec2b3c9014f17db8d61c"
+SCHEMA_DIGEST = "badc82a27923cc8f415408a25647265253187914615852bb1362d9f5248dbc04"
+METHOD_DIGESTS = {}
 SCHEMA_TIMEOUT = 8
 SCHEMA_RETRY = 60
 _versions = {}
+_issues = {}
 _version_lock = threading.Lock()
 OPEN = "<send_user_message_question_reply>"
 CLOSE = "</send_user_message_question_reply>"
+
+
+def _method_digests(schema):
+    """Digest each selected method with its own params, response and reference graph."""
+    roots = {"ClientRequest": CALLS, "ClientNotification": {"initialized"},
+             "ServerRequest": REQUESTS, "ServerNotification": EVENTS | {"thread/started"}}
+    digests = {}
+    for kind, methods in roots.items():
+        union = schema["definitions"].get(kind) or {}
+        variants = {}
+        for variant in union.get("oneOf") or ():
+            prop = variant.get("properties") or {}
+            for method in (prop.get("method") or {}).get("enum") or ():
+                if method in methods and method not in variants:
+                    variants[method] = variant
+        for method, variant in variants.items():
+            pending = {"#/definitions/JSONRPCMessage"}
+            selected = {}
+
+            def collect(node):
+                if isinstance(node, list):
+                    return [collect(item) for item in node]
+                if not isinstance(node, dict):
+                    return node
+                if "$ref" in node:
+                    pending.add(node["$ref"])
+                return {k: collect(v) for k, v in node.items()
+                        if not (k == "description" and isinstance(v, str))}
+
+            if kind.endswith("Request"):
+                ref = (variant.get("properties") or {}).get("params", {}).get("$ref", "")
+                if ref.endswith("Params"):
+                    pending.add(ref.removesuffix("Params") + "Response")
+            selected[kind] = collect(variant)
+            while pending:
+                ref = pending.pop()
+                if ref in selected:
+                    continue
+                if not ref.startswith("#/definitions/"):
+                    selected[ref] = {"$invalid": ref}
+                    continue
+                node = schema
+                try:
+                    for key in ref[2:].split("/"):
+                        node = node[key.replace("~1", "/").replace("~0", "~")]
+                except (KeyError, TypeError):
+                    selected[ref] = {"$missing": ref}
+                    continue
+                selected[ref] = collect(node)
+            data = json.dumps(selected, sort_keys=True, separators=(",", ":"), allow_nan=False)
+            digests[method] = hashlib.sha256(data.encode()).hexdigest()
+    return digests
+
+
+def _changed_methods(schema):
+    try:
+        current = _method_digests(schema)
+    except (ValueError, TypeError, KeyError, AttributeError, RecursionError):
+        return ()
+    if METHOD_DIGESTS:
+        changed = [m for m, digest in METHOD_DIGESTS.items() if current.get(m) != digest]
+    else:
+        expected = CALLS | REQUESTS | EVENTS | {"initialized", "thread/started"}
+        changed = [m for m in expected if m not in current]
+    return tuple(sorted(changed))
 
 
 def _schema_digest(schema):
@@ -624,6 +696,7 @@ def _cli_matches(version):
     """Run on a worker thread. Never use the user's Codex home for schema generation."""
     cli = os.getenv("HERDR_LINK_CODEX") or "/opt/homebrew/bin/codex"
     deadline = time.monotonic() + SCHEMA_TIMEOUT
+    stage = "mismatch"
     with tempfile.TemporaryDirectory(prefix="herdr-schema-") as home:
         env = dict(HOME=home, CODEX_HOME=home, PATH=os.defpath + ":/opt/homebrew/bin")
 
@@ -633,14 +706,31 @@ def _cli_matches(version):
                                   timeout=deadline - time.monotonic()).stdout.strip()
 
         expected = ("codex-cli " + version).encode()
-        if run("--version") != expected:
+        try:
+            if run("--version") != expected:
+                _issues[version] = "mismatch", ("--version",)
+                return False
+            stage = "generate"
+            out = Path(home) / "schema"
+            run("app-server", "generate-json-schema", "--experimental", "--out", str(out))
+            stage = "mismatch"
+            if run("--version") != expected:  # an update raced generation
+                _issues[version] = "mismatch", ("--version",)
+                return False
+            stage = "generate"
+            with (out / "codex_app_server_protocol.schemas.json").open("rb") as f:
+                data = json.load(f)
+        except (OSError, subprocess.SubprocessError, ValueError, TypeError, RecursionError):
+            _issues[version] = stage, ("--version",) if stage == "mismatch" else ()
             return False
-        out = Path(home) / "schema"
-        run("app-server", "generate-json-schema", "--experimental", "--out", str(out))
-        if run("--version") != expected:  # an update raced generation
-            return False
-        with (out / "codex_app_server_protocol.schemas.json").open("rb") as f:
-            return _schema_digest(json.load(f)) == SCHEMA_DIGEST
+        try:
+            if _schema_digest(data) == SCHEMA_DIGEST:
+                _issues.pop(version, None)
+                return True
+        except (ValueError, TypeError, KeyError, AttributeError, RecursionError):
+            pass
+        _issues[version] = "schema", _changed_methods(data)
+        return False
 
 
 def _compatible_version(version):
@@ -653,7 +743,12 @@ def _compatible_version(version):
                 supported = _cli_matches(version)
             except (OSError, subprocess.SubprocessError, ValueError, TypeError, KeyError,
                     AttributeError, RecursionError):
+                _issues.setdefault(version, ("generate", ()))
                 supported = False
+            if supported:
+                _issues.pop(version, None)
+            else:
+                _issues.setdefault(version, ("schema", ()))
             _versions[version] = supported, time.monotonic() + SCHEMA_RETRY
         return supported
 
@@ -662,9 +757,13 @@ def _json(value):
     return encode(value).decode()
 
 
+class _TerminalOnly(ValueError):
+    """Intentionally left to the terminal (secret or over our own size limits)."""
+
+
 def _question(q, key, *, asynchronous=False):
     if q.get("isSecret"):
-        raise ValueError()
+        raise _TerminalOnly()
     options = []
     for n, o in enumerate(q.get("options") or ()):
         label = o if asynchronous else o["label"]
@@ -1018,10 +1117,12 @@ def _approval(method, p, edits):
         raise ValueError()
     note = "\n\n".join(filter(None, ("Environment: " + environment if environment else "", reason)))
     warning = "\n".join(dict.fromkeys(warnings))
-    if (not options or len(detail.encode()) > 4096 or len(title) > 160
+    if not options:
+        raise ValueError()
+    if (len(detail.encode()) > 4096 or len(title) > 160
             or max(len(note.encode()), len(warning.encode())) > 1024
             or any(len(o.label) > 512 or len(o.hint) > 1024 for o in options)):
-        raise ValueError()
+        raise _TerminalOnly()
     return (Question("decision", title, tuple(options), detail, note=note, warning=warning, diff=diff),), choices
 
 
@@ -1151,6 +1252,7 @@ class CodexBackend:
         self.echoes = {}
         self._pending = {}
         self._unknown = {}
+        self._unknown_methods = {}
         self._native_optional = {}
         self._handled_async = set()
         self._files = {}
@@ -1161,6 +1263,7 @@ class CodexBackend:
         self._compacting = False
         self._queue_changed = True
         self._has_queue = False
+        self._queue_list_issue = ()
         self._events = []
         self._ready = False
         self._published = None
@@ -1228,7 +1331,7 @@ class CodexBackend:
             can = can - {"stop"}
         if "thread/settings/update" in unavailable:
             can = can - {"engine"}
-        if not self._has_queue:
+        if not self._has_queue or "thread/queue/add" in unavailable:
             can = can - {"queue"}
         if self._plan and not self.turn and not self.requests:
             # Implement-this-plan is a TUI dialog, not a server request.
@@ -1258,6 +1361,29 @@ class CodexBackend:
             del self.server.backends[tid]
         current = (self.target, self.can, self.soon, self.state, self.turn, self.finished, self.queued,
                    tuple(self.requests), tuple(self.echoes.items()), self.terminal_request, self.terminal_optional, self.proposal)
+        if status := self.target.health:
+            status.see("launch", "send", True, key="launch")
+            status.see("connection", "send", True, key="connection")
+            if self.attached:
+                status.see("compatible", "send", True, key="compatible")
+                status.see("rpc", "send", True, key="scan")
+            bad_send = tuple(sorted(unavailable & {"turn/start", "turn/steer", "turn/interrupt"}))
+            status.see("rpc", "send", not bad_send, bad_send, key="rpc:send")
+            bad_model = "thread/settings/update" in unavailable
+            status.see("rpc", "model", not bad_model, ("thread/settings/update",) if bad_model else (), key="rpc:model")
+            if "thread/queue/add" in unavailable:
+                status.see("rpc", "queue", False, ("thread/queue/add",), key="queue:add")
+            else:
+                status.clear("queue:add")
+            if self._queue_list_issue:
+                status.see("rpc", "queue", False, self._queue_list_issue, key="queue:list")
+            elif self._has_queue:
+                status.see("rpc", "queue", True, key="queue:list")
+            # An MCP form can be one that only the terminal has ever shown.
+            # The ordinary questions are readable in every known version.
+            names = tuple(sorted({m for k, m in self._unknown_methods.items() if m in (COMMAND, FILE, INPUT, PERMISSIONS)
+                                  and (k in self._unknown or k in self._native_optional)}))
+            status.see("requests", "ask", not names, names, key="requests")
         if current != self._published:
             self._published = current
             self.server.changed(tid)
@@ -1306,11 +1432,19 @@ class CodexBackend:
                 raise ValueError()
         try:
             req, choices = _request(method, params, edits)
-        except (ValueError, TypeError, AttributeError, KeyError):
+        except _TerminalOnly:
             if method == INPUT and params.get("isBlocking") is False:
                 self._native_optional[key] = params.get("turnId")
             elif method != ASYNC:
                 self._unknown[key] = params.get("turnId")
+            return
+        except (ValueError, TypeError, AttributeError, KeyError):
+            if method == INPUT and params.get("isBlocking") is False:
+                self._native_optional[key] = params.get("turnId")
+                self._unknown_methods[key] = method
+            elif method != ASYNC:
+                self._unknown[key] = params.get("turnId")
+                self._unknown_methods[key] = method
             return
         self.requests[req.id] = req
         self._pending[req.id] = _Pending(method, key, choices)
@@ -1334,8 +1468,13 @@ class CodexBackend:
                 continue
             try:
                 updated, choices = _request(FILE, req.raw, edits)
+            except _TerminalOnly:
+                self._unknown[pending.key] = req.turn
+                self._remove(rid)
+                continue
             except (ValueError, TypeError, AttributeError, KeyError):
                 self._unknown[pending.key] = req.turn
+                self._unknown_methods[pending.key] = FILE
                 self._remove(rid)
                 continue
             if edits[2] or updated.questions != req.questions:
@@ -1439,10 +1578,12 @@ class CodexBackend:
                 self._add(method, key, p)
             else:
                 self._unknown[key] = p.get("turnId")
+                self._unknown_methods[key] = method
         elif method == "serverRequest/resolved":
             key = _id(p["requestId"])
             self._unknown.pop(key, None)
             self._native_optional.pop(key, None)
+            self._unknown_methods.pop(key, None)
             for rid, pending in list(self._pending.items()):
                 if pending.method != ASYNC and pending.key == key:
                     self._remove(rid, resolved=True)
@@ -1482,6 +1623,8 @@ class CodexBackend:
                     self._completed_plan = self._proposal
             self._unknown = {key: tid for key, tid in self._unknown.items() if tid != turn}
             self._native_optional = {key: tid for key, tid in self._native_optional.items() if tid != turn}
+            self._unknown_methods = {key: m for key, m in self._unknown_methods.items()
+                                     if key in self._unknown or key in self._native_optional}
             for rid, req in list(self.requests.items()):
                 if req.turn == turn:
                     self._remove(rid)
@@ -1511,14 +1654,18 @@ class CodexBackend:
         self._queue_changed = False
         try:
             rows = await _pages(self.connection, "thread/queue/list", threadId=self.conversation)
-        except Reject:
+        except Reject as exc:
             self._has_queue = False
             self.queued = ()
+            if ("thread/queue/list" in self.connection.unsupported
+                    or isinstance(exc, _Refusal) and exc.code in (-32601, -32602)):
+                self._queue_list_issue = ("thread/queue/list",)
         else:
             self.queued = tuple(Queued(_string(row["id"]),
                                        "\n".join(_string(i["text"]) for i in row["input"] if i["type"] == "text"),
                                        _nonce(row.get("clientUserMessageId"))) for row in rows)
             self._has_queue = True
+            self._queue_list_issue = ()
         self._publish()
 
     async def resume(self):
@@ -1616,13 +1763,17 @@ class CodexBackend:
                     or row.get("clientUserMessageId") != nonce):
                 self.connection.close()
                 raise Uncertain()
+            if self.target.health:
+                self.target.health.see("rpc", "queue", True, key="queue:add")
             self._queue_changed = True
             self.server.wake.set()
+            return "queue"
         elif turn:
             result = await self._effect("turn/steer", dict(params, expectedTurnId=turn))
             if result.get("turnId") != turn:
                 self.connection.close()
                 raise Uncertain()
+            return "turn"
         else:
             result = await self._effect("turn/start", params)
             started = result.get("turn")
@@ -1633,6 +1784,7 @@ class CodexBackend:
                 self.turn = started["id"]
                 self._active = True
                 self._publish()
+            return "new"
 
     def _check_send(self, ability):
         if self._compacting and not self.checking and ability in self.soon:
@@ -1646,22 +1798,88 @@ class CodexBackend:
             require(pending.method == ASYNC, "prompt_pending")
         require(not self._waiting and not self._unknown, "prompt_pending")
 
-    async def send(self, text, files, nonce):
+    async def send_next(self, text, files, nonce):
+        return await self.send(text, files, nonce, defer=True)
+
+    async def _wait_checking(self):
+        if self.checking:
+            end = time.monotonic() + 2.5
+            while self.attached and self.checking:
+                require(time.monotonic() < end, "changed")
+                await asyncio.sleep(.03)
+
+    async def recall(self, nonce):
+        require(isinstance(nonce, str) and NONCE.fullmatch(nonce), "invalid")
+        require("thread/queue/delete" not in self.connection.unsupported, "busy")
+        require(self.attached and not self.connection.writer.is_closing(), "offline")
+        require("queue" in self.can, "unavailable")
+        await self._wait_checking()
+        require(self.attached and not self.connection.writer.is_closing(), "offline")
+        require(not self.checking, "changed")
+        require("queue" in self.can, "unavailable")
+        client_id = "herdr-link:" + nonce
+        try:
+            rows = await _pages(self.connection, "thread/queue/list", threadId=self.conversation)
+            ids = list(dict.fromkeys(_string(row["id"]) for row in rows
+                                     if isinstance(row, dict) and row.get("clientUserMessageId") == client_id))
+        except _Refusal:
+            raise Reject("busy") from None
+        except Reject:
+            raise
+        except (EOFError, OSError):
+            raise Reject("offline") from None
+        except (TimeoutError, ValueError, KeyError, TypeError):
+            raise Reject("busy") from None
+        require(len(ids) == 1, "busy")
+        queued_id, = ids
+        await self._wait_checking()
+        await self._verify_client("queue")
+        require(self.attached and not self.connection.writer.is_closing(), "offline")
+        require(not self.checking, "changed")
+        require("queue" in self.can, "unavailable")
+        if before_write.get() is not None and not self._needs_focus() and self.server.alone:
+            require(await asyncio.to_thread(_still_shown, self.target, self.conversation), "changed")
+        try:
+            result = await self._effect("thread/queue/delete",
+                                        dict(threadId=self.conversation, queuedSubmissionId=queued_id))
+        except _Refusal:
+            raise Reject("busy") from None
+        deleted = result.get("deleted")
+        if type(deleted) is not bool:
+            self.connection.close()
+            raise Uncertain()
+        if not deleted:
+            raise Reject("busy")
+        self._queue_changed = True
+        self.server.wake.set()
+
+    async def send(self, text, files, nonce, *, defer=False):
         queue = retried = recheck = False
         delays = iter(BUSY_RETRY)
         ability = "files" if files else "send"
         try:
             async with asyncio.timeout(SEND_TIMEOUT):
                 while True:
+                    if defer and self._active and not self.turn:
+                        raise WaitTurn("busy")
                     await self._verify_client(ability)
                     if recheck and before_write.get() is not None and not self._needs_focus():
                         require(await asyncio.to_thread(_still_shown, self.target, self.conversation), "changed")
+                    if defer and self._active and not self.turn:
+                        raise WaitTurn("busy")
                     self._check_send(ability)
                     turn, revision = self.turn, self._revision
+                    if defer:
+                        require(not self.requests and self.state != "needs_you", "prompt_pending")
+                        queue = bool(turn)
+                        if queue and "queue" not in self.can:
+                            raise WaitTurn("busy")
                     self._writing = True
                     try:
                         return await self._send(text, files, "herdr-link:" + nonce, queue=queue)
                     except _Refusal as error:
+                        if defer and queue and error.code == -32601:
+                            raise WaitTurn("busy") from None
                         recheck = True
                         if str(error) == "busy":
                             delay = next(delays, None)
@@ -1798,6 +2016,10 @@ class CodexServer:
         self.alone = bool(codex_host.private("unix://" + self.path))
         self.unavailable = {}
         self._version_issue = ""
+        self._version = ""
+        self._compat_issue = None
+        self._conn_issue = None
+        self._scan_issue = None
         self.backends = {}
         self.wake = asyncio.Event()
         self._targets = {}
@@ -1823,7 +2045,15 @@ class CodexServer:
         version = match[1] if match and len(match[1]) <= 64 else "unknown"
         supported = (bool(re.fullmatch(r"0\.180\.[0-9]+", version)) or
                      version != "unknown" and await asyncio.to_thread(_compatible_version, version))
-        self._version_issue = "" if supported else "version " + version
+        self._version = version
+        if supported:
+            self._version_issue = ""
+            self._compat_issue = None
+            self._conn_issue = None
+        else:
+            self._version_issue = "version " + version
+            self._compat_issue = (("initialize", ("userAgent",)) if version == "unknown"
+                                  else _issues.get(version, ("schema", ())))
         self._explain()
         return supported
 
@@ -1831,6 +2061,26 @@ class CodexServer:
         old = self.unavailable
         self.unavailable = {tid: self._version_issue for tid, t in self._targets.items()
                             if self._version_issue and _explicit(t) != ""}
+        for tid, t in self._targets.items():
+            if not t.health or _explicit(t, known=True) == "":
+                continue
+            if self._version:
+                t.health.versioned(self._version)
+            if self._compat_issue:
+                stage, names = self._compat_issue
+                t.health.see(stage, "send", False, names, key="compatible")
+            elif self._version:
+                t.health.see("compatible", "send", True, key="compatible")
+            if self._conn_issue:
+                stage, names = self._conn_issue
+                t.health.see(stage, "send", False, names, key="connection")
+            elif self._version and not self._compat_issue:
+                t.health.see("connection", "send", True, key="connection")
+            if self._scan_issue:
+                stage, names = self._scan_issue
+                t.health.see(stage, "send", False, names, key="scan")
+            elif self._version and not self._compat_issue and not self._conn_issue and tid in self.backends:
+                t.health.see("rpc", "send", True, key="scan")
         for tid in old.keys() | self.unavailable.keys():
             if old.get(tid) != self.unavailable.get(tid):
                 self.changed(tid)
@@ -1906,6 +2156,10 @@ class CodexServer:
                 self.displays[tid] = current[tid], sid
         if not current:
             self._version_issue = ""
+            self._version = ""
+            self._compat_issue = None
+            self._conn_issue = None
+            self._scan_issue = None
         self._explain()
         known = {tid for tid, t in current.items() if _process(t) in self._known}
         # Revoke immediately. A held object can never write into a new pane.
@@ -2105,6 +2359,40 @@ class CodexServer:
         except (Reject, KeyError, OSError, ValueError, TypeError, TimeoutError, EOFError):
             return False
 
+    def _unreadable_title(self, target, metadata, targets):
+        title = _caption(target).strip()
+        if not title or not metadata:
+            return False
+        name, sep, folder = title.rpartition(" | ")
+        if not sep and (codex_sessions.folder_match(target.cwd, folder) is not False
+                        or any(_folder_match(target, r) is not False for r in metadata.values())):
+            return False
+        if any(_competes(target, r) for r in metadata.values()):
+            return False
+        raw_name = name if sep else title
+        name_clipped = "…" in raw_name or raw_name.endswith("...")
+        prefix = " ".join(raw_name.removesuffix("…").removesuffix("...").split())
+        if prefix:
+            clipped = _clipped(target)
+            for r in metadata.values():
+                match = _folder_match(target, r) if sep else True
+                if match is False or (not clipped and match is True):
+                    continue
+                texts = (r.get("name") or "", r.get("preview") or "",
+                         codex_sessions.plain_preview(r.get("preview") or ""))
+                if any(" ".join(normalize("NFC", s).split()).startswith(prefix) if name_clipped
+                       else " ".join(normalize("NFC", s).split()) == prefix for s in texts if s):
+                    return False
+        if self.alone:
+            return (len(targets) == 1 and time.monotonic() >= self._moving
+                    and any(_user_thread(r) and (r.get("name") or r.get("preview")) for r in metadata.values()))
+        # Herdr's session_id can still be the older one after /new, /fork or /resume.
+        return bool(not sep and not _clipped(target) and os.path.isabs(target.cwd)
+                    and target.session_id and target.session_id in metadata
+                    and "resume" not in target.argv
+                    and _user_thread(metadata[target.session_id])
+                    and (metadata[target.session_id].get("name") or metadata[target.session_id].get("preview")))
+
     async def _scan(self, connection):
         targets = self._targets
         revision = self._inventory_revision
@@ -2196,6 +2484,14 @@ class CodexServer:
             matches = {tid: sid for tid, sid in matches.items()
                        if _explicit(targets[tid]) == sid and _named(targets[tid], metadata[sid])}
         self._display(metadata, matches, only, restored)
+        for tid, target in targets.items():
+            if not target.health or _explicit(target, known=True) == "":
+                continue
+            if tid in matches or tid in self.displays:
+                target.health.see("title", "send", True, key="title")
+                target.health.see("launch", "send", True, key="launch")
+            elif self._unreadable_title(target, metadata, targets):
+                target.health.see("title", "send", False, ("title",), key="title")
         previous = {_process(b.target): sid for sid, b in self._subscriptions.items() if b._ready}
         for tid, target in targets.items():
             # A missing or clipped first title alone doesn't disprove resume.
@@ -2268,6 +2564,12 @@ class CodexServer:
                 and not any(b._closed or b.checking or b._queue_changed or b._active and not b.turn or b._check_plan()
                             for b in self._subscriptions.values()))
 
+    @staticmethod
+    def _protocol_error(exc):
+        if isinstance(exc, BaseExceptionGroup):
+            return any(CodexServer._protocol_error(item) for item in exc.exceptions)
+        return isinstance(exc, (ValueError, TypeError, KeyError, AttributeError))
+
     async def _run(self):
         delay = .25
         while True:
@@ -2276,18 +2578,31 @@ class CodexServer:
                 await self.wake.wait()
                 continue
             connection = None
+            stage = "connect"
             try:
                 async with asyncio.timeout(TIMEOUT):
                     reader, writer = await asyncio.open_unix_connection(self.path, limit=16384)
                     connection = _Connection(reader, writer, self._notify)
+                    stage = "upgrade"
                     await _upgrade(reader, writer)
                 async with asyncio.TaskGroup() as group:
                     reader_task = group.create_task(connection.listen())
                     heartbeat = group.create_task(connection.heartbeat())
+                    stage = "initialize"
                     await connection.initialize(self._compatible)
+                    stage = "rpc"
+                    if self._conn_issue:
+                        self._conn_issue = None
+                        self._explain()
                     while self._targets:
                         self.wake.clear()
-                        if await self._scan(connection):
+                        done = await self._scan(connection)
+                        if self._scan_issue:
+                            self._scan_issue = None
+                            for t in self._targets.values():
+                                if t.health and _explicit(t, known=True) != "":
+                                    t.health.see("rpc", "send", True, key="scan")
+                        if done:
                             # Nothing is missing. New, renamed and closed threads,
                             # a title and a queue change all wake us.
                             delay = .25
@@ -2302,9 +2617,17 @@ class CodexServer:
                             delay = .25
                     reader_task.cancel()
                     heartbeat.cancel()
-            except Exception:
+            except Exception as exc:
                 # Optional service. Never log RPC bodies, errors, account or socket paths.
-                pass
+                if stage == "upgrade":
+                    self._conn_issue = "upgrade", ()
+                    self._explain()
+                elif stage == "initialize" and not self._compat_issue:
+                    self._conn_issue = "initialize", ("initialize",)
+                    self._explain()
+                elif stage == "rpc" and self._protocol_error(exc):
+                    self._scan_issue = "rpc", ()
+                    self._explain()
             finally:
                 if connection:
                     connection.close()
@@ -2319,6 +2642,7 @@ async def grant(address, sid, cwd):
     what it was started with, whatever the server's own default is, and the
     terminal may not say so for a server. False: start it the other way."""
     writer = listen = None
+    version = "unknown"
     try:
         async with asyncio.timeout(TIMEOUT):
             reader, writer = await asyncio.open_unix_connection(codex_host.private(address), limit=16384)
@@ -2327,14 +2651,23 @@ async def grant(address, sid, cwd):
             listen = asyncio.create_task(connection.listen())
 
             async def known(agent):
+                nonlocal version
+                match = (re.match(r"^[^ /]+/([0-9]+\.[0-9]+\.[0-9]+(?:[-+][a-zA-Z0-9.+-]+)?)(?: |$)", agent)
+                         if isinstance(agent, str) else None)
+                if match and len(match[1]) <= 64:
+                    version = match[1]
                 return True
 
             await connection.initialize(known)
             result = await connection.rpc("thread/resume", dict(threadId=sid, cwd=cwd, excludeTurns=True, approvalPolicy="never",
                                                                 sandbox="danger-full-access"))
-            return (result.get("approvalPolicy") == "never" and result["sandbox"]["type"] == "dangerFullAccess"
-                    and os.path.samefile(cwd, result["cwd"]))
+            ok = (result.get("approvalPolicy") == "never" and result["sandbox"]["type"] == "dangerFullAccess"
+                  and os.path.samefile(cwd, result["cwd"]))
+            if not ok:
+                trouble.health("codex", version, "send", "grant", ("thread/resume",))
+            return ok
     except (OSError, ValueError, KeyError, TypeError, EOFError, TimeoutError, Reject, Uncertain):
+        trouble.health("codex", version, "send", "grant", ("thread/resume",))
         return False
     finally:
         if writer:

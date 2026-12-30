@@ -16,6 +16,7 @@ struct PromptAnswers: View {
     @Binding var confirming: Prompt.Option?
     @Environment(AppModel.self) private var app
     @Environment(\.promptFloor) private var floor
+    @Environment(\.isCalmRequest) private var isCalm
     @State private var opened: Prompt.ID?
     /// Where the main buttons stand inside of the card.
     @State private var shelf: CGFloat = 0
@@ -26,6 +27,8 @@ struct PromptAnswers: View {
 
     private var choices: PromptChoices { PromptChoices(prompt) }
     private var isInbox: Bool { spot.place == .inbox }
+    /// Every answer but the main one, in the light of its card.
+    private var side: PillStyle.Kind { isCalm ? .raised : .lit }
 
     var body: some View {
         Group {
@@ -78,7 +81,7 @@ struct PromptAnswers: View {
                     Text(verbatim: "显示剩下的 \(lines) 行").fixedSize(horizontal: false, vertical: true)
                 }
             }
-            .buttonStyle(.pill(.lit)).accessibilityIdentifier("unfold-\(card.id)")
+            .buttonStyle(.pill(side)).accessibilityIdentifier("unfold-\(card.id)")
             hint(prompt.kind == .approval || prompt.kind == .plan ? "看完才能批准" : "看完才能回答")
         }
     }
@@ -90,14 +93,14 @@ struct PromptAnswers: View {
                 hint("窗口里只显示了部分问题，请到终端里回答")
                 terminal("打开终端")
             } else if prompt.kind == .plan, isInbox {
-                Button("打开会话看计划") { app.router.open(card.id) }.buttonStyle(.pill(.lit)).accessibilityIdentifier("openPlan-\(card.id)")
+                Button("打开会话看计划") { app.router.open(card.id) }.buttonStyle(.pill(side)).accessibilityIdentifier("openPlan-\(card.id)")
                 hint("看过计划再回答")
             } else {
                 terminal("在终端里查看")
                 hint(prompt.kind == .plan ? "手机上没有完整的计划" : "手机没有收到具体内容")
             }
             if prompt.kind == .plan || prompt.kind == .approval, let reject = choices.reject {
-                pill(prompt.kind == .plan ? "继续规划" : "拒绝", .lit, by: "reject") { answer(.option(reject.id), by: "reject") }
+                pill(prompt.kind == .plan ? "继续规划" : "拒绝", side, by: "reject") { answer(.option(reject.id), by: "reject") }
                     .disabled(blocked != nil)
                     .accessibilityIdentifier("reject-\(card.id)")
                     .background { CardProbe(watch: watch, part: .buttons, mark: mark, decisions: app.decisions) }
@@ -106,7 +109,7 @@ struct PromptAnswers: View {
     }
 
     private func terminal(_ title: String) -> some View {
-        Button(title) { app.router.open(card.id, terminal: true) }.buttonStyle(.pill(.lit)).accessibilityIdentifier("terminal-\(card.id)")
+        Button(title) { app.router.open(card.id, terminal: true) }.buttonStyle(.pill(side)).accessibilityIdentifier("terminal-\(card.id)")
     }
 
     private func hint(_ text: String) -> some View {
@@ -194,17 +197,17 @@ struct PromptAnswers: View {
     private func decide(_ choices: PromptChoices) -> some View {
         Proportional(ratio: 1.7) {
             if let reject = choices.reject {
-                pill(choices.label(reject, in: prompt), .lit, by: "reject") { answer(.option(reject.id), by: "reject") }
+                pill(choices.label(reject, in: prompt), side, by: "reject") { answer(.option(reject.id), by: "reject") }
                     .disabled(blocked != nil)
                     .accessibilityHint(OptionWords.meaning(reject) ?? "")
                     .accessibilityIdentifier("reject-\(card.id)")
             } else if prompt.kind == .plan, prompt.freeText {
-                Button("说说怎么改", action: startWriting).buttonStyle(.pill(.lit)).accessibilityIdentifier("write-\(card.id)")
+                Button("说说怎么改", action: startWriting).buttonStyle(.pill(side)).accessibilityIdentifier("write-\(card.id)")
                     .disabled(isSilent)
             }
             if let accept = choices.accept {
                 let word = prompt.kind == .choice ? "提交" : "批准"
-                pill(blocked.map { $0 + word } ?? choices.label(accept, in: prompt), .lamp, by: "accept") { answer(.option(accept.id), by: "accept") }
+                pill(blocked.map { $0 + word } ?? choices.label(accept, in: prompt), isCalm ? .ink : .lamp, by: "accept") { answer(.option(accept.id), by: "accept") }
                     .disabled(blocked != nil)
                     .accessibilityHint(OptionWords.meaning(accept) ?? "")
                     .accessibilityIdentifier("approve-\(card.id)")
@@ -214,8 +217,8 @@ struct PromptAnswers: View {
 
     private func confirm(_ option: Prompt.Option) -> some View {
         HStack(spacing: Space.s) {
-            Button("返回") { open { confirming = nil } }.buttonStyle(.pill(.lit)).accessibilityIdentifier("widerBack")
-            pill(blocked.map { $0 + "确认" } ?? (option.role == .acceptMore ? "确认允许" : "确认"), .lit, by: "confirm") { answer(.option(option.id), asking: option, by: "confirm") }
+            Button("返回") { open { confirming = nil } }.buttonStyle(.pill(side)).accessibilityIdentifier("widerBack")
+            pill(blocked.map { $0 + "确认" } ?? (option.role == .acceptMore ? "确认允许" : "确认"), side, by: "confirm") { answer(.option(option.id), asking: option, by: "confirm") }
                 .disabled(blocked != nil)
                 .accessibilityIdentifier("widerConfirm")
         }
@@ -290,7 +293,7 @@ struct PromptAnswers: View {
         let none = card.takesEveryTick ? word == "下一题" ? "都不选，下一题" : "都不选，提交" : "至少选一项"
         let title = blocked.map { $0 + "提交" } ?? (fixed ? word : ids.isEmpty ? none : word == "下一题" ? "选好 \(ids.count) 项，下一题" : "提交 \(ids.count) 项")
         let isReady = blocked == nil && (fixed ? choices.submit != nil : !ids.isEmpty || card.takesEveryTick)
-        return pill(title, isReady ? .ink : .lit, by: "submit") {
+        return pill(title, isReady ? .ink : side, by: "submit") {
             if fixed, let submit = choices.submit { answer(.option(submit.id), by: "submit") } else { answer(.options(ids), by: "submit") }
         }
         .disabled(!isReady)
@@ -301,7 +304,7 @@ struct PromptAnswers: View {
 
     private var write: some View {
         Button(prompt.options.isEmpty ? "写回答" : "写别的", action: startWriting)
-            .buttonStyle(.pill(.lit)).accessibilityIdentifier("write-\(card.id)")
+            .buttonStyle(.pill(side)).accessibilityIdentifier("write-\(card.id)")
     }
 
     private func startWriting() {
@@ -328,6 +331,7 @@ private struct OptionTile: View {
     let tall: Bool
     var nudge: Nudge?
     @Environment(\.isEnabled) private var enabled
+    @Environment(\.isCalmRequest) private var isCalm
 
     var body: some View {
         let label = OptionWords.recommended(OptionWords.label(option))
@@ -355,7 +359,7 @@ private struct OptionTile: View {
         .overlay(alignment: .leading) { if let nudge { NudgeText(nudge: nudge) } }
         .padding(.horizontal, 14).padding(.vertical, Space.s)
         .frame(maxWidth: .infinity, minHeight: tall ? 56 : 48, alignment: .leading)
-        .background(Tone.litFill, in: RoundedRectangle.soft(Radius.option))
+        .background(isCalm ? Tone.raised : Tone.litFill, in: RoundedRectangle.soft(Radius.option))
         .accessibilityElement(children: .ignore)
         .accessibilityLabel([label.text, label.isRecommended ? "推荐" : nil, OptionWords.hint(option, in: prompt)].compactMap { $0 }.joined(separator: "，"))
         .accessibilityAddTraits(ticked == true ? .isSelected : [])
@@ -403,6 +407,8 @@ private struct Confirmation: View {
 extension EnvironmentValues {
     /// Lower edge of the part of the window in which the conversation can be seen.
     @Entry var promptFloor: CGFloat = .infinity
+    /// The assistant does not wait for this answer, so nothing on the card is warm.
+    @Entry var isCalmRequest = false
 }
 
 /// Lifts the buttons of a request to the lower edge of the conversation while
@@ -427,12 +433,14 @@ private struct Sticky: ViewModifier {
 private struct Shelf: View {
     let shelf: CGFloat
     let floor: CGFloat
+    @Environment(\.isCalmRequest) private var isCalm
     var body: some View {
+        let ground = isCalm ? Tone.surface : Tone.lit
         Color.clear
             .overlay {
                 VStack(spacing: 0) {
-                    LinearGradient(colors: [Tone.lit.opacity(0), Tone.lit], startPoint: .top, endPoint: .bottom).frame(height: 22)
-                    Tone.lit
+                    LinearGradient(colors: [ground.opacity(0), ground], startPoint: .top, endPoint: .bottom).frame(height: 22)
+                    ground
                 }
                 .padding(.top, -30).padding(.bottom, -Space.m - 1).padding(.horizontal, -Space.l)
             }

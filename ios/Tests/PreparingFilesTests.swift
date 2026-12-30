@@ -1,4 +1,5 @@
 import UIKit
+import UniformTypeIdentifiers
 import XCTest
 @testable import HerdrLink
 
@@ -131,6 +132,87 @@ import XCTest
             ShotLine.release(ShotLine.key(shot, chat))
         }
         XCTAssertEqual(rig.current.sent("feed.picture").map { $0.size?.rawValue }, ["small", "full", "small", "full"])
+    }
+
+    func testShareUsesOnlyTheDisplayedPicture() async throws {
+        let bytes = try XCTUnwrap(UIGraphicsImageRenderer(size: CGSize(width: 4, height: 5)).image { $0.fill(CGRect(x: 0, y: 0, width: 4, height: 5)) }.jpegData(compressionQuality: 0.8))
+        var source: Data? = bytes
+        var asks = 0
+        let page = PictureViewer.Page(id: "chart", first: { nil }, data: {
+            asks += 1
+            return try XCTUnwrap(source)
+        })
+        let shown = try await page.load()
+        source = nil
+        XCTAssertEqual(shown.export.data, bytes)
+        XCTAssertEqual(try shown.export.jpegBytes(), bytes)
+        if #available(iOS 18.2, *) {
+            let exported = try await shown.export.exported(as: .jpeg)
+            XCTAssertEqual(exported, bytes)
+        }
+        let decodedOffline = try await shown.export.decode()
+        XCTAssertEqual(decodedOffline.width, shown.image.width)
+        XCTAssertEqual(asks, 1)
+        let png = try XCTUnwrap(UIImage(cgImage: shown.image).pngData())
+        source = png
+        let reopened = try await page.load()
+        XCTAssertEqual(reopened.export.data, png)
+        if #available(iOS 18.2, *) {
+            let exportedPNG = try await reopened.export.exported(as: .png)
+            XCTAssertEqual(exportedPNG, png)
+        }
+        XCTAssertNotEqual(reopened.export.data, shown.export.data)
+        XCTAssertEqual(asks, 2)
+        // Non-standard image types still export cleanly as JPEG instead of failing Transferable.
+        let fallback = PictureExport(data: png, type: .tiff)
+        let converted = try fallback.jpegBytes()
+        XCTAssertTrue(converted.starts(with: [0xFF, 0xD8]))
+        if #available(iOS 18.2, *) {
+            let exportedFallback = try await fallback.exported(as: .jpeg)
+            XCTAssertTrue(exportedFallback.starts(with: [0xFF, 0xD8]))
+        }
+    }
+
+    func testNamedChartSharesDisplayedBytesOfflineAndRefetchesOnReopen() async throws {
+        let rig = Rig(), (store, chat) = try open(rig)
+        defer { withExtendedLifetime(store) {} }
+        let shot = Shot(item: UUID().uuidString, path: "./chart.png")
+        let firstBytes = try XCTUnwrap(UIGraphicsImageRenderer(size: CGSize(width: 8, height: 4)).image {
+            UIColor.red.setFill(); $0.fill(CGRect(x: 0, y: 0, width: 8, height: 4))
+        }.jpegData(compressionQuality: 0.8))
+        let secondBytes = try XCTUnwrap(UIGraphicsImageRenderer(size: CGSize(width: 12, height: 6)).image {
+            UIColor.blue.setFill(); $0.fill(CGRect(x: 0, y: 0, width: 12, height: 6))
+        }.jpegData(compressionQuality: 0.8))
+        var current = firstBytes
+        let attach: (TestChannel) -> Void = { [weak rig] socket in
+            socket.onWrite = { request in
+                guard request.type == "feed.picture", let rig else { return }
+                let reply = HostMessage(type: "feed.picture", id: rig.id, nonce: request.nonce, jpeg: current.base64EncodedString())
+                Task { @MainActor in socket.emit(reply) }
+            }
+        }
+        attach(rig.current)
+        let page = PictureViewer.Page(id: shot.id, first: { nil }, data: { try await ShotLine.bytes(shot, in: chat) })
+        let shown = try await page.load()
+        XCTAssertEqual(rig.sockets.flatMap { $0.sent("feed.picture") }.count, 1)
+        // Chart changes on the Mac and the phone goes offline: sharing keeps the displayed bytes.
+        current = secondBytes
+        rig.current.closed?(nil)
+        XCTAssertEqual(shown.export.data, firstBytes)
+        if #available(iOS 18.2, *) {
+            let exported = try await shown.export.exported(as: .jpeg)
+            XCTAssertEqual(exported, firstBytes)
+        }
+        _ = try await shown.export.decode()
+        XCTAssertEqual(rig.sockets.flatMap { $0.sent("feed.picture") }.count, 1)
+        // Reopening once back online fetches the new chart fresh.
+        attach(rig.current)
+        rig.current.emit(HostMessage(type: "welcome", features: ["web", "files", "feed.picture"]))
+        rig.current.inbox([rig.card()])
+        rig.current.snapshot(rig.id)
+        let reopened = try await page.load()
+        XCTAssertEqual(reopened.export.data, secondBytes)
+        XCTAssertEqual(rig.sockets.flatMap { $0.sent("feed.picture") }.count, 2)
     }
 
     func testNamedPhotosAndExplicitTextPaths() throws {

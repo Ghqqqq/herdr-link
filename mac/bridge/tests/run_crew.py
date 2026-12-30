@@ -739,11 +739,12 @@ class CrewTests(unittest.TestCase):
         self.assertEqual([w["id"] for w in reader.poll()["workers"]], ["job-other"])
         self.job("torn", status="completed")
         self.assertEqual(len(reader.poll()["workers"]), 2)
+        # Half written: what was known stays, so nothing new is said.
         path.write_bytes(b"{")
-        self.assertEqual(len(reader.poll()["workers"]), 1)
         self.assertIsNone(reader.poll())
-        self.job("torn", status="completed", result={"structured": {"summary": []}})
-        self.assertEqual(len(reader.poll()["workers"]), 2)
+        self.assertIsNone(reader.poll())
+        self.job("torn", status="failed", result={"structured": {"summary": []}})
+        self.assertEqual(worker(reader.poll(), "job-torn")["state"], "failed")
         path.rename(self.home / "retired.json")
         self.assertEqual(len(reader.poll()["workers"]), 1)
 

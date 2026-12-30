@@ -72,8 +72,8 @@ struct SettingsPanel: View {
                 phone.sky = .init(rawValue: $0) ?? .sessions
             }
             WayRow(name: "常用语", value: Phrases.summary(app.phone.phrases), id: "settingsPhrases") { editsPhrases = true }
-            ChoiceRow(name: "通知", value: phone.notices.rawValue, choices: Herald.Choice.allCases.map { .init(id: $0.rawValue, label: $0.name) }, id: "notices") {
-                phone.notices = .init(rawValue: $0) ?? .waiting
+            ChoiceRow(name: "通知", note: phone.notices.about, value: phone.notices.rawValue, choices: Herald.Choice.allCases.map { .init(id: $0.rawValue, label: $0.name) }, id: "notices") {
+                phone.notices = .init(rawValue: $0) ?? .trouble
                 Task { await app.herald.ask(); isDenied = await app.herald.isDenied() }
             }
             .task(id: app.isBehind) { isDenied = await app.herald.isDenied() }
@@ -205,6 +205,8 @@ private struct SettingsGroup<Content: View>: View {
 /// A setting with a few values. The list of them opens in place.
 private struct ChoiceRow: View {
     let name: String
+    /// What the chosen value means.
+    var note: String?
     let value: String
     let choices: [MacLook.Choice]
     let id: String
@@ -212,13 +214,13 @@ private struct ChoiceRow: View {
 
     var body: some View {
         let label = choices.first { $0.id == value }?.label ?? value
-        StillMenu(state: [value, choices]) {
+        StillMenu(state: [value, choices, note]) {
             Picker(name, selection: Binding { value } set: { if $0 != value { choose($0); Haptic.tick.play() } }) {
                 ForEach(choices) { Text($0.label).tag($0.id) }
             }
-        } face: { RowFace(name: name, value: label, sign: "chevron.up.chevron.down") }
+        } face: { RowFace(name: name, note: note, value: label, sign: "chevron.up.chevron.down") }
             .equatable().hairline()
-            .accessibilityLabel(name).accessibilityValue(label).accessibilityIdentifier("setting-\(id)")
+            .accessibilityLabel(name).accessibilityValue(label).accessibilityHint(note ?? "").accessibilityIdentifier("setting-\(id)")
     }
 }
 
@@ -241,15 +243,19 @@ private struct WayRow: View {
 private struct RowFace: View {
     var kind: AgentKind?
     let name: String
+    var note: String?
     let value: String
     let sign: String
 
     var body: some View {
         HStack(spacing: Space.m) {
             if let kind { AnimalView(kind: kind, pose: .rest, cell: 2) }
-            ViewThatFits(in: .horizontal) {
-                HStack(spacing: Space.m) { title; Spacer(minLength: 0); worth }
-                VStack(alignment: .leading, spacing: 0) { title; worth }.frame(maxWidth: .infinity, alignment: .leading)
+            VStack(alignment: .leading, spacing: 0) {
+                ViewThatFits(in: .horizontal) {
+                    HStack(spacing: Space.m) { title; Spacer(minLength: 0); worth }
+                    VStack(alignment: .leading, spacing: 0) { title; worth }.frame(maxWidth: .infinity, alignment: .leading)
+                }
+                if let note { Text(note).role(.note).foregroundStyle(Tone.dim).multilineTextAlignment(.leading).fixedSize(horizontal: false, vertical: true) }
             }
             Image(systemName: sign).font(.system(size: 13, weight: .semibold)).foregroundStyle(Tone.dim)
         }

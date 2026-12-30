@@ -43,6 +43,21 @@ class ApiError(Exception):
     pass
 
 
+class ProtocolError(OSError):
+    def __init__(self, stage, field):
+        self.stage, self.field = stage, field
+
+
+class ReadChanged(Reject):
+    def __init__(self, field, code="unavailable"):
+        super().__init__(code)
+        self.field = field
+
+
+class Panes(dict):
+    version = None
+
+
 def request(method, params):
     return encode(dict(id="link", method=method, params=params)) + b"\n"
 
@@ -50,11 +65,14 @@ def request(method, params):
 def unpack(raw):
     if not raw.endswith(b"\n"):
         raise OSError()
-    message = json.loads(raw)
-    if message.get("error"):
+    try:
+        message = json.loads(raw)
+    except (ValueError, RecursionError):
+        raise ProtocolError("response", "result") from None
+    if isinstance(message, dict) and isinstance(message.get("error"), dict) and message["error"]:
         raise ApiError(message["error"].get("code"))
-    if not isinstance(message.get("result"), dict):
-        raise OSError()
+    if not isinstance(message, dict) or not isinstance(message.get("result"), dict):
+        raise ProtocolError("response", "result")
     return message["result"]
 
 
@@ -78,28 +96,77 @@ async def subscribe(ids):
     try:
         writer.write(request("events.subscribe", dict(subscriptions=subs)))
         await writer.drain()
-        response = unpack(await asyncio.wait_for(reader.readline(), 2))
+        try:
+            response = unpack(await asyncio.wait_for(reader.readline(), 2))
+        except ApiError as exc:
+            if exc.args and exc.args[0] == "pane_not_found":
+                raise
+            raise ProtocolError("events", "events.subscribe") from None
+        except ProtocolError:
+            raise ProtocolError("events", "result") from None
         if response.get("type") != "subscription_started":
-            raise OSError()
+            raise ProtocolError("events", "type")
+        reader.herdr_version = response.get("version")
         return reader, writer
     except BaseException:
         writer.close()
         raise
 
 
-def snapshot(timeout=2.5, previous=None):
-    obj = api("session.snapshot", timeout=timeout)["snapshot"]
-    panes = _panes(obj)
-    for tid, (kind, look) in list(shown.items()):
-        if (p := panes.get(tid)) and p["kind"] == kind and (sid := look()):
-            ref = session_ref(p) or dict(source=_RESUME[kind][1], agent=kind)
-            p["agent_session"] = dict(ref, kind="id", value=sid)
-            p["shown"] = True
+def _shown(p, kind, look):
+    if p["kind"] == kind and (sid := look()):
+        ref = session_ref(p) or dict(source=_RESUME[kind][1], agent=kind)
+        p["agent_session"] = dict(ref, kind="id", value=sid)
+        p["shown"] = True
+        _seen.pop(_process_key(p), None)
+
+
+def _has_codex_state(tid):
+    if tid in codex_sessions._claims:
+        return True
+    with codex_sessions._lock:
+        return any(key[0] == tid for key in codex_sessions._windows)
+
+
+def snapshot(timeout=2.5, previous=None, *, target=None):
+    try:
+        result = api("session.snapshot", timeout=timeout)
+    except (ApiError, ProtocolError):
+        raise ProtocolError("sessions", "session.snapshot") from None
+    try:
+        obj = result["snapshot"]
+        panes = _panes(obj)
+        panes.version = obj.get("version") or result.get("version")
+    except (AttributeError, TypeError, ValueError, KeyError) as exc:
+        field = exc.args[0] if isinstance(exc, KeyError) and exc.args else "snapshot"
+        raise ProtocolError("sessions", field if field in ("pane_id", "terminal_id", "panes") else "snapshot") from None
     # A new occupant can start inside the two-second display cache.
     for key in list(_seen):
         p = panes.get(key[0])
         if not p or _process_key(p) != key or p["agent_session"]:
             _seen.pop(key, None)
+    checks = shown.copy()
+    if target is not None and previous is None and not _has_codex_state(target):
+        direct = panes.get(target)
+        if direct is None:
+            return {}
+        ref = session_ref(direct)
+        if check := checks.pop(target, None):
+            _shown(direct, *check)
+        # After /resume the process can disagree with Herdr's last id.
+        if not direct["launch_pending"] and (direct["kind"] == "shell" or ref and direct["agent_session"] == ref):
+            if direct["kind"] == "codex":
+                # A provider retry still needs repair()'s competing-title veto.
+                def title(p):
+                    return codex_sessions.caption(p.get("terminal_title_stripped") or p.get("terminal_title"))
+
+                name = title(direct)
+                if any(p is not direct and p["kind"] == "codex" and title(p) == name for p in panes.values()):
+                    direct["codex_competing"] = True
+            return {target: direct}
+    for tid, check in checks.items():
+        if p := panes.get(tid):
+            _shown(p, *check)
     for p in panes.values():
         if p["kind"] in _RESUME and not p["agent_session"]:
             p["argv_group"], p["argv_session"] = _resumed(p)
@@ -200,19 +267,26 @@ def _panes(obj):
     tabs = {t["tab_id"]: t.get("label") for t in obj.get("tabs", [])}
     rects = {p["pane_id"]: p["rect"] for layout in obj.get("layouts", [])
              for p in layout.get("panes", [])}
-    panes = {}
+    panes = Panes()
+    if not isinstance(obj["panes"], list):
+        raise ProtocolError("sessions", "panes")
+    ids = set()
     for p in obj["panes"]:
         tid = p.get("terminal_id")
+        if not isinstance(tid, str) or not TERMINAL.fullmatch(tid):
+            raise ProtocolError("sessions", "terminal_id")
+        if not isinstance(p.get("pane_id"), str) or not p["pane_id"] or p["pane_id"] in ids:
+            raise ProtocolError("sessions", "pane_id")
+        ids.add(p["pane_id"])
         tokens = p.get("tokens") or {}
-        if (not TERMINAL.fullmatch(tid or "") or tokens.get("hd_home") == "1"
-                or _live(p, agents.get(p.get("pane_id"), {}), tokens, tid)):
+        if tokens.get("hd_home") == "1" or _live(p, agents.get(p.get("pane_id"), {}), tokens, tid):
             continue
         if p.get("label") == "Herdr · 首页" or (HOME_PANE and p["pane_id"] == HOME_PANE):
             continue
         pid = p["pane_id"]
         agent = agents.get(pid, {})
         if agent.get("terminal_id", tid) != tid:
-            raise OSError()
+            raise ProtocolError("sessions", "terminal_id")
         raw = (p.get("agent") or agent.get("agent") or "").lower()
         name = ALIASES.get(raw, raw)
         p["kind"] = name if name in AGENTS else "shell"
@@ -233,13 +307,13 @@ def _panes(obj):
         cwd = p.get("foreground_cwd") or p.get("cwd") or str(HOME)
         p["project"] = os.path.normpath(cwd) if cwd.startswith("/") else str(HOME)
         if tid in panes:
-            raise OSError()
+            raise ProtocolError("sessions", "terminal_id")
         panes[tid] = p
     return panes
 
 
 def resolve(tid):
-    p = snapshot().get(tid)
+    p = snapshot(target=tid).get(tid)
     if p is None:
         raise Reject("gone")
     return p
@@ -314,10 +388,22 @@ def state(p):
 def read(p, source, lines, *, timeout=2.5):
     # ANSI is passive even for alternate-screen programs. Derive plain text from
     # the same frame so the parser never compares two different screens.
-    obj = api("pane.read", pane_id=p["pane_id"], source=source, timeout=timeout,
-              format="ansi", lines=lines)["read"]
-    require(obj.get("pane_id", p["pane_id"]) == p["pane_id"] and
-            obj.get("source", source) == source and obj.get("format") == "ansi", "unavailable")
+    try:
+        obj = api("pane.read", pane_id=p["pane_id"], source=source, timeout=timeout,
+                  format="ansi", lines=lines).get("read")
+    except ProtocolError:
+        raise ReadChanged("result") from None
+    except ApiError as exc:
+        if exc.args and exc.args[0] in ("method_not_found", "invalid_params", -32601, -32602):
+            raise ReadChanged("pane.read") from None
+        raise
+    if not isinstance(obj, dict):
+        raise ReadChanged("read")
+    for key, value in (("pane_id", p["pane_id"]), ("source", source), ("format", "ansi")):
+        if obj.get(key, value if key != "format" else None) != value:
+            raise ReadChanged(key)
+    if not isinstance(obj.get("text"), str):
+        raise ReadChanged("text")
     return obj
 
 
@@ -408,23 +494,39 @@ def project_labels(p):
     return dict(folder=Path(folder).name[:58], path=folder if len(folder) <= 200 else "…" + folder[-199:])
 
 
+def codex_present():
+    try:
+        return Path(CODEX).resolve(strict=True).is_file()
+    except (OSError, ValueError):
+        return False
+
+
+def codex_flags():
+    """Separate flag checks cached by executable identity."""
+    try:
+        path = Path(CODEX).resolve(strict=True)
+        st = path.stat()
+        return set(_codex_flags(str(path), st.st_dev, st.st_ino, st.st_mtime_ns, st.st_size))
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return set()
+
+
+@lru_cache(maxsize=4)
+def _codex_flags(path, device, inode, modified, size):
+    result = subprocess.run([path, "--help"], stdin=subprocess.DEVNULL, capture_output=True, timeout=3,
+                            env=dict(PATH=os.defpath + ":/opt/homebrew/bin", HOME=str(HOME)))
+    if getattr(result, "returncode", 0) != 0:
+        return frozenset()
+    text = result.stdout.decode("utf-8", "replace")
+    return frozenset(flag for flag in ("--no-daemon", "--remote", "--listen")
+                     if re.search(rf"^[ \t]+(?:-[a-zA-Z0-9],[ \t]+)?{re.escape(flag)}(?=$|[ \t=,])", text, re.M))
+
+
 def codex_switches():
     """Codex 0.180 leaves its work to one server for all terminals. Then its hook
     runs there, doesn't know the pane, and Herdr never learns which conversation
     it is. Older versions have no such server and no such switch."""
-    try:
-        path = Path(CODEX).resolve(strict=True)
-        st = path.stat()
-        return _codex_switches(str(path), st.st_mtime_ns, st.st_size)
-    except (OSError, subprocess.SubprocessError, ValueError):
-        return []
-
-
-@lru_cache(maxsize=4)
-def _codex_switches(path, modified, size):
-    text = subprocess.run([path, "--help"], stdin=subprocess.DEVNULL, capture_output=True, timeout=3,
-                          env=dict(PATH=os.defpath + ":/opt/homebrew/bin", HOME=str(HOME))).stdout.decode()
-    return ["--no-daemon"] if re.search(r"^ +--no-daemon$", text, re.M) else []
+    return ["--no-daemon"] if "--no-daemon" in codex_flags() else []
 
 
 def real_folder(value):
@@ -790,10 +892,12 @@ def _inspect_dialog(p, record, refresh, command, passive=False):
                 clear = clear and not pending and not startup_splash(p, view)
         if "startup" in record.data and not _still_starting(record, p, parsed, pending, clear, view):
             record.data.pop("startup")
-    except Exception:
+    except Exception as exc:
         if not startup_status(p) or not startup_open(record, p.get("agent_name")):
             record.data.pop("startup", None)
         record.observe(key, None)
+        if isinstance(exc, ReadChanged):
+            raise ReadChanged(exc.field, "bottom") from None
         raise Reject("bottom")
     page = None
     if not parsed and (pending or command):

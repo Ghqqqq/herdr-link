@@ -54,6 +54,7 @@ class Reader:
         self.checked_for = self.sent_to = None
         self.page = None
         self.busy = time.monotonic()  # when somebody was last at work here
+        self.catching_up = False
 
     # Construct, poll, inspect and close on the same dedicated thread. Copy
     # results before giving them to the event loop in case Crew reuses them.
@@ -64,6 +65,7 @@ class Reader:
             data = self.handle.poll(inventory)
         else:
             data = self.handle.poll()
+        self.catching_up = bool(getattr(self.handle, "catching_up", False))
         counts = self.handle.counts()
         card = {k: counts.get(k, 0) for k in ("running", "waiting", "done", "failed")}
         message = None
@@ -118,13 +120,15 @@ class Crews:
         now = time.monotonic()
         counts = reader.counts
         if (p.get("agent_status") in ("working", "blocked") or counts and (counts["running"] or counts["waiting"])
+                or reader.catching_up
                 or self.worker.inbox.states.get(tid, (None,))[0] in ("working", "needs_you")):
             reader.busy = now
         quiet = now - reader.busy > 6
-        return (2 if quiet else .5) if owner else 10 if quiet else 2
+        return (2 if quiet else .5) if owner else .5 if reader.catching_up else 10 if quiet else 2
 
     async def poll(self, tid, reader, owner, inventory=None):
         serial = self.worker.serial
+        started = time.monotonic()
 
         def read():
             # A slow detail can leave this poll queued through a disconnect.
@@ -159,7 +163,9 @@ class Crews:
             await self.run(reader.close)
             reader.sent_to = None
             reader.message = dict(run=None, workers=[])
-        reader.checked = time.monotonic()
+        # Counted from the start, but a read that takes longer than its period
+        # must not follow itself without a pause.
+        reader.checked = max(started, time.monotonic() - .3)
         if counts != reader.counts:
             reader.counts = counts
             self.worker.inbox.changed.set()
@@ -180,7 +186,8 @@ class Crews:
             started = time.monotonic()
             batch = []
             due = None
-            for tid in sorted(panes, key=lambda tid: self.owner(tid) is None):
+            for tid in sorted(panes, key=lambda tid: (self.owner(tid) is None,
+                                                      bool(self.cache.get(tid) and self.cache[tid].catching_up))):
                 if not self.worker.inbox.online or panes is not self.worker.inbox.panes:
                     break
                 sid = session_id(panes[tid])
@@ -199,17 +206,42 @@ class Crews:
                 due = deadline if due is None else min(due, deadline)
             inventory = None
             if batch and hasattr(Crew, "Inventory"):
-                inventory = Crew.Inventory({r.sid[1] for _, r, _ in batch if r.sid[0] == "claude"})
+                due_claude = {r.sid[1] for _, r, _ in batch if r.sid[0] == "claude"}
+                if due_claude:
+                    # Include other open Claude readers so a fast poll does not
+                    # evict or skip updates belonging to a slower background reader.
+                    active_claude = due_claude | {r.sid[1] for r in self.cache.values()
+                                                  if r.sid[0] == "claude" and r.checked >= 0}
+                    inventory = Crew.Inventory(active_claude)
             checked = None
+            polled = set()
             for tid, reader, owner in batch:
                 if not self.worker.inbox.online or panes is not self.worker.inbox.panes:
                     break
+                polled.add(tid)
                 await self.poll(tid, reader, owner, inventory)
-                if not owner and reader.sid[0] == "claude":
-                    checked = checked or reader.checked
+                if not owner and reader.sid[0] == "claude" and reader.checked >= 0:
+                    if checked is None:
+                        checked = reader.checked
                     reader.checked = checked
                 deadline = reader.checked + self.pace(tid, panes[tid], reader, owner)
                 due = deadline if due is None else min(due, deadline)
+            if inventory and getattr(inventory, "changed", None):
+                for tid, reader in list(self.cache.items()):
+                    if not self.worker.inbox.online or panes is not self.worker.inbox.panes:
+                        break
+                    if (tid in polled or tid not in panes or reader.sid[0] != "claude"
+                            or reader.sid[1] not in inventory.changed or reader.checked < 0
+                            or session_id(panes[tid]) != reader.sid):
+                        continue
+                    owner = self.owner(tid)
+                    await self.poll(tid, reader, owner, inventory)
+                    if not owner and reader.checked >= 0:
+                        if checked is None:
+                            checked = reader.checked
+                        reader.checked = checked
+                    deadline = reader.checked + self.pace(tid, panes[tid], reader, owner)
+                    due = deadline if due is None else min(due, deadline)
             try:
                 await asyncio.wait_for(self.refresh.wait(), None if due is None else max(0, due - time.monotonic()))
             except TimeoutError:

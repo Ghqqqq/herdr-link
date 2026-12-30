@@ -301,6 +301,8 @@ class Storage(unittest.TestCase):
             self.store.claim(keys[:1], "wrong")
         self.store.device = "one"
         self.assertEqual(len(self.store.claim(keys[:8], "ok")), 8)
+        # A held message whose worker ended while it took them comes again under its own name.
+        self.assertEqual(len(self.store.claim(keys[:8], "ok")), 8)
         with self.assertRaisesRegex(Reject, "gone"):
             self.store.claim(keys[:1], "again")
         with patch.object(files, "now", return_value=now() + files.DAY):

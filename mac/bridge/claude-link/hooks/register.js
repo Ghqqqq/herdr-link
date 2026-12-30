@@ -1,6 +1,6 @@
 // The terminal owns every dialog. Never re-run the requested tool or change a
 // tool.check verdict. The only permission answer goes through PermissionRequest.
-let child, pane, session, directory, cwd, turn = null, engine = false
+let child, pane, session, directory, cwd, turn = null, engine = false, commands = null
 let state = {status: 'idle'}
 let line = '', visible
 let connecting = false, ended = false, retrying = false, pause = 1000
@@ -34,7 +34,7 @@ const fits = raw => JSON.stringify(raw).length < 500000 // up to three bytes eac
 function publish($, route) {
   if (!routes.size) return
   write($, {
-    type: 'state', route, pane, session, cwd, turn, engine, ...state,
+    type: 'state', route, pane, session, cwd, turn, engine, commands, ...state,
     requests: visible && !visible.claimed && fits(visible.raw) ? [visible.raw] : [],
     queued: [...waiting.values()].map(({id, text, nonce}) => ({id, text, nonce})),
     echoes: Object.fromEntries(echoes), held, dropped: [...dropped],
@@ -42,8 +42,8 @@ function publish($, route) {
 }
 
 // `untaken` promises that Claude has none of it, so that it can still be typed.
-function reply($, msg, code = '', untaken) {
-  if (routes.has(msg.route)) write($, {type: 'result', route: msg.route, id: msg.id, code, untaken})
+function reply($, msg, code = '', untaken, into) {
+  if (routes.has(msg.route)) write($, {type: 'result', route: msg.route, id: msg.id, code, untaken, into})
 }
 
 // The native dialog leaving is a separate event from the hook returning.
@@ -68,6 +68,8 @@ function disconnect($) {
   waiting.clear()
   inbox.length = 0
   turn = null
+  engine = false
+  commands = null
   echoes.clear()
   dropped.clear()
   sentNonces.clear()
@@ -267,12 +269,13 @@ async function command($, m) {
   if (session !== m.session || !routes.has(m.route)) return reply($, m, 'changed')
   if (visible || state.status === 'waiting') return reply($, m, 'prompt_pending')
   if (m.type === 'engine') return changeEngine($, m)
-  if (waiting.size > 31 || [...waiting.values()].some(s => !s.told)) return reply($, m, 'busy')
   if (sentNonces.has(m.nonce)) return reply($, m, 'unknown')
+  const running = turn || state.status === 'busy'
+  if ((running || waiting.size > 0) && m.when === 'next') return reply($, m, 'wait_turn')
+  if (waiting.size > 31 || [...waiting.values()].some(s => !s.told)) return reply($, m, 'busy')
   sentNonces.add(m.nonce)
   if (sentNonces.size > 128) sentNonces.delete(sentNonces.values().next().value)
-  const sent = {id: m.id, text: m.text, nonce: m.nonce}
-  const running = turn || state.status === 'busy'
+  const sent = {id: m.id, text: m.text, nonce: m.nonce, into: running ? 'turn' : 'new'}
   waiting.set(m.nonce, sent)
   publish($)
   void enter($, m, sent)
@@ -286,7 +289,7 @@ async function command($, m) {
 function confirm($, m, sent, code = '', untaken) {
   if (sent.told) return
   sent.told = true
-  reply($, m, code, untaken)
+  reply($, m, code, untaken, code ? undefined : sent.into)
 }
 
 function refused($, m, sent, why) {
@@ -408,10 +411,23 @@ async function connect($) {
   if (!child) void again($)
 }
 
+async function loadCommands($, token) {
+  try {
+    const list = await $.command.list()
+    if (child !== token || !Array.isArray(list) ||
+        list.some(x => !x || typeof x !== 'object' || typeof x.name !== 'string')) return
+    const names = [...new Set(list.filter(x => x.source === 'builtin').map(x => x.name))]
+    if (!names.length) return
+    commands = names
+    engine = ['model', 'effort'].every(name => names.includes(name))
+    publish($)
+  } catch {}
+}
+
 async function open($) {
+  engine = false
+  commands = null
   state = (await $.session.info()).state || {status: 'idle'}
-  const commands = (await $.command.list()).filter(x => x.source === 'builtin')
-  engine = ['model', 'effort'].every(name => commands.some(c => c.name === name))
   // The helper canonicalizes the socket path before accepting a bridge.
   const server = await $.env.get('HERDR_SOCKET_PATH') || ''
   const {token} = await $.process.open({argv: ['/opt/homebrew/bin/python3', '-IBu',
@@ -420,6 +436,7 @@ async function open($) {
   child = token
   void healthy($, token)
   void listen($)
+  void loadCommands($, token)
 }
 
 export const register = on => {

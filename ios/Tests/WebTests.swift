@@ -54,7 +54,7 @@ final class PageAddressTests: XCTestCase {
 
 final class MacFileTests: XCTestCase {
     func testPathsInLinks() {
-        for (link, path, tail) in [("docs/a.html", "docs/a.html", ""), ("./a.htm", "./a.htm", ""), ("../a.svg", "../a.svg", ""), ("~/a/b.PDF", "~/a/b.PDF", ""),
+        for (link, path, tail) in [("a.txt", "a.txt", ""), ("docs/a.html", "docs/a.html", ""), ("./a.htm", "./a.htm", ""), ("../a.svg", "../a.svg", ""), ("~/a/b.PDF", "~/a/b.PDF", ""),
                                    ("/Users/me/My%20Site/a.html", "/Users/me/My Site/a.html", ""), ("</Users/me/My Site/a.html>", "/Users/me/My Site/a.html", ""),
                                    ("a.html?x=1#top", "a.html", "?x=1#top"), ("file:///Users/me/a%20b.html#c", "file:///Users/me/a%20b.html", "#c"),
                                    (".lab/ui/index.html", ".lab/ui/index.html", ""), ("shot.png", "shot.png", "")] {
@@ -62,7 +62,7 @@ final class MacFileTests: XCTestCase {
             XCTAssertEqual(file?.path, path, link)
             XCTAssertEqual(file?.tail, tail, link)
         }
-        for link in ["", "a.txt", "index.html:42", "index.html#L42", "https://example.com/a.html", "javascript:a.html", "/a/b", ".html", "a/.html", "//host/a.html", "file://host/a.html", "a\\b.html", "docs/"] {
+        for link in ["", "a.txt:0", "index.html:42", "index.html#L42", "https://example.com/a.html", "javascript:a.html", "/a/b", ".html", "a/.html", "//host/a.html", "file://host/a.html", "a\\b.html", "docs/"] {
             XCTAssertNil(MacFile(link: link), link)
         }
         XCTAssertEqual(MacFile(link: "file:///Users/me/a%20b.html")?.name, "a b.html")
@@ -84,6 +84,86 @@ final class MacFileTests: XCTestCase {
             let file = try XCTUnwrap(MacFile(link: text)), url = try XCTUnwrap(file.url)
             XCTAssertEqual(MacFile(url: url), file, text)
             XCTAssertEqual(PageAddress(url), .file(file))
+        }
+    }
+
+    func testRelativeFileLinksResolveAgainstOpenFile() throws {
+        for (target, base, expected, line, column, tail) in [
+            ("interaction.md", "docs/protocol-v2.md", "docs/interaction.md", nil as Int?, nil as Int?, ""),
+            ("./guide.md", "docs/protocol-v2.md", "docs/guide.md", nil, nil, ""),
+            ("../README.md", "docs/protocol-v2.md", "README.md", nil, nil, ""),
+            ("diagram.png", "docs/protocol-v2.md", "docs/diagram.png", nil, nil, ""),
+            ("../img/diagram.png", "docs/protocol-v2.md", "img/diagram.png", nil, nil, ""),
+            ("../../outside.md", "docs/protocol-v2.md", "../outside.md", nil, nil, ""),
+            ("../outside.md", "README.md", "../outside.md", nil, nil, ""),
+            ("sub/a.md:42:7", "./docs/protocol-v2.md", "docs/sub/a.md", 42, 7, ""),
+            ("guide.html?x=1#top", "docs/protocol-v2.md", "docs/guide.html", nil, nil, "?x=1#top"),
+            ("next.md", "docs/50%20a/index.md", "docs/50%20a/next.md", nil, nil, ""),
+            ("/abs/other.md", "docs/protocol-v2.md", "/abs/other.md", nil, nil, ""),
+            ("~/other.md", "docs/protocol-v2.md", "~/other.md", nil, nil, ""),
+            ("file:///tmp/other.md", "docs/protocol-v2.md", "file:///tmp/other.md", nil, nil, ""),
+            ("sibling.md", "~/notes/sub/index.md", "~/notes/sub/sibling.md", nil, nil, ""),
+            ("../plan.md", "~/notes/sub/index.md", "~/notes/plan.md", nil, nil, ""),
+            ("../pic.png", "~/notes/sub/index.md", "~/notes/pic.png", nil, nil, ""),
+            ("../../outside.md", "~/notes/index.md", "~/../outside.md", nil, nil, ""),
+            ("../README.md", "/Users/me/notes/sub/index.md", "/Users/me/notes/README.md", nil, nil, ""),
+            ("../img/pic.png", "/Users/me/notes/sub/index.md", "/Users/me/notes/img/pic.png", nil, nil, ""),
+            ("../other%20doc.md", "file:///Users/me/My%20Notes/sub/index.md", "file:///Users/me/My%20Notes/other%20doc.md", nil, nil, ""),
+            ("./next%20100%25.md", "file:///Users/me/My%20Notes/sub/index.md", "file:///Users/me/My%20Notes/sub/next%20100%25.md", nil, nil, ""),
+            ("../fig%201.png", "file://localhost/Users/me/My%20Notes/sub/index.md", "file://localhost/Users/me/My%20Notes/fig%201.png", nil, nil, ""),
+            ("next.md", "file:///Users/me/a%2520b/index.md", "file:///Users/me/a%2520b/next.md", nil, nil, "")
+        ] {
+            let file = try XCTUnwrap(MacFile(link: target), target)
+            let resolved = try XCTUnwrap(file.resolved(beside: base), "\(target) beside \(base)")
+            XCTAssertEqual(resolved.path, expected, "\(target) beside \(base)")
+            XCTAssertEqual(resolved.line, line, target)
+            XCTAssertEqual(resolved.column, column, target)
+            XCTAssertEqual(resolved.tail, tail, target)
+        }
+    }
+
+    func testInlineCodeRejectsCommandsDivisionsAndHostPorts() {
+        for bad in [
+            ".venv/bin/python main.py", ".venv/bin/pytest tests/test_app.py",
+            "node_modules/.bin/tsc tsconfig.json", "scripts/lint main.go", "target/debug/app config.toml",
+            "./.venv/bin/python main.py", "./.venv/bin/pytest tests/test_app.py",
+            "./node_modules/.bin/tsc tsconfig.json", "./scripts/lint main.go", "./target/debug/app config.toml",
+            "/usr/bin/python3 main.py", "/opt/homebrew/bin/python3 run_find.py",
+            "~/bin/mytool report.md", "./mytool main.py", "../mytool config.toml",
+            "src/图 100%.py#L9", "img.w/img.h", "rect.w/rect.h", "a/b.c", "x/y.h", "w/h.m", "a/b.py", "dx/dt.go",
+            "bun.sh:443", "docs.rs:443", "fly.sh:80", "api.cc:8080", "sub.docs.rs:443",
+            "docs.rs/serde/index.html", "10.0.0.5/index.html", "localhost/index.html"
+        ] {
+            XCTAssertNil(MacFile(code: bad), bad)
+        }
+        for good in [
+            "./a/b.c", "../a/b.c", "/a/b.c", "~/a/b.c", "a/b.c:12", "a/b/c.c",
+            "./bun.sh:42", "./src/图 100%.py#L9",
+            "~/Library/Application Support/Atlas/config.json", "./My Docs/report (1).md"
+        ] {
+            XCTAssertNotNil(MacFile(code: good), good)
+        }
+    }
+
+    func testInlineCodeRejectsDeepRelativePrograms() {
+        for bad in [
+            "./build/parser input.json",
+            "./a/b/c/parser input.json",
+            "../build/parser input.json",
+            "../../out/x86_64/tool_2 data.csv",
+            "./sub/run-1 report.md"
+        ] {
+            XCTAssertNil(MacFile(code: bad), bad)
+        }
+        for good in [
+            "./My Docs/report (1).md",
+            "./a/b/My Docs/report.md",
+            "./src/图 100%.py#L9",
+            "./build/Parser input.json",
+            "~/Library/Application Support/Atlas/config.json",
+            "/Users/me/My Site/index.html"
+        ] {
+            XCTAssertNotNil(MacFile(code: good), good)
         }
     }
 }
@@ -115,10 +195,155 @@ final class LinkTextTests: XCTestCase {
         XCTAssertEqual(links("[`a.html`](docs/a.html) 和 `b.html`"), ["a.html -> docs/a.html", "b.html -> b.html"])
     }
 
-    /// Prose, commands, places in the source and other files stay what they are.
+    func testSourceLinksKeepTheirLocation() throws {
+        XCTAssertEqual(links("[App.swift](/Users/me/App.swift:42)"), ["App.swift:42 -> /Users/me/App.swift"])
+        XCTAssertEqual(links("`src/app.js`"), ["src/app.js -> src/app.js"])
+        XCTAssertEqual(links("[notes](docs/notes.md)"), ["notes -> docs/notes.md"])
+        XCTAssertEqual(links("[网页](https://example.org:8443/a.py#L7)"), ["网页 -> https://example.org:8443/a.py#L7"])
+        XCTAssertEqual(links("看 https://example.org:8443/a.py#L7 和 `https://example.org:8443/b.py` 和 [dev](http://localhost:5173/src/app.py:42)"),
+                       ["https://example.org:8443/a.py#L7 -> https://example.org:8443/a.py#L7",
+                        "https://example.org:8443/b.py -> https://example.org:8443/b.py",
+                        "dev -> http://localhost:5173/src/app.py:42"])
+        XCTAssertEqual(MacFile(link: "docs/notes.md")?.requestPath, "./docs/notes.md")
+        XCTAssertEqual(MacFile(link: "../outside.md")?.requestPath, "../outside.md")
+        XCTAssertEqual(MacFile(link: "a/../../outside.py")?.requestPath, "./a/../../outside.py")
+        for (text, path, line, column) in [
+            ("[检查](<文 档/结果%25.py:42:7>)", "文 档/结果%.py", 42, 7),
+            ("[报告](<文 档/报告 (1).md:12>)", "文 档/报告 (1).md", 12, 0),
+            ("[报告](docs/report(1).md#L42C7)", "docs/report(1).md", 42, 7),
+            ("[范围](docs/notes.md#L10-L20)", "docs/notes.md", 10, 0),
+            ("[百分比](docs/100%_done.md:5)", "docs/100%_done.md", 5, 0),
+            ("`src/app.py:42`", "src/app.py", 42, 0),
+            ("`./src/图 100%.py#L9`", "./src/图 100%.py", 9, 0),
+            ("`~/文 档/结果 100%.py:42:7`", "~/文 档/结果 100%.py", 42, 7),
+            ("[报告](~/a%20b.md#L10)", "~/a b.md", 10, 0),
+            ("[代码](file:///src/app.py:81)", "file:///src/app.py", 81, 0)
+        ] {
+            guard case .paragraph(let words)? = MarkdownPages.blocks(text).first?.kind else { return XCTFail(text) }
+            let url = try XCTUnwrap(words.runs.compactMap(\.link).first, text)
+            let file = try XCTUnwrap(MacFile(url: url))
+            XCTAssertEqual(file.path, path)
+            XCTAssertEqual(file.line, line)
+            XCTAssertEqual(file.column ?? 0, column)
+            XCTAssertEqual(file.tail, "")
+            XCTAssertEqual(file.url, url)
+        }
+    }
+
+    func testEditingAFileKeepsItsFolder() throws {
+        let path = "文 档/100%/index.html"
+        XCTAssertEqual(PageAddress.typed("next.md", beside: path), .file(try XCTUnwrap(MacFile(link: "文 档/100%/next.md"))))
+        XCTAssertEqual(PageAddress.typed("next.md", beside: "文 档/50%20a/index.html"), .file(try XCTUnwrap(MacFile(link: "文 档/50%2520a/next.md"))))
+        let fromFileURL = try XCTUnwrap(PageAddress.typed("next 100%.md", beside: "file:///Users/me/a%20b/index.html"))
+        guard case .file(let encodedSibling) = fromFileURL else { return XCTFail("expected file") }
+        XCTAssertEqual(encodedSibling.path, "file:///Users/me/a%20b/next%20100%25.md")
+        XCTAssertEqual(encodedSibling.name, "next 100%.md")
+        XCTAssertEqual(PageAddress.typed("docs/next.md", beside: "docs/index.html"), .file(try XCTUnwrap(MacFile(link: "docs/next.md"))))
+        XCTAssertEqual(PageAddress.typed("https://example.org:8443/next.md", beside: path), .web(try XCTUnwrap(URL(string: "https://example.org:8443/next.md"))))
+        XCTAssertEqual(PageAddress.typed("example.org/a.md", beside: path), .web(try XCTUnwrap(URL(string: "https://example.org/a.md"))))
+        XCTAssertEqual(PageAddress.typed("my-mac.local/a.md", hosts: ["my-mac.local"], beside: path), .local(try XCTUnwrap(URL(string: "http://localhost/a.md"))))
+        XCTAssertEqual(PageAddress.typed("localhost:3000/a.md", beside: path)?.port, 3000)
+        XCTAssertEqual(PageAddress.typed("sibling.py:7", beside: "~/src/main.py"), .file(try XCTUnwrap(MacFile(link: "~/src/sibling.py:7"))))
+        XCTAssertEqual(PageAddress.typed("../outside.md", beside: path), .file(try XCTUnwrap(MacFile(link: "../outside.md"))))
+    }
+
+    func testAddressFieldHostsAndBareSiblingsBesideOpenFile() throws {
+        let open = "docs/notes.md"
+        XCTAssertEqual(PageAddress.typed("docs.rs/serde/index.html", beside: open), .web(try XCTUnwrap(URL(string: "https://docs.rs/serde/index.html"))))
+        XCTAssertEqual(PageAddress.typed("bun.sh/docs/index.html", beside: open), .web(try XCTUnwrap(URL(string: "https://bun.sh/docs/index.html"))))
+        XCTAssertEqual(PageAddress.typed("example.co.uk/index.html", beside: open), .web(try XCTUnwrap(URL(string: "https://example.co.uk/index.html"))))
+        XCTAssertEqual(PageAddress.typed("10.0.0.5/index.html", beside: open), .web(try XCTUnwrap(URL(string: "http://10.0.0.5/index.html"))))
+        XCTAssertEqual(PageAddress.typed("127.0.0.1/index.html", beside: open), .local(try XCTUnwrap(URL(string: "http://127.0.0.1/index.html"))))
+        XCTAssertEqual(PageAddress.typed("localhost/index.html", beside: open), .local(try XCTUnwrap(URL(string: "http://localhost/index.html"))))
+        XCTAssertEqual(PageAddress.typed("app.localhost/index.html", beside: open), .local(try XCTUnwrap(URL(string: "http://app.localhost/index.html"))))
+        XCTAssertEqual(PageAddress.typed("./docs.rs/index.html", beside: open), .file(try XCTUnwrap(MacFile(link: "./docs.rs/index.html"))))
+        XCTAssertEqual(PageAddress.typed(".dev/index.html", beside: open), .file(try XCTUnwrap(MacFile(link: ".dev/index.html"))))
+        // Bare names with known file extensions beside an open file stay sibling files.
+        XCTAssertEqual(PageAddress.typed("docs.rs", beside: open), .file(try XCTUnwrap(MacFile(link: "docs/docs.rs"))))
+        XCTAssertEqual(PageAddress.typed("main.rs", beside: open), .file(try XCTUnwrap(MacFile(link: "docs/main.rs"))))
+        XCTAssertEqual(PageAddress.typed("docs.rs", beside: nil), .web(try XCTUnwrap(URL(string: "https://docs.rs"))))
+    }
+
+    func testAngleBracketsInProseOnlyLinkRealAddresses() {
+        for sample in [
+            "Add #include <stdio.h>",
+            "#include <sys/types.h>",
+            "Usage: convert <input.json> <output.csv>",
+            "Pass <path/to/script.py>",
+            "See <a.html> and <~/notes.md> and </Users/me/a.md>"
+        ] {
+            XCTAssertEqual(links(sample), [], sample)
+            guard case .paragraph(let text)? = Markdown.parse(sample).first?.kind else { return XCTFail(sample) }
+            XCTAssertEqual(String(text.characters), sample, sample)
+        }
+        XCTAssertEqual(links("<http://127.0.0.1:3000/>"), ["http://127.0.0.1:3000/ -> http://127.0.0.1:3000/"])
+        XCTAssertEqual(links("<https://example.org/a>"), ["https://example.org/a -> https://example.org/a"])
+        XCTAssertEqual(links("<mailto:a@example.org>"), ["mailto:a@example.org -> mailto:a@example.org"])
+        XCTAssertEqual(links("<file:///Users/me/a.html>"), ["file:///Users/me/a.html -> file:///Users/me/a.html"])
+        XCTAssertEqual(links("<file://localhost/Users/me/a.md>"), ["file://localhost/Users/me/a.md -> file://localhost/Users/me/a.md"])
+    }
+
+    func testAngleBracketLocalhostAndLoopbackWithPort() {
+        XCTAssertEqual(links("<localhost:5173>"), ["localhost:5173 -> http://localhost:5173"])
+        XCTAssertEqual(links("<localhost:5173/app?x=1#top>"), ["localhost:5173/app?x=1#top -> http://localhost:5173/app?x=1#top"])
+        XCTAssertEqual(links("<127.0.0.1:8080/x>"), ["127.0.0.1:8080/x -> http://127.0.0.1:8080/x"])
+        XCTAssertEqual(links("<127.0.0.1:8080>"), ["127.0.0.1:8080 -> http://127.0.0.1:8080"])
+        XCTAssertEqual(links("<0.0.0.0:3000/a>"), ["0.0.0.0:3000/a -> http://0.0.0.0:3000/a"])
+        XCTAssertEqual(links("<[::1]:3000/a>"), ["[::1]:3000/a -> http://[::1]:3000/a"])
+        for sample in ["<localhost>", "<localhost/x>", "<127.0.0.1>", "<127.0.0.1/x>", "<localhost:>", "<localhost:abc>", "<localhost:5173@evil.com:8080>"] {
+            XCTAssertEqual(links(sample), [], sample)
+            guard case .paragraph(let text)? = Markdown.parse(sample).first?.kind else { return XCTFail(sample) }
+            XCTAssertEqual(String(text.characters), sample, sample)
+        }
+    }
+
+    func testAFileThatBeginsLikeAWebAddress() {
+        XCTAssertEqual(links("[notes](http-notes.md:12), [page](https://example.org/a.md)"), ["notes -> http-notes.md", "page -> https://example.org/a.md"])
+    }
+
+    func testMarkdownLinkTitlesAndRefusedDestinations() throws {
+        XCTAssertEqual(links(#"[src/main.py](backend/src/main.py "Backend")"#), ["src/main.py -> backend/src/main.py"])
+        XCTAssertEqual(links(#"[src/main.py](<backend/src/main.py> 'Backend')"#), ["src/main.py -> backend/src/main.py"])
+        XCTAssertEqual(links(#"[src/main.py](<My Docs/main.py> "My \"Backend\"")"#), ["src/main.py -> My Docs/main.py"])
+        XCTAssertEqual(links(#"[`src/main.py`](backend/src/main.py:42 "Backend")"#), ["src/main.py:42 -> backend/src/main.py"])
+        XCTAssertEqual(links(#"[Web](https://example.org/a "Example")"#), ["Web -> https://example.org/a"])
+        XCTAssertEqual(links(#"[Web](<https://example.org/a> 'Example')"#), ["Web -> https://example.org/a"])
+        XCTAssertEqual(links(#"![Diagram](<docs/fig 1.png> 'Diagram')"#), ["Diagram -> docs/fig 1.png"])
+
+        for (sample, wantText, wantCode) in [
+            (#"[src/main.py](/etc/hosts)"#, "src/main.py", false),
+            (#"[`src/main.py`](/etc/hosts)"#, "src/main.py", true),
+            (#"[src/main.py](javascript:alert(1))"# , "src/main.py", false),
+            (#"[`src/main.py`](javascript:alert(1))"# , "src/main.py", true),
+            (#"[src/main.py](docs/data.bin "Binary")"#, "src/main.py", false),
+            (#"[`src/main.py`](<docs/data.bin> 'Binary')"#, "src/main.py", true),
+            (#"[https://example.com](javascript:alert(1))"# , "https://example.com", false),
+            (#"[`https://example.com`](javascript:alert(1))"# , "https://example.com", true),
+            (#"[<https://example.com>](/etc/hosts)"#, "<https://example.com>", false),
+            (#"![src/main.py](/etc/hosts)"#, "src/main.py", false),
+            (#"![`src/main.py`](/etc/hosts)"#, "src/main.py", true),
+            (#"[index.html](/etc/hosts)"#, "index.html", false),
+            (#"[`index.html`](/etc/hosts)"#, "index.html", true),
+            (#"[`src/main.py`](#top)"#, "src/main.py", true)
+        ] {
+            XCTAssertEqual(links(sample), [], sample)
+            guard case .paragraph(let text)? = MarkdownPages.blocks(sample).first?.kind else { return XCTFail(sample) }
+            XCTAssertEqual(String(text.characters).replacingOccurrences(of: "\u{2060}", with: ""), wantText, sample)
+            let hasCode = text.runs.contains { $0.inlinePresentationIntent?.contains(.code) == true }
+            XCTAssertEqual(hasCode, wantCode, sample)
+            XCTAssertTrue(text.runs.allSatisfy { $0.link == nil }, sample)
+        }
+    }
+
+    /// Prose, commands and unsupported files stay what they are.
     func testNothingElseBecomesALink() {
+        for bad in ["12:30", "3:4", "12:30:45"] {
+            XCTAssertNil(MacFile(link: bad), bad)
+            XCTAssertNil(MacFile(code: bad), bad)
+        }
         for text in ["改了 index.html 和 docs/a.html。", "打开 ~/site/index.html 看看", "/Users/me/site/index.html", "运行 `open index.html`", "`npm run build`", "`*.html`", "`<a href=\"a.html\">`",
-                     "[App.swift](/Users/me/App.swift:42)", "[index.html](/Users/me/index.html:42)", "`index.html:42`", "`text/html`", "[x](javascript:alert(1))", "[x](/etc/hosts)", "`src/app.js`",
+                     "[index.html](/Users/me/index.html:42)", "`index.html:42`", "`text/html`", "[x](javascript:alert(1))", "[x](/etc/hosts)", "`cat src/app.js`", "`12:30`", "`3:4`", "`12:30:45`",
+                     "12:30 开会，比例 3:4", "[时间](12:30)", "[比例](3:4)", "src/app.py:42", "docs/a.md:42", "`./build.sh src/a.py`", "`src/a.py:0`", "`src/a.py#L0`",
                      "```\nindex.html\nhttp://localhost:3000\n```", "node.js 的 a.svg", "比例 16:9.png", "`example.com/a.html`"] {
             XCTAssertEqual(links(text), [], text)
         }

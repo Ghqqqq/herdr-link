@@ -8,14 +8,17 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
 	"testing"
 	"time"
+	"unicode/utf8"
 )
 
 func webWrite(t *testing.T, dir, name, data string) string {
@@ -411,5 +414,213 @@ func TestWeb2FolderTimeout(t *testing.T) {
 	}
 	if c.ping(t) != 3 {
 		t.Fatal("wrong request count")
+	}
+}
+
+func TestWeb2LogEndIsBoundedAndExplicit(t *testing.T) {
+	dir := t.TempDir()
+	const limit = 1 << 20
+	body := "begin\n" + strings.Repeat("中", limit/2) + "\nlast error\n"
+	for _, name := range []string{"build.LOG", "report.md"} {
+		webWrite(t, dir, name, body)
+		f, reason := resolveWebFile(dir, "./"+name, true, nil)
+		if f == nil {
+			t.Fatal(reason)
+		}
+		defer f.root.Close()
+		for _, tail := range []string{"", "1", "9999999"} {
+			req := httptest.NewRequest("GET", "/"+name, nil)
+			req.Header.Set("X-Herdr-Tail", tail)
+			rec := httptest.NewRecorder()
+			f.ServeHTTP(rec, req)
+			if rec.Code != 200 || rec.Header().Get("X-Herdr-Truncated") != "1" || rec.Body.Len() > limit {
+				t.Fatal("missing limit or label")
+			}
+			got := rec.Header().Get("X-Herdr-Tail")
+			if name == "build.LOG" && tail == "1" {
+				if got != "1" || !strings.HasSuffix(body, rec.Body.String()) || rec.Body.Len() < limit-3 || !utf8.Valid(rec.Body.Bytes()) {
+					t.Error("expected the last MiB at a UTF-8 boundary")
+				}
+			} else if !strings.HasPrefix(body, rec.Body.String()) || rec.Body.Len() < limit-3 || !utf8.Valid(rec.Body.Bytes()) ||
+				rec.Header().Get("Content-Length") != strconv.Itoa(rec.Body.Len()) ||
+				(name == "build.LOG" && got != "available") || (name != "build.LOG" && got != "") {
+				t.Error("wrong first part or tail capability")
+			}
+		}
+	}
+	webWrite(t, dir, "small.log", "short log\n")
+	small, reason := resolveWebFile(dir, "./small.log", true, nil)
+	if small == nil {
+		t.Fatal(reason)
+	}
+	defer small.root.Close()
+	req := httptest.NewRequest("GET", "/small.log", nil)
+	req.Header.Set("X-Herdr-Tail", "1")
+	rec := httptest.NewRecorder()
+	small.ServeHTTP(rec, req)
+	if rec.Code != 200 || rec.Body.String() != "short log\n" || rec.Header().Get("X-Herdr-Truncated") != "" || rec.Header().Get("X-Herdr-Tail") != "" {
+		t.Fatal("small log should not advertise truncation or tail")
+	}
+}
+
+func TestWeb2HeadEndsAtWholeUTF8Character(t *testing.T) {
+	dir := t.TempDir()
+	const limit = 1 << 20
+	cases := []struct {
+		label   string
+		name    string
+		prefix  int
+		ch      string
+		wantLen int
+	}{
+		{"cjk-1+2", "a.log", limit - 1, "中", limit - 1},
+		{"cjk-2+1", "b.log", limit - 2, "中", limit - 2},
+		{"cjk-exact", "c.log", limit - 3, "中", limit},
+		{"emoji-1+3", "d.txt", limit - 1, "😀", limit - 1},
+		{"emoji-2+2", "e.txt", limit - 2, "😀", limit - 2},
+		{"emoji-3+1", "f.txt", limit - 3, "😀", limit - 3},
+		{"emoji-exact", "g.txt", limit - 4, "😀", limit},
+		{"latin-1+1", "h.md", limit - 1, "é", limit - 1},
+		{"latin-exact", "i.md", limit - 2, "é", limit},
+	}
+	for _, tc := range cases {
+		t.Run(tc.label, func(t *testing.T) {
+			body := strings.Repeat("a", tc.prefix) + tc.ch + "tail\n"
+			webWrite(t, dir, tc.name, body)
+			f, reason := resolveWebFile(dir, "./"+tc.name, true, nil)
+			if f == nil {
+				t.Fatal(reason)
+			}
+			defer f.root.Close()
+			rec := httptest.NewRecorder()
+			f.ServeHTTP(rec, httptest.NewRequest("GET", "/"+tc.name, nil))
+			if rec.Code != 200 || rec.Header().Get("X-Herdr-Truncated") != "1" {
+				t.Fatalf("unexpected status %d truncated=%q", rec.Code, rec.Header().Get("X-Herdr-Truncated"))
+			}
+			wantTail := ""
+			if strings.HasSuffix(tc.name, ".log") {
+				wantTail = "available"
+			}
+			if rec.Header().Get("X-Herdr-Tail") != wantTail {
+				t.Fatalf("tail header got %q want %q", rec.Header().Get("X-Herdr-Tail"), wantTail)
+			}
+			if rec.Body.Len() != tc.wantLen || rec.Header().Get("Content-Length") != strconv.Itoa(tc.wantLen) {
+				t.Fatalf("length got %d header=%q want %d", rec.Body.Len(), rec.Header().Get("Content-Length"), tc.wantLen)
+			}
+			if !utf8.Valid(rec.Body.Bytes()) || rec.Body.String() != body[:tc.wantLen] {
+				t.Fatal("head preview did not end at a whole UTF-8 character")
+			}
+		})
+	}
+	// Invalid non-UTF-8 bytes at the boundary must not trigger a spurious retreat.
+	for _, bad := range []string{"\x80\x80\x80", "\xff\xfe\xfd"} {
+		body := strings.Repeat("a", limit-len(bad)) + bad + "tail\n"
+		webWrite(t, dir, "raw.txt", body)
+		f, reason := resolveWebFile(dir, "./raw.txt", true, nil)
+		if f == nil {
+			t.Fatal(reason)
+		}
+		rec := httptest.NewRecorder()
+		f.ServeHTTP(rec, httptest.NewRequest("GET", "/raw.txt", nil))
+		f.root.Close()
+		if rec.Code != 200 || rec.Body.Len() != limit || rec.Header().Get("Content-Length") != strconv.Itoa(limit) {
+			t.Fatalf("invalid-utf8 boundary: status=%d len=%d cl=%q", rec.Code, rec.Body.Len(), rec.Header().Get("Content-Length"))
+		}
+	}
+}
+
+func TestWeb2RelativeTextAndOutside(t *testing.T) {
+	root := t.TempDir()
+	home := filepath.Join(root, "home")
+	dir := filepath.Join(root, "session")
+	t.Setenv("HOME", home)
+	webWrite(t, root, "outside.md", "secret")
+	webWrite(t, root, "outside.py", "secret")
+	webWrite(t, dir, "文 档/结果 100%.py", "print('中文')\n")
+	webWrite(t, dir, "notes.md", "# 报告\n")
+	webWrite(t, home, "文 档/report 100%.md", "# Home\n")
+	if err := os.Symlink("../outside.md", filepath.Join(dir, "escape.md")); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct{ path, body string }{
+		{"./文 档/结果 100%.py", "print('中文')\n"},
+		{"./notes.md", "# 报告\n"},
+		{"~/文 档/report 100%.md", "# Home\n"},
+	} {
+		f, reason := resolveWebFile(dir, tc.path, true, nil)
+		if f == nil {
+			t.Fatalf("%s: %s", tc.path, reason)
+		}
+		rec := httptest.NewRecorder()
+		f.ServeHTTP(rec, httptest.NewRequest("GET", (&url.URL{Path: "/" + f.page}).EscapedPath(), nil))
+		f.root.Close()
+		if rec.Code != 200 || rec.Body.String() != tc.body || rec.Header().Get("X-Herdr-Truncated") != "" || rec.Header().Get("X-Herdr-Tail") != "" {
+			t.Fatalf("%s: got %d (%q)", tc.path, rec.Code, rec.Body.String())
+		}
+	}
+	for _, tc := range []struct{ path, reason string }{
+		{"../outside.md", "outside"},
+		{"./../outside.md", "outside"},
+		{"./sub/../../outside.py", "outside"},
+		{"./escape.md", "outside"},
+		{"notes.md", "kind"},
+	} {
+		f, reason := resolveWebFile(dir, tc.path, true, nil)
+		if f != nil {
+			f.root.Close()
+			t.Fatalf("%s unexpectedly opened", tc.path)
+		}
+		if reason != tc.reason {
+			t.Fatalf("%s: want %s, got %s", tc.path, tc.reason, reason)
+		}
+	}
+}
+
+func TestWeb2CompleteCopyOrFailure(t *testing.T) {
+	dir := t.TempDir()
+	webWrite(t, dir, "index.html", "page")
+	for _, name := range []string{"file.pdf", "chart.png", "note.txt", "archive.zip"} {
+		for _, how := range []string{"unchanged", "rewrite", "replace", "move", "remove"} {
+			t.Run(name+"/"+how, func(t *testing.T) {
+				body := strings.Repeat("abc\x00", 20000)
+				path := webWrite(t, dir, name, body)
+				target := "./" + name
+				if name == "archive.zip" {
+					// A download linked from an allowed page, never a new kind of mount.
+					target = "index.html"
+				}
+				f, reason := resolveWebFile(dir, target, true, nil)
+				if f == nil {
+					t.Fatal(reason)
+				}
+				defer f.root.Close()
+				rec := httptest.NewRecorder()
+				f.ServeHTTP(changingPageWriter{rec, func() {
+					switch how {
+					case "rewrite":
+						webWrite(t, dir, name, body+"more")
+					case "replace":
+						if err := os.Rename(webWrite(t, dir, "other", strings.Repeat("x", len(body))), path); err != nil {
+							t.Fatal(err)
+						}
+					case "move":
+						if err := os.Rename(path, path+".old"); err != nil {
+							t.Fatal(err)
+						}
+					case "remove":
+						if err := os.Remove(path); err != nil {
+							t.Fatal(err)
+						}
+					}
+				}}, httptest.NewRequest("GET", "/"+name, nil))
+				if how == "unchanged" {
+					if rec.Code != 200 || rec.Body.String() != body {
+						t.Fatal("not the original bytes")
+					}
+				} else if rec.Code == 200 && rec.Body.Len() == len(body) {
+					t.Fatal("changed or missing file looked complete")
+				}
+			})
+		}
 	}
 }

@@ -1,5 +1,5 @@
 """Read-only, session-scoped projections of Fugato and Claude subagents."""
-from collections import defaultdict, deque
+from collections import defaultdict, deque, OrderedDict
 from contextlib import ExitStack
 from dataclasses import dataclass, field, replace
 from functools import lru_cache
@@ -28,6 +28,7 @@ _VERDICTS = {"ACCEPT": "accepted", "ACCEPT_WITH_GLUE": "accepted",
              "REWORK": "rework", "REASSIGN": "reassigned"}
 _DISPLAY = Display("")
 _MB = 1024 * 1024
+_RECHECK = 8_000  # ms, keeping 10 s background polls + latency under 20 s
 
 
 # CLOCK_MONOTONIC on macOS and CLOCK_BOOTTIME on Linux include suspend time.
@@ -35,17 +36,30 @@ def _elapsed():
     return time.clock_gettime_ns(getattr(time, "CLOCK_BOOTTIME", time.CLOCK_MONOTONIC)) // 1_000_000
 
 
+# CLOCK_UPTIME_RAW on macOS and CLOCK_MONOTONIC on Linux pause during sleep.
+def _awake():
+    clock = getattr(time, "CLOCK_UPTIME_RAW", time.CLOCK_MONOTONIC if hasattr(time, "CLOCK_BOOTTIME") else None)
+    return time.clock_gettime_ns(clock) // 1_000_000 if clock is not None else _elapsed()
+
+
+class _Unparsed(Exception):
+    pass
+
+
+_RETRY = object()
+
+
 class _Clock:
     """Convert each recorded deadline once. Calendar corrections cannot move it."""
     def __init__(self):
-        self.now = self.offset = None
+        self.now = self.awake = self.offset = None
         self.grace = 0
 
     def tick(self):
-        now = _elapsed()
-        if self.now is not None and now - self.now > 10000:
+        now, awake = _elapsed(), _awake()
+        if self.now is not None and (now - self.now) - (awake - self.awake) > 10000:
             self.grace = now + 5000
-        self.now = now
+        self.now, self.awake = now, awake
         # Two clocks in whole milliseconds: their difference can be one off
         # either way, and every question would seem to have changed.
         offset = time.time_ns() // 1_000_000 - now
@@ -234,16 +248,22 @@ class _Files:
         fd = os.open(path.name, flags, dir_fd=self._dir(path.parent))
         try:
             st = os.fstat(fd)
-            if not stat.S_ISREG(st.st_mode) or st.st_size > limit:
+            if not stat.S_ISREG(st.st_mode) or (limit is not None and st.st_size > limit):
                 raise OSError("Not a regular file within the size limit")
             return os.fdopen(fd, "rb")
         except BaseException:
             os.close(fd)
             raise
 
-    def json(self, path, limit=32 * _MB):
+    def json(self, path, limit=32 * _MB, *, strict=False):
         with self.open(path, limit) as stream:
-            return _decode(stream.read(min(limit, os.fstat(stream.fileno()).st_size)))
+            data = stream.read(min(limit, os.fstat(stream.fileno()).st_size))
+        if strict:
+            try:
+                return obj(json.loads(data))
+            except (ValueError, RecursionError, OverflowError):
+                raise _Unparsed() from None
+        return _decode(data)
 
     def read(self, path, load, directory=False):
         self.used.add(path)
@@ -386,19 +406,23 @@ def _outcome(result):
 def _result(path, read=_json):
     result = read(path)
     job_id = path.name.removesuffix(".result.json")
-    if result.get("jobId", job_id) == job_id:
+    if result and result.get("jobId", job_id) == job_id:
         return result.get("sessionId"), _outcome(result)
 
 
-def _detail_round(job, display, files=None):
+def _detail_round(job, display, files=None, on_stale=None):
     # The job may have been replaced or adopted since the last poll. Recheck
     # ownership before loading a report or evaluating any of the activity.
     path = job.path
     stamp, read = (files.stamp, files.json) if files else (_stamp, _json)
     if path is None or not stamp(path):
+        if path and on_stale:
+            on_stale(path)
         return [], None
     raw = read(path)
     if raw.get("sessionId") != job.sid or raw.get("id") != job.id:
+        if on_stale:
+            on_stale(path)
         return [], None
     req = obj(raw.get("request"))
     sources = [obj(raw.get("result")), obj(raw.get("report"))]
@@ -523,7 +547,9 @@ class _Job:
         if info["state"] in _ACTIVE:
             if self.pid and self.lease is not None and clock.now >= max(clock.grace, self.lease):
                 self.stopped = self.stopped or _gone(self.pid)
-            if self.stopped or (self.quiet is not None and clock.now >= max(self.quiet, clock.grace)):
+            if self.quiet is not None and clock.now >= max(self.quiet, clock.grace):
+                self.stopped = True
+            if self.stopped:
                 info["state"] = "stopped"
             elif self.expires is not None and clock.now >= self.expires:
                 info["state"] = "running"
@@ -537,8 +563,8 @@ class _Job:
         return info
 
 
-def _job(path, offset, previous, files=None, *, decode=None):
-    job = files.json(path) if files else _json(path, decode)
+def _job(path, offset, previous, files=None, *, decode=None, strict=False):
+    job = files.json(path, strict=strict) if files else _json(path, decode)
     sid = job.get("sessionId")
     status = string(job.get("status"))
     state = _STATES.get(status)
@@ -639,10 +665,12 @@ def _job(path, offset, previous, files=None, *, decode=None):
     same = (previous is not None and previous.sid == sid and previous.pid == pid
             and previous.lease_at == lease)
     deadline = previous.lease if same and previous.lease is not None else lease - offset
+    still_stopped = (same if pid else (previous is not None and previous.sid == sid
+                     and not previous.pid and last <= previous.last and lease <= (previous.lease_at or 0)))
     return _Job(path.stem, sid, path, string(job.get("followUpOf")),
                 string(job.get("threadId") or req.get("threadId")), string(job.get("runId")), info,
                 outcome, pid, lease, deadline if status != "needs_input" else None,
-                expires - offset if expires else None, same and previous.stopped and status != "needs_input",
+                expires - offset if expires else None, still_stopped and previous.stopped and status != "needs_input",
                 round=(_number(job.get("round")) or 0) if files else 1,
                 question_id=question_id, last=last, quiet=quiet)
 
@@ -690,7 +718,16 @@ def _journal(path, files=None, details=None, *, decode=None):
 
 
 def _job_files(path):
-    return {p for p in path.iterdir() if p.suffix == ".json" and valid_id(p.stem)}
+    jobs, results = set(), set()
+    with os.scandir(path) as entries:
+        for entry in entries:
+            name = entry.name
+            if name.endswith(".result.json"):
+                if valid_id(name[:-12]):
+                    results.add(path / name)
+            elif name.endswith(".json") and valid_id(name[:-5]):
+                jobs.add(path / name)
+    return jobs, results
 
 
 def _mode(path, sid, read=_json):
@@ -701,6 +738,8 @@ def _mode(path, sid, read=_json):
 
 
 _SESSION = re.compile(rb'"sessionId"\s*:\s*"([a-zA-Z0-9_-]{1,160})"')
+_FINISHED = re.compile(rb'"status"\s*:\s*"(?:completed|done|blocked|failed|error|interrupted|cancelled|canceled|stopped)"')
+_RUNNING = re.compile(rb'"status"\s*:\s*"(?:queued|running|waiting|needs_answer|needs_input)"')
 
 
 def _session_ids(data, wanted):
@@ -725,6 +764,9 @@ class _Folder:
         self.directory = directory
         self.cache = _Cache()
         self.paths = {}
+        self.results = set()
+        self.dirty_sidecars = set()
+        self.unparsed = set()
         self.active = set()
         self.finished = []
         self.position = 0
@@ -733,25 +775,45 @@ class _Folder:
         self.sessions = set()
         self.foreign = {}
 
-    def poll(self, sids, clock, read):
+    def poll(self, sids, clock, read, forget, checks, changed=None):
         cache = self.cache
         before = cache.revision
-        files = cache.read(self.directory / "jobs", _job_files, True) or set()
+        listing = cache.read(self.directory / "jobs", _job_files, True)
+        files, results = listing if listing else (set(), set())
         inventory = before != cache.revision
         if inventory:
             for path in self.paths.keys() - files:
-                self.foreign.pop(path, None)
+                forget(self, path)
+                self.dirty_sidecars.discard(path)
+                self.unparsed.discard(path)
                 cache.entries.pop(path, None)
                 cache.entries.pop(self.paths.pop(path), None)
-                self.jobs.pop(path, None)
-            for path in files - self.paths.keys():
+                if (old := self.jobs.pop(path, None)) is not None and changed is not None:
+                    changed.add(old.sid)
+            added = files - self.paths.keys()
+            for path in added:
                 self.paths[path] = path.with_suffix(".result.json")
-        if inventory or len(files) <= 60 or len(sids) > 1 or self.sessions - sids:
+            for result_path in (results - self.results) | (self.results - results):
+                job_path = result_path.with_name(result_path.name[:-12] + ".json")
+                if job_path in self.paths:
+                    self.dirty_sidecars.add(job_path)
+            self.results = results
+        if checks is not None:
+            watch = self.active | checks
+            for job_path in list(self.dirty_sidecars):
+                job = self.jobs.get(job_path)
+                if job is None:
+                    self.dirty_sidecars.discard(job_path)
+                elif job.sid in sids:
+                    watch.add(job_path)
+            if inventory:
+                watch.intersection_update(files)
+                watch.update(added)
+        elif inventory or len(files) <= 60 or self.sessions - sids:
             watch = files
         else:
-            # Atomic replacements change the directory stamp. Also revisit
-            # older completed files in small batches for in-place corrections.
-            watch = self.active.copy()
+            # Standalone readers include the fresh check before reopening.
+            watch = self.active | files.intersection(self.foreign) | (self.dirty_sidecars & files)
             for _ in range(min(len(self.finished), 8)):
                 self.position %= len(self.finished)
                 watch.add(self.finished[self.position])
@@ -762,30 +824,64 @@ class _Folder:
 
         for path in watch:
             revision = cache.revision
+            old_job = self.jobs.get(path)
             job = read(cache, path, project)
+            if job is _RETRY:
+                self.unparsed.add(path)
+                self.active.add(path)
+                continue
+            self.unparsed.discard(path)
             if job is None:
-                self.jobs.pop(path, None)
+                if self.jobs.pop(path, None) is not None and changed is not None:
+                    changed.add(old_job.sid)
+                self.dirty_sidecars.discard(path)
                 continue
             if job.sid not in sids:
+                sidecar = self.paths[path]
+                if (old := cache.entries.get(sidecar)) and _stamp(sidecar) != old[0]:
+                    self.dirty_sidecars.add(path)
                 continue
             sidecar = self.paths[path]
-            check = inventory or sidecar in cache.entries or path not in self.jobs
-            result = cache.read(sidecar, _result) if check else None
-            if revision == cache.revision:
+            dirty = path in self.dirty_sidecars
+            check = inventory or dirty or sidecar in cache.entries or sidecar in self.results or path not in self.jobs
+            sidecar_stamp = _stamp(sidecar) if check else None
+            result = cache.cached(sidecar, sidecar_stamp, _result) if check else None
+            if check:
+                if sidecar_stamp is not None and cache.entries.get(sidecar, (None,))[0] != sidecar_stamp:
+                    self.dirty_sidecars.add(path)
+                elif dirty:
+                    self.dirty_sidecars.discard(path)
+            if revision == cache.revision and path in self.jobs:
                 continue
             if result and result[0] in (None, job.sid):
                 job = replace(job, outcome=result[1].with_fallback(job.outcome))
             self.jobs[path] = job
+            if changed is not None:
+                changed.add(job.sid)
+                if old_job and old_job.sid != job.sid:
+                    changed.add(old_job.sid)
         runs = cache.dirs(self.directory / "runs")
         for path in self.journals.keys() - runs:
             cache.entries.pop(path / "journal.jsonl", None)
             self.foreign.pop(path / "journal.jsonl", None)
-            del self.journals[path]
+            if (old := self.journals.pop(path)) and changed is not None:
+                changed.add(old[0])
         for path in runs:
-            self.journals[path] = read(cache, path / "journal.jsonl", lambda p, dec: _journal(p, decode=dec))
+            old = self.journals.get(path)
+            row = read(cache, path / "journal.jsonl", lambda p, dec: _journal(p, decode=dec))
+            if row is _RETRY:
+                continue
+            self.journals[path] = row
+            if row != old and changed is not None:
+                if old:
+                    changed.add(old[0])
+                if row:
+                    changed.add(row[0])
         if before != cache.revision:
-            self.active = {p for p in self.paths if p not in self.jobs or self.jobs[p].info["state"] in _ACTIVE}
-            self.finished = [p for p in self.paths if p not in self.active]
+            self.active = {p for p in self.paths if p in self.unparsed or (
+                           self.jobs[p].info["state"] in _ACTIVE if p in self.jobs
+                           else p not in self.foreign or not self.foreign[p][2])}
+            self.finished = [p for p in self.jobs if p not in self.active]
             self.sessions = {j.sid for j in self.jobs.values()}
             self.sessions.update(row[0] for row in self.journals.values() if row)
 
@@ -796,27 +892,51 @@ class _Discovery:
         self.state = root / "state"
         self.cache = _Cache()
         self.folders = {}
+        self.archive = OrderedDict()
+        self.candidates = defaultdict(set)
+        self.dirty = defaultdict(set)
+        self.checked = None
+
+    def touch(self, path):
+        if path and path.parent.name == "jobs" and (folder := self.folders.get(path.parent.parent)):
+            self.dirty[folder].add(path)
 
     def select(self, sid, clock, inventory):
         if inventory is None:
             self.scan({sid}, clock)
         elif self not in inventory.scanned:
-            self.scan(inventory.sids, clock)
+            self.scan(inventory.sids, clock, True, inventory.changed)
             inventory.scanned.add(self)
         return tuple(self.folders[p] for p in sorted(p for p, f in self.folders.items() if sid in f.sessions))
 
-    def scan(self, sids, clock):
+    def scan(self, sids, clock, batched=False, changed=None):
         keys = {sid.encode() for sid in sids}
+
+        def forget(folder, path):
+            self.archive.pop((folder, path), None)
+            old = folder.foreign.pop(path, None)
+            if old and old[2]:
+                for owner in old[1]:
+                    self.candidates[owner].discard((folder, path))
+                    if not self.candidates[owner]:
+                        del self.candidates[owner]
 
         def read(cache, path, load):
             stamp = _stamp(path)
+            if stamp is None:
+                forget(folder, path)
+                if cache.entries.pop(path, None) is not None:
+                    cache.revision += 1
+                return None
             old = cache.entries.get(path)
             if old and old[0] == stamp:
                 return old[1]
             missed = folder.foreign.get(path)
             if missed and missed[0] == stamp and keys.isdisjoint(missed[1]):
-                return
-            folder.foreign.pop(path, None)
+                return None
+            forget(folder, path)
+            if path.suffix == ".json" and (old or missed):
+                folder.active.add(path)  # retry even if this read fails
 
             def decode(data):
                 ids = _session_ids(data, keys)
@@ -824,28 +944,100 @@ class _Discovery:
                     row = _decode(data)
                     if string(row.get("sessionId")) in sids:
                         return row
+                    if not row:
+                        try:
+                            json.loads(data)
+                        except (ValueError, RecursionError, OverflowError):
+                            raise _Unparsed() from None
+                    owner = row.get("sessionId")
+                    ids = {owner.encode()} if valid_id(owner) else set()
+                elif path.suffix == ".json" and path in folder.jobs:
+                    # A previously owned file cannot be confirmed foreign until it parses.
+                    try:
+                        row = obj(json.loads(data))
+                    except (ValueError, RecursionError, OverflowError):
+                        raise _Unparsed() from None
+                    if string(row.get("sessionId")) in sids:
+                        return row
                     owner = row.get("sessionId")
                     ids = {owner.encode()} if valid_id(owner) else set()
                 # Only candidates and a stamp, retired with the path. A fixed
                 # size LRU rereads the whole archive once it no longer fits.
-                folder.foreign[path] = stamp, tuple(ids)
+                # Only defer complete unescaped terminal jobs. Torn, ambiguous
+                # or active records and journals stay on the ordinary poll.
+                trimmed = data.strip()
+                done = (path.suffix == ".json" and trimmed.startswith(b"{") and trimmed.endswith(b"}")
+                        and b"\0" not in data[:4] and b"\\u00" not in data
+                        and bool(_FINISHED.search(data)) and not _RUNNING.search(data))
+                folder.foreign[path] = stamp, tuple(ids), done
+                if done:
+                    self.archive[folder, path] = None
+                    for owner in ids:
+                        self.candidates[owner].add((folder, path))
                 return {}
 
-            result = cache.cached(path, stamp, lambda p: load(p, decode))
+            try:
+                result = load(path, decode)
+            except _Unparsed:
+                cache.entries.pop(path, None)
+                return _RETRY
+            except OSError:
+                if not _stamp(path):
+                    if cache.entries.pop(path, None) is not None:
+                        cache.revision += 1
+                    return None
+                cache.entries.pop(path, None)
+                return _RETRY
+            except (ValueError, RecursionError, OverflowError):
+                return None
             if path in folder.foreign:
                 cache.entries.pop(path, None)
+                cache.revision += 1
+                return None
+            cache.revision += 1
+            cache.entries[path] = stamp, result
+            if isinstance(result, _Job) and result.info["state"] not in _ACTIVE:
+                self.archive[folder, path] = None
             return result
 
         revision = self.cache.revision
         dirs = self.cache.dirs(self.state)
         if self.cache.revision != revision:
             for path in self.folders.keys() - dirs:
-                del self.folders[path]
+                folder = self.folders.pop(path)
+                if changed is not None:
+                    changed.update(folder.sessions)
+                self.dirty.pop(folder, None)
+                for retired in folder.paths:
+                    forget(folder, retired)
             for path in dirs - self.folders.keys() - {self.state / "run-sessions"}:
                 self.folders[path] = _Folder(path)
-        # An in-place adoption changes neither a marker nor a directory.
+        # One rotation per root, not per workspace or reader: at most 128
+        # archived files per warm poll, and at most one complete pass in _RECHECK.
+        checks = defaultdict(set)
+        for folder, dirty in self.dirty.items():
+            if folder.directory in self.folders:
+                checks[folder].update(dirty)
+        self.dirty.clear()
+        if batched:
+            for key in keys:
+                for folder, path in self.candidates.get(key, ()):
+                    checks[folder].add(path)
+            if not self.archive:
+                self.checked = clock.now
+            else:
+                due = self.checked is not None and clock.now - self.checked >= _RECHECK
+                for _ in range(len(self.archive) if due else min(len(self.archive), 128)):
+                    item = next(iter(self.archive))
+                    folder, path = item
+                    checks[folder].add(path)
+                    self.archive.move_to_end(item)
+                if due or self.checked is None:
+                    self.checked = clock.now
+        else:
+            self.checked = clock.now
         for folder in self.folders.values():
-            folder.poll(sids, clock, read)
+            folder.poll(sids, clock, read, forget, checks[folder] if batched else None, changed)
 
 
 _discovery = lru_cache(maxsize=4)(_Discovery)
@@ -878,6 +1070,7 @@ class _Entry:
     directory: Path | None
     question_at: int | None
     previous_end: int | None
+    quiet_stopped: tuple[int, int] | None = None
 
     def project(self, clock, record):
         job = self.job
@@ -936,8 +1129,21 @@ class _Entry:
                         info.pop("question", None)
                     if "endedAt" in record.info:
                         info["endedAt"] = record.info["endedAt"]
+        stopped = False
+        if quiet is not None and info["state"] in _ACTIVE:
+            proof = max(job.last, record.last if record else 0), record.lease_at or 0 if record else 0
+            if self.quiet_stopped is not None:
+                if proof[0] > self.quiet_stopped[0] or proof[1] > self.quiet_stopped[1]:
+                    self.quiet_stopped = None
+                else:
+                    stopped = True
+            if self.quiet_stopped is None and clock.now >= max(quiet, clock.grace):
+                self.quiet_stopped = proof
+                stopped = True
+        else:
+            self.quiet_stopped = None
         # Only the question and inactivity deadlines still need _Job.view.
-        return replace(job, info=info, outcome=outcome, pid=None, stopped=False, expires=expires,
+        return replace(job, info=info, outcome=outcome, pid=None, stopped=stopped, expires=expires,
                        quiet=quiet, question_id=question_id)
 
 
@@ -972,6 +1178,7 @@ def _entry(row, root, sid, ident, offset, previous, now):
     quiet = last + _QUIET - offset if not pid and lease_at is None and state in _ACTIVE else None
     lease = lease_at - offset if lease_at is not None else None
     expires = question_at - offset if question_at is not None else None
+    quiet_stopped = None
     if previous:
         if previous.job.lease_at == lease_at:
             lease = previous.job.lease
@@ -984,6 +1191,9 @@ def _entry(row, root, sid, ident, offset, previous, now):
                 quiet = max(quiet, now + _QUIET)
             elif previous.job.last == last and previous.job.quiet is not None:
                 quiet = previous.job.quiet
+            if (previous.quiet_stopped is not None and previous.job.info["state"] == state
+                    and last <= previous.quiet_stopped[0] and (lease_at or 0) <= previous.quiet_stopped[1]):
+                quiet_stopped = previous.quiet_stopped
     if state == "waiting" and (row.get("status") == "needs_input" or
                                ("endedAt" in info and not question and lease is None)):
         expires = quiet = lease = pid = None
@@ -992,7 +1202,7 @@ def _entry(row, root, sid, ident, offset, previous, now):
                row["threadId"] if valid_id(row.get("threadId")) else "", run_id,
                info, _Outcome("", None, ""), pid, lease_at, lease, expires,
                round=_number(row.get("round")) or 1, root=root, question_id=question_id, last=last, quiet=quiet)
-    return _Entry(job, directory, question_at, ended if state == "running" else None)
+    return _Entry(job, directory, question_at, ended if state == "running" else None, quiet_stopped)
 
 
 class _IndexFiles(_Files):
@@ -1017,13 +1227,35 @@ class _IndexFiles(_Files):
             self.samples[parent].append((path, directory, stamp))
         return stamp
 
-    def checks(self):
+    def checks(self, archived, live=()):
         # One directory stamp covers all absent sidecars in that directory.
-        for folder in {p.parent for p in self.absent}:
+        folders = {p.parent for p in self.absent}
+        older = deque()
+        if archived or live:
+            for parent, checks in list(self.samples.items()):
+                hot = []
+                for check in checks:
+                    if check[0] in live:
+                        if parent in self.folders:
+                            folders.add(parent)
+                    elif check[0] in archived:
+                        older.append((parent, check))
+                        if parent in self.folders:
+                            folders.add(parent)
+                    else:
+                        hot.append(check)
+                if hot:
+                    self.samples[parent] = hot
+                else:
+                    del self.samples[parent]
+        seen = {(p, d) for checks in self.samples.values() for p, d, _ in checks}
+        for folder in folders:
             if not (stamp := self.folders[folder]):
                 return
-            self.samples[folder.parent].append((folder, True, stamp))
-        return self.samples
+            if (folder, True) not in seen:
+                self.samples[folder.parent].append((folder, True, stamp))
+                seen.add((folder, True))
+        return self.samples, older
 
     def unchanged(self, samples):
         for parent, checks in samples.items():
@@ -1055,8 +1287,18 @@ class _Fugato:
         self.version = None
         self.validated = None
         self.pending = []
+        self.checked = 0
+        self.seq = 0
+        self.unparsed_index = set()
+        self.unparsed_private = set()
+        self._folders = ()
+
+    def has_unparsed(self):
+        return bool(self.unparsed_index or self.unparsed_private or any(f.unparsed for f in self._folders))
 
     def _scan(self, clock, inventory):
+        if inventory is None and self.live:
+            inventory = Crew.Inventory({self.sid})
         pointer = self.cache.read(self.state / "run-sessions" / (self.sid + ".json"), _json) or {}
         active = string(pointer.get("runId"))
         mode = self.cache.read(self.root / "ultra-codex" / (self.sid + ".json"),
@@ -1071,7 +1313,39 @@ class _Fugato:
         path = entry.job.path
         record = None
         if path is not None:
-            record = files.read(path, lambda p: _job(p, clock.offset, self._previous(p), files))
+            stamp = files.stamp(path)
+            old = self.index_cache.entries.get(path)
+            files.used.add(path)
+            if stamp is None:
+                if self.unparsed_private:
+                    self.unparsed_private.discard(path)
+                if self.index_cache.entries.pop(path, None) is not None:
+                    self.index_cache.revision += 1
+            elif old and old[0] == stamp:
+                if self.unparsed_private:
+                    self.unparsed_private.discard(path)
+                record = old[1]
+            else:
+                prev = old[1] if old else None
+                try:
+                    record = _job(path, clock.offset, prev, files, strict=True)
+                except _Unparsed:
+                    self.index_cache.entries[path] = None, prev
+                    self.unparsed_private.add(path)
+                    record = prev if prev and prev.sid == self.sid else None
+                except (OSError, ValueError, RecursionError, OverflowError):
+                    if not files.stamp(path):
+                        self.unparsed_private.discard(path)
+                        if self.index_cache.entries.pop(path, None) is not None:
+                            self.index_cache.revision += 1
+                    else:
+                        self.index_cache.entries[path] = None, prev
+                        self.unparsed_private.add(path)
+                        record = prev if prev and prev.sid == self.sid else None
+                else:
+                    self.unparsed_private.discard(path)
+                    self.index_cache.revision += 1
+                    self.index_cache.entries[path] = stamp, record
             if record and record.sid != self.sid:
                 record = None
             if record and entry.job.info["state"] in _ACTIVE and _private_end(record) and (
@@ -1089,8 +1363,11 @@ class _Fugato:
         return job
 
     def _indexed(self, files, clock):
+        self.unparsed_private.clear()
+        unparsed_index = set()
+
         def entry(path):
-            return _entry(files.json(path, 64 * 1024), self.root, self.sid, path.stem,
+            return _entry(files.json(path, 64 * 1024, strict=True), self.root, self.sid, path.stem,
                           clock.offset, self._previous(path), clock.now)
 
         def complete_index(path):
@@ -1099,8 +1376,38 @@ class _Fugato:
 
         entries = {}
         for path in files.jobs(self.index / "jobs"):
-            if item := files.read(path, entry):
+            stamp = files.stamp(path)
+            prev = self._previous(path)
+            old = self.index_cache.entries.get(path)
+            files.used.add(path)
+            if stamp is None:
+                if self.index_cache.entries.pop(path, None) is not None:
+                    self.index_cache.revision += 1
+                item = None
+            elif old and old[0] == stamp:
+                item = old[1]
+            else:
+                try:
+                    item = entry(path)
+                except _Unparsed:
+                    self.index_cache.entries[path] = None, prev
+                    unparsed_index.add(path.stem)
+                    item = prev
+                except (OSError, ValueError, RecursionError, OverflowError):
+                    if not files.stamp(path):
+                        if self.index_cache.entries.pop(path, None) is not None:
+                            self.index_cache.revision += 1
+                        item = None
+                    else:
+                        self.index_cache.entries[path] = None, prev
+                        unparsed_index.add(path.stem)
+                        item = prev
+                else:
+                    self.index_cache.revision += 1
+                    self.index_cache.entries[path] = stamp, item
+            if item:
                 entries[item.job.id] = item
+        self.unparsed_index = unparsed_index
         complete = files.read(self.index / "session.json", complete_index)
 
         # Older Fugato versions can create new jobs after a complete index
@@ -1149,19 +1456,69 @@ class _Fugato:
         # A stopped projection of an active entry still needs liveness checks.
         # Never pin a failed read of an existing file.
         watching = [e for e in entries.values() if e.job.info["state"] in _ACTIVE]
-        if (len(watching) < len(entries) and (self.live or not watching)
+        if (len(watching) < len(entries)
                 and all(p in deferred or self.index_cache.entries.get(p, (None,))[0] == stamp
                         for checks in files.samples.values() for p, _, stamp in checks)):
-            self.validated = files.checks(), watching
+            # Recheck the visible roster, recently changed, and all live jobs
+            # every time. Directory changes catch atomic replacements. Rotate
+            # 128 older files per poll, with one complete pass every _RECHECK.
+            archived = set()
+            if len(entries) > 512:
+                finished = [j for j in indexed.values() if entries[j.id].job.info["state"] not in _ACTIVE]
+                finished.sort(key=lambda j: -j.info.get("endedAt", j.info["roundAt"]))
+                recent = sorted(finished, key=lambda j: -max(
+                    (self.index_cache.entries.get(p, ((0, 0, 0, 0),))[0][3]
+                     for p in (self.index / "jobs" / (j.id + ".json"), j.path) if p),
+                    default=0))
+                hot = {j.id for j in finished[:60]} | {j.id for j in recent[:60]}
+                for job in finished:
+                    if job.id not in hot:
+                        archived.add(self.index / "jobs" / (job.id + ".json"))
+                        if job.path:
+                            if job.path not in self.index_cache.entries or self.index_cache.entries[job.path][1] is not None:
+                                archived.add(job.path)
+                            sidecar = job.path.with_suffix(".result.json")
+                            if sidecar not in self.index_cache.entries or self.index_cache.entries[sidecar][1] is not None:
+                                archived.add(sidecar)
+            live = set()
+            for item in watching:
+                if item.job.path:
+                    live.update((item.job.path, item.job.path.with_suffix(".result.json")))
+            if checked := files.checks(archived, live):
+                self.validated = checked, watching
+                self.checked = clock.now
         return indexed, (mode, active, journals)
 
     def _reuse(self, files, clock):
-        samples, watching = self.validated
-        if not samples or not files.unchanged(samples):
-            return False
+        checks, watching = self.validated
+        if not checks:
+            return None
+        samples, older = checks
+        if not files.unchanged(samples):
+            return None
+        if older:
+            batch = defaultdict(list)
+            due = clock.now - self.checked >= _RECHECK
+            for _ in range(len(older) if due else min(len(older), 128)):
+                parent, check = older[0]
+                batch[parent].append(check)
+                older.rotate(-1)
+            if not files.unchanged(batch):
+                return None
+            if due:
+                self.checked = clock.now
         revision = self.index_cache.revision
-        return (all(self._project(files, clock, e) == self.jobs[e.job.id] for e in watching)
-                and revision == self.index_cache.revision)
+        changed_job = False
+        for item in watching:
+            updated = self._project(files, clock, item)
+            if updated != self.jobs[item.job.id]:
+                self.jobs[item.job.id] = updated
+                changed_job = True
+        changed = changed_job or revision != self.index_cache.revision
+        if changed:
+            self.seq += 1
+            self.version = (*self.version[:3], self.index_cache.revision, self.seq, ())
+        return changed
 
     def poll(self, clock, inventory):
         indexed, complete = {}, None
@@ -1169,14 +1526,18 @@ class _Fugato:
             with ExitStack() as stack:
                 files = _IndexFiles(self.root, stack, self.index_cache)
                 if self.validated:
-                    if self._reuse(files, clock):
+                    reused = self._reuse(files, clock)
+                    if reused is not None:
                         if not self.pending:
-                            return False
+                            return reused
                         # Publish the total once, never a partial sum.
                         for _ in range(min(8, len(self.pending))):
                             entry = self.pending.pop()
                             self.jobs[entry.job.id] = self._project(files, clock, entry)
-                        return not self.pending
+                        if not self.pending:
+                            self.seq += 1
+                            self.version = (*self.version[:3], self.index_cache.revision, self.seq, ())
+                        return reused or not self.pending
                     self.validated = None
                     # A deferred file may have changed before entering the cache.
                     self.index_cache.revision += 1
@@ -1187,13 +1548,17 @@ class _Fugato:
         else:
             self.validated = None
             self.pending = []
+            self.unparsed_index.clear()
+            self.unparsed_private.clear()
             self.index_cache.entries.clear()
         if complete is None:
             mode, active, folders = self._scan(clock, inventory)
             journals = {}
+            self._folders = folders
         else:
             mode, active, journals = complete
             folders = ()
+            self._folders = ()
         version = (mode, active, complete is not None, self.index_cache.revision, indexed,
                    tuple((f, f.cache.revision) for f in folders))
         if version == self.version:
@@ -1560,14 +1925,18 @@ def _worker(chain, names, verdicts, clock):
     return info, chain
 
 
-def _details(chain, display):
+def _details(chain, display, on_stale=None, blocked=()):
     log, report = deque(maxlen=120), None
     latest = max(job.round + n for n, job in enumerate(reversed(chain)))
     for number, job in enumerate(chain, latest - len(chain) + 1):
+        if job.id in blocked:
+            if on_stale:
+                on_stale(job.path)
+            continue
         try:
             with ExitStack() as stack:
                 files = _Files(job.root, stack) if job.root else None
-                events, result = _detail_round(job, display, files)
+                events, result = _detail_round(job, display, files, on_stale)
         except OSError:
             continue
         log.extend(events)
@@ -1592,6 +1961,7 @@ class Crew:
         self._display = Display(roots.home)
         self._clock = _Clock()
         self._next = float("inf")
+        self._liveness = []
         self._claude = _Claude(roots, session_id) if valid_id(session_id) else None
         self._stores = [_Fugato(Path(root), session_id) for root in fugato] if self._claude else []
 
@@ -1599,6 +1969,7 @@ class Crew:
         def __init__(self, sids):
             self.sids = sids
             self.scanned = set()
+            self.changed = set()
 
     def poll(self, inventory=None) -> dict | None:
         clock = self._clock
@@ -1607,9 +1978,17 @@ class Crew:
         changed = self._last is None or bool(self._claude and self._claude.changed)
         for store in self._stores:
             changed |= store.poll(clock, inventory)
+        if any(store.has_unparsed() for store in self._stores):
+            self._detail = None
+        if not changed and clock.now >= clock.grace and self._liveness:
+            for job in self._liveness:
+                if _gone(job.pid):
+                    job.stopped = True
+                    changed = True
         if not changed and clock.now < self._next:
             return None
         self._next = float("inf")
+        self._liveness = []
         for info, _ in entries:
             # A sub-agent that was cut off writes no end. Its longest silence
             # is one command, so after hours nobody works there any more.
@@ -1632,7 +2011,11 @@ class Crew:
             job = chain[-1]
             if job.info["state"] in _ACTIVE and not job.stopped:
                 if job.pid and job.lease is not None:
-                    self._next = min(self._next, max(job.lease, clock.grace))
+                    due = max(job.lease, clock.grace)
+                    if due > clock.now:
+                        self._next = min(self._next, due)
+                    else:
+                        self._liveness.append(job)
                 if job.expires is not None and job.expires > clock.now:
                     self._next = min(self._next, job.expires)
                 if job.quiet is not None and max(job.quiet, clock.grace) > clock.now:
@@ -1669,7 +2052,19 @@ class Crew:
                 except OSError:
                     return dict(log=[], report=None)
             else:
-                result = _details(source, self._display)
+                stale = False
+
+                def touch(path):
+                    nonlocal stale
+                    stale = True
+                    if path:
+                        for store in self._stores:
+                            store.discovery.touch(path)
+
+                blocked = {ident for store in self._stores for ident in store.unparsed_index}
+                result = _details(source, self._display, touch, blocked)
+                if stale:
+                    return result
             self._detail = worker_id, result
         return self._detail[1]
 
@@ -1677,3 +2072,4 @@ class Crew:
         self._stores.clear()
         self._claude = self._last = self._detail = None
         self._sources.clear()
+        self._liveness = []

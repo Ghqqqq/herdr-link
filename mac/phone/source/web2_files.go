@@ -368,17 +368,34 @@ func webHTML(name string) bool {
 	return false
 }
 
-// A writer can truncate and refill a page after the headers have gone.
-// Leave the response short so WebKit knows it has to offer another try.
+// Withhold the last bytes if the file was rewritten or its name now
+// leads elsewhere. The phone must never export a mixed or partial copy.
 type webPageReader struct {
-	file *os.File
-	info fs.FileInfo
+	file  *os.File
+	info  fs.FileInfo
+	mount *webFile
+	name  string
+	ctx   context.Context
 }
 
 func (p webPageReader) ReadAt(b []byte, off int64) (int, error) {
 	n, err := p.file.ReadAt(b, off)
 	if info, e := p.file.Stat(); e != nil || p.info.Size() != info.Size() || !p.info.ModTime().Equal(info.ModTime()) {
 		return 0, io.ErrUnexpectedEOF
+	}
+	if off+int64(n) == p.info.Size() {
+		ctx, cancel := context.WithTimeout(p.ctx, webAccessTimeout)
+		defer cancel()
+		current, _ := waitWebOpen(ctx, func() (*os.File, string) {
+			return p.mount.open(p.name, false)
+		}, func(file *os.File) { file.Close() })
+		if current == nil {
+			return 0, io.ErrUnexpectedEOF
+		}
+		defer current.Close()
+		if info, e := current.Stat(); e != nil || !os.SameFile(p.info, info) || p.info.Size() != info.Size() || !p.info.ModTime().Equal(info.ModTime()) {
+			return 0, io.ErrUnexpectedEOF
+		}
 	}
 	return n, err
 }
@@ -414,21 +431,48 @@ func (f *webFile) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer file.Close()
-	var content io.ReadSeeker = file
-	if f.plain || webHTML(name) {
-		info, err := file.Stat()
-		if err != nil || !f.plain && info.Size() == 0 {
-			http.Error(w, "文件暂时读不出来，请再试一次。", http.StatusServiceUnavailable)
-			return
-		}
-		if f.plain {
-			w.Header().Set("Content-Type", "text/plain; charset=utf-8")
-			if info.Size() > 1<<20 {
+	info, err := file.Stat()
+	if err != nil || webHTML(name) && info.Size() == 0 {
+		http.Error(w, "文件暂时读不出来，请再试一次。", http.StatusServiceUnavailable)
+		return
+	}
+	content := io.NewSectionReader(webPageReader{file, info, f, name, r.Context()}, 0, info.Size())
+	if f.plain {
+		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+		const limit = 1 << 20
+		if info.Size() > limit {
+			isLog := strings.EqualFold(filepath.Ext(name), ".log")
+			if isLog && r.Header.Get("X-Herdr-Tail") == "1" {
+				// The cut may fall inside a UTF-8 character.
+				start := info.Size() - limit
+				var first [utf8.UTFMax - 1]byte
+				if _, err := file.ReadAt(first[:], start); err != nil {
+					http.Error(w, "文件暂时读不出来，请再试一次。", http.StatusServiceUnavailable)
+					return
+				}
+				for _, b := range first {
+					if utf8.RuneStart(b) {
+						break
+					}
+					start++
+				}
 				w.Header().Set("X-Herdr-Truncated", "1")
+				w.Header().Set("X-Herdr-Tail", "1")
+				content = io.NewSectionReader(file, start, info.Size()-start)
+			} else {
+				// The cut may fall inside a UTF-8 character.
+				var last [utf8.UTFMax - 1]byte
+				if _, err := file.ReadAt(last[:], limit-int64(len(last))); err != nil {
+					http.Error(w, "文件暂时读不出来，请再试一次。", http.StatusServiceUnavailable)
+					return
+				}
+				end := int64(limit) - int64(len(last)-webUTF8End(last[:]))
+				w.Header().Set("X-Herdr-Truncated", "1")
+				if isLog {
+					w.Header().Set("X-Herdr-Tail", "available")
+				}
+				content = io.NewSectionReader(file, 0, end)
 			}
-			content = io.NewSectionReader(file, 0, min(info.Size(), 1<<20))
-		} else {
-			content = io.NewSectionReader(webPageReader{file, info}, 0, info.Size())
 		}
 	}
 	// ServeContent knows the page and script types. Web fonts aren't in
@@ -440,6 +484,18 @@ func (f *webFile) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "font/"+ext[1:])
 	}
 	http.ServeContent(webContentWriter{w}, r, name, time.Time{}, content)
+}
+
+func webUTF8End(buf []byte) int {
+	for i := len(buf) - 1; i >= 0; i-- {
+		if utf8.RuneStart(buf[i]) {
+			if !utf8.FullRune(buf[i:]) {
+				return i
+			}
+			break
+		}
+	}
+	return len(buf)
 }
 
 // ServeContent removes Cache-Control from errors such as a bad range.

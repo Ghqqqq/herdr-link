@@ -331,6 +331,9 @@ class Log:
         self.file.seek(offset)
         return self.file.readline()
 
+    def row(self, start, end):
+        return self.line(start) if self.compressed else self.read(start, end)
+
     def head(self, end, start=0):
         # A separate stream keeps the archive's decompressed tail available.
         remaining = min(end, 4 * 1024 * 1024) - start

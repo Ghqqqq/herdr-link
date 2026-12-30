@@ -79,6 +79,7 @@ class Canvas:
         self.columns = None   # board: pane ids per column
         self.ask = None       # the request that is spelled out on screen, with its options
         self.wants = None     # what a page asks to have confirmed
+        self.says = None      # who gets what is written on this page
         self.claims = []      # (x, y, text, part): what has to be read there before a decision
         self.need = None      # part -> its text, as it was sent
         self.consent = None   # what Y or a confirming key would decide, for the gate

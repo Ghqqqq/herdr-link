@@ -15,14 +15,16 @@ struct ActivityRow: View {
                 line.frame(maxWidth: .infinity, minHeight: Size.touch, alignment: .leading).padding(.vertical, -5)
             } else {
                 FoldLine(open: open) {
-                    memory.toggle(key)
+                    memory.dealer.keep(items[0].id)
+                    memory.toggle(key, steps: items)
                     if items.count == 1 { memory.load(items[0], from: chat) }
                 } label: { line }
                     .accessibilityIdentifier("activity-\(id)")
             }
             if open {
-                VStack(alignment: .leading, spacing: items.count == 1 ? 0 : 2) {
-                    ForEach(items) { ToolStep(item: $0, chat: chat, memory: memory, alone: items.count == 1) }
+                Group {
+                    if items.count == 1 { ToolStep(item: items[0], chat: chat, memory: memory, alone: true) }
+                    else { StepList(group: key, items: items, chat: chat, memory: memory) }
                 }
                 .padding(.top, 2).padding(.bottom, Space.s)
                 .transition(.opacity)
@@ -35,14 +37,7 @@ struct ActivityRow: View {
     private var line: some View {
         HStack(spacing: Space.s) {
             ToolIcon(tool: icon, isPicture: FeedWords.onlyPictures(items) != nil || items.count == 1 && isPicture(items[0]))
-            let words = Text(PathWords.home(FeedWords.summary(items))).role(.live).foregroundStyle(Tone.dim)
-            // Assistants try things. A step that failed is a detail, not an alarm.
-            if let failures = FeedWords.failures(items) {
-                ViewThatFits(in: .horizontal) {
-                    HStack(spacing: Space.s) { words.lineLimit(1); Text(failures).role(.live).foregroundStyle(Tone.quiet).lineLimit(1) }
-                    words.lines(1)
-                }
-            } else { words.lines(1) }
+            StepWords(items: items)
         }
         .accessibilityElement(children: .combine)
     }
@@ -56,7 +51,22 @@ struct ActivityRow: View {
     }
 }
 
-private func isPicture(_ item: FeedItem) -> Bool { item.tool == .read && PathWords.isPicture(item.sub ?? item.label ?? "") }
+/// What was done, and what did not work.
+struct StepWords: View {
+    let items: [FeedItem]
+    var body: some View {
+        let words = Text(PathWords.home(FeedWords.summary(items))).role(.live).foregroundStyle(Tone.dim)
+        // Assistants try things. A step that failed is a detail, not an alarm.
+        if let failures = FeedWords.failures(items) {
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: Space.s) { words.lineLimit(1); Text(failures).role(.live).foregroundStyle(Tone.quiet).lineLimit(1) }
+                words.lines(1)
+            }
+        } else { words.lines(1) }
+    }
+}
+
+func isPicture(_ item: FeedItem) -> Bool { item.tool == .read && PathWords.isPicture(item.sub ?? item.label ?? "") }
 
 struct ToolIcon: View {
     let tool: FeedItem.Tool
@@ -80,11 +90,13 @@ struct ToolIcon: View {
 }
 
 /// One step of an open line. What it was for, the command, then what came out.
-private struct ToolStep: View {
+struct ToolStep: View {
     let item: FeedItem
     let chat: Conversation
     let memory: FeedMemory
     let alone: Bool
+    /// It failed, and worked when it was done again.
+    var retried = false
     @Environment(AppModel.self) private var app
     private var key: String { "step-" + item.id }
 
@@ -109,7 +121,7 @@ private struct ToolStep: View {
             if alone { Color.clear.frame(width: 20, height: 1) } else { ToolIcon(tool: item.tool ?? .other, isPicture: isPicture(item)) }
             words
             Spacer(minLength: Space.s)
-            if item.state == .failed { Text("失败").role(.note).foregroundStyle(Tone.bad) }
+            if item.state == .failed { Text(retried ? "重试成功" : "失败").role(.note).foregroundStyle(retried ? Tone.quiet : Tone.bad) }
             if item.state == .cancelled { Text("没有运行").role(.note).foregroundStyle(Tone.quiet) }
             if item.state == .running { MarkView(mark: .working) }
             if item.more == true, !alone { Chevron(open: memory.isOpen(key)) }
@@ -171,7 +183,7 @@ struct FolderText: View {
 }
 
 /// Output or diff that is fetched on demand.
-private struct DetailView: View {
+struct DetailView: View {
     let item: FeedItem
     let chat: Conversation
     let memory: FeedMemory
@@ -187,7 +199,17 @@ private struct DetailView: View {
             if diff.rows.isEmpty { note("没有可以显示的改动") }
             else { DiffView(diff: diff, isPart: isPart) { memory.reading = Reading(title: item.label ?? "改动", kind: .diff(diff), isPart: isPart) } }
         case .output(let text, let preview, let isPart):
-            if text.isEmpty { note("没有输出") } else { output(text, preview, isPart) }
+            if text.isEmpty { note("没有输出") } else {
+                output(preview, (isPart ? "看收到的" : "看全部") + (preview.hidden > 0 ? " \(preview.lines) 行" : isPart ? "部分" : ""), isPart: isPart) {
+                    memory.reading = Reading(title: "输出", kind: .output(text), isPart: isPart)
+                }
+            }
+        case .long(let page):
+            let open = { memory.reading = Reading(title: page.isDiff ? item.label ?? "改动" : "输出", kind: .pages(PagedText(item: item, first: page))) }
+            switch page.content {
+            case .diff(let diff): DiffView(diff: diff, isLong: true, open: open)
+            case .output(let text): output(OutputText.Preview(text, end: page.tail), "分页看全部", open: open)
+            }
         case .failed(let reason):
             HStack(spacing: Space.s) {
                 Text(reason).foregroundStyle(Tone.dim)
@@ -203,23 +225,22 @@ private struct DetailView: View {
     private func note(_ text: String) -> some View { Text(text).role(.note).foregroundStyle(Tone.dim).padding(.vertical, Space.xs) }
 
     /// Beginning and end. A tap opens all of it.
-    private func output(_ text: String, _ preview: OutputText.Preview, _ isPart: Bool) -> some View {
-        Button {
-            memory.reading = Reading(title: "输出", kind: .output(text), isPart: isPart)
-        } label: {
+    private func output(_ preview: OutputText.Preview, _ key: String, isPart: Bool = false, open: @escaping () -> Void) -> some View {
+        Button(action: open) {
             VStack(alignment: .leading, spacing: 0) {
                 SideScroll(ground: Tone.surface) {
                     VStack(alignment: .leading, spacing: 5) {
                         Text(preview.head).fixedSize()
-                        if preview.hidden > 0 {
-                            Text("中间还有 \(preview.hidden) 行").role(.note).foregroundStyle(Tone.quiet).padding(.vertical, 2)
-                            Text(preview.tail).fixedSize()
+                        if preview.hidden > 0 || preview.isLong {
+                            Text(!preview.isLong ? "中间还有 \(preview.hidden) 行" : preview.tail.isEmpty ? "后面还有很多，记录里没有结尾" : "中间还有很多行")
+                                .role(.note).foregroundStyle(Tone.quiet).padding(.vertical, 2)
+                            if !preview.tail.isEmpty { Text(preview.tail).fixedSize() }
                         }
                     }
                     .role(.diff).foregroundStyle(Tone.dim).padding(.horizontal, Space.m).padding(.vertical, 10)
                 }
                 if preview.isCut || isPart {
-                    Text((isPart ? "看收到的" : "看全部") + (preview.hidden > 0 ? " \(preview.lines) 行" : isPart ? "部分" : "")).role(.liveStrong).foregroundStyle(Tone.ink)
+                    Text(key).role(.liveStrong).foregroundStyle(Tone.ink)
                         .frame(maxWidth: .infinity, minHeight: Size.touch).hairline(.top)
                 }
             }
@@ -228,7 +249,7 @@ private struct DetailView: View {
             .clipShape(RoundedRectangle.soft(Radius.code))
         }
         .buttonStyle(FadeStyle(pressed: 0.7))
-        .accessibilityLabel("输出，\(preview.lines) 行").accessibilityHint("打开全部").accessibilityIdentifier("output-\(item.id)")
+        .accessibilityLabel(preview.isLong ? "很长的输出" : "输出，\(preview.lines) 行").accessibilityHint("打开全部").accessibilityIdentifier("output-\(item.id)")
     }
 }
 
@@ -243,12 +264,15 @@ struct EditRow: View {
     private var isList: Bool { items.count > 1 }
 
     var body: some View {
-        let hasMore = FeedWords.canOpen(items), open = hasMore && memory.isOpen(id)
+        // Each of them could have been opened while it had a line of its own.
+        let key = items.first { memory.isOpen($0.id) }?.id ?? id
+        let hasMore = FeedWords.canOpen(items), open = hasMore && memory.isOpen(key)
         VStack(alignment: .leading, spacing: 0) {
             Group {
                 if hasMore {
                     FoldLine(open: open) {
-                        memory.toggle(id)
+                        memory.dealer.keep(id)
+                        memory.toggle(key, steps: items)
                         if !isList { memory.load(items[0], from: chat) }
                     } label: { line }
                 } else { HStack(spacing: Space.s) { line }.frame(maxWidth: .infinity, minHeight: Size.touch, alignment: .leading).padding(.vertical, -5) }
@@ -256,11 +280,8 @@ struct EditRow: View {
             .accessibilityIdentifier("edit-\(id)")
             if open {
                 VStack(alignment: .leading, spacing: 0) {
-                    if isList { ForEach(items) { step($0) } }
-                    else {
-                        if let files = items[0].files, files.count > 1 { ForEach(files, id: \.path) { file($0) }.padding(.leading, 28) }
-                        detail(items[0])
-                    }
+                    if isList { ForEach(items) { EditStep(item: $0, chat: chat, memory: memory) } }
+                    else { EditDetail(item: items[0], chat: chat, memory: memory) }
                 }
                 .padding(.top, 4).padding(.bottom, Space.s)
                 .transition(.opacity)
@@ -272,44 +293,68 @@ struct EditRow: View {
         ToolIcon(tool: .edit)
         ChangeLine(change: FeedWords.change(items))
     }
+}
 
-    @ViewBuilder private func detail(_ item: FeedItem) -> some View {
-        if item.more == true { DetailView(item: item, chat: chat, memory: memory).padding(.top, Space.xs) }
-    }
+/// One change among others. It opens when there is a diff, or more files than its line can name.
+struct EditStep: View {
+    let item: FeedItem
+    let chat: Conversation
+    let memory: FeedMemory
+    /// Among commands. Below a line about changes only it says nothing.
+    var hasIcon = false
+    private var key: String { "step-" + item.id }
 
-    private func step(_ item: FeedItem) -> some View {
-        let key = "step-" + item.id
-        return VStack(alignment: .leading, spacing: 0) {
+    var body: some View {
+        let canOpen = FeedWords.canOpen([item])
+        VStack(alignment: .leading, spacing: 0) {
             Button {
                 memory.toggle(key)
                 memory.load(item, from: chat)
             } label: {
                 HStack(spacing: Space.s) {
+                    if hasIcon { ToolIcon(tool: .edit) }
                     ChangeLine(change: FeedWords.change([item]))
                     Spacer(minLength: Space.s)
-                    if item.more == true { Chevron(open: memory.isOpen(key)) }
+                    if canOpen { Chevron(open: memory.isOpen(key)) }
                 }
-                .frame(minHeight: Size.touch).padding(.leading, 28)
+                .frame(minHeight: Size.touch).padding(.leading, hasIcon ? 0 : 28)
             }
-            .buttonStyle(.fade).disabled(item.more != true).accessibilityIdentifier(key)
-            if memory.isOpen(key) { detail(item).padding(.bottom, Space.s) }
+            .buttonStyle(.fade).disabled(!canOpen).accessibilityIdentifier(key)
+            if canOpen, memory.isOpen(key) { EditDetail(item: item, chat: chat, memory: memory, indent: 42).padding(.bottom, Space.s) }
+        }
+    }
+}
+
+/// The names of several files, then the diff.
+private struct EditDetail: View {
+    let item: FeedItem
+    let chat: Conversation
+    let memory: FeedMemory
+    var indent: CGFloat = 28
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            if let files = item.files, files.count > 1 { ForEach(files, id: \.path) { file($0) }.padding(.leading, indent) }
+            if item.more == true { DetailView(item: item, chat: chat, memory: memory).padding(.top, Space.xs) }
         }
     }
 
     private func file(_ file: FeedItem.File) -> some View {
-        var part = items[0]
+        var part = item
         part.files = [file]
         return ChangeLine(change: FeedWords.change([part])).frame(minHeight: 30)
     }
 }
 
-private struct ChangeLine: View {
+struct ChangeLine: View {
     let change: FeedWords.Change
+    /// As high as every other one, whatever has become of it and however large the text is.
+    var isOneLine = false
     @Environment(\.dynamicTypeSize) private var type
 
     var body: some View {
         Group {
-            if type.isAccessibilitySize || change.status != nil {
+            if !isOneLine, type.isAccessibilitySize || change.status != nil {
                 VStack(alignment: .leading, spacing: 2) {
                     title
                     if !change.folder.isEmpty { FolderText(folder: change.folder) }
@@ -322,7 +367,10 @@ private struct ChangeLine: View {
             } else {
                 HStack(alignment: .firstTextBaseline, spacing: 0) {
                     title.layoutPriority(2)
-                    counts.fixedSize().padding(.leading, Space.s).layoutPriority(3)
+                    Group {
+                        if let status = change.status { Text(status).role(.live).foregroundStyle(change.failed ? Tone.bad : Tone.dim).lineLimit(1) } else { counts }
+                    }
+                    .fixedSize().padding(.leading, Space.s).layoutPriority(3)
                     if !change.folder.isEmpty { FolderText(folder: change.folder, gap: Space.s) }
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -334,15 +382,8 @@ private struct ChangeLine: View {
 
     private var title: some View {
         Text(change.title).role(change.isFile ? .path : .live).foregroundStyle(change.isFile ? Tone.ink : Tone.dim)
-            .lineLimit(type.isAccessibilitySize ? 2 : 1).truncationMode(.middle)
+            .lineLimit(type.isAccessibilitySize && !isOneLine ? 2 : 1).truncationMode(.middle)
     }
 
-    private var counts: some View {
-        HStack(spacing: 5) {
-            if let remark = change.remark { Text(remark).foregroundStyle(Tone.dim) }
-            if change.added > 0 || change.deleted == 0 { Text("+\(change.added)").foregroundStyle(Tone.add) }
-            if change.deleted > 0 { Text("−\(change.deleted)").foregroundStyle(Tone.bad) }
-        }
-        .role(.live).monospacedDigit()
-    }
+    private var counts: some View { ChangeCounts(remark: change.remark, added: change.added, deleted: change.deleted) }
 }
