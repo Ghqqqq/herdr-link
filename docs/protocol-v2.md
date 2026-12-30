@@ -303,6 +303,8 @@ The phone may resend `send` with the same nonce after a reconnect. It never rese
 
 **The right recipient.** `send` names the agent the user was writing to, and the `key` of the card. When the terminal now runs something else (above all a plain shell after the agent has ended), the worker rejects with `changed` and writes nothing. A different `key` is accepted in one case only: the message was written while this same agent had not reported a conversation yet, and it has one now. After `/clear` or a new conversation the result is `changed`, and the user decides whether to send it again. A message for a shell is accepted only with `"agent":"shell"`. A `send` without `agent` is `rejected`, `invalid`.
 
+**Starting over from this phone.** When the phone submits `/clear` or `/new` alone to one of the three assistants, it queues later messages in that window without a key. Once the command is delivered and a fresh card shows the same assistant in a new conversation, the phone binds those messages and the new draft to that conversation in order. An empty new page can have only a provisional key. Its later `was` binding still names the same conversation. If no successor appears within 10 seconds of delivery, the phone uses the original recipient and the worker checks it as usual. An unsuccessful or uncertain command stops the waiting messages for review, as does a different assistant, a missing window or a return to a key the phone already knew. The phone saves the wait across restarts. Earlier messages and commands entered on the Mac keep the usual recipient checks.
+
 **Not final.** An `error` with code `busy` and a nonce is not a result: the phone keeps the entry and sends it again later with the same nonce. A nonce that the ledger knows is always answered from the ledger, before any limit is checked.
 
 **Paste, look, then Enter.** Before the paste the agent's input field must be on the screen and empty; suggestions in grey do not count as text. When the editor still shows exactly what this worker just submitted to the same recipient and foreground process group, the worker waits for it to clear for up to 2 seconds from Enter. Seeing the editor empty once ends that wait, even if the same text is typed again. If the text stays or a different draft is there, the worker returns `rejected`, `draft` without writing anything. An input field that cannot be recognised for 2 seconds: `rejected`, `unavailable`. After the paste the worker reads the screen again and presses Enter only when it is still the same agent, no dialog is open and the field holds this text (or the agent's placeholder for a long paste). For a short, plain message it may press Enter before the usual 300 ms only if two identical views at least 40 ms apart show the exact, complete text in the editor. Other pastes keep the usual wait and a fresh check. Otherwise the result is `unknown` with a message that the text may be in the input field; the next `send` then finds the field not empty and is refused with `draft`, so two texts are never joined.
@@ -330,6 +332,21 @@ For Claude Code and Antigravity the worker appends one space after an odd number
 **launch with a first message.** `launch` may carry `text`, with the rules of `send`. The worker creates the session, starts the agent, waits until it is ready, and submits the text once, all under the one nonce. When the session was created but the text could not be submitted (a dialog that the launch does not answer, or not ready within 20 seconds), the result is `delivered` with code `not_sent`: the phone then puts the text into the new session's draft. As soon as the session exists, a `result` with status `pending`, `"created":true` and `id` is sent, so that the phone can open it; the final `delivered` follows when the text was submitted, or `delivered` with `not_sent`. Without `text` there is only the final result. Other writes to this session wait or are `busy` until then. A session created this way marks its first user item with the nonce.
 
 **launch.** While Herdr says that the new shell is not at its prompt yet, the agent start is retried for up to 10 seconds; no other error is retried. When only the shell could be created, the result is `delivered` with code `busy` and a message that says so. `ref` is optional. Without it the new session opens in the focused workspace, in the home directory. With an unknown `ref`: `rejected`, `gone`. `path` is optional and is the `path` of the card the user chose: when the folder of `ref` is another one now, the result is `rejected`, `changed`, and nothing is created.
+
+**Reopen.** With `reopen` in `welcome.features`, one confirmed launch can upgrade a running Claude Code conversation whose card says `fallback: "reopen"`.
+
+```json
+→ {"type":"launch","kind":"claude","reopen":"term_a","key":"<card key>","agent":"claude","turnAt":1790000000000,"nonce":"…"}
+← {"type":"result","nonce":"…","status":"delivered","code":"","message":"","id":"term_b","key":"<resumed card key>"}
+```
+
+The phone echoes the card’s `stateAt` as `turnAt`. The fields `ref`, `path`, `folderKey`, `resume`, `text`, `access`, `model` and `effort` are invalid on this form. The bridge checks the original process and argument vector, Claude’s active session record, an empty editor, the turn, questions, menus, background activity, workers, folder and resumable history. Another open copy or an ambiguous check gives a rejection before exit. The replacement uses `--resume <id>` and adds the relay module. The bridge preserves the original permission switches, model, effort, permission mode, settings, extra directories and plugin directories. It also preserves `--setting-sources`, `--append-system-prompt`, `--agent`, `--fallback-model`, `--mcp-config`, `--verbose`, `--chrome`, `--no-chrome` and `--ide` as literal arguments. Files and directories must exist. Settings and MCP configuration can also be inline JSON objects. The explicit conversation id replaces `--continue` / `-c`, a bare `--resume` / `-r`, or a resume of this same id. A different id or an unrecognized argument prevents reopening.
+
+The bridge creates an ordinary tab with its shell in the same workspace and folder. Once that shell shows its prompt, the bridge checks the original Claude again and submits its own `/exit`. If preparation or the last check fails, the bridge discards the new tab when it can still identify its unused shell. Only after the exact original PID has gone does the bridge call the usual `agent.start` in the new shell. The normal full-access folder-trust guard applies. The terminal locks and the conversation’s resume claim cover the handoff. Loss of the phone connection after exit was issued leaves it running.
+
+After the matching relay connects, the bridge tries to close the old terminal. It must still contain its original foreground shell, with no child process, terminal echo enabled and an empty prompt matching the one observed in the new shell. If any check is inconclusive, the old terminal stays open. The cleanup result does not affect delivery.
+
+A delivered result identifies the resumed terminal. This bridge also includes its recipient key after the live relay confirms the conversation. Clients also accept the original terminal id when a bridge preserves it. The phone journals the launch before sending and asks for its outcome after a reconnect or restart. A known failure to restart after exit reports “对话已关闭，但没能重新打开，可以在历史里找到它”. The original history record remains available through section 12.
 
 When the chosen card has `folderKey`, the phone echoes it with `ref` and `path` in `launch`. The Mac compares it with the full folder at creation. An unknown or mismatched key returns `rejected`, `folder_gone` without creating a window. With older peers the display path check still applies.
 
@@ -664,3 +681,35 @@ The host limits attempts and permits one outstanding lookup. It snapshots the se
 Before committing, the host rechecks the current primary connection, grant generation, owner, enabled state and peer evidence under the lock. It saves the secondary with the primary by private atomic replacement before acknowledging. A failed save keeps the old grant. A lost acknowledgement leaves a successful save in force. A fresh request for the same ID still requires all checks. Used nonces cannot restore an older grant. A grant change fences pending upgrades. Switching drains the old connection, tickets, uploads and spare tunnels before the new lease. Each tunnel must authenticate as the issuing socket's peer. Connection numbering and reconnect behaviour follow §3.
 
 The Mac can review and remove the secondary independently. Pause disables both identities. Revoking or replacing the primary or changing owner clears both. This trusts the primary to choose a device of the same account. The StableID and reported OS cannot establish that both identities are on one physical phone or that the app is genuine. Without an authorised primary connection, a new phone needs approval on the Mac.
+
+## 16. Local notes from the phone
+
+Either authorised identity of the same phone (§15) receives `trouble.put` in `welcome.features` when it holds the current connection. As with `send`, the host forwards requests only from that connection. A desktop home worker never offers it. Without this welcome the phone sends nothing, even if an earlier connection offered it.
+
+```json
+→ {"type":"trouble.put","nonce":"batch_01","app":"3.4.0 (17)","items":[{"at":1790000000000,"kind":"open","stage":"cached","ms":630,"n":1,"size":"s"}]}
+← {"type":"result","nonce":"batch_01","status":"delivered"}
+← {"type":"result","nonce":"batch_01","status":"rejected","code":"invalid"}
+← {"type":"error","nonce":"batch_01","code":"busy"}
+```
+
+One batch of 1–50 notes can be in flight. The first Mac offering it receives the batch after three idle seconds in front or as the phone leaves with the link still open. The phone translates each outgoing `at` to the Mac's clock using `welcome.serverAt` when available. It keeps local times on disk. Retries keep the same timestamps and nonce, including after a lost reply on reconnect. The Mac skips exact rows already on disk. No action, ledger entry or `outcome` query is involved.
+
+The phone matches the reply by Mac and nonce. A well-formed batch receives `delivered` after the valid rows are saved, including when all rows were discarded and there is nothing to write. A malformed batch receives `rejected` with `invalid`. Either reply removes the batch immediately. The worker counts up to 200 submitted items per rolling minute across connections. Exceeding the limit or failing to write returns `busy`. The phone retries after 60 seconds, up to three retries on that connection, then waits for a new connection.
+
+Each item has an integer `at` in Unix milliseconds (last seven days, allowing five minutes of clock skew ahead), integer `ms` from 0 to 86,400,000, and these fixed words.
+
+| kind | stage | What counts |
+|---|---|---|
+| hang | main | a foreground pass of at least 250 ms after the first pass |
+| scroll | tracking | at least five passes over 34 ms in one gesture |
+| start | drawn, fresh | inbox at 1,500 ms cold or 400 ms on return, fresh link at 5,000 ms |
+| open | cached, fresh | visible rows at 500 ms, rows from the Mac at 2,000 ms |
+| reconnect | address, disconnected, outdated, unavailable, timeout, storage | usable again after 5,000 ms |
+| send | delivered, failed, unknown | delivery at 10,000 ms, any failure or uncertainty |
+| act | answer, stop, launch, close, engine, history | result at 5,000 ms or uncertain |
+| tap | checking, answered, renewed, moving, repeated | an answer without effect or three touches of one known control in two seconds |
+
+Optional fields are integer `n` (1–999,999,999, default 1), `agent` (the four card agents), `size` (`s` for up to 40 rows, `m` through 200, otherwise `l`), `code` (a fixed bridge result code from `wire.MESSAGES`), and `link` (`backend` or `terminal`). The app version is a numeric release and build. Both ends discard extra fields. The Mac replaces unrecognized words with `unknown` and drops items with wrong types or out-of-range numbers. No text, identifiers, nonce or routing fields are stored.
+
+On the phone, equal kind, stage, agent and code within one minute share a note. Counts add and the longest duration stays. For scrolling, the count is slow passes. The phone keeps up to 400 notes for seven days. Turning off 记录卡顿 clears them. The Mac keeps `phone.jsonl` and two earlier files beside its action records, each at most 300 lines of 2,048 bytes, for seven days. Use `python3 -B mac/bridge/trouble.py <trouble folder>` for a read-only daily summary. Counts include joined events. Median and longest use the recorded durations.

@@ -2,13 +2,13 @@ import SwiftUI
 
 @main
 struct HerdrLinkApp: App {
-    @State private var app = HerdrLinkApp.makeModel()
+    @UIApplicationDelegateAdaptor(LinkAppDelegate.self) private var delegate
 
     var body: some Scene {
-        WindowGroup { RootView(app: app) }
+        WindowGroup { RootView(app: delegate.model) }
     }
 
-    private static func makeModel() -> AppModel {
+    fileprivate static func makeModel() -> AppModel {
         let options = LaunchOptions(ProcessInfo.processInfo.arguments)
         #if DEBUG && targetEnvironment(simulator)
         if ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil {
@@ -18,5 +18,14 @@ struct HerdrLinkApp: App {
         if let macs = options.fixtureMacs { return AppModel(store: macs, options: options) }
         #endif
         return AppModel(options: options)
+    }
+}
+
+@MainActor final class LinkAppDelegate: NSObject, UIApplicationDelegate {
+    lazy var model = HerdrLinkApp.makeModel()
+
+    func application(_ application: UIApplication, didFinishLaunchingWithOptions options: [UIApplication.LaunchOptionsKey: Any]? = nil) -> Bool {
+        model.recoverNoticeWords()
+        return true
     }
 }

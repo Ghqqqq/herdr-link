@@ -34,6 +34,7 @@ final class LinkTimer {
 @MainActor final class SystemLinkPath: LinkPath {
     private var monitor: NWPathMonitor?
     private var previous: NWPath?
+    var availability: ((Bool) -> Void)?
 
     func start(_ changed: @escaping @MainActor () -> Void) {
         stop()
@@ -43,6 +44,7 @@ final class LinkTimer {
             Task { @MainActor in
                 guard let self, let next, self.monitor === next else { return }
                 defer { self.previous = path }
+                self.availability?(path.status == .satisfied)
                 if let previous = self.previous, previous != path { changed() }
             }
         }
@@ -65,6 +67,49 @@ final class LinkTimer {
     private var create: (() -> LiveSocket?)?
     private var socket: LiveSocket?
     private var foreground = true
+    // A notice grants one write, never the foreground permissions of a scene.
+    private struct NoticeLease {
+        var type: String
+        var until: Date
+        var used = false
+    }
+    private var notices: [String: NoticeLease] = [:]
+    private var partAfterNotice = false
+    var hasNotice: Bool { !notices.isEmpty }
+    func borrowNotice(_ nonce: String, type: String, until: Date? = nil) {
+        guard type == "send" || type == "answer", notices[nonce] == nil else { return }
+        notices[nonce] = NoticeLease(type: type, until: until ?? clock.now.addingTimeInterval(25))
+        if socket == nil {
+            if !foreground, !isKept { partAfterNotice = true }
+            if !refused { restart() }
+        } else if !foreground, online, notices.count == 1, foregroundProbe == nil {
+            // A socket may have slept with the process. Earlier inbox events precede this pong.
+            check()
+            settle()
+        }
+    }
+
+    func endNotice(_ nonce: String) {
+        notices[nonce] = nil
+        if !hasNotice, partAfterNotice {
+            partAfterNotice = false
+            if !foreground, !isComing, !isKept {
+                if carries() { stay() } else { part() }
+            }
+        }
+    }
+
+    func noticeReady(_ nonce: String) -> Bool {
+        notices[nonce].map { clock.now < $0.until } == true && online && !isUnsure && foregroundProbe == nil
+    }
+
+    func writeNotice(_ command: PhoneMessage) -> Bool {
+        guard let nonce = command.nonce, noticeReady(nonce), command.type == notices[nonce]?.type,
+              notices[nonce]?.used == false else { return false }
+        notices[nonce]?.used = true
+        return socket?.offer(command) == true
+    }
+
     private var online = false
     private var hasConnected = false
     // The worker can keep the socket healthy while it cannot reach Herdr.
@@ -112,6 +157,7 @@ final class LinkTimer {
     var established: (() -> Void)?
     var connected: (() -> Void)?
     var disconnected: (() -> Void)?
+    var interrupted: ((LinkIssue) -> Void)?
     var received: ((HostMessage) -> Void)?
     var waitingForHerdr: Bool { online && herdrStaleSince != nil }
     /// The last list was only what the Mac remembers. That stays true when the line ends as well.
@@ -197,6 +243,8 @@ final class LinkTimer {
             if online { check() } else { restart() }
             settle()
         case .active:
+            notices.removeAll()
+            partAfterNotice = false
             guard !foreground else { return }
             // Something held it up on the way. What the Mac said before that is old.
             if let cameAt, abs(clock.now.timeIntervalSince(cameAt)) > 5 { self.cameAt = nil }
@@ -226,7 +274,10 @@ final class LinkTimer {
             if online { scheduleHeartbeat() } else if socket == nil { restart() }
             return
         }
-        grace = clock.after(carries() ? max(25, time) : time) { [weak self] in self?.detach() }
+        grace = clock.after(carries() ? max(25, time) : time) { [weak self] in
+            guard let self else { return }
+            if self.hasNotice { self.partAfterNotice = true } else { self.detach() }
+        }
     }
 
     /// The app may go on behind others now, or may not any more.
@@ -262,7 +313,7 @@ final class LinkTimer {
     }
 
     private func connect() {
-        guard foreground || isComing || (isKept && !refused), let create, socket == nil else { return }
+        guard foreground || isComing || ((isKept || hasNotice) && !refused), let create, socket == nil else { return }
         showConnecting()
         let candidate = create()
         handshake = clock.after(handshakeLimit()) { [weak self] in self?.failed(nil) }
@@ -272,7 +323,7 @@ final class LinkTimer {
         socket = channel
         channel.opened = { [weak self, weak channel] in
             guard let self, let channel, self.socket === channel else { return }
-            channel.write(PhoneMessage(type: "hello", client: "ios-2", open: self.hello()))
+            channel.write(PhoneMessage(type: "hello", client: "ios-2", open: self.hasNotice && !self.foreground ? nil : self.hello()))
         }
         channel.received = { [weak self, weak channel] event in
             guard let self, let channel, self.socket === channel else { return }
@@ -337,7 +388,9 @@ final class LinkTimer {
             || (command.type == "inbox.refresh" && foreground)
             || (command.type.hasPrefix("web.") && foreground)
             || (command.type == "node.allow" && foreground && foregroundProbe == nil)
-        guard writable || (online && isFree) || delivers && Self.quiet.contains(command.type), socket?.offer(command) == true else { return false }
+        let noticeQuery = command.type == "outcome" && command.nonces?.count == 1 && command.nonces?.first.map(noticeReady) == true
+        if hasNotice, !foreground, !delivers, !noticeQuery { return false }
+        guard noticeQuery || writable || (online && isFree) || delivers && Self.quiet.contains(command.type), socket?.offer(command) == true else { return false }
         if deadline != nil, !longProbe, foregroundProbe == nil, carries() || expectsLargeReply() { watchProbe() }
         if ping { probe() }
         return true
@@ -364,7 +417,7 @@ final class LinkTimer {
         // Uploads use their own stream and cannot hold up a handoff pong.
         longProbe = expectsLargeReply() || foregroundProbe == nil && carries()
         let timeout = foregroundProbe != nil ? (longProbe ? 15.0 : 2.5) : max(longProbe ? 15 : 3, Double(route.rtt) * 0.004)
-        deadline = clock.after(timeout) { [weak self] in self?.failed(nil) }
+        deadline = clock.after(timeout) { [weak self] in self?.failed(nil, issue: .timeout) }
     }
 
     private func clearProbes() {
@@ -377,6 +430,7 @@ final class LinkTimer {
     /// The app is about to stop behind others. A line that nobody serves only costs time later.
     func part() {
         guard !foreground, !isComing else { return }
+        if hasNotice { partAfterNotice = true; return }
         grace = nil
         resetRetry()
         detach()
@@ -393,13 +447,14 @@ final class LinkTimer {
         if old != nil { disconnected?() }
     }
 
-    private func failed(_ status: Int?) {
+    private func failed(_ status: Int?, issue: LinkIssue = .disconnected) {
+        if online && foreground { interrupted?(issue) }
         let way: ConnectionWay = tunnelRoute == .external ? .external : .builtIn
         detach()
         // Older Macs also say 403 while the network is coming up. Try the same way once more.
         if !refused, status == 403, firstRefusal != way {
             firstRefusal = way
-            guard foreground || isKept || isComing else { return }
+            guard foreground || isKept || isComing || hasNotice else { return }
             showConnecting()
             reconnect = clock.after(1.5) { [weak self] in self?.connect() }
             return
@@ -416,7 +471,7 @@ final class LinkTimer {
             if foreground || isComing { reconnect = clock.after(60) { [weak self] in self?.connect() } }
             return
         }
-        guard foreground || isKept || isComing else { return }
+        guard foreground || isKept || isComing || hasNotice else { return }
         showConnecting()
         let delays = [0.0, 0.5, 1, 2, 4, 8]
         var delay = retry < delays.count ? delays[retry] : 15 + jitter()

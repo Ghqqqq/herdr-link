@@ -149,7 +149,8 @@ import Observation
     func confirmPresence(_ present: Bool) { isGone = !present }
 
     /// A pane can get another conversation without going away. Return true when it needs a new subscription.
-    func bindFeed(to card: SessionCard, previous: @autoclosure () -> SessionCard?, locals: @autoclosure () -> [OutgoingItem]) -> Bool {
+    func bindFeed(to card: SessionCard, previous: @autoclosure () -> SessionCard?, locals: @autoclosure () -> [OutgoingItem],
+                  afterClear: Bool = false) -> Bool {
         defer {
             recipient = DraftRecipient(card)
             newGeneration = false
@@ -159,7 +160,7 @@ import Observation
             return false
         }
         guard !card.owns(recipient) else { return false }
-        cancelPreparation("会话变了，已取消发送")
+        if !afterClear { cancelPreparation("会话变了，已取消发送") }
         finishRequests(.outdated)
         crew = nil
         receivedCrew = false
@@ -169,6 +170,7 @@ import Observation
             items.last(where: { !$0.isLocal }).map { $0.id == card.lastItem && (card.lastAt == nil || $0.at == card.lastAt) } == true
         items = ahead ? items.filter { !$0.isLocal } : []
         for item in locals() { update(item) }
+        if let waiting { update(waiting.item) }
         guard !ahead else { return false }
         gen = nil
         needsPictures = false
@@ -240,6 +242,7 @@ import Observation
     }
 
     private func send(_ mode: SendMode, afterStop: Bool) -> String? {
+        if !afterStop { store?.snags?.button([id, mode.rawValue].hashValue) }
         guard let store, waiting == nil, !isComposing, store.draftTarget(in: id) == .same else { return nil }
         let files = store.files(in: id), reading = store.desk.reading[id] ?? []
         guard !draft.isEmpty || !files.isEmpty || !reading.isEmpty,
@@ -251,6 +254,7 @@ import Observation
         if reading.isEmpty { enqueue(item, files, store) }
         else {
             // The draft still owns the files. Only the row is waiting, never the outbox.
+            store.beginSend(item)
             waiting = (item, selection(store))
             update(item)
         }
@@ -269,6 +273,7 @@ import Observation
     func cancelPreparation(_ note: String? = nil) {
         guard let waiting else { return }
         self.waiting = nil
+        store?.snags?.cancel(waiting.item.nonce)
         removeLocal(waiting.item.nonce)
         if let note { store?.desk.say(note, in: id) }
     }
@@ -343,6 +348,7 @@ import Observation
     }
 
     func update(_ item: OutgoingItem) {
+        store?.snags?.delivery(item)
         guard store?.shows(item) != false else { return removeLocal(item.nonce) }
         defer { if retired { trimHistory() } }
         if item.echoID != nil, store?.matchesFeed(item) != false, let index = items.firstIndex(where: item.matches) {
@@ -624,6 +630,7 @@ import Observation
             if turn == .idle { live = [] }
             unavailable = nil
             isStale = awaitingReplay || event.type == "feed.peek"
+            if !isStale { store?.snags?.rows(self, count: content.count) }
             store?.cache(self)
         case "feed.page":
             guard let page, event.nonce == page.nonce, event.gen == gen, store?.subscribed(self) == true,

@@ -249,6 +249,8 @@ class ScreenAction:
                 require(elapsed() < self.erase_until, "draft")
             if method == "agent.start":
                 require(time.monotonic() < self.start_deadline, "busy")
+                if "reopen" in self.data:
+                    self.reopen_starting = True
             if method == "pane.send_text" and (self.kind == "send" or self.first):
                 if self.first:
                     require(time.monotonic() < self.deadline and elapsed() < self.until, "busy")
@@ -1514,9 +1516,8 @@ class ScreenAction:
 
     async def start_agent(self):
         kind = self.data["kind"]
-        self.start_name = kind + "-" + secrets.token_hex(4)
         # The shell of the new tab gets ready while the switches are prepared.
-        self.start_deadline = time.monotonic() + 10
+        deadline = time.monotonic() + 10
         args = []
         full_access = self.full_access
         if kind == "claude":
@@ -1537,8 +1538,13 @@ class ScreenAction:
         if "resume" in self.data:
             flag = {"claude": "--resume", "codex": "resume", "agy": "--conversation"}[kind]
             args = [flag, self.resume.sid, *args]
-        # However long that took, the start itself gets its try.
-        self.start_deadline = max(self.start_deadline, time.monotonic() + 4)
+        await self.start_in_shell(args, deadline)
+
+    async def start_in_shell(self, args, deadline, *, guard=None):
+        kind = self.data["kind"]
+        self.start_name = kind + "-" + secrets.token_hex(4)
+        # However long preparation took, the start itself gets its try.
+        self.start_deadline = max(deadline, time.monotonic() + 4)
         options = {"args": args} if args else {}
         if self.scope and not await self.worker.io(herdr.arm_startup, self.target, self.start_name):
             self.scope = None
@@ -1557,7 +1563,7 @@ class ScreenAction:
                 verified = None
                 try:
                     started = await self.write("agent.start", name=self.start_name, kind=kind,
-                                               pane_id=self.pid, timeout_ms=7000, **options)
+                                               pane_id=self.pid, timeout_ms=7000, guard=guard, **options)
                     agent = started.get("agent") or {}
                     require(agent.get("pane_id", self.pid) == self.pid and
                             agent.get("terminal_id", self.target) == self.target and
@@ -1572,6 +1578,8 @@ class ScreenAction:
                 # reply or any other error must never trigger another start.
                 if str(exc) != "agent_pane_busy":
                     raise
+                if "reopen" in self.data:
+                    self.reopen_starting = False
                 delay = min(.35, delay * 1.5)
         self.session = agent.get("agent_session")
         self.start_group = agent.get("foreground_process_group_id")
@@ -1601,7 +1609,7 @@ class ScreenAction:
         if self.session:
             require(p["agent_session"] == self.session, "gone")
         if p["agent_session"]:
-            if "resume" in self.data:
+            if "resume" in self.data or "reopen" in self.data:
                 require(self.resume.matches(p), "changed")
             self.session = p["agent_session"]
         info = herdr.process(p)

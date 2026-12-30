@@ -20,6 +20,8 @@ import SwiftUI
     let sky = Sky()
     let terminals: TerminalRack
     let herald: Herald
+    @ObservationIgnored private var noticeActions: NoticeActions?
+    @ObservationIgnored private var hasBeenActive = false
     let options: LaunchOptions
     let panes = Dictionary(uniqueKeysWithValues: Column.allCases.map { ($0, Pane($0)) })
 
@@ -43,7 +45,13 @@ import SwiftUI
     }
 
     init(store: Macs? = nil, options: LaunchOptions = LaunchOptions()) {
+        let live = (store == nil || options.keepsSnags) && !options.demo
         let store = store ?? Self.macs()
+        if live {
+            store.snags = Snags(clock: store.front.clock, store: SnagFile(), launchedAt: Snags.processStart(),
+                                enabled: store.phone.recordsSnags, rest: { FingerWatch.rest })
+            store.snags?.observe()
+        }
         self.store = store
         self.options = options
         known = store.ending
@@ -59,12 +67,54 @@ import SwiftUI
         herald = Herald()
         herald.choice = { [phone = store.phone] in phone.notices }
         herald.opened = { [weak self] in self?.show($0) }
+        herald.isInFront = { [weak self] in self?.isInFront == true }
+        herald.showReason = { [weak self] words in
+            guard let self else { return }
+            self.toaster.show(words, in: self.router.route.stack.last ?? .inbox)
+        }
+        herald.before = { [decisions] card in card.prompt.map { decisions.answersBefore($0, in: card.id) } ?? [] }
+        herald.canOffer = { [decisions, weak store] card in
+            guard let prompt = card.prompt else { return true }
+            guard case .open(nil) = decisions.phase(card.id) else { return false }
+            return store?.of(card.id).alreadyAnswered(prompt, in: card.id) != true
+        }
+        herald.endedQuestion = { [weak store] ticket in
+            guard let store, !store.isRestoring else { return false }
+            guard let mac = store.all.first(where: { $0.noticeOwner == ticket.mac }) else { return true }
+            guard mac.hasFreshInbox, !mac.isUnsure else { return false }
+            let target = ticket.target
+            guard let card = mac.card(target.session), card.state == .needsYou, card.agent == target.agent,
+                  card.key == target.key else { return true }
+            return card.prompt.map { $0.id != target.prompt || $0.fp != target.fp || mac.alreadyAnswered($0, in: card.id) } ?? false
+        }
+        herald.owner = { [weak store] id in store?.of(id).ownerForNotice() }
+        if NSClassFromString("XCTestCase") == nil {
+            let actions = NoticeActions(store, herald: herald, clock: SystemLinkClock(),
+                                        inbox: .local)
+            listenForNoticeActions(actions) { !UIApplication.shared.connectedScenes.isEmpty }
+        }
         store.turning = { [weak router] in router?.pages.forget() }
         target = options.target
         ScenePainter.warmUp()
         if options.demo { startDemo(latency: options.latency) }
         watch()
     }
+
+    func listenForNoticeActions(_ actions: NoticeActions, hasScene: @escaping () -> Bool) {
+        noticeActions = actions
+        herald.acted = { [weak self] response, done in
+            guard let self, let actions = self.noticeActions else { return done() }
+            // A cold action can arrive before any window. Only its own lease may keep it running.
+            if !self.hasBeenActive, !self.isBehind, !hasScene() {
+                self.isBehind = true
+                self.router.isBehind = true
+                self.store.scene(.background, leavingScene: false)
+            }
+            actions.receive(response, done: done)
+        }
+    }
+
+    func recoverNoticeWords() { noticeActions?.recover() }
 
     func pane(_ column: Column) -> Pane { panes[column] ?? Pane(column) }
 
@@ -238,6 +288,7 @@ import SwiftUI
         store.scene(phase)
         router.pages.scene(phase)
         guard phase == .active else { return }
+        hasBeenActive = true
         if isBehind { isBehind = false }
         router.isBehind = false
         herald.comeBack()

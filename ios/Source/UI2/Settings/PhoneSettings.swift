@@ -24,6 +24,14 @@ import SwiftUI
         }
     }
 
+    @ObservationIgnored weak var snags: Snags?
+    var recordsSnags: Bool {
+        didSet {
+            guard recordsSnags != oldValue else { return }
+            defaults.set(recordsSnags, forKey: "recordsSnags")
+            snags?.enabled = recordsSnags
+        }
+    }
     var look: Look { didSet { defaults.set(look.rawValue, forKey: "look") } }
     var sky: SceneModel.Choice { didSet { defaults.set(sky.rawValue, forKey: "sky") } }
     var paper: Wallpaper.Choice { didSet { defaults.set(paper.rawValue, forKey: "paper") } }
@@ -37,6 +45,7 @@ import SwiftUI
 
     init(defaults: UserDefaults = .standard) {
         self.defaults = defaults
+        recordsSnags = defaults.object(forKey: "recordsSnags") as? Bool ?? true
         connectionWay = defaults.string(forKey: "connectionWay").flatMap(ConnectionWay.init(rawValue:)) ?? .external
         look = defaults.string(forKey: "look").flatMap(Look.init(rawValue:)) ?? .system
         sky = defaults.string(forKey: "sky").flatMap(SceneModel.Choice.init(rawValue:)) ?? .sessions

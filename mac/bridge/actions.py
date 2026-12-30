@@ -1,5 +1,6 @@
 """Reserve, serialize and complete a single operation, using one session binding."""
 import asyncio
+import fcntl
 from contextlib import AsyncExitStack
 import time
 
@@ -44,6 +45,12 @@ class Action(ScreenAction):
         if saved is not None:
             return saved
         try:
+            if "reopen" in self.data:
+                from screen_reopen import reopen
+                async with AsyncExitStack() as activity:
+                    code = await reopen(self, activity)
+                # Messages that waited follow at once, so the window has to be free.
+                return await self.finish("delivered", code)
             async with AsyncExitStack() as activity:
                 await self.perform(activity)
                 if self.kind == "launch" and self.data["kind"] != "shell":
@@ -63,6 +70,13 @@ class Action(ScreenAction):
             # multi-select whose reply had already been submitted.
             return await self.finish("rejected", "prompt_changed")
         except Exception as exc:
+            if "reopen" in self.data and self.issued:
+                self.target = None  # Only a matching relay can publish the replacement id.
+                failed = getattr(self, "reopen_ended", False) and (
+                    not getattr(self, "reopen_starting", False) or isinstance(exc, Reject) and str(exc) == "reopen_failed")
+                if failed:
+                    return await self.finish("rejected", "reopen_failed")
+                return await self.finish("unknown", "reopen_unconfirmed")
             if self.kind == "answer":
                 self.inbox.request_screen(self.tid)
                 if "options" in self.data:
@@ -85,6 +99,13 @@ class Action(ScreenAction):
         if self.kind == "look.set":
             self.look, self.reload = await looks.request(self.worker, self)
             return
+        if self.kind == "send" and self.data.get("agent") == "shell":
+            # A shell card can briefly appear while its old Claude is reopening.
+            with await self.worker.io(arbiter.open_file, (("reopen", self.tid), "shell"), ".lock") as marker:
+                try:
+                    arbiter.lock(marker, fcntl.LOCK_SH)
+                except BlockingIOError:
+                    raise Reject("busy")
         if self.kind in ("send", "rename"):
             # Preserve the order of sends and renames without holding a
             # terminal lock or delaying an answer while the editor repaints.

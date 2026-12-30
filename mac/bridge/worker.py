@@ -71,6 +71,7 @@ class Worker:
         self.storage = ThreadPoolExecutor(1, "ledger")
         self.ledger = self.loop.run_in_executor(self.storage, Ledger)
         self.files = Files(self)
+        self.trouble = trouble.Phone()
         self.feeds = WindowFeeds(self)
         self.pictures = Pictures()
         self.crews = Crews(self)
@@ -298,11 +299,11 @@ class Worker:
             self.phone = bool(self.files.device)  # the phone host binds a paired device
             self.route = metrics
             features = ["feed", "prompt", "live", "term", "preview"]
-            features.extend(("history", "commands", "send2", "menu", "engine", "feed.picture", "usage.refresh", "inbox.refresh"))
+            features.extend(("history", "reopen", "commands", "send2", "menu", "engine", "feed.picture", "usage.refresh", "inbox.refresh"))
             if self.look:
                 features.extend(("look", "look.picture"))
             if self.files.device:
-                features.append("files")
+                features.extend(("files", "trouble.put"))
             if self.crews.available:
                 features.append("crew")
             self.send(dict(type="welcome", epoch=self.epoch, features=features, serverAt=now()))
@@ -374,6 +375,11 @@ class Worker:
             for record in missing:
                 record["look"] = view
 
+    async def put_trouble(self, key, message):
+        if await self.trouble.put(message.get("app"), message.get("items")):
+            return dict(type="result", nonce=key, status="delivered")
+        return result(key, "rejected", "invalid")
+
     async def get_picture(self, key, ident, known):
         self.send(dict(type="look.picture", nonce=key, id=ident, **await looks.picture(self, ident, known)))
 
@@ -422,6 +428,12 @@ class Worker:
             if pane and self.inbox.online:
                 reply["path"] = pane["project"]
             return self.send(reply)
+        if kind == "trouble.put":
+            key = nonce(message.get("nonce"))
+            if not self.files.device or not self.phone:
+                return self.send(result(key, "rejected", "invalid"))
+            require(len(self.pending) < 256, "busy")
+            return self.spawn(serial, self.put_trouble(key, message), key)
         if kind in ("file.put", "file.finish"):
             return self.spawn(serial, self.files.handle(message), key)
         if kind == "ping":

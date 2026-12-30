@@ -22,6 +22,8 @@ struct LaunchOptions: Equatable {
     var readingOrder = false
     /// Herdr on the Mac does not answer, in the demo.
     var silent = false
+    /// `--snags`: hangs and delays are noted in a test as well.
+    var keepsSnags = false
     #if DEBUG && targetEnvironment(simulator)
     var fixturePort: UInt16?
     var webOffset = 0
@@ -53,6 +55,7 @@ struct LaunchOptions: Equatable {
         webOffset = value("--web-offset").flatMap(Int.init) ?? 0
         secondPort = value("--second-port").flatMap(UInt16.init)
         staysAwake = arguments.contains("--awake")
+        keepsSnags = arguments.contains("--snags")
         #endif
     }
 

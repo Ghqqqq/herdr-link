@@ -75,6 +75,51 @@ final class AwakeUITests: WalkCase {
         capture("awake-opened")
     }
 
+    private func notice(_ parts: String...) -> XCUIElement {
+        let rule = NSCompoundPredicate(andPredicateWithSubpredicates: parts.map { NSPredicate(format: "label CONTAINS %@", $0) })
+        return board.descendants(matching: .any).matching(rule).firstMatch
+    }
+
+    /// A question and an end are answered where the notices stand. The app never comes to the front for it.
+    func testNoticesAreAnsweredWhereTheyStand() {
+        start("-notices", "all")
+        leave()
+        host.change(a, ["state": "needs_you", "prompt": ["id": "p1", "fp": "f", "kind": "choice", "title": "先做哪一件？",
+                                                         "options": [["id": "1", "label": "归档旧数据", "role": "neutral"], ["id": "2", "label": "调整告警", "role": "neutral"]],
+                                                         "freeText": true, "assurance": "bound"]])
+        let question = notice("Atlas site", "先做哪一件")
+        XCTAssertTrue(question.appears(within: 12), "No notice")
+        question.press(forDuration: 1.4)
+        let choice = board.buttons["调整告警"]
+        XCTAssertTrue(choice.appears(within: 6), "No buttons")
+        settle(1)
+        capture("notice-question")
+        choice.tap()
+        XCTAssertTrue(waits(10) { host.answers.last?["option"] as? String == "2" }, "\(host.answers)")
+        XCTAssertEqual(host.answers.count, 1)
+        XCTAssertNotEqual(app.state, .runningForeground)
+
+        host.change(a, ["state": "working", "prompt": NSNull()])
+        settle(1)
+        host.change(a, ["state": "done", "end": "e1", "preview": "Archive is ready."])
+        let end = notice("Atlas site", "Archive is ready")
+        XCTAssertTrue(end.appears(within: 12), "No notice of the end")
+        end.press(forDuration: 1.4)
+        // The only action takes text, so the field is there at once. Digits, because the keyboard can be a Chinese one.
+        XCTAssertTrue(board.keyboards.firstMatch.appears(within: 6), "No field for a reply")
+        settle(1)
+        board.typeText("2027")
+        capture("notice-reply")
+        board.buttons["发送"].firstMatch.tap()
+        XCTAssertTrue(waits(10) { host.sent.last == "2027" }, "\(host.sent)")
+        XCTAssertEqual(host.sent.count, 1)
+        XCTAssertNotEqual(app.state, .runningForeground)
+        app.activate()
+        item("session-\(a)").tapAtRest()
+        XCTAssertTrue(labelled("2027").appears(within: 6), "The reply isn't in the conversation")
+        capture("notice-after")
+    }
+
     /// Switched off it is as it was: the line ends, and coming back makes a new one.
     func testSwitchedOffItLetsGo() {
         start("-staysAwake", "NO")

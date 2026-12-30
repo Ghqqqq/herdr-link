@@ -70,6 +70,7 @@ class Inbox(ScreenInbox):
         self.folded = {}
         self.versions = {}
         self.states = {}
+        self.reopen_cards = {}
         self.cards = {}
         self.last = None
         self.sent = 0
@@ -382,6 +383,14 @@ class Inbox(ScreenInbox):
             session.present(card, shown)
             if not stale and (value := session.fallback()):
                 card["fallback"] = value
+                if value == "reopen":
+                    # Two completed turns can fall between inbox publications.
+                    mark = (session.target, p["sequence"], p["completion_seq"])
+                    previous = self.reopen_cards.get(tid)
+                    if previous and previous[1] != mark and card["stateAt"] <= previous[0]:
+                        card["stateAt"] = max(now(), previous[0] + 1)
+                        self.states[tid] = shown, card["stateAt"], None
+                    self.reopen_cards[tid] = card["stateAt"], mark
         return card
 
     def first_inbox(self):
@@ -404,6 +413,7 @@ class Inbox(ScreenInbox):
         session = self.sessions.for_pane(p)
         state = session.state(p)
         inputs = (session, session.driver, state, session.turn(p, state), session.fallback(), p.get("previous_key"),
+                  (p["sequence"], p["completion_seq"]) if session.hint == "reopen" else None,
                   session.pending, session.view and session.view.prompt, session.finished, session.before, session.running,
                   self.prompts.get(tid), self.previews.get(tid), tid in self.menus,
                   self.pages.get(tid), tid in self.launches, self.footers.get(tid),
@@ -527,6 +537,8 @@ class Inbox(ScreenInbox):
                     herdr.forget_frame(tid)
                 self.footers.pop(tid, None)
                 self.old_notices.pop(tid, None)
+                if not new:
+                    self.reopen_cards.pop(tid, None)
                 self.states.pop(tid, None)
                 self.worker.feeds.replaced(tid)
             if not new or binding(old) != binding(new):

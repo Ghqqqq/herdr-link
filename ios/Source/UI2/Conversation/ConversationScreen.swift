@@ -11,6 +11,7 @@ struct ConversationScreen: View {
     /// Set when the panel comes back for another reason than this session.
     @State private var startsOn: AppStore?
     @State private var closes = false
+    @State private var reopens = false
     /// Where the crew strip stands. Measured, because large text and the
     /// connection strip push it down.
     @State private var crewTop = Size.touch
@@ -45,10 +46,14 @@ struct ConversationScreen: View {
             .panel("常用语", isPresented: Binding { memory.editsPhrases } set: { memory.editsPhrases = $0 }, fills: true) { PhrasesEditor() }
             .panel("重命名", isPresented: $renaming) { if let card { RenamePanel(card: card) { renaming = false } } }
             .panel("关闭会话", isPresented: $closes, asks: true) { ClosePanel(id: id, column: .session) { closes = false } }
+            .panel("换成直接连接", isPresented: $reopens, asks: true) { ReopenPanel(id: id, column: .session) { reopens = false } }
             .panel("新任务", isPresented: $startsTask, scrolls: false) { NewTaskPanel(here: id, on: startsOn) { startsTask = false } }
-            .reopensTask(isFree: !startsTask && !renaming && !closes && memory.worker == nil && memory.reading == nil) { startsOn = $0; startsTask = true }
+            .reopensTask(isFree: !startsTask && !renaming && !closes && !reopens && memory.worker == nil && memory.reading == nil) { startsOn = $0; startsTask = true }
             .opensPages(from: id, over: .session)
-            .onChange(of: pane.isShown, initial: true) { _, isShown in app.router.pages.comes(id, isShown) }
+            .onChange(of: pane.isShown, initial: true) { _, isShown in
+                if isShown { app.store.snags?.shown(chat, rows: chat.items.count) }
+                app.router.pages.comes(id, isShown)
+            }
             .onDisappear { app.router.pages.comes(id, false) }
             .onAppear { memory.crewOpen = app.options.screen == .crew }
             .accessibilityAction(.escape) { app.router.back() }
@@ -144,11 +149,13 @@ struct ConversationScreen: View {
     /// Everything that decides about the entries below, and who is meant by them.
     private func state(of chat: Conversation, _ card: SessionCard?) -> [AnyHashable] {
         [chat.hasUser, !memory.focus.isMarked && app.actions.canInterrupt(card, with: chat), canFill(chat, card), app.store.isDemo,
-         card.map(app.actions.canClose), card?.agent, card?.key, card?.stateAt, card?.fallback, app.tuning.isOffered(card)]
+         card.map(app.actions.canClose), card?.agent, card?.key, card?.stateAt, card?.fallback, app.tuning.isOffered(card), card.map(app.actions.canReopen)]
     }
 
     @ViewBuilder private func more(_ chat: Conversation, _ card: SessionCard?) -> some View {
-            if let fallback = card?.fallback { Text(fallback.words).role(.note).foregroundStyle(Tone.dim) }
+            if let card, app.actions.canReopen(card) {
+                Button("换成直接连接", systemImage: "link") { memory.focus.commit(); memory.focus.dismiss(); reopens = true }
+            } else if let fallback = card?.fallback { Text(fallback.words).role(.note).foregroundStyle(Tone.dim) }
             Button("跳到我上一句", systemImage: "arrow.up.message") { memory.jump += 1 }
                 .disabled(!chat.hasUser)
             Button("在这里开新任务", systemImage: "square.and.pencil") { startsOn = nil; startsTask = true }
@@ -191,7 +198,7 @@ struct ConversationHeader: View {
             VStack(alignment: .leading, spacing: 0) {
                 Text(title).role(.name).foregroundStyle(Tone.ink).lines(1).accessibilityAddTraits(.isHeader)
                 if let card {
-                    let state = app.actions.closing.contains(card.id) ? "正在关闭" : Words.state(card)
+                    let state = app.actions.progress(card.id) ?? Words.state(card)
                     LinkCaption(active: pane.leads) {
                         ViewThatFits(in: .horizontal) {
                             if card.mac != nil { Text("\(state)，\(Words.whole(card))") }

@@ -478,6 +478,12 @@ class Antigravity(Feed):
         if ids != [(self._path.stem,)]:
             raise FeedUnavailable("no_record")
 
+    def history_changed(self):
+        # Only the retained connection can compare these data_version values.
+        with _reading():
+            return (len(self._steps) > _TAIL and not self._path.is_symlink()
+                    and identity(self._path.stat()) == self._identity and self._version_now() != self._version)
+
     def _version_now(self):
         return self._db.execute("pragma data_version").fetchone()[0]
 

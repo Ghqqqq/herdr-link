@@ -50,6 +50,7 @@ struct RootView: View {
         .onChange(of: app.store.isRestoring, initial: true) { _, restoring in 
             guard !restoring else { return }
             app.takeOverEarlierMac()
+            if !app.store.isPaired { app.store.snags?.unpaired() }
             app.restored(ReturnPoint.load())
         }
         .onChange(of: app.store.bestSteadyLink) { old, new in linkChanged(old, new) }
@@ -80,6 +81,8 @@ struct RootView: View {
             ShellHost(app: app, screen: Self.screen(proxy), route: app.router.route, scheme: app.scheme).ignoresSafeArea()
         }
         .ignoresSafeArea(.keyboard)
+        .onAppear { app.store.snags?.drawingInbox() }
+        .onChange(of: phase) { _, phase in if phase == .active { app.store.snags?.drawingInbox() } }
     }
 
     private static func screen(_ proxy: GeometryProxy) -> Screenful {

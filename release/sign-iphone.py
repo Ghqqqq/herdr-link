@@ -21,7 +21,7 @@ from probe import Failure, require, scratch
 PREVIOUS = Path.home() / "Documents/Codex/2026-12-26/he/work/ios-install"
 OUT = HERE / "out/iphone"
 BUNDLE = "local.herdr.handheld"
-VERSION = ("3.4.0", "17")           # a new build number for every delivery, iOS skips an equal one
+VERSION = ("3.4.0", "18")           # a new build number for every delivery, iOS skips an equal one
 OLD = ("1.2.0", "3")
 APP = "HerdrLink.app"
 PRODUCT = "Build/Products/Release-iphoneos/" + APP

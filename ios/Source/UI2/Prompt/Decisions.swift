@@ -227,6 +227,7 @@ extension AppStore {
     }
 
     func toggle(_ option: Prompt.Option, of prompt: Prompt, in id: SessionID) {
+        store.snags?.button([id, prompt.id, option.id].hashValue)
         guard case .open = phase(id) else { return }
         Haptic.tick.play()
         var value = ticked(prompt, in: id)
@@ -253,6 +254,14 @@ extension AppStore {
     @discardableResult
     func answer(_ prompt: Prompt, on card: SessionCard, with answer: Answer, asking: Prompt.Option? = nil, at place: AnswerGate.Spot.Place) -> Bool {
         let spot = AnswerGate.Spot(session: card.id, place: place), answer = withTicks(answer, prompt, card)
+        if let snags = store.snags {
+            var key = Hasher()
+            key.combine(spot)
+            key.combine(prompt.id)
+            if case .option(let option) = answer { key.combine(option) }
+            else { key.combine(answer.words != nil) }
+            snags.button(key.finalize())
+        }
         guard store.of(card.id).canAnswer, isIdle(card.id), let watch = watches[spot]?.watch else { return false }
         var touch = FingerWatch.current
         if answer.words != nil {
@@ -286,9 +295,11 @@ extension AppStore {
 
     /// Why the tap did not count, for the key that took it.
     func nudge(_ prompt: Prompt, at spot: AnswerGate.Spot) -> Nudge {
-        if !store.of(spot.session).canAnswer { return .checking }
-        if gate.wasAnswered(prompt.id, in: spot.session) { return .answered }
-        return watches[spot]?.watch?.isRenewed == true ? .renewed : .moving
+        if !store.of(spot.session).canAnswer { store.snags?.tap(.checking); return .checking }
+        if gate.wasAnswered(prompt.id, in: spot.session) { store.snags?.tap(.answered); return .answered }
+        if watches[spot]?.watch?.isRenewed == true { store.snags?.tap(.renewed); return .renewed }
+        store.snags?.tap(.moving)
+        return .moving
     }
 
     // MARK: Words that belong to one question

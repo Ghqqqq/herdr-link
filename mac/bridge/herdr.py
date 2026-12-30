@@ -884,6 +884,14 @@ def foreground(p, info=None, observe=None):
     raise Reject("changed")
 
 
+def tty_modes(tty):
+    fd = os.open(tty, os.O_RDONLY | os.O_NONBLOCK | os.O_NOCTTY | os.O_NOFOLLOW)
+    try:
+        return termios.tcgetattr(fd)[3]
+    finally:
+        os.close(fd)
+
+
 def echo_on(p):
     """Fail closed. Foreground alone is insufficient, e.g. a shell reading a password."""
     if p["kind"] != "shell" or p["unsupported"] or p["launch_pending"]:
@@ -892,12 +900,8 @@ def echo_on(p):
     tty = info.get("tty") or ""
     if not shell_foreground(info) or not re.fullmatch(r"/dev/ttys?[0-9a-zA-Z]+", tty):
         return False
-    fd = os.open(tty, os.O_RDONLY | os.O_NONBLOCK | os.O_NOCTTY | os.O_NOFOLLOW)
-    try:
-        if not (termios.tcgetattr(fd)[3] & termios.ECHO):
-            return False
-    finally:
-        os.close(fd)
+    if not tty_modes(tty) & termios.ECHO:
+        return False
     with arbiter.record(p["terminal_id"], background=True):
         view = screen(p)
     return not view.scrolled and view.text.rstrip().endswith(("$", "%", "#", "❯", "➜"))

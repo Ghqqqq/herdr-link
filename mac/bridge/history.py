@@ -813,6 +813,20 @@ class Index:
             yield replace(row, aliases=tuple(aliases), turns=turns)
 
 
+def for_reopen(p):
+    """Only a complete Claude history index can rule out aliases and duplicate ids."""
+    dirs = roots()
+    index = Index(replace(dirs, codex=[], agy=[]))
+    index.demand = time.monotonic() + 12
+    index.scan(threading.Event())
+    require(index.complete, "busy")
+    rows = [row for row in index.rows if row.matches(p)]
+    require(len(rows) == 1, "gone")
+    row = rows[0]
+    require(row.launch_folder() == (p.get("foreground_cwd") or p.get("cwd")), "folder_gone")
+    return row, index.cache[row.paths[0]][0]
+
+
 class History:
     """Pages are fixed snapshots. A cold cursor may also await an unscanned suffix."""
 

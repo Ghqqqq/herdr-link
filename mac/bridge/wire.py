@@ -104,6 +104,12 @@ def action(message):
         require(isinstance(key, str) and (key in LOOK_ITEMS or key in LOOK_DEFAULTS))
         require(isinstance(value, str) and len(value) <= 512 and value.isprintable() and "/" not in value)
         return dict(data, ref="@look", key=key, value=value)
+    if kind == "launch" and "reopen" in message:
+        require(message.get("kind") == message.get("agent") == "claude")
+        require(not message.keys() & {"ref", "path", "folderKey", "resume", "text", "access", "model", "effort"})
+        tid = terminal_id(message["reopen"])
+        return dict(data, ref=tid, reopen=tid, kind="claude", agent="claude",
+                    key=token(message.get("key")), turnAt=integer(message.get("turnAt")))
     if kind in ("launch", "engine.set"):
         for field in ("model", "effort"):
             if field in message:
@@ -253,6 +259,15 @@ def result(nonce, status, code="", tid=None, *, kind=None, screen=None, draft=No
         record["message"] = "发送结果未确认，文字可能还在输入框里，请在终端中查看。"
         if kind == "send" and code == "draft" and "draft" in record:
             record["message"] = "未能核对粘贴的文字，没有按回车。请在终端中查看输入框。"
+    # The ledger reconstructs results from their internal code, including after reconnect.
+    if kind == "launch" and status == "delivered" and code.startswith("reopened."):
+        record.update(code="", key=code.removeprefix("reopened."))
+    if code == "reopen_args":
+        record.update(code="unavailable", message="无法保留原来的启动参数，对话仍然开着。")
+    if code == "reopen_failed":
+        record.update(code="unavailable", message="对话已关闭，但没能重新打开，可以在历史里找到它")
+    if code == "reopen_unconfirmed":
+        record.update(code="unavailable", message="还不能确认对话是否重新打开，请查看终端")
     return record
 
 

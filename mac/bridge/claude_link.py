@@ -589,6 +589,56 @@ def _version(path, modified, size):
     return tuple(map(int, found.groups())) if found else ()
 
 
+def reopen_args(argv, sid, cwd):
+    """Only options whose operands have the same meaning in the saved folder."""
+    require(argv and all(isinstance(arg, str) and arg and arg.isprintable() for arg in argv)
+            and Path(argv[0]).name in ("claude", "claude.exe"), "reopen_args")
+    kept = []
+    i = 1
+    while i < len(argv):
+        arg = argv[i]
+        i += 1
+        if arg in ("--continue", "-c"):
+            continue
+        if arg in ("--dangerously-skip-permissions", "--allow-dangerously-skip-permissions",
+                   "--verbose", "--chrome", "--no-chrome", "--ide"):
+            kept.append(arg)
+            continue
+        flag, equals, value = arg.partition("=")
+        require(flag in ("--model", "--effort", "--permission-mode", "--settings", "--add-dir", "--mcp-config",
+                         "--plugin-dir", "--resume", "-r", "--setting-sources", "--append-system-prompt",
+                         "--agent", "--fallback-model"), "reopen_args")
+        if flag in ("--resume", "-r") and not equals and (i == len(argv) or argv[i].startswith("-")):
+            continue  # the current session was chosen in the picker
+        if not equals:
+            require(i < len(argv), "reopen_args")
+            value = argv[i]
+            i += 1
+        require(value and not value.startswith("-"), "reopen_args")
+        if flag in ("--resume", "-r"):
+            require(value == sid, "changed")
+            continue
+        kept.extend([arg] if equals else [arg, value])
+        while True:
+            if flag in ("--plugin-dir", "--add-dir"):
+                require((Path(cwd) / value).is_dir(), "reopen_args")
+            if flag in ("--settings", "--mcp-config"):
+                if value.lstrip().startswith("{"):
+                    try:
+                        require(isinstance(json.loads(value), dict), "reopen_args")
+                    except (ValueError, RecursionError):
+                        raise Reject("reopen_args")
+                else:
+                    file = Path(cwd) / value
+                    require(file.is_file() and os.access(file, os.R_OK), "reopen_args")
+            if flag not in ("--add-dir", "--mcp-config") or i == len(argv) or argv[i].startswith("-"):
+                break
+            value = argv[i]
+            kept.append(value)
+            i += 1
+    return kept
+
+
 def switches():
     """--plugin-dir with a copy of claude-link for a session started here.
 

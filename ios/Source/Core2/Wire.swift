@@ -43,6 +43,7 @@ struct PhoneMessage: Encodable, Equatable {
     var query: String?
     var after: String?
     var resume: String?
+    var reopen: SessionID?
     /// Model and effort of a start, and the new value of a setting of the Mac.
     var model: String?
     var effort: String?
@@ -73,6 +74,8 @@ struct PhoneMessage: Encodable, Equatable {
     /// The picture that the phone has already.
     var stamp: String?
     var stableID: String?
+    var app: String?
+    var items: [Snag]?
 
     func encoded() -> String? {
         guard let data = try? file.map({ try JSONEncoder().encode($0) }) ?? JSONEncoder().encode(self), data.count <= 100 * 1024 else { return nil }
@@ -163,6 +166,7 @@ struct HostMessage: Decodable {
     var stamp: String?
     var jpeg: String?
     var stableID: String?
+    var key: String?
 
     static func decode(_ text: String) -> Self? {
         guard text.utf8.count <= 2 * 1024 * 1024 else { return nil }

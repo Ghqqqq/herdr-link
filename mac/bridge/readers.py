@@ -1,15 +1,18 @@
 """Thread-affine feed handles. Only bounded batches leave the reader thread."""
 import asyncio
 from collections import OrderedDict, namedtuple
+from concurrent.futures import Future
 from contextlib import closing
 from copy import copy
 import hashlib
 import json
 import os
 from pathlib import Path
+from queue import Queue, ShutDown
 import re
 import sqlite3
 import stat
+import threading
 
 import feed
 import engine
@@ -243,12 +246,30 @@ def background_calls(handle, batch):
     return result
 
 
+def _serve(jobs):
+    while True:
+        try:
+            future, operation, args = jobs.get()
+        except ShutDown:
+            return
+        if future.set_running_or_notify_cancel():
+            try:
+                future.set_result(operation(*args))
+            except BaseException as exc:
+                future.set_exception(exc)
+        del future, operation, args  # release the last batch while waiting
+
+
 class Reader:
-    def __init__(self, p, pool):
+    def __init__(self, p, pool=None):
+        # Each followed conversation keeps its handle and unfinished proof on
+        # one thread. A different conversation cannot queue ahead of its page.
         self.pool = pool
+        self.jobs = None
         self.lock = asyncio.Lock()
         self.source = source(p)
         self.handle = None
+        self.changes = None, None
         self.card = {}
         self.seen = OrderedDict()
         self.verified = OrderedDict()
@@ -271,21 +292,30 @@ class Reader:
         self.active = {}
         self.background = set()
 
-    def move(self, pool):
-        # A handle (notably SQLite) must stay on its creating thread. Hand
-        # over only the immutable view and cursor, then close in FIFO order.
-        other = copy(self)
-        other.pool = pool
-        other.handle = None
-        other.seen = self.seen.copy()
-        other.active = self.active.copy()
-        other.background = self.background.copy()
-        other.lock = asyncio.Lock()
-        self.run(self.close)
-        return other
+    def update(self, p, request, foreground):
+        thread = threading.current_thread()
+        role = "feed" if foreground else "feed-background"
+        if thread.name != role:
+            thread.name = role
+        data = self.read(p, request)
+        if foreground:
+            source = getattr(self.handle, "changes", None)
+            if source is not self.changes[0]:
+                self.changes = source, source.fileno() if hasattr(source, "fileno") else None
+        return data
 
     def run(self, operation, *args):
-        return asyncio.get_running_loop().run_in_executor(self.pool, operation, *args)
+        if self.pool is not None:
+            return asyncio.get_running_loop().run_in_executor(self.pool, operation, *args)
+        if self.jobs is None:
+            # Python joins executor threads on exit, even inside a stalled read.
+            self.jobs = Queue()
+            threading.Thread(target=_serve, args=(self.jobs,), name="feed", daemon=True).start()
+        future = Future()
+        self.jobs.put_nowait((future, operation, args))
+        if operation == self.close:
+            self.jobs.shutdown()  # drain earlier work, close on its owner, then exit
+        return asyncio.wrap_future(future)
 
     def attach(self, p):
         if p["kind"] == "shell":
@@ -449,7 +479,7 @@ class Reader:
             self.attach(p)
             if self.recent and request and "gen" not in request:
                 # Keep the original generation (including echo labels) when
-                # a snapshot is requested just after a thread handover.
+                # a snapshot follows a transient loss of the handle.
                 if type(self.handle) is getattr(feed, "Feed", None):
                     self.handle.since(self.gen, self.recent["cursor"], snapshot=True)
                 else:
@@ -461,22 +491,27 @@ class Reader:
                     return self.handle.snapshot(32), True
         if request:
             if "gen" in request:
-                if not fresh:
+                # The native since() refreshes on this owner. Polling first
+                # would consume its delta and force a replay at the old cursor.
+                if not fresh and not isinstance(self.handle, getattr(feed, "Feed", ())):
                     self.handle.poll()
                 delta = self.handle.since(request["gen"], request["cursor"])
                 if delta is not None:
                     return delta, False
                 if self.handle.gen == request["gen"]:
-                    self.close()
+                    self.detach()
                     self.attach(p)
             return self.handle.snapshot(request["limit"]), True
         batch = self.handle.poll()
         return batch, bool(batch and batch.reset)
 
-    def close(self):
+    def detach(self):
         if self.handle:
             try:
                 self.handle.close()
             except Exception:
                 pass
             self.handle = None
+
+    def close(self):
+        self.detach()

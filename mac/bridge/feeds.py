@@ -54,7 +54,7 @@ class RecordWatch:
         self.source = self.queue = self.timer = self.wal = None
         self.next = 0
 
-    def bind(self, source):
+    def bind(self, source, fd):
         if source is self.source or not hasattr(select, "kqueue"):
             return
         self.close()
@@ -63,9 +63,7 @@ class RecordWatch:
             return
         self.loop = asyncio.get_running_loop()
         try:
-            if hasattr(source, "fileno"):
-                fd = source.fileno()
-            else:
+            if fd is None:
                 # SQLite owns the database and shared-memory locks. Only
                 # observe the WAL, never open or close the database here.
                 self.wal = fd = os.open(source, os.O_EVTONLY | os.O_NOFOLLOW)
@@ -116,6 +114,8 @@ class Feeds:
         self.active = None
         self.peek_lock = asyncio.Lock()
         self.loading = 0
+        self.reading = None
+        self.inflight = set()
         self.background_wake = asyncio.Event()
         self.versions = {}
         self.page_version = 0
@@ -386,6 +386,8 @@ class Feeds:
         return self.versions.get(tid, 0) == version
 
     def close(self):
+        if self.reading:
+            self.reading.cancel()
         self.watch.close()
         self.clear_live()
         self.active = None
@@ -393,6 +395,10 @@ class Feeds:
         self.refresh.set()
 
     def open(self, message):
+        # A reopen of the same pane can wait for its read. In particular a
+        # queued page must see the final snapshot or the new owner first.
+        if self.reading and (not self.active or self.active["id"] != message["id"]):
+            self.reading.cancel()
         self.watch.close()
         self.clear_live()
         self.bump(message["id"])
@@ -434,11 +440,12 @@ class Feeds:
                 if p and p["kind"] != "shell" and self.current(tid, request["versions"][tid]):
                     await self.update(p, peek=request, serial=serial)
 
-    def warm_open(self, p, active):
+    def warm_open(self, p, active, *, checking=False):
         # While the background lane is occupied serve the cached tail now
         # and catch up from its exact cursor, including any upserts.
         reader = self.cache.get(active["id"])
-        if ("gen" in active or not reader or not self.loading
+        if ("gen" in active or p.get("feed_reason") == "ambiguous" or p.get("codex_retry")
+                or not reader or not (checking or self.loading or reader.lock.locked())
                 or reader.source != source(p) or not reader.recent):
             return None
         cached = reader.recent
@@ -451,6 +458,8 @@ class Feeds:
         if self.worker.send(message, owner=active):
             self.published(reader, message["items"], cached["cursor"], True)
             self.page_version += 1
+            if p["kind"] == "agy" or reader.lock.locked():
+                return active  # finish the requested page after the in-flight read
             return dict(active, gen=cached["gen"], cursor=cached["cursor"], turn=message["turn"])
 
     def waiting(self, p, reader, active, opening):
@@ -487,15 +496,12 @@ class Feeds:
             return
         if active and self.active is not active:
             return
-        pool = self.worker.readers if active else self.worker.background_readers
         reader = self.cache.get(tid)
         if reader and reader.source != source(p):
             reader.run(reader.close)
             reader = None
         if not reader:
-            reader = Reader(p, pool)
-        elif reader.pool is not pool:
-            reader = reader.move(pool)
+            reader = Reader(p)
         self.cache[tid] = reader
         if active and p.get("codex_watch") and not p.get("agent_session") and not p.get("feed_reason"):
             # The project can paint just before thread/started. Keep the open
@@ -510,7 +516,7 @@ class Feeds:
                 self.worker.inbox.resync.set()
             return
         async with reader.lock:
-            if self.cache.get(tid) is not reader:
+            if self.cache.get(tid) is not reader or active and self.active is not active:
                 return
             reader.due = time.monotonic() + (1.5 if self.turn(tid, reader, herdr.state(p)) == "working" else 6)
             if not active:
@@ -526,7 +532,13 @@ class Feeds:
                     request = dict(limit=active["limit"])
                 if p.get("feed_reason") == "ambiguous":
                     raise feed.FeedUnavailable("ambiguous")
-                data = await reader.run(reader.read, p, request)
+                if opening and not resume and "gen" not in active and reader.recent:
+                    changed = getattr(reader.handle, "history_changed", None)
+                    if changed and await reader.run(changed) and self.active is active:
+                        # Show the last checked rows while SQLite checks the
+                        # commit. Always follow them with the verified snapshot.
+                        self.warm_open(p, active, checking=True)
+                data = await reader.run(reader.update, p, request, bool(active))
                 await self.verify(tid, reader, data[0])
             except Exception as exc:
                 if active and self.active is active:
@@ -537,7 +549,7 @@ class Feeds:
                     if active:
                         raise _Retry from exc
                     return
-                reader.run(reader.close)
+                reader.run(reader.detach)
                 if (isinstance(exc, feed.FeedUnavailable) and exc.reason == "no_record"
                         and self.waiting(p, reader, active, opening)):
                     return
@@ -562,7 +574,7 @@ class Feeds:
             if self.cache.get(tid) is not reader:
                 return
             if active and self.active is active:
-                self.watch.bind(getattr(reader.handle, "changes", None))
+                self.watch.bind(*reader.changes)
             previous_urls = reader.urls
             items = self.project(tid, reader, *data)
             batch, snapshot = data[:2]
@@ -648,6 +660,11 @@ class Feeds:
                 if sent and message["type"] == "feed.page":
                     self.published(reader, items, batch.cursor)
 
+    def read_done(self, task):
+        self.inflight.discard(task)
+        if not task.cancelled():
+            task.exception()  # the old subscription may have stopped waiting
+
     async def poll(self):
         retrying = None
         while True:
@@ -675,7 +692,20 @@ class Feeds:
                             self.replaced(tid)
                             active = self.active
                         opening = True
-                    await self.update(p, active, opening)
+                    # A switch releases the wait, while the old read still
+                    # projects the exact cursor it consumed under its own lock.
+                    task = asyncio.create_task(self.update(p, active, opening))
+                    self.inflight.add(task)
+                    task.add_done_callback(self.read_done)
+                    self.reading = asyncio.shield(task)
+                    try:
+                        await self.reading
+                    except asyncio.CancelledError:
+                        if asyncio.current_task().cancelling() or self.active is active:
+                            raise
+                        continue
+                    finally:
+                        self.reading = None
                     retrying = None
                     if self.active is active:
                         self.opened.set()
@@ -753,6 +783,14 @@ class Feeds:
             self.lines = lines
 
     async def shutdown(self):
-        for reader in self.cache.values():
-            await reader.run(reader.close)
+        pending = list(self.inflight)
+        for task in pending:
+            task.cancel()
+        await asyncio.gather(*pending, return_exceptions=True)
+        closing = [reader.run(reader.close) for reader in self.cache.values()]
+        self.cache.clear()
+        if closing:
+            # A stalled filesystem read can outlive the worker. Its owner
+            # still closes the handle in order if the read returns.
+            await asyncio.wait(closing, timeout=.25)
 

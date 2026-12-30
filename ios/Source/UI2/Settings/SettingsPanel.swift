@@ -90,6 +90,14 @@ struct SettingsPanel: View {
                 .padding(.vertical, Space.xs)
             }
                 .tint(Tone.tint).padding(.trailing, 2).frame(minHeight: Size.bar).hairline().accessibilityIdentifier("staysAwake")
+            Toggle(isOn: $phone.recordsSnags) {
+                VStack(alignment: .leading, spacing: 0) {
+                    Text("记录卡顿").role(.nameRead).foregroundStyle(Tone.ink)
+                    Text("只记时间和环节，不含对话内容，只存在这台手机和你的 Mac 上。").role(.note).foregroundStyle(Tone.dim).fixedSize(horizontal: false, vertical: true)
+                }
+                .padding(.vertical, Space.xs)
+            }
+                .tint(Tone.tint).padding(.trailing, 2).frame(minHeight: Size.bar).hairline().accessibilityIdentifier("recordsSnags")
             Toggle(isOn: $phone.touches) { Text("触感").role(.nameRead).foregroundStyle(Tone.ink) }
                 .tint(Tone.tint).padding(.trailing, 2).frame(minHeight: Size.bar).hairline().accessibilityIdentifier("touches")
         }

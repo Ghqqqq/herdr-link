@@ -13,6 +13,8 @@ struct OutgoingItem: Codable, Equatable {
     var delivery: Delivery = .queued
     // Launch owns the submission. This row can be reconciled but never sent.
     var isLaunch: Bool?
+    // The notice made the only write. This row receives results and echoes.
+    var isNoticeReply: Bool?
     var agent: AgentKind?
     var key: String?
     var echoID: String?
@@ -37,6 +39,8 @@ struct OutgoingItem: Codable, Equatable {
     var isCommand: Bool?
     /// Held back until the turn that was on the screen has been stopped.
     var afterStop: Bool?
+    /// The command whose successor will be the recipient. No key until then.
+    var afterClear: String?
     /// Sent before the text. Without a token one is still on its way to the Mac.
     var files: [Attachment]?
 
@@ -44,6 +48,7 @@ struct OutgoingItem: Codable, Equatable {
 
     var recipient: DraftRecipient {
         var owner = DraftRecipient(agent: agent, key: key, title: title)
+        owner.afterClear = afterClear
         if needsAdoption == true { owner.mixed = true }
         if isUncertain { owner.isUncertain = true }
         return owner
@@ -84,7 +89,7 @@ struct OutgoingItem: Codable, Equatable {
         return isUnused ? files : files?.map(\.withoutToken)
     }
 
-    var active: Bool { isLaunch != true && (delivery == .queued || delivery == .sending) }
+    var active: Bool { isLaunch != true && isNoticeReply != true && (delivery == .queued || delivery == .sending) }
 
     // Even after the assistant reports a discard, its record takes precedence.
     var awaitsRecord: Bool { delivery == .delivered || deliveryCode == "dropped" && deliveredAt != nil }
@@ -104,6 +109,9 @@ struct OutgoingItem: Codable, Equatable {
 // in which to store the text, so journal the intent under its own nonce.
 struct LaunchIntent: Codable {
     var kind: AgentKind
+    var reopen: SessionID?
+    var turnAt: Int64?
+    var followReopen: Bool?
     var ref: SessionID?
     var path: String?
     var folderKey: String?
@@ -125,6 +133,12 @@ struct LaunchIntent: Codable {
     var warnAt: Int64? { overdue == true ? nil : madeAt + 24 * 60 * 60 * 1000 }
 }
 
+struct ReopenedFocus: Codable {
+    let old: SessionID
+    let id: SessionID
+    let key: String?
+}
+
 struct LaunchIssue: Identifiable, Codable, Equatable {
     let id: String // nonce
     let kind: AgentKind
@@ -140,6 +154,8 @@ struct AnswerIntent: Codable {
     let prompt: String
     let text: String?
     var recipient: DraftRecipient?
+    var noticeReply: Bool?
+    var madeAt: Int64?
 }
 
 struct DraftRecipient: Codable, Equatable {
@@ -154,6 +170,7 @@ struct DraftRecipient: Codable, Equatable {
     var isUncertain: Bool?
     // The request that the text was begun for. Without it the text is a message.
     var request: Prompt.ID?
+    var afterClear: String?
 
     init(agent: AgentKind?, key: String?, title: String? = nil) {
         self.agent = agent
@@ -164,6 +181,16 @@ struct DraftRecipient: Codable, Equatable {
     init(_ card: SessionCard?) {
         self.init(agent: card?.agent, key: card?.key, title: card?.title)
     }
+}
+
+/// A command can disappear from the outbox on echo, before its new card arrives.
+/// Either the receipt or the card can come first.
+struct PendingClear: Codable, Equatable {
+    let id: SessionID
+    let nonce: String
+    var from: DraftRecipient
+    var successor: DraftRecipient?
+    var deadline: Int64?
 }
 
 /// Settled workers that the user took out of the list of one conversation. They
@@ -216,11 +243,15 @@ struct PhoneRecord: Codable {
     /// Under which name WebKit keeps what its pages store. Nil: in the common place, as before there were several Macs.
     var web: UUID?
     var focus: SessionID?
+    var reopenedFocus: ReopenedFocus?
     var drafts: [SessionID: String] = [:]
     var outbox: [OutgoingItem] = []
     var read: [SessionID: String] = [:]
     var launches: [String: LaunchIntent]?
     var answers: [String: AnswerIntent]?
+    // Optional for older records. A forgotten pairing cannot inherit a delivered ticket.
+    var noticeOwner: UUID?
+    var noticeReceipts: [String: NoticeReceipt]?
     var answered: [SessionID: Set<String>]?
     var launchIssues: [LaunchIssue]?
     var textEchoes: [SessionID: [String: Int64]]?
@@ -233,8 +264,56 @@ struct PhoneRecord: Codable {
     var attached: [SessionID: [Attachment]]?
     var sent: [String: SentFiles]?
     var sentRecipients: [String: DraftRecipient]?
+    var pendingClears: [PendingClear]?
+    /// Unlike ready feeds, these keys need not have a read mark.
+    var unmarkedKeys: Set<String>?
 
     func hasFiles(_ id: SessionID) -> Bool { attached?[id]?.isEmpty == false }
+
+    func draftOwner(_ card: SessionCard?) -> DraftRecipient {
+        var owner = DraftRecipient(card)
+        owner.afterClear = pendingClears?.last { $0.id == card?.id && $0.from.agent == card?.agent }?.nonce
+        return owner
+    }
+
+    /// Release only the messages up to and including the next command. A
+    /// refusal also stops every command that depended on this one.
+    @discardableResult mutating func finishClear(_ nonce: String, failure: String? = nil, code: String? = nil) -> [OutgoingItem] {
+        guard var pending = pendingClears, let index = pending.firstIndex(where: { $0.nonce == nonce }) else { return [] }
+        let clear = pending[index]
+        let id = clear.id
+        let target = failure == nil ? clear.successor ?? clear.from : clear.from
+        let chain = Set(pending[index...].filter { $0.id == id }.map(\.nonce))
+        let finished: Set<String> = failure == nil ? [nonce] : chain
+        pending.removeAll { finished.contains($0.nonce) }
+        for i in pending.indices where chain.contains(pending[i].nonce) { pending[i].from = target }
+        pendingClears = pending.isEmpty ? nil : pending
+        var stopped = [OutgoingItem]()
+        for i in outbox.indices {
+            guard let parent = outbox[i].afterClear, finished.contains(parent) else { continue }
+            outbox[i].afterClear = nil
+            outbox[i].key = target.key
+            outbox[i].title = target.title
+            if let failure, outbox[i].active {
+                outbox[i].delivery = .failed(failure)
+                outbox[i].deliveryCode = code
+                outbox[i].afterStop = nil
+                stopped.append(outbox[i])
+            }
+        }
+        func resolved(_ value: DraftRecipient?) -> DraftRecipient? {
+            guard var owner = value, let parent = owner.afterClear, chain.contains(parent) else { return value }
+            if finished.contains(parent) { owner.afterClear = nil }
+            if failure == nil, owner.mixed != true {
+                owner.key = target.key
+                owner.title = target.title
+            }
+            return owner
+        }
+        if let owner = recipients?[id] { recipients?[id] = resolved(owner) }
+        for (i, draft) in (returned?[id] ?? []).enumerated() { returned?[id]?[i].recipient = resolved(draft.recipient) }
+        return stopped
+    }
 
     // After a gap, the first card we see can already be a replacement.
     mutating func lostLaunchRecipients() {
@@ -302,7 +381,7 @@ struct PhoneRecord: Codable {
             }
         }
         for (nonce, answer) in answers ?? [:] {
-            guard let card = bindings[answer.id], let owner = answer.recipient,
+            guard answer.noticeReply == nil, let card = bindings[answer.id], let owner = answer.recipient,
                   card.replaces(owner.key, for: owner.agent) else { continue }
             answers?[nonce]?.recipient?.key = card.key
             changed = true
@@ -343,10 +422,56 @@ struct PhoneRecord: Codable {
         guard var owner = recipient else { return previous }
         if previous.isUncertain == true { owner.isUncertain = true }
         if owner.request == nil { owner.request = previous.request }
-        if previous.agent != owner.agent || previous.key != owner.key || previous.mixed == true {
+        if previous.agent != owner.agent || previous.key != owner.key || previous.mixed == true || previous.afterClear != owner.afterClear {
             owner.mixed = true
         }
         return owner
+    }
+
+    mutating func moveReopened(from old: SessionID, to id: SessionID, oldKey: String,
+                               key: String, composing: Bool) -> [OutgoingItem] {
+        func matches(_ owner: DraftRecipient?) -> Bool {
+            owner?.agent == .claude && owner?.key == oldKey && owner?.mixed != true
+        }
+        if var owner = recipients?[old], matches(owner) {
+            owner.key = key
+            if old == id {
+                recipients?[id] = owner
+            } else {
+                let text = drafts.removeValue(forKey: old) ?? ""
+                let files = attached?.removeValue(forKey: old) ?? []
+                recipients?[old] = nil
+                returnText(text, in: id, for: owner, composing: composing)
+                attach(files, to: id, for: owner)
+            }
+        }
+        if let deferred = returned?[old] {
+            let moved = deferred.compactMap { draft -> ReturnedDraft? in
+                guard matches(draft.recipient) else { return nil }
+                var copy = draft
+                copy.recipient?.key = key
+                return copy
+            }
+            returned?[old]?.removeAll { matches($0.recipient) }
+            returned?[id, default: []].append(contentsOf: moved)
+        }
+        var moved: [OutgoingItem] = []
+        for i in outbox.indices where outbox[i].id == old && matches(outbox[i].recipient)
+            && outbox[i].isLaunch != true && !outbox[i].isUncertain {
+            if outbox[i].attemptedAt != nil {
+                guard case .failed = outbox[i].delivery else { continue }
+            }
+            outbox[i].id = id
+            outbox[i].key = key
+            outbox[i].replayKey = nil
+            let nonce = outbox[i].nonce
+            if sent?[nonce]?.id == old {
+                sent?[nonce]?.id = id
+                sentRecipients?[nonce]?.key = key
+            }
+            moved.append(outbox[i])
+        }
+        return moved
     }
 
     mutating func finishComposition(in id: SessionID) {

@@ -961,10 +961,7 @@ def process_start(pid):
         return None
 
 
-def prepare(p):
-    """Off the loop, once per occupant. No process RPC for a missing provider."""
-    value = target(p)
-    info = herdr.process(p)
+def foreground_agent(p, info):
     group = herdr.foreground(p, info)
     require(p.get("foreground_process_group_id") in (None, group), "changed")
     matches = []
@@ -977,7 +974,14 @@ def prepare(p):
             continue
         matches.append(proc)
     require(len(matches) == 1, "changed")
-    proc, = matches
+    return group, matches[0]
+
+
+def prepare(p):
+    """Off the loop, once per occupant. No process RPC for a missing provider."""
+    value = target(p)
+    info = herdr.process(p)
+    group, proc = foreground_agent(p, info)
     pid, argv = proc.get("pid"), proc.get("argv") or ()
     require(type(pid) is int and pid > 1 and isinstance(argv, (list, tuple))
             and all(isinstance(arg, str) for arg in argv), "changed")

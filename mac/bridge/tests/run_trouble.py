@@ -1,9 +1,13 @@
 """Private diagnostics, using only invented screens and a temporary state."""
+import asyncio
+from contextlib import closing
 from datetime import datetime
 import json
 import os
 from pathlib import Path
+import sqlite3
 import stat
+import subprocess
 import sys
 import tempfile
 import threading
@@ -11,9 +15,12 @@ import time
 import unittest
 from unittest.mock import patch
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+HERE = Path(__file__).resolve().parent
+sys.path[:0] = [str(HERE), str(HERE.parent)]
+import run_worker
 from prompts import Screen
 import trouble
+from wire import Reject
 
 
 def screen(text):
@@ -162,6 +169,137 @@ class Trouble(unittest.TestCase):
         row, = self.rows()
         self.assertTrue(row["screen"])
         self.assertEqual(row["count"], 2)
+
+    def phone_note(self, **fields):
+        return dict(dict(at=run_worker.stamp(), kind="open", stage="cached", ms=500, size="s"), **fields)
+
+    def test_phone_vocabulary_and_types(self):
+        raw = self.phone_note(kind="send", stage="delivered", agent="codex", link="backend", n=1,
+                              code="prompt_changed")
+        bad = self.phone_note(**dict.fromkeys(("kind", "stage", "link", "agent", "size", "code",
+                                               "title", "reason", "text", "path", "nonce"), "PRIVATE"))
+        wrong = [dict(raw, **{k: v}) for k in raw for v in (True, [], None, {})]
+        wrong.extend([dict(raw, **{k: v}) for k, v in (("ms", -1), ("ms", 86400001), ("n", 0),
+                      ("n", 1000000000), ("at", 0), ("at", 2**63), ("at", raw["at"] + 86400000))])
+        wrong.extend([{}, [], "PRIVATE", 1, None])
+        phone = trouble.Phone()
+        self.assertTrue(asyncio.run(phone.put("PRIVATE", [bad, raw] + wrong)))
+        rows = self.rows()
+        self.assertNotIn("PRIVATE", str(rows))
+        self.assertEqual(len(rows), 2)
+        self.assertEqual(rows[1], dict(raw, app="unknown"))
+        self.assertEqual(rows[0]["stage"], "unknown")
+        self.assertFalse(set(rows[0]) - set(rows[1]))
+        self.assertTrue(asyncio.run(phone.put("3.4.0 (17)", wrong)))
+        self.assertEqual(self.rows(), rows)
+
+    def test_phone_rotation_age_and_rate(self):
+        phone = trouble.Phone()
+        for i in range(19):
+            with patch.object(trouble, "monotonic", return_value=60 * (i // 4)):
+                batch = [self.phone_note(ms=i * 50 + j + 500) for j in range(50)]
+                self.assertTrue(asyncio.run(phone.put("3.4.0 (17)", batch)))
+                if i % 4 == 3:
+                    with self.assertRaisesRegex(Reject, "^busy$"):
+                        asyncio.run(phone.put("3.4.0 (17)", [self.phone_note()]))
+        self.assertEqual(len(list(self.folder.iterdir())), 3)
+        self.assertEqual(len(self.rows()), 650)
+        self.assertEqual(len((self.folder / "phone.jsonl").read_bytes().splitlines()), 50)
+        with patch.object(time, "time", return_value=time.time() + 8 * 86400):
+            trouble.prune()
+            self.assertFalse(self.rows())
+
+    def test_phone_write_refusal_and_replay(self):
+        phone = trouble.Phone()
+        item = self.phone_note()
+        self.folder.mkdir(mode=0o700)
+        path = self.folder / "phone.jsonl"
+        target = self.root / "keep"
+        target.write_bytes(b"safe")
+        path.symlink_to(target)
+        with self.assertRaisesRegex(Reject, "^busy$"):
+            asyncio.run(phone.put("3.4.0 (17)", [item]))
+        self.assertEqual(target.read_bytes(), b"safe")
+        path.unlink()
+        with patch.object(trouble, "_queue", return_value=None), self.assertRaisesRegex(Reject, "^busy$"):
+            asyncio.run(phone.put("3.4.0 (17)", [item]))
+        for _ in range(2):
+            self.assertTrue(asyncio.run(phone.put("3.4.0 (17)", [item])))
+        self.assertEqual(self.rows(), [dict(item, app="3.4.0 (17)")])
+
+    def test_report_uses_only_counts_and_fixed_words_and_never_writes(self):
+        self.send()
+        self.flush()
+        batch = [self.phone_note(ms=i, n=2) for i in (500, 502, 601)]
+        self.assertTrue(asyncio.run(trouble.Phone().put("3.4.0 (17)", batch)))
+        path = self.folder / "phone.jsonl"
+        with path.open("ab") as file:
+            file.write(run_worker.line(self.phone_note(kind="PRIVATE", stage="PRIVATE")))
+            file.write(b"broken")
+        path.chmod(0o400)
+
+        def contents():
+            return [(p, p.stat().st_mode, p.stat().st_mtime_ns, p.read_bytes()) for p in self.folder.iterdir()]
+
+        before = contents()
+        report = subprocess.check_output([sys.executable, "-I", "-B", trouble.__file__, self.folder], text=True)
+        self.assertEqual(before, contents())
+        self.assertNotIn("PRIVATE", report)
+        self.assertIn("open cached 6 502 601", " ".join(report.split()))
+        self.assertIn("send editor 1 125 125", " ".join(report.split()))
+
+    def test_only_phone_worker_receives_batches_outside_ledger(self):
+        item = self.phone_note()
+        app = "3.4.0 (17)"
+        with run_worker.fixture() as (desk, _):
+            self.assertNotIn("trouble.put", desk.features)
+            desk.send("hello", client="ios-2")
+            desk.send("trouble.put", nonce="not_phone", app=app, items=[item])
+            self.assertEqual(desk.get("result")["code"], "invalid")
+        original = subprocess.Popen
+
+        def paired(*args, **kw):
+            kw["env"]["HERDR_LINK_PHONE"] = "paired-device"
+            return original(*args, **kw)
+
+        with patch.object(subprocess, "Popen", paired), run_worker.fixture() as (phone, server):
+            self.assertIn("trouble.put", phone.features)
+            for items in ([], [item] * 51, {}, None):
+                phone.send("trouble.put", nonce="bad_batch", app=app, items=items)
+                result = phone.get("result")
+                self.assertEqual((result["status"], result["code"]), ("rejected", "invalid"))
+            phone.send("trouble.put", nonce="bad_version", app=None, items=[item])
+            result = phone.get("result")
+            self.assertEqual((result["status"], result["code"]), ("rejected", "invalid"))
+            state = phone.base / "state"
+            path = state / "trouble/phone.jsonl"
+            invalid = [{}, dict(item, at=item["at"] + 600_000), dict(item, at=item["at"] - 7 * 86400_000 - 1)]
+            phone.send("trouble.put", nonce="discarded", app=app, items=invalid)
+            result = phone.get("result")
+            self.assertEqual((result["nonce"], result["status"]), ("discarded", "delivered"))
+            self.assertFalse(path.exists())
+            path.parent.mkdir(mode=0o700, exist_ok=True)
+            path.symlink_to(phone.base / "outside")
+            phone.send("trouble.put", nonce="new_batch", app=app, items=[item])
+            error = phone.get("error")
+            self.assertEqual((error["nonce"], error["code"]), ("new_batch", "busy"))
+            path.unlink()
+            phone.send("trouble.put", nonce="new_batch", app=app, items=[item])
+            result = phone.get("result")
+            self.assertEqual((result["nonce"], result["status"]), ("new_batch", "delivered"))
+            # Discarded rows and failed writes also consume the rolling budget.
+            for size in (50, 50, 50, 45):
+                phone.send("trouble.put", nonce="empty_batch", app=app, items=[{}] * size)
+                self.assertEqual(phone.get("result")["status"], "delivered")
+            phone.send("conn.close")
+            phone.open()
+            phone.send("trouble.put", nonce="over_limit", app=app, items=[item])
+            error = phone.get("error")
+            self.assertEqual((error["nonce"], error["code"]), ("over_limit", "busy"))
+            self.assertEqual(json.loads(path.read_text()), dict(item, app=app))
+            with closing(sqlite3.connect(state / "ledger.db")) as db:
+                self.assertEqual(db.execute("SELECT COUNT(*) FROM actions").fetchone()[0], 0)
+            self.assertFalse(server.effects)
 
 
 if __name__ == "__main__":

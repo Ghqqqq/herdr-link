@@ -8,7 +8,14 @@ import SwiftUI
 /// the one of the session that is open.
 @MainActor @Observable @dynamicMemberLookup final class Macs {
     private var stores: [AppStore]
+    @ObservationIgnored var snags: Snags? {
+        didSet {
+            snags?.macs = self
+            for store in stores { store.snags = snags; store.phone.snags = snags }
+        }
+    }
     private(set) var front: AppStore
+    @ObservationIgnored fileprivate var reopened: ((SessionID, SessionID) -> Void)?
     /// Another Mac comes to the front: its ports and pages are different ones.
     @ObservationIgnored var turning: (() -> Void)?
     @ObservationIgnored var webChanged: (() -> Void)?
@@ -45,7 +52,10 @@ import SwiftUI
     subscript<Value>(dynamicMember path: KeyPath<AppStore, Value>) -> Value { front[keyPath: path] }
 
     private func take(_ store: AppStore) {
+        store.snags = snags
+        store.phone.snags = snags
         store.webChanged = { [weak self, weak store] in if let self, self.front === store { self.webChanged?() } }
+        store.reopened = { [weak self] old, id in self?.reopened?(old, id) }
         store.restored = { [weak self] in self?.tidy() }
         store.ended = { [weak self] in self?.ending = UUID() }
         store.lingers = { [weak self] in
@@ -144,7 +154,10 @@ import SwiftUI
     }
 
     /// The session that somebody looks at decides which Mac is meant.
-    func face(_ id: SessionID) { face(of(id)) }
+    func face(_ id: SessionID) {
+        snags?.selecting(id)
+        face(of(id))
+    }
 
     func face(_ store: AppStore) {
         guard front !== store else { return }
@@ -218,10 +231,11 @@ import SwiftUI
     /// There is something to wait for. A Mac that cannot be reached does not count: it may sleep all night.
     var isBusy: Bool { !front.isDemo && all.contains { $0.isConnected && $0.isBusy } }
 
-    func scene(_ phase: ScenePhase) {
+    func scene(_ phase: ScenePhase, leavingScene: Bool = true) {
+        snags?.scene(phase)
         if phase != .inactive { away = phase == .background }
         // It decides first whether the connections may stay.
-        if phase == .background, !front.isDemo, all.contains(where: \.isWithinReach) { awake?.leave(isWanted: isBusy) }
+        if phase == .background, leavingScene, !front.isDemo, all.contains(where: \.isWithinReach) { awake?.leave(isWanted: isBusy) }
         for store in stores + closed { store.scene(phase) }
         // The system had no time for it at all.
         if phase == .background, awake?.isAway == true, awake?.isOver == true { stores.forEach { $0.part() } }
@@ -232,11 +246,15 @@ import SwiftUI
     func startDemo(latency: Duration, state: DemoState = .normal) {
         let store = stores[0]
         isStarting = false
+        snags?.demo = true
         store.startDemo(latency: latency, state: state)
         face(store)
     }
 
-    func endDemo() { for store in stores { store.endDemo() } }
+    func endDemo() {
+        for store in stores { store.endDemo() }
+        snags?.demo = false
+    }
     func simulateDemoDisconnect() { front.simulateDemoDisconnect() }
     func simulateDemoStale(_ stale: Bool = true) { front.simulateDemoStale(stale) }
 
@@ -309,6 +327,7 @@ import SwiftUI
     func isUnread(_ id: SessionID) -> Bool { of(id).isUnread(id) }
     func answer(_ prompt: Prompt, in id: SessionID, with answer: Answer) -> Pending { of(id).answer(prompt, in: id, with: answer) }
     func stop(_ card: SessionCard) -> Pending { of(card.id).stop(card) }
+    func reopen(_ card: SessionCard) -> Pending { of(card.id).reopen(card) }
     func close(_ card: SessionCard, working: Bool) -> Pending { of(card.id).close(card, working: working) }
     func rename(_ id: SessionID, to title: String) -> Pending { of(id).rename(id, to: title) }
     func stopped(_ nonce: String, in id: SessionID, problem: String?) { of(id).stopped(nonce, in: id, problem: problem) }
@@ -359,4 +378,14 @@ extension AppStore {
     }
 
     var ownTitle: String { host?.replacingOccurrences(of: "-", with: " ") ?? "Mac" }
+}
+
+extension Router {
+    convenience init(store: Macs) {
+        self.init(store: store, pages: nil)
+        store.reopened = { [weak self, weak store] old, id in
+            guard let self, route.session == old || route.session == nil && store?.focus == id else { return }
+            open(id, isShell: false)
+        }
+    }
 }
