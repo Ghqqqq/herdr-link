@@ -8,10 +8,8 @@ struct FilesKey: View {
     let id: SessionID
     let focus: EditorFocus
     @Environment(AppModel.self) private var app
-    @Environment(\.scenePhase) private var phase
     @State private var picks: Pick?
     @State private var photos: [PhotosPickerItem] = []
-    @State private var canPaste = false
     /// The keyboard was up before something covered it.
     @State private var wasWriting = false
 
@@ -23,7 +21,11 @@ struct FilesKey: View {
             // An entry that cannot do anything does not appear.
             if UIImagePickerController.isSourceTypeAvailable(.camera) { Button("拍照", systemImage: "camera") { open(.camera) } }
             Button("文件", systemImage: "folder") { open(.files) }
-            if canPaste { Button("粘贴图片", systemImage: "doc.on.clipboard") { take(Clipboard.pictures(), orSay: "剪贴板里的图片没有读到") } }
+            // Always there. Whoever has asked for the clipboard once is asked by UIKit again each time the app
+            // comes to the front, on the main thread, and on a real phone that has taken 1.2 seconds.
+            Button("粘贴图片", systemImage: "doc.on.clipboard") {
+                take(Clipboard.pictures(), orSay: Clipboard.hasPicture ? "剪贴板里的图片没有读到" : "剪贴板里没有图片")
+            }
         } label: {
             Image(systemName: "plus").font(.system(size: 17, weight: .semibold)).foregroundStyle(Tone.ink)
                 .frame(width: Size.touch, height: Size.bar).contentShape(Rectangle())
@@ -62,15 +64,6 @@ struct FilesKey: View {
             wasWriting = false
             Task { try? await Task.sleep(for: .milliseconds(350)); focus.focus() }
         }
-        // Whether there is a picture may be asked without a question to the user. The answer
-        // comes from another process and takes 30 ms, so not while the session slides in.
-        .task(id: phase) {
-            guard phase == .active else { return }
-            try? await Task.sleep(for: .milliseconds(600))
-            guard !Task.isCancelled else { return }
-            canPaste = await Task.detached { Clipboard.hasPicture }.value
-        }
-        .onReceive(NotificationCenter.default.publisher(for: UIPasteboard.changedNotification)) { _ in canPaste = Clipboard.hasPicture }
     }
 
     private func shows(_ pick: Pick) -> Binding<Bool> { Binding { picks == pick } set: { if !$0, picks == pick { picks = nil } } }
@@ -103,8 +96,7 @@ private struct PickedPhoto: Transferable {
 
 /// Pictures that were copied somewhere else.
 @MainActor enum Clipboard {
-    /// Words that come with a picture are what somebody wants in an editor.
-    nonisolated static var hasPicture: Bool { UIPasteboard.general.hasImages && !UIPasteboard.general.hasStrings }
+    static var hasPicture: Bool { UIPasteboard.general.hasImages }
 
     /// Read at once: what the user has allowed is this one paste.
     static func pictures() -> [FileChoice] {
