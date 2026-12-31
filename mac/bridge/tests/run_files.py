@@ -634,6 +634,29 @@ class Paste(unittest.TestCase):
             saved.rename(path)
             self.assertTrue(Path(upload(c)[0]).exists())
 
+    def test_what_claude_starts_meanwhile_does_not_stop_a_picture(self):
+        with phone() as (c, s):
+            path, token = upload(c)
+            reply, turns = s.reply, []
+
+            def starting(method, params):
+                result = reply(method, params)
+                if method == "pane.process_info" and s.effects:
+                    # From the paste on, every other look meets a program that
+                    # Claude has just begun to start: still under its own name.
+                    turns.append(method)
+                    if len(turns) % 2:
+                        result["process_info"]["foreground_processes"].insert(0, dict(pid=900 + len(turns), name="claude", argv0="", argv=[]))
+                return result
+
+            s.panes[lab.TID]["agent"] = "claude"
+            s.argv[lab.TID] = ["claude"]
+            s.reply = starting
+            c.act("send", text="", files=[token])
+            self.assertGreater(len(turns), 1)
+            self.assertEqual(pastes(s), [f'"{path}"'])
+            self.assertEqual(s.items[lab.TID][-1]["text"].strip(), "[Image #1]")
+
     def test_restart_chips_and_ledger(self):
         with phone() as (c, s):
             self.assertIn("files", c.features)

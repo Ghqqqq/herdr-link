@@ -1189,15 +1189,7 @@ def process_start(pid):
 def foreground_agent(p, info):
     group = herdr.foreground(p, info)
     require(p.get("foreground_process_group_id") in (None, group), "changed")
-    matches = []
-    for proc in info.get("foreground_processes") or ():
-        # Use the very same foreground test on each member. Only the whole
-        # group above can speak for a resumed conversation.
-        try:
-            herdr.foreground({"kind": p["kind"]}, dict(info, foreground_processes=[proc]))
-        except Reject:
-            continue
-        matches.append(proc)
+    matches = herdr.assistants(p["kind"], info)
     require(len(matches) == 1, "changed")
     return group, matches[0]
 

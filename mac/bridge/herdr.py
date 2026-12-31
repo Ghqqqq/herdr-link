@@ -1002,6 +1002,30 @@ def shell_foreground(info):
     return type(pid) is int and pid > 1 and info.get("foreground_process_group_id") == pid
 
 
+def assistants(kind, info):
+    """The assistant's own processes in front, the leader of the group first.
+
+    A program that it is just starting still carries its name, without arguments, for
+    an instant and is listed first. Its search tools are the same file under another
+    name. Neither of them is a second assistant."""
+    def named(values):
+        for value in values:
+            name = Path(value or "").name.lower().removesuffix(".exe")
+            if ALIASES.get(name, name) == kind:
+                return True
+
+    called, found = [], []
+    for proc in info.get("foreground_processes") or ():
+        argv = proc.get("argv") or []
+        names = [proc.get("argv0"), *argv[:2 if argv and Path(argv[0]).name in ("node", "bun") else 1]]
+        if named(names):
+            called.append(proc)
+        elif named([proc.get("name")]):
+            found.append(proc)
+    group = info.get("foreground_process_group_id")
+    return sorted(called or found, key=lambda proc: proc.get("pid") != group)
+
+
 def foreground(p, info=None, observe=None):
     if info is None:
         info = process(p)
@@ -1016,18 +1040,11 @@ def foreground(p, info=None, observe=None):
         # Authorize with the same live process list as the foreground
         # check. The cached conversation alone is only for display.
         require(_resumed(p, info) == (p["argv_group"], p["argv_session"]), "changed")
-    for proc in info.get("foreground_processes") or ():
-        names = [proc.get("name"), proc.get("argv0")]
-        argv = proc.get("argv") or []
-        if len(argv) > 1 and Path(argv[0]).name in ("node", "bun"):
-            names.append(argv[1])
-        for name in names:
-            name = Path(name or "").name.lower().removesuffix(".exe")
-            if ALIASES.get(name, name) == p["kind"]:
-                if observe:
-                    observe(proc)
-                return group
-    raise Reject("changed")
+    procs = assistants(p["kind"], info)
+    require(procs, "changed")
+    if observe:
+        observe(procs)
+    return group
 
 
 def tty_modes(tty):

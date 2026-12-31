@@ -182,6 +182,29 @@ class Preparation(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual((value.pid, value.group, value.argv, value.started_at),
                                      (19, 17, tuple(proc["argv"]), 2))
 
+    def test_what_an_assistant_starts_is_no_second_one(self):
+        # As Herdr 0.9.5 lists them, the newest first.
+        claude = dict(pid=17, name="claude.exe", argv0="claude", argv=["claude", "--resume", "x"], started_at=1)
+        newborn = dict(pid=31, name="claude.exe", argv0="", argv=[])
+        search = dict(pid=32, name="claude.exe", argv0="rg", argv=["rg", "--files"])
+        awake = dict(pid=33, name="caffeinate", argv0="caffeinate", argv=["caffeinate", "-i"])
+        for others in ([newborn], [search], [newborn, awake], [search, newborn, awake]):
+            info = dict(foreground_process_group_id=17, shell_pid=12, foreground_processes=[*others, claude])
+            self.assertEqual(herdr.assistants("claude", info), [claude])
+            self.assertEqual(sessions.foreground_agent(pane("claude"), info), (17, claude))
+        # Codex from npm: the leader is a script, its child the program.
+        node = dict(pid=17, name="node", argv0="node", argv=["node", "/opt/bin/codex"])
+        child = dict(pid=18, name="codex", argv0="/opt/codex", argv=["/opt/codex"])
+        for order in ([child, node], [node, child]):
+            info = dict(foreground_process_group_id=17, shell_pid=12, foreground_processes=order)
+            self.assertEqual(herdr.assistants("codex", info), [node, child])
+        # Only a name, and nobody better. A real other program is still none.
+        info = dict(foreground_process_group_id=17, shell_pid=12, foreground_processes=[newborn])
+        self.assertEqual(herdr.assistants("claude", info), [newborn])
+        info["foreground_processes"] = [awake]
+        with self.assertRaisesRegex(Reject, "changed"):
+            herdr.foreground(pane("claude"), info)
+
     async def test_ambiguous_process_and_failed_publish_retry_without_a_snapshot(self):
         ready = asyncio.Event()
 
@@ -225,8 +248,8 @@ class Sessions(unittest.IsolatedAsyncioTestCase):
         self.note = self.enterContext(patch.object(trouble, "note"))
         self.enterContext(patch.object(arbiter, "directory", return_value=self.root))
         self.enterContext(patch.object(herdr, "foreground", return_value=17))
-        self.enterContext(patch.object(herdr, "process", return_value={
-            "foreground_processes": [dict(pid=17, name="codex", argv=["codex"], started_at=1.5)]}))
+        self.enterContext(patch.object(herdr, "process", side_effect=lambda p: {
+            "foreground_processes": [dict(pid=17, name=p["kind"], argv=[p["kind"]], started_at=1.5)]}))
         self.enterContext(patch.object(herdr, "resolve", side_effect=lambda tid: self.p.copy()))
         self.api = self.enterContext(patch.object(herdr, "api", side_effect=AssertionError("unexpected screen I/O")))
         self.enterContext(patch.dict(sys.modules, {module: SimpleNamespace(**{name: FakeProvider})

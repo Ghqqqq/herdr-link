@@ -447,10 +447,10 @@ class ScreenAction:
         if self.kind != "send" and not self.first:
             return herdr.foreground(p)
 
-        def pin(proc):
-            identity = proc.get("pid"), proc.get("started_at")
-            require(self.input_process in (None, identity), "changed")
-            self.input_process = identity
+        def pin(procs):
+            seen = [(proc.get("pid"), proc.get("started_at")) for proc in procs]
+            require(self.input_process is None or self.input_process in seen, "changed")
+            self.input_process = self.input_process or seen[0]
 
         return herdr.foreground(p, None, pin)
 
