@@ -129,6 +129,19 @@ class Recall(unittest.TestCase):
                     self.assertEqual(title, "Spring")
                 self.assertNotIn(original.encode(), database.read_bytes())
 
+    def test_phone_gets_an_antigravity_conversation_around_an_unreadable_step(self):
+        with fixture(real_worker=True, panes={TID: pane(TID, "agy")}) as (phone, server):
+            path = record(phone.base, "agy", phone.base, sid=TID)
+            with closing(sqlite3.connect(path, autocommit=True)) as db:
+                db.executemany("insert into steps values(?,15,3,?,0)", [(8, b"\xff" * 11), (9, b"\xff" * 11)])
+            server.panes[TID]["agent_session"] = dict(source="herdr:antigravity_cli", agent="agy", kind="id", value=TID)
+            server.event("pane.agent_detected")
+            phone.send("feed.open", id=TID)
+            shown = phone.get("feed.snapshot", lambda m: m["id"] == TID)
+            self.assertEqual([(i["kind"], i.get("text") or i.get("label")) for i in shown["items"]],
+                             [("user", "谁在河边？"), ("assistant", "白鹅\n和鱼"), ("tool", "有一步读不出来，可以在终端里看")])
+            self.assertFalse([key for i in shown["items"] for key in i if key.startswith("_")])
+
     def test_unverified_or_ambiguous_pane_never_lends_its_label(self):
         with fixture(real_worker=True, panes={TID: pane(TID, "claude")}) as (phone, server):
             phone.act("rename", title="Absent", **recipient(phone))

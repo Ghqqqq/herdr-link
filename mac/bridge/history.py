@@ -516,7 +516,11 @@ def trajectory(path, size, display):
                     complete = False
                 continue
             with db.blobopen("steps", "step_payload", idx, readonly=True) as blob:
-                step, _ = agy._decode(display, idx, kind, status, blob.read(WINDOW), 0)
+                try:
+                    step, _ = agy._decode(display, idx, kind, status, blob.read(WINDOW), 0)
+                except agy.UNREADABLE:
+                    complete = False
+                    continue
             title = step.title or title
             for item in step.items:
                 if item["kind"] in ("user", "assistant"):

@@ -722,6 +722,13 @@ class Listing(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(self.view.given)
         self.assertEqual(sorted(r.name for r in index.rows), ["", "Autumn", "Spring"])
 
+    async def test_one_unreadable_step_keeps_the_conversation_in_the_list(self):
+        path = agy(self.dirs, "fox", self.cwd)
+        with closing(sqlite3.connect(path, autocommit=True)) as db:
+            db.execute("insert into steps values(9,15,3,?,0)", (b"\xff" * 11,))
+        row, = (await self.page())["items"]
+        self.assertEqual((row["title"], row["last"]), ("鹅的故事", "白鹅"))
+
     def test_store_addresses(self):
         for name in ("a b.db", "50% #1?.db", "鹅.db"):
             path = self.home / name

@@ -3085,14 +3085,16 @@ class AntigravityTests(unittest.TestCase):
         for malformed in [b"\x12\x80", b"\x12\x04abc", b"\x10\x01", b"\xff" * 11, pb((35, "new")),
                           b"\x12\x01\xff", b"\x00", b"\x13", pb((2, "a"), (2, "b"))]:
             self.step(1, 14, malformed)
-            with self.assertRaisesRegex(FeedUnavailable, "unsupported"):
-                f.poll()
+            f.poll()
+            self.assertEqual([i["id"] for i in f.snapshot(9).items], ["0:user", "1:unreadable"], malformed)
         self.step(1, 14, pb((1, "unknown")), field=21)
-        with self.assertRaisesRegex(FeedUnavailable, "unsupported"):
-            f.poll()
+        f.poll()
+        self.assertEqual([i["id"] for i in f.snapshot(9).items], ["0:user", "1:unreadable"])
+        # A tool that cannot be read is no gap in what was said.
         self.step(1, 132, agy_result("RunCommandV2", pb((1, 1))), call=agy_call("k", "run_command"))
-        with self.assertRaisesRegex(FeedUnavailable, "unsupported"):
-            f.poll()
+        f.poll()
+        self.assertEqual([i["id"] for i in f.snapshot(9).items], ["0:user"])
+        self.assertEqual(f.unknown_steps, 1)
         self.writer.execute("update steps set step_format=2")
         with self.assertRaisesRegex(FeedUnavailable, "unsupported"):
             self.reader().snapshot(5)
@@ -3103,6 +3105,34 @@ class AntigravityTests(unittest.TestCase):
         self.writer.execute("alter table steps rename column step_payload to v2")
         with self.assertRaisesRegex(FeedUnavailable, "unsupported"):
             self.reader()
+
+    def test_one_unreadable_step_costs_only_itself(self):
+        # Seen on 2026-12-31: an old conversation with one step of another make
+        # was in the list, and opened it said that nothing can be read.
+        self.step(0, 14, pb((2, "First question")))
+        self.step(1, 15, pb((8, "First answer")))
+        for idx in (2, 3, 4):
+            self.step(idx, 15, pb((8, "lost")), source=5)
+        self.step(5, 14, pb((2, "Second question")))
+        self.writer.execute("insert into steps values(6,15,3,null,?,7)", (b"another format",))
+        for idx in range(7, 60):
+            self.step(idx, 15, pb((8, f"Answer {idx}")))
+        f = self.reader()
+        items = f.snapshot(100).items
+        self.assertEqual([i["id"] for i in items[:6]],
+                         ["0:user", "1:assistant", "2:unreadable", "5:user", "6:unreadable", "7:assistant"])
+        self.assertEqual(items[-1]["text"], "Answer 59")
+        self.assertNotIn("lost", str(items))
+        self.assertEqual((items[2]["kind"], items[2]["state"]), ("tool", "ok"))
+        self.assertEqual(f.unknown_steps, 4)
+        self.assertIsNone(f.poll())
+        # New answers keep coming, and a repaired step takes its place.
+        self.step(60, 15, pb((8, "News")))
+        self.assertEqual([i["text"] for i in f.poll().items], ["News"])
+        self.step(2, 15, pb((8, "Found")))
+        self.assertTrue(f.poll().reset)
+        self.assertEqual([i["id"] for i in f.snapshot(100).items[:5]],
+                         ["0:user", "1:assistant", "2:assistant", "3:unreadable", "5:user"])
 
     def test_shapes_and_call_identity(self):
         f = self.reader()
@@ -3115,8 +3145,9 @@ class AntigravityTests(unittest.TestCase):
         self.step(0, 15, pb((7, agy_call("a", "read_file", Path="notes"))))
         self.step(1, 132, agy_result("RunCommand", b"", "hidden"),
                   call=agy_call("a", "run_command", CommandLine="date"))
-        with self.assertRaisesRegex(FeedUnavailable, "unsupported"):
-            f.snapshot(60)
+        # One id for two different calls. The result is not shown under the first.
+        self.assertNotIn("hidden", str(f.snapshot(60).items))
+        self.assertEqual(f.unknown_steps, 1)
         self.step(1, 132, agy_result("ReadFile", b""), call=agy_call("a", "read_file", Path="notes"))
         other = agy_call("a", "run_command", CommandLine="date")
         self.step(2, 132, agy_result("RunCommand", b"", "Friday"), turn="fall", call=other)

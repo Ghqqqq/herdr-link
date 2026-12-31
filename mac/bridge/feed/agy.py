@@ -242,6 +242,7 @@ class _Step:
     pictures: tuple = ()
     end: tuple | None = None
     foreground: set | None = None
+    broken: Exception | None = None
 
 
 def _media(step, item, buf, message, field):
@@ -309,6 +310,22 @@ def _add_call(step, display, call, turn, state, result, detail, size, executes=F
             step.foreground.add(key)
     step.items.append(item)
     return body
+
+
+UNREADABLE = (FeedUnavailable, ValueError, TypeError, LookupError, RecursionError)
+
+
+def _unreadable(idx, kind, checksum, error):
+    """One step of another make costs its own row, not the conversation around it."""
+    step = _Step(checksum, [], broken=error)
+    if kind in (USER, PLANNER):
+        step.items.append({"kind": "tool", "tool": "other", "label": "有一步读不出来，可以在终端里看",
+                           "state": "ok", "id": f"{idx}:unreadable", "_unreadable": True})
+    return step
+
+
+def _foreign(kind, status, length, fmt, payload):
+    return crc32(f"{kind}:{status}:{length}:{fmt}".encode(), crc32(payload) if isinstance(payload, bytes) else 0)
 
 
 def _decode(display, idx, kind, status, buf, checksum, detail=False):
@@ -517,8 +534,13 @@ class Antigravity(Feed):
         with self._db.blobopen("steps", "step_payload", idx, readonly=True) as blob:
             if len(blob) != length:
                 raise _Busy()  # in flight, retry on next poll
-            if length > _LARGE or length > 1024 * 1024 and (kind == USER or (kind == GENERIC and
-                    Message(blob).child(5).child(4).text(2) in ("read_file", "call_mcp_tool"))):
+            def media():
+                try:
+                    return Message(blob).child(5).child(4).text(2) in ("read_file", "call_mcp_tool")
+                except UNREADABLE:
+                    return True
+
+            if length > _LARGE or length > 1024 * 1024 and (kind == USER or kind == GENERIC and media()):
                 checksum = 0
                 while chunk := blob.read(2 * _CHUNK):
                     checksum = crc32(chunk, checksum)
@@ -531,7 +553,12 @@ class Antigravity(Feed):
         old = self._steps.get(idx)
         if not detail and old and old.checksum == checksum:
             return old, ""
-        return _decode(self._display, idx, kind, status, buf, checksum, detail)
+        try:
+            return _decode(self._display, idx, kind, status, buf, checksum, detail)
+        except UNREADABLE as exc:
+            if detail or getattr(exc, "reason", "unsupported") != "unsupported":
+                raise
+            return _unreadable(idx, kind, checksum, exc), ""
 
     def _batch_rows(self, start, end):
         return self._db.execute(
@@ -584,10 +611,11 @@ class Antigravity(Feed):
         # Check the entire ordered prefix against the tail's version.
         indices = iter(steps)
         for idx, kind, status, fmt, length, payload in self._history(self._tail_start - 1):
-            if (next(indices, None) != idx or type(kind) is not int
-                    or type(status) is not int or fmt != 0):
+            if next(indices, None) != idx or type(kind) is not int or type(status) is not int:
                 return False
-            if isinstance(payload, bytes):
+            if fmt != 0:
+                checksum = _foreign(kind, status, length, fmt, payload)
+            elif isinstance(payload, bytes):
                 checksum = crc32(f"{kind}:{status}:{length}".encode(), crc32(payload))
             else:
                 step, _ = self._read(idx, kind, status, length)
@@ -603,17 +631,30 @@ class Antigravity(Feed):
         steps = {}
         unknown = 0
         calls = {}
+        broken, readable = None, False
         for idx, kind, status, fmt, length, payload in self._rows():
-            require(type(idx) is int and idx >= 0 and idx not in steps and fmt == 0
+            require(type(idx) is int and idx >= 0 and idx not in steps
                     and type(kind) is int and type(status) is int)
             unknown += kind not in _BODY
-            if isinstance(payload, bytes):
+            if fmt != 0:
+                steps[idx] = _unreadable(idx, kind, _foreign(kind, status, length, fmt, payload),
+                                         FeedUnavailable("unsupported"))
+            elif isinstance(payload, bytes):
                 steps[idx], _ = self._decoded(idx, kind, status, payload, crc32(payload), False)
             else:
                 steps[idx], _ = self._read(idx, kind, status, length)
-            if steps[idx].calls:
-                for key, name in steps[idx].calls.items():
-                    require(calls.setdefault(key, name) == name)
+            step = steps[idx]
+            if step.calls and any(calls.get(key, name) != name for key, name in step.calls.items()):
+                step = steps[idx] = _unreadable(idx, kind, step.checksum, FeedUnavailable("unsupported"))
+            if step.broken:
+                broken = broken or step.broken
+                unknown += kind in _BODY
+            else:
+                calls.update(step.calls or {})
+                readable |= kind in (USER, PLANNER)
+        if broken and not readable:
+            # Nothing that anybody said can be read: another format altogether.
+            raise FeedUnavailable("unsupported") from broken
         return steps, unknown
 
     def _refresh(self):
@@ -654,6 +695,7 @@ class Antigravity(Feed):
         rounds, names = {}, {}
         latest = first = None
         self._expires = 0
+        lost = False
         for idx, step in steps.items():
             latest = step.title or latest
             receipt = step.receipt
@@ -666,6 +708,9 @@ class Antigravity(Feed):
                     if updated <= time.time() + 60:
                         self._expires = updated + _STALE
             for item in step.items:
+                if lost and item.get("_unreadable"):
+                    continue  # one line for a whole stretch
+                lost = bool(item.get("_unreadable"))
                 if receipt and item["kind"] == "worker":
                     info = item["worker"]
                     if receipt.by_name:

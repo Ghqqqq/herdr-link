@@ -259,6 +259,8 @@ class Feeds:
         for original in items:
             item = original
             ident = (tid, gen, item["id"])
+            if "_unreadable" in item:
+                item = {key: value for key, value in item.items() if key != "_unreadable"}
             if item["kind"] == "user":
                 item = item.copy()
                 item.pop("nonce", None)

@@ -369,7 +369,7 @@ class Reader:
                         card["lastAt"] = item["at"]
                     else:
                         card.pop("lastAt", None)
-                    if item["kind"] != "user":
+                    if item["kind"] != "user" and not item.get("_unreadable"):
                         progress = item.get("turn"), ident, item.get("notice") or item["kind"]
                 if (fresh or ident == last) and (item["kind"] in ("assistant", "user")
                                                or item.get("notice") in ("error", "interrupted")):
