@@ -3106,6 +3106,24 @@ class AntigravityTests(unittest.TestCase):
         with self.assertRaisesRegex(FeedUnavailable, "unsupported"):
             self.reader()
 
+    def test_cleared_steps_and_an_empty_message(self):
+        # An old conversation of the owner had 178 of them: status 5, the body gone.
+        self.step(0, 14, pb((2, "First question")))
+        self.step(1, 15, pb((8, "First answer")))
+        for idx, kind in enumerate((101, 23, 132, 15, 14), 2):
+            payload = pb((1, kind), (4, 5), (5, pb((3, 2), (12, "spring"))))
+            self.writer.execute("insert into steps values(?,?,5,null,?,0)", (idx, kind, payload))
+        self.step(7, 14, pb((19, "client-1")))
+        self.step(8, 14, pb((2, "Second question")))
+        self.step(9, 15, pb((8, "Second answer")))
+        f = self.reader()
+        self.assertEqual([i.get("text") for i in f.snapshot(60).items],
+                         ["First question", "First answer", "Second question", "Second answer"])
+        self.assertEqual(f.unknown_steps, 0)
+        self.step(9, 14, pb((44, "something new")))
+        f.poll()
+        self.assertEqual(f.snapshot(60).items[-1]["id"], "9:unreadable")
+
     def test_one_unreadable_step_costs_only_itself(self):
         # Seen on 2026-12-31: an old conversation with one step of another make
         # was in the list, and opened it said that nothing can be read.

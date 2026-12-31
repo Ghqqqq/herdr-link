@@ -335,8 +335,10 @@ def _decode(display, idx, kind, status, buf, checksum, detail=False):
     envelope = Message(buf)
     require(envelope.number(1) == kind and envelope.number(4) == status)
     require(status in _ACTIVE or status in (3, 4, 5, 6, 7, 12))
+    if status == 5:
+        return step, ""  # cleared: agy keeps the shell of an old step, with or without its body
     require(_BODY[kind] in envelope and sum(field in envelope for field in _BODY.values()) == 1)
-    if kind == SYSTEM or status == 5:
+    if kind == SYSTEM:
         return step, ""
     meta, data = envelope.child(5), envelope.child(_BODY[kind])
     source = meta.number(3)
@@ -344,7 +346,9 @@ def _decode(display, idx, kind, status, buf, checksum, detail=False):
         require(source in (3, 4, 5, 6))
         if source != 4:
             return step, ""
-        require(status != 3 or any(i in data for i in (2, 3, 5, 9)))
+        if status == 3 and not any(i in data for i in (2, 3, 5, 9)):
+            require(data.only(19))
+            return step, ""  # sent without a word
     if kind in (PLANNER, GENERIC):
         require(source == 2)
     turn = meta.text(12)

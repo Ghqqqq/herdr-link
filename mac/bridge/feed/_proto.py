@@ -55,6 +55,9 @@ class Message:
     def __contains__(self, key):
         return key in self._fields
 
+    def only(self, *keys):
+        return self._fields.keys() <= set(keys)
+
     def _one(self, key, default):
         if key not in self:
             return default
