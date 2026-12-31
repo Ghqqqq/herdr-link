@@ -13,8 +13,8 @@ import builtin_commands
 import claude_link
 import codex_host
 import codex_server
-from crews import activity
 import engine
+from folders import Folder, Folders
 import health
 import screen_files as files
 import herdr
@@ -250,8 +250,12 @@ class ScreenAction:
                 self.check_input()
             else:
                 self.connected()
-                if method in ("tab.create", "workspace.create") and ("folder" in self.data or "resume" in self.data):
-                    require(os.path.isdir(self.cwd), "folder_gone")
+                if method in ("tab.create", "workspace.create", "agent.start") and "folder" in self.data:
+                    self.folders.folder(self.data["folder"])
+                    self.connected()
+                elif method in ("tab.create", "workspace.create") and getattr(self, "directory", None):
+                    self.folders.confirm(self.directory, getattr(self, "resume", None))
+                    self.connected()
             if self.erase_until is not None:
                 require(elapsed() < self.erase_until, "draft")
             if method == "agent.start":
@@ -298,8 +302,7 @@ class ScreenAction:
                 # Resolve after both locks and the executor wait. Never use
                 # the phone's display path as a filesystem location.
                 if "folder" in self.data:
-                    require(self.worker.history, "gone")
-                    cwd = self.worker.history.folder(self.data["folder"])
+                    cwd = self.folders.lookup(self.data["folder"]).path
                     snapshot = herdr.api("session.snapshot")["snapshot"]
                     self.previous = {row.get(k) for row in snapshot["panes"] for k in ("terminal_id", "pane_id")}
                     workspace = next((row["workspace_id"] for row in herdr._panes(snapshot).values()
@@ -307,7 +310,6 @@ class ScreenAction:
                                       and isinstance(row.get("workspace_id"), str) and row["workspace_id"]),
                                      snapshot.get("focused_workspace_id"))
                     require(isinstance(workspace, str) and workspace, "gone")
-                    require(os.path.isdir(cwd), "folder_gone")
                     p = dict(workspace_id=workspace, project=cwd)
                 else:
                     p, self.previous = herdr.launch_location(None if self.tid == FOCUSED else self.tid,
@@ -319,9 +321,12 @@ class ScreenAction:
                         require(herdr.project_labels(p)["path"] == self.data["path"], "changed")
                     params.update(workspace_id=p["workspace_id"], cwd=p["project"])
                 if "resume" in self.data:
-                    params["cwd"] = self.resume.launch_folder()
+                    params["cwd"] = self.resume.cwd
                 self.cwd = params["cwd"]
-                self.scope = herdr.startup_scope(self.cwd) if self.full_access else None
+                if "reopen" in self.data:
+                    self.scope = herdr.startup_scope(self.cwd) if self.full_access else None
+                elif self.directory:
+                    require(self.directory.path == self.cwd, "changed")
             try:
                 reply = herdr.api(method, before_send=before_send, guard=guard, **params)
             except Reject as exc:
@@ -426,6 +431,8 @@ class ScreenAction:
                 latest = herdr.resolve(self.tid)
                 self.check_target(p, latest)
                 herdr.confirm_recipient(latest, fresh)
+                if self.kind == "send":
+                    self.check_window(p, latest, fresh)
                 require(not locked.backend_waiting(), "prompt_pending")
                 require(herdr.same_viewport(current, latest) and elapsed() - started <= 250, "busy")
                 if self.kind == "send":
@@ -475,6 +482,9 @@ class ScreenAction:
             raise
         self.last_view = view
         require(view.text.strip(), "bottom")
+        if (navigating and not pending and not parsed and (command or tid in self.inbox.dialogs)
+                and self.inbox.unknown_panel(p, view)):
+            pending = True
         if p["kind"] == "codex" and view.codex_side:
             self.leave_viewer(p, view, record, self.group)
         if (self.kind == "send" or self.first) and p["kind"] != "shell":
@@ -569,7 +579,8 @@ class ScreenAction:
                 require(not prompts.elsewhere(p["kind"], view) and not prompts.away(p["kind"], view), "bottom")
             if self.first:
                 require(not herdr.startup_splash(p, view), "bottom")
-            if p["kind"] == "agy" and (self.text_issued or self.data.get("sure")) and not self.data.get("files"):
+            if p["kind"] == "agy" and (self.text_issued and not self.data.get("files")
+                                       or not self.text_issued and self.data.get("sure")):
                 # Antigravity keeps attachments outside the pasted text.
                 media = prompts.agy_media(view, override=self.data.get("sure", False))
                 require(media is not None, "bottom")
@@ -656,6 +667,8 @@ class ScreenAction:
                             and not self.last_target.get("terminal_title_stripped") and not self.last_target.get("terminal_title")):
                         raise Redraw("bottom")
                     herdr.confirm_recipient(self.last_target, self.last_view)
+                    if self.kind == "send":
+                        self.check_window(p, self.last_target, self.last_view)
                     if proof and proof != (self.last_view, self.last_target, self.last_stamp):
                         raise Redraw("bottom")
                     require(not record.backend_waiting(), "prompt_pending")
@@ -776,7 +789,8 @@ class ScreenAction:
         self.last_draft = prompts.draft(current["kind"], view)
         require(self.last_draft is not None, "bottom")
         require(self.last_draft == expected and expected and herdr.display(expected) == expected
-                and not prompts.placeholder(expected), "draft")
+                and not prompts.placeholder(expected)
+                and (self.text_issued or not files.media_draft(current["kind"], expected)), "draft")
 
     async def empty_editor(self, p, expected, *, rejected=False):
         """A fresh, exact match before every erasure. Never retry Ctrl-C."""
@@ -861,6 +875,8 @@ class ScreenAction:
                 raise Redraw("unavailable" if self.data.get("sure") else "bottom") from exc
             if not self.saw_paste and before and self.last_draft == (prompts.draft(agent, before) or ""):
                 raise Redraw(str(exc)) from exc
+            if self.counted:
+                raise Reject("paste_unverified") from exc
             if str(exc) == "bottom":
                 raise Reject("unavailable") from exc
             raise
@@ -883,10 +899,11 @@ class ScreenAction:
                     raise
                 self.weak_until = 0
                 remaining = self.paste_until - elapsed()
-                if remaining <= 0:
-                    raise
-                await asyncio.sleep(min(.06, remaining / 1000))
+                if remaining > 0:
+                    await asyncio.sleep(min(.06, remaining / 1000))
                 if elapsed() >= self.paste_until:
+                    if self.counted and not self.saw_paste:
+                        raise Reject("paste_unreadable") from exc
                     raise
                 continue
             require(elapsed() < self.paste_until, "bottom")
@@ -905,7 +922,7 @@ class ScreenAction:
 
     async def send(self, p):
         mac = self.data.get("mac")
-        attachments = self.data.get("files") or files.media_draft(p["kind"], mac)
+        attachments = self.data.get("files")
         join = mac and mac["do"] == "join"
         caption = self.data["text"]
         self.message = typed(mac["text"] + "\n" + caption) if join else caption
@@ -1376,10 +1393,31 @@ class ScreenAction:
                     delay = min(delay, .15 - (stamp_time - evidence[1]))
 
     async def rename(self, p):
-        await self.write("pane.rename", pane_id=p["pane_id"], label=self.data["title"])
+        agent, key = self.data.get("agent"), self.data.get("key")
+
+        @contextmanager
+        def guard():
+            current = herdr.resolve(self.tid)
+            require(herdr.identity(current) == herdr.identity(p) and current["kind"] == agent, "changed")
+            if current["agent_session"] or agent == "shell":
+                require(herdr.recipient(current) == key, "changed")
+            else:
+                # An unnamed pane has a provisional key and no name to save in history.
+                self.inbox.check_recipient(current, key)
+            yield
+
+        await self.write("pane.rename", pane_id=p["pane_id"], label=self.data["title"], guard=guard if agent else None)
+        if agent and herdr.session_ref(p):
+            try:
+                from history import remember
+            except ImportError:
+                return  # A pane can still be renamed without history readers.
+            await self.worker.io(remember, p, self.data["title"], agent, key)
 
     async def close(self, p):
         inspect = not self.data["working"] and p["kind"] != "shell"
+        clean = self.data.get("clean")
+        require(not clean or inspect, "close_unclear")
         deadline = elapsed() + 2000
         if ("argv_group" in p and p["argv_group"] is None
                 and not self.inbox.process_cache.get(self.tid, (0, None))[1]):
@@ -1389,6 +1427,10 @@ class ScreenAction:
             self.inbox.scanning.set()
             while self.tid not in self.inbox.process_cache and elapsed() < deadline:
                 await asyncio.sleep(.06)
+
+        if inspect:
+            self.check_recipient(p)
+            crew = await self.worker.crews.before_close(p)
 
         def owned(current):
             return (self.closing_page and self.closing_page.state in ("idle", "done")
@@ -1401,13 +1443,15 @@ class ScreenAction:
             require(current["pane_id"] == p["pane_id"], "changed")
             self.check_recipient(current)
             state = herdr.state(current)
-            if inspect and (counts := self.worker.crews.counts(current)):
-                require(not activity(counts), "at_work")
+            if inspect:
+                require(self.worker.crews.checked(current) is crew, "busy")
             session = self.inbox.sessions.panes.get(self.tid)
             if session and session.has("turn"):
                 require(self.data["working"] or session.state(current) not in ("working", "needs_you"), "at_work")
             require(self.data["working"] or state not in ("working", "needs_you")
                     or state == "needs_you" and owned(current), "at_work")
+            if clean:
+                require(current["agent_status"] in ("idle", "done", "stopped"), "close_unclear")
             return current
 
         @contextmanager
@@ -1431,7 +1475,10 @@ class ScreenAction:
                     require(menu or not parsed and herdr.state(current) != "needs_you", "at_work")
                     stopped = herdr.state(current) == "stopped"
                     # Several at once: only those with nothing left to lose.
-                    require(not self.data.get("clean") or stopped or child or not prompts.draft(kind, view), "draft")
+                    if clean and not (stopped or child):
+                        draft = prompts.draft(kind, view)
+                        require(draft is not None, "close_unclear")
+                        require(not draft, "draft")
                     if not menu and (pending or not (stopped or child or prompts.clear(kind, view)
                                                      or prompts.draft(kind, view))):
                         raise Redraw("at_work")
@@ -1480,6 +1527,36 @@ class ScreenAction:
             require(time.monotonic() < until, "still_open")
             await asyncio.sleep(.05)
 
+    async def prepare_folder(self, desktop):
+        history = getattr(self.worker, "history", None)
+        self.folders = getattr(self.worker, "folders", None) or getattr(history, "folders", None) or Folders(self.worker)
+        chosen = resume = None
+        if "resume" in self.data:
+            require(history, "gone")
+            resume = history.lookup(self.data["resume"], self.data["kind"])
+            cwd = resume.cwd
+        elif "folder" in self.data:
+            chosen = self.folders.lookup(self.data["folder"])
+            cwd = chosen.path
+        elif not self.full_access:
+            return None, None
+        elif desktop:
+            cwd = desktop["cwd"]
+        elif self.tid == FOCUSED:
+            cwd = str(herdr.HOME)
+        else:
+            pane, _ = await self.worker.io(herdr.launch_location, self.tid)
+            cwd = pane["project"]
+
+        def prepare(path):
+            folder = resume.launch_directory() if resume else Folder.at(path)
+            require(not chosen or chosen == folder, "folder_gone")
+            # macOS can allow the stat but refuse opening the directory.
+            with folder.open() if chosen or resume else nullcontext():
+                return folder, herdr.startup_scope(path) if self.full_access else None
+
+        return await self.folders.read(chosen, prepare, cwd)
+
     async def launch(self, activity, *, desktop=None):
         kind = self.data["kind"]
         # The home has already resolved its choices. Phone defaults are
@@ -1501,7 +1578,16 @@ class ScreenAction:
         method = "workspace.create" if desktop and "workspace_id" not in params else "tab.create"
         if kind != "shell" and not desktop:
             params["label"] = AGENTS[kind]
-        async with arbiter.active(self.worker, self.tid), arbiter.creation_gate(self.worker, creating=True):
+        failure = None
+        try:
+            self.directory, self.scope = await self.prepare_folder(desktop)
+        except Reject as exc:
+            if "resume" not in self.data:
+                raise
+            failure = exc  # An existing window still wins over a missing or inaccessible folder.
+        self.connected()
+        reference = arbiter.hold(self.worker, self.tid) if desktop is None else nullcontext()
+        async with reference, arbiter.active(self.worker, self.tid), arbiter.creation_gate(self.worker, creating=True):
             if "resume" in self.data:
                 require(self.worker.history, "gone")
                 self.resume = self.worker.history.lookup(self.data["resume"], kind)
@@ -1522,6 +1608,8 @@ class ScreenAction:
                 if self.target:
                     return
                 require(claimed, "busy")
+                if failure:
+                    raise failure
             obj = await self.write(method, **params)
             root = obj["root_pane"]
             tid = terminal_id(root["terminal_id"])
@@ -1553,7 +1641,7 @@ class ScreenAction:
         elif kind == "codex":
             flags = await self.worker.io(herdr.codex_flags)
             args = ["--no-daemon"] if "--no-daemon" in flags else []
-            if flags & {"--no-daemon", "--remote"}:
+            if "--remote" in flags:
                 address = await codex_host.start(self.cwd, self.pid, herdr.SOCKET, full_access)
                 old = full_access and "resume" in self.data
                 # A private Unix socket is remote to Codex. The terminal must
@@ -1568,8 +1656,9 @@ class ScreenAction:
                 else:
                     facts = dict(stage="grant", names=("thread/resume",))
             elif await self.worker.io(herdr.codex_present):
-                facts = dict(stage="help", names=("--no-daemon", "--remote"))
-                trouble.health("codex", "unknown", "send", "help", ("--no-daemon", "--remote"))
+                missing = ("--remote",) if args else ("--no-daemon", "--remote")
+                facts = dict(stage="help", names=missing)
+                trouble.health("codex", "unknown", "send", "help", missing)
         if full_access:
             args = [*args, FULL_ACCESS[kind]]
         args.extend(self.switches)
@@ -1796,6 +1885,9 @@ class ScreenDriver:
         if (op.kind == "send" and status == "rejected" or draft_after_paste or op.kind == "engine.set") and op.last_view:
             if code == "draft" and op.last_draft is not None:
                 extra["draft"] = herdr.display(op.last_draft)
+                if op.kind == "send" and (prompts.placeholder(op.last_draft)
+                                          or files.media_draft(op.data["agent"], op.last_draft)):
+                    extra["draft_read_only"] = True
             elif code in ("bottom", "prompt_pending", "unavailable", "prompt_changed"):
                 extra["screen"] = herdr.screen_lines(op.last_view)
                 extra["can_close"] = op.navigation is not None

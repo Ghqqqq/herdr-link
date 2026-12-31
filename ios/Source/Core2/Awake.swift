@@ -6,9 +6,10 @@ import UIKit
     /// About half a minute. `over`: the system takes it back.
     func borrow(over: @escaping @MainActor () -> Void) -> Bool
     func giveBack()
-    /// As long as it plays. False: not now.
+    /// As long as it plays. False: not now. The sound itself comes a moment later, or `failed` says that it did not.
     func play() -> Bool
     func hush()
+    var failed: (() -> Void)? { get set }
     /// Somebody else has interrupted it, or that is over.
     var interrupted: ((_ isOver: Bool) -> Void)? { get set }
     /// The battery or the switch for saving power has changed.
@@ -43,6 +44,8 @@ import UIKit
     private var isWanted = false
     /// Somebody else has the sound now, a call mostly. It comes back.
     private var isInterrupted = false
+    /// The half minute of the system still runs.
+    private var isLent = false
     private var rest: LinkTimer?
     private var quiet: LinkTimer?
 
@@ -51,6 +54,7 @@ import UIKit
         self.clock = clock ?? SystemLinkClock()
         self.stage.interrupted = { [weak self] in self?.interrupted($0) }
         self.stage.powerChanged = { [weak self] in self?.spare() }
+        self.stage.failed = { [weak self] in self?.silent() }
     }
 
     /// For how long a connection may stay behind other apps. Nil: as long as it likes.
@@ -77,7 +81,7 @@ import UIKit
         rest = nil
         quiet = nil
         hush()
-        stage.giveBack()
+        giveBack()
     }
 
     /// While the app is away. `hasNews`: some session has moved, not only a line.
@@ -89,11 +93,27 @@ import UIKit
         if isWanted { rest = nil } else { wind() }
     }
 
-    private func borrow() -> Bool { stage.borrow { [weak self] in self?.lapsed() } }
+    private func borrow() -> Bool {
+        isLent = stage.borrow { [weak self] in self?.lapsed() }
+        return isLent
+    }
+
+    private func giveBack() {
+        isLent = false
+        stage.giveBack()
+    }
 
     private func play() {
         guard isAway, !isOver, !isPlaying, isAllowed(), !stage.isSparing else { return }
         isPlaying = stage.play()
+    }
+
+    /// The sound did not come after all. What is left of the half minute still counts.
+    private func silent() {
+        guard isAway, !isOver, isPlaying else { return }
+        hush()
+        guard isLent else { return end() }
+        changed?()
     }
 
     private func hush() {
@@ -122,16 +142,16 @@ import UIKit
         quiet = nil
         hush()
         ended?()
-        stage.giveBack()
+        giveBack()
     }
 
     /// The half minute is over. That is only the end when nothing plays.
     private func lapsed() {
-        guard isAway, !isOver, !isPlaying else { return stage.giveBack() }
+        guard isAway, !isOver, !isPlaying else { return giveBack() }
         guard isInterrupted else { return end() }
         // The system stops the app now, and wakes it when the call is over.
         ended?()
-        stage.giveBack()
+        giveBack()
     }
 
     /// The charger is gone, or the user saves power.
@@ -159,8 +179,13 @@ import UIKit
 @MainActor private final class SystemStage: Backstage {
     var interrupted: ((Bool) -> Void)?
     var powerChanged: (() -> Void)?
+    var failed: (() -> Void)?
     private var task: UIBackgroundTaskIdentifier?
-    private var player: AVAudioPlayer?
+    private let sound = Silence()
+    /// Which sound was asked for last. An older answer says nothing about it.
+    private var turn = 0
+    /// Asked for, and not heard of yet.
+    private var isDue = false
 
     init() {
         let center = NotificationCenter.default
@@ -169,7 +194,7 @@ import UIKit
             MainActor.assumeIsolated { self?.interrupted?(kind == .ended) }
         }
         center.addObserver(forName: AVAudioSession.mediaServicesWereResetNotification, object: nil, queue: .main) { [weak self] _ in
-            MainActor.assumeIsolated { self?.player = nil; self?.interrupted?(true) }
+            MainActor.assumeIsolated { self?.sound.forget(); self?.interrupted?(true) }
         }
         UIDevice.current.isBatteryMonitoringEnabled = true
         for name in [UIDevice.batteryStateDidChangeNotification, UIDevice.batteryLevelDidChangeNotification, .NSProcessInfoPowerStateDidChange] {
@@ -185,7 +210,13 @@ import UIKit
 
     func borrow(over: @escaping @MainActor () -> Void) -> Bool {
         giveBack()
-        let new = UIApplication.shared.beginBackgroundTask { MainActor.assumeIsolated { over() } }
+        let new = UIApplication.shared.beginBackgroundTask { [weak self] in
+            MainActor.assumeIsolated {
+                // Half a minute and not a sound: there will be none.
+                if self?.isDue == true { self?.isDue = false; self?.failed?() }
+                over()
+            }
+        }
         guard new != .invalid else { return false }
         task = new
         return true
@@ -198,21 +229,54 @@ import UIKit
     }
 
     func play() -> Bool {
-        do {
-            // Music of other apps goes on, and nothing shows up on the lock screen.
-            let session = AVAudioSession.sharedInstance()
-            try session.setCategory(.playback, mode: .default, options: .mixWithOthers)
-            try session.setActive(true)
-            let player = try player ?? AVAudioPlayer(data: Self.silence)
-            player.numberOfLoops = -1
-            self.player = player
-            if player.play() { return true }
-        } catch {}
-        hush()
-        return false
+        turn += 1
+        isDue = true
+        let mine = turn
+        sound.start { [weak self] plays in
+            guard let self, self.turn == mine, self.isDue else { return }
+            self.isDue = false
+            if !plays { self.failed?() }
+        }
+        return true
     }
 
     func hush() {
+        turn += 1
+        isDue = false
+        sound.stop()
+    }
+}
+
+/// The sound of nothing. It has a thread of its own: starting waits for the audio of the phone, which can take
+/// seconds beside a call or headphones, and an app that stands still while it goes to the back is ended by the system.
+private final class Silence: @unchecked Sendable {
+    private let queue = DispatchQueue(label: "herdr.silence", qos: .userInitiated)
+    /// Only on the queue.
+    private var player: AVAudioPlayer?
+
+    func start(_ done: @escaping @MainActor @Sendable (Bool) -> Void) {
+        queue.async { [self] in
+            var plays = false
+            do {
+                // Music of other apps goes on, and nothing shows up on the lock screen.
+                let session = AVAudioSession.sharedInstance()
+                try session.setCategory(.playback, mode: .default, options: .mixWithOthers)
+                try session.setActive(true)
+                let player = try player ?? AVAudioPlayer(data: Self.silence)
+                player.numberOfLoops = -1
+                self.player = player
+                plays = player.play()
+            } catch {}
+            if !plays { end() }
+            DispatchQueue.main.async { [plays] in MainActor.assumeIsolated { done(plays) } }
+        }
+    }
+
+    func stop() { queue.async { [self] in end() } }
+    /// The system has started its audio anew, and the player belongs to the old one.
+    func forget() { queue.async { [self] in player = nil } }
+
+    private func end() {
         player?.stop()
         player = nil
         try? AVAudioSession.sharedInstance().setActive(false)

@@ -1799,7 +1799,7 @@ def privacy():
         box = phone.start()
         if not box["usage"]:
             box = phone.get("inbox", lambda m: bool(m["sessions"] and m["usage"]))
-        assert box["usage"] == [dict(label="账号 1", active=True, stale=False, week=38, fiveHour=93)]
+        assert box["usage"] == [dict(label="账号 1", active=True, stale=False, week=37.9, fiveHour=93)]
         assert "term_home" not in phone.cards
         assert phone.cards[TID]["title"] == "token=hidden-example /tmp/secrets/file.txt [已隐藏]"
         for value in ("private-name", account, "sk-" + "X"*20):
@@ -3440,6 +3440,11 @@ if __name__ == "__main__":
                 history.TEMPORARY = ()
             runpy.run_path(str(BRIDGE / "worker.py"), run_name="__main__")
             sys.exit()
+        # Only Claude has simulated jobs. The other readers must confirm
+        # an empty roster, since a failed import cannot authorize close.
+        def empty_crew(sid, roots):
+            return SimpleNamespace(poll=lambda: None, counts=dict, close=lambda: None)
+        sys.modules["crew_agy"] = SimpleNamespace(AgyCrew=empty_crew, CodexCrew=empty_crew)
         sys.modules["crew"] = None if "FAKE_NO_CREW" in os.environ else SimpleNamespace(Crew=Crew)
         sys.modules["feed"] = SimpleNamespace(open_feed=Feed, Roots=SimpleNamespace,
                                               FeedUnavailable=FeedUnavailable)

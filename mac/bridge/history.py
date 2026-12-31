@@ -1,4 +1,4 @@
-"""On-demand, read-only index of resumable conversations. No transcript on disk."""
+"""On-demand index of resumable conversations. Only chosen names go to disk."""
 import asyncio
 from collections import OrderedDict, defaultdict
 from compression import zstd
@@ -6,6 +6,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from dataclasses import dataclass, replace
 from datetime import datetime
+from hashlib import sha256
 from io import BytesIO
 import json
 import os
@@ -18,14 +19,18 @@ import threading
 import time
 from urllib.parse import unquote, urlsplit
 
-from feed import FeedUnavailable, agy, claude, codex
+import arbiter
+from feed import FeedUnavailable, agy, claude, codex, resolve
 from feed._files import valid_id
 from feed._shared import Display, array, human, obj, string
+from folders import Folder, Folders, refusal
 import herdr
+from ledger import private_file
 from readers import roots
-from wire import AGENTS, integer, nonce, require, token
+from wire import AGENTS, Reject, encode, integer, nonce, require, token
 
 WINDOW = 256 * 1024
+DELEGATED = ("[Fugato ", "[Fugato]", "Delegated worker contract:")
 TEMPORARY = ("/tmp", "/private/tmp", "/var/folders", "/private/var/folders")
 # Recoverable errors in one record must not invalidate the other two stores.
 BAD = (OSError, ValueError, TypeError, KeyError, OverflowError, RecursionError, EOFError,
@@ -58,14 +63,66 @@ def search_only(cwd):
 
 def stamp(path):
     try:
-        st = path.lstat()
+        st = os.lstat(path)
         if stat.S_ISREG(st.st_mode):
             return st.st_mtime_ns, st.st_size, st.st_ino, st.st_ctime_ns
     except OSError:
         pass
 
 
-def files(directory, depth, suffix):
+def names_path(home):
+    return Path(os.getenv("HERDR_LINK_SHARED") or home / ".config/herdr/link-shared") / "history-names.db"
+
+
+def name_key(agent, path, sid):
+    # Codex can move the same session into a later day's rollout.
+    folder = path.parents[4] if agent == "codex" else path.parent
+    return arbiter.digest((agent, str(folder), sid))
+
+
+def claude_key(folder, sid, prefixes):
+    # Same JSON array as name_key. Encode and hash the common directory once
+    # for thousands of filenames without constructing a Path for each one.
+    try:
+        if folder not in prefixes:
+            prefixes[folder] = sha256(encode(("claude", folder))[:-1] + b",")
+        key = prefixes[folder].copy()
+        key.update(json.encoder.encode_basestring(sid).encode() + b"]")
+        return key.hexdigest()
+    except UnicodeEncodeError:
+        return None
+
+
+def remember(pane, title, agent, key):
+    """A successful pane rename alone says nothing about which log it belongs to."""
+    try:
+        ref = herdr.session_ref(pane)
+        if not ref:
+            return
+        dirs = roots()
+        if agent == "agy":
+            with closing(agy.Antigravity(ref, dirs)) as reader:
+                path = reader._path
+                sid = path.stem
+        else:
+            path, sid, _ = resolve(agent, ref, dirs)[-1]
+        current = herdr.resolve(pane["terminal_id"])
+        require(current["kind"] == agent and herdr.recipient(current) == key
+                and herdr.identity(current) == herdr.identity(pane), "changed")
+        if current.get("label") != title:
+            return
+        file = names_path(dirs.home)
+        file.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        os.close(private_file(file))
+        with closing(sqlite3.connect(file, timeout=.1, autocommit=True)) as db:
+            db.execute("create table if not exists names (id text primary key, title text not null)")
+            db.execute("insert or replace into names values (?,?)", (name_key(agent, path, sid), herdr.display(title)))
+    except (herdr.ApiError, *BAD):
+        # Neither an unconfirmed conversation nor a busy store undoes the rename.
+        return
+
+
+def files(directory, depth, suffix, *, raw=False):
     """Only descend the fixed layouts used by feed. Never follow a store entry."""
     try:
         if directory.is_symlink():
@@ -75,9 +132,9 @@ def files(directory, depth, suffix):
                 if not safe(e.name):
                     continue
                 if depth and e.is_dir(follow_symlinks=False):
-                    yield from files(Path(e.path), depth - 1, suffix)
+                    yield from files(Path(e.path), depth - 1, suffix, raw=raw)
                 elif not depth and e.name.endswith(suffix) and e.is_file(follow_symlinks=False):
-                    yield Path(e.path)
+                    yield e.path if raw else Path(e.path)
     except OSError:
         return
 
@@ -103,7 +160,8 @@ def windows(path, size, limit=WINDOW):
             return
         # A paste can straddle the first cut. A tool result can fill the
         # entire last window. Grow only the missing end, up to 4 MiB.
-        cap = 16 * limit if limit == WINDOW else limit
+        # A link lookup starts smaller but a pasted opening can still span it.
+        cap = 16 * WINDOW if limit <= WINDOW else limit
         head = f.read(limit)
         while True:
             # Often only the header fits before a large paste.
@@ -146,20 +204,7 @@ def lines(path, size, limit=WINDOW):
 
 
 def title_index(path, size, display):
-    # Same last-update rule as feed.codex.index_title, once for all sessions.
-    titles = {}
-    for _, _, line, _ in lines(path, size, 1024 * 1024):
-        row = codex._object(line)
-        sid, when = row.get("id"), row.get("updated_at")
-        if not identifier(sid):
-            continue
-        try:
-            when = datetime.fromisoformat(when).timestamp() if isinstance(when, str) else float(when)
-        except BAD:
-            when = 0
-        if sid not in titles or when >= titles[sid][0]:
-            titles[sid] = when, display.title(row.get("thread_name"))
-    return {key: value for key, (_, value) in titles.items()}
+    return codex.index_titles(path, display)
 
 
 def plugin_workers(path, size, host):
@@ -217,6 +262,7 @@ class Segment:
     links: tuple = ()
     fork: str = ""
     turns: int | None = None
+    forward: tuple = ()
 
     def fork_of(self, parent):
         return self.sid != parent.sid and bool(self.fork) and self.fork in (parent.sid, parent.thread)
@@ -227,7 +273,7 @@ CLAUDE_ENTRY = re.compile(rb'"(?:user|assistant|custom-title|ai-title|continued-
                           rb'(?:continued|resumed|forked)FromSessionId|continuedInSessionId)"')
 
 
-def claude_log(path, size, display):
+def claude_log(path, size, display, *, links_only=False):
     sid = path.stem
     if not identifier(sid) or sid.startswith("agent-"):
         return
@@ -237,8 +283,12 @@ def claude_log(path, size, display):
     trailing = []
     turns = 0
     bound = False
-    links, fork = set(), ""
-    for off, ordinal, line, full in lines(path, size):
+    links, forward, fork = set(), set(), ""
+    # A cold name lookup needs the continuation markers and one verified
+    # human turn, never a preview or a turn count from the older log.
+    for off, ordinal, line, full in lines(path, size, 8192 if links_only else WINDOW):
+        if links_only and first and b"SessionId" not in line and b'"session_id"' not in line:
+            continue
         if not CLAUDE_ENTRY.search(line) and (bound or b'"sessionId"' not in line):
             continue
         row = codex._object(line)
@@ -253,10 +303,14 @@ def claude_log(path, size, display):
             for key in ("continuedInSessionId", "continuedFromSessionId", "resumedFromSessionId", "session_id"):
                 if identifier(other := row.get(key)) and other != sid:
                     links.add(other)
+                    if key == "continuedInSessionId" or (key == "session_id" and row.get("type") == "continued-in"):
+                        forward.add(other)
             if identifier(other := row.get("forkedFromSessionId")):
                 fork = other
         if automated(row):
             return
+        if links_only and first:
+            continue
         if row.get("type") in ("custom-title", "ai-title"):
             titles.observe(row, off)
             continue
@@ -288,6 +342,8 @@ def claude_log(path, size, display):
             turns += 1
             trailing.clear()
     if first:
+        if links_only:
+            return Segment(sid, cwd, None, (first,), links=tuple(links), fork=fork, forward=tuple(forward))
         for off, ordinal, row in reversed(trailing):
             event = claude.decode(row, (0, off), display, sid, workers=None)
             text = "\n".join(p.data["text"] for p in event.parts if p.data["kind"] == "assistant")
@@ -295,7 +351,7 @@ def claude_log(path, size, display):
                 last = off, ordinal, "assistant", text
                 break
         return Segment(sid, cwd, titles.value or display.title(first[3]), (first, last), complete=full,
-                       links=tuple(links), fork=fork, turns=turns)
+                       links=tuple(links), fork=fork, turns=turns, forward=tuple(forward))
 
 
 def codex_log(path, size, display):
@@ -476,6 +532,8 @@ class Conversation:
     gone: bool = False
     aliases: tuple = ()
     dependencies: tuple = ()
+    name: str = ""
+    name_order: int = 0
 
     def opened(self, panes):
         for tid, pane in panes.items():
@@ -496,11 +554,20 @@ class Conversation:
         value = ref["value"] if ref["kind"] == "id" else Path(ref["value"]).expanduser()
         return value in self.ids + self.paths or (include_aliases and value in self.aliases)
 
+    def launch_directory(self):
+        try:
+            for path in self.paths + self.dependencies:
+                require(stat.S_ISREG(path.lstat().st_mode) and path.resolve(strict=True) == path, "gone")
+        except OSError as exc:
+            code = refusal(exc)
+            raise Reject("gone" if code == "folder_gone" else code) from exc
+        try:
+            return Folder.at(self.cwd)
+        except OSError as exc:
+            raise Reject(refusal(exc)) from exc
+
     def launch_folder(self):
-        require(all(stamp(p) and not p.is_symlink() and p.resolve() == p
-                    for p in self.paths + self.dependencies), "gone")
-        require(os.path.isdir(self.cwd), "folder_gone")
-        return self.cwd
+        return self.launch_directory().path
 
 
 def conversation(agent, path, seg, at, display, *, chain=(), title=None, cwd=None):
@@ -520,7 +587,7 @@ def conversation(agent, path, seg, at, display, *, chain=(), title=None, cwd=Non
     messages.extend(seg.messages)
     people = [m[3] for m in messages if m[2] == "user" and m[3].strip()]
     cwd = cwd or seg.cwd or next((p.cwd for _, p, _ in chain if p.cwd), "")
-    if not people or not cwd or people[0].lstrip().startswith(("[Fugato ", "[Fugato]", "Delegated worker contract:")):
+    if not people or not cwd or people[0].lstrip().startswith(DELEGATED):
         return
     title = display.title(title) or seg.title or display.title(people[0]) or AGENTS[agent]
     ids, paths = {seg.sid, seg.thread}, [path]
@@ -549,14 +616,17 @@ class Cancelled(Exception):
 class Index:
     """One writer. Only immutable tuples of conversation projections are published."""
 
-    def __init__(self, dirs):
+    def __init__(self, dirs, folders=None):
         self.roots = dirs
+        self.folders = folders
         self.display = Display(dirs.home)
         self.cache = {}
         self.rows = ()
         self.complete = False
         self.demand = 0
         self.notify = None
+        self.names = {}
+        self.name_version = None
 
     def pace(self):
         # Sleep on this thread alone. Measure actual CPU, not I/O or wall time.
@@ -617,10 +687,23 @@ class Index:
         self.stop, self.seen = stop, set()
         self.missing = {}
         self.cpu, self.wall = time.thread_time(), time.monotonic()
+        file = names_path(self.roots.home)
+        version = stamp(file)
+        if version != self.name_version:
+            self.name_version, self.names = version, {}
+        self.db = None
+        if version:
+            try:
+                self.db = sqlite3.connect(file.as_uri() + "?mode=ro", uri=True, timeout=0, autocommit=True)
+            except BAD:
+                pass
         try:
             self.build()
         except Cancelled:
             return
+        finally:
+            if self.db:
+                self.db.close()
         self.cache = {path: value for path, value in self.cache.items() if path in self.seen}
         self.complete = True
 
@@ -628,13 +711,30 @@ class Index:
         # A directory can disappear or return without changing any transcript.
         # Stat once per directory on this scan, never on the message loop.
         if row.cwd not in self.missing:
-            self.missing[row.cwd] = not os.path.isdir(row.cwd)
-        return replace(row, gone=True) if self.missing[row.cwd] else row
+            self.missing[row.cwd] = self.folders.missing(row.cwd) if self.folders else not os.path.isdir(row.cwd)
+        order, name = 0, ""
+        if self.db:
+            key = row.agent, row.paths[0], row.sid
+            try:
+                if key not in self.names:
+                    # INSERT OR REPLACE gives each rename a new rowid, even on an older log.
+                    hit = self.db.execute("select rowid,title from names where id=?", (name_key(*key),)).fetchone()
+                    self.names[key] = hit or (0, "")
+                order, name = self.names[key]
+            except sqlite3.Error:
+                pass
+        return replace(row, gone=self.missing[row.cwd], name=name, name_order=order) if name or self.missing[row.cwd] else row
 
     def build(self):
         excluded = self.exclusions()
         todo, names, workspaces = [], {}, {}
         rollouts = defaultdict(list)
+        saved, prefixes, logs, inherited = {}, {}, {}, {}
+        if not self.complete and self.db:
+            try:
+                saved = {key: (n, title) for key, n, title in self.db.execute("select id,rowid,title from names")}
+            except sqlite3.Error:
+                pass
         stores = (("claude", "projects", 1, ".jsonl"), ("codex", "sessions", 3, (".jsonl", ".jsonl.zst")),
                   ("agy", "conversations", 0, ".db"))
         for agent, directory, depth, ext in stores:
@@ -645,7 +745,9 @@ class Index:
                     names[root] = self.read(root / "session_index.jsonl", title_index, self.display) or {}
                 if agent == "agy":
                     workspaces[root] = self.read(root / "conversation_summaries.db", summaries) or {}
-                for path in files(root / directory, depth, ext):
+                # Claude needs only the timestamp before sorting. Leave the
+                # thousands of older Path objects until their page is scanned.
+                for path in files(root / directory, depth, ext, raw=agent == "claude"):
                     self.pace()
                     if agent == "codex" and not path.name.startswith("rollout-"):
                         continue
@@ -657,12 +759,26 @@ class Index:
                             at = workspaces[root][path.stem][2] or at
                         if agent == "codex" and not self.complete:
                             rollouts[root].append((path, version))
+                        if agent == "claude" and saved:
+                            folder, _, file = path.rpartition("/")
+                            sid = file[:-6]
+                            # Some continuations are recorded only on the older side.
+                            if sid in logs:
+                                logs[sid] = None
+                                inherited.pop(sid, None)
+                            else:
+                                logs[sid] = root, path, version
+                                if hit := saved.get(claude_key(folder, sid, prefixes)):
+                                    inherited[sid] = hit
                         todo.append((at, agent, path, root, version))
         todo.sort(reverse=True)
         rows, parts = [], defaultdict(list)
         added = set()
+        named, linked = sorted(inherited, key=inherited.get, reverse=True), {}
         publish = time.monotonic() + .10
         for i, (at, agent, path, root, version) in enumerate(todo):
+            if agent == "claude":
+                path = Path(path)
             if path in added:
                 continue
             reader = {"agy": trajectory, "claude": claude_log, "codex": codex_log}[agent]
@@ -677,12 +793,57 @@ class Index:
                 row = conversation(agent, path, seg, at, self.display, cwd=cwd, title=title)
                 if row:
                     rows.append(self.checked(row))
+                    if agent == "claude" and inherited and seg.links and not seg.fork:
+                        linked[seg.sid] = seg
             # Never split a millisecond tie across two partial publications.
             if (not self.complete and i + 1 < len(todo) and todo[i + 1][0] != at
                     and (time.monotonic() >= publish or i == 39)):
-                self.publish(rows, parts, names, at)
+                if named or linked:
+                    self.claude_links(named, linked, logs, excluded["claude"], inherited)
+                    named.clear()
+                    linked.clear()
+                self.publish(rows, parts, names, at, inherited)
                 publish = time.monotonic() + .12
         self.publish(rows, parts, names)
+
+    def claude_links(self, named, linked, logs, workers, inherited):
+        # Prioritize the scanned rows. Both ends can point at the same middle
+        # id, so revisit those rows after following the older side's markers.
+        checked = linked.copy()
+        for first in (*linked, *named, *linked):
+            pending, chain = [(first, None)], set()
+            while pending:
+                sid, previous = pending.pop()
+                if sid in chain or len(chain) >= 12 or not logs.get(sid) or sid in workers:
+                    break
+                root, raw, version = logs[sid]
+                if root != logs[first][0]:
+                    break
+                if sid not in checked:
+                    if len(checked) >= len(linked) + 160:
+                        break
+                    self.pace()
+                    path = Path(raw)
+                    if (cached := self.cache.get(path)) and cached[0] == version:
+                        checked[sid] = cached[1]
+                    else:
+                        try:
+                            checked[sid] = claude_log(path, version[1], self.display, links_only=True)
+                        except BAD:
+                            checked[sid] = None
+                seg = checked[sid]
+                if not seg or seg.fork or not seg.cwd or seg.messages[0][3].lstrip().startswith(DELEGATED):
+                    break
+                # Two ends can confirm the same step, but cannot both precede each other.
+                if previous and previous.sid in seg.links and (previous.sid in seg.forward) == (sid in previous.forward):
+                    break
+                chain.add(sid)
+                pending.extend((other, seg) for other in seg.links if not previous or other != previous.sid)
+            else:
+                latest = max((inherited[sid] for sid in chain if sid in inherited), default=None)
+                if latest:
+                    for sid in chain:
+                        inherited[sid] = latest
 
     def rollout(self, logs, candidates, added, workers, path, seg, at):
         # Before publishing a cold page, load the actual chain of a newly
@@ -705,7 +866,7 @@ class Index:
                 if prior and prior.thread == parent and prior.sid not in workers and parent not in workers:
                     pending.append((file, prior, version[0] // 1_000_000))
 
-    def publish(self, rows, parts, names, cutoff=None):
+    def publish(self, rows, parts, names, cutoff=None, inherited=None):
         all_rows = rows.copy()
         for root, logs in parts.items():
             by_thread = defaultdict(list)
@@ -761,6 +922,10 @@ class Index:
         # A prefetched fork source may be a distinct, much older conversation.
         # Do not let it advance a cold cursor beyond the scanned prefix.
         snapshot = tuple(r for r in self.continuations(ordered) if cutoff is None or r.at >= cutoff)
+        if inherited:
+            snapshot = tuple(replace(r, name_order=inherited[r.sid][0], name=inherited[r.sid][1])
+                             if r.agent == "claude" and r.sid in inherited and inherited[r.sid][0] > r.name_order
+                             else r for r in snapshot)
         if snapshot != self.rows:
             self.rows = snapshot
             if cutoff is not None and self.notify:
@@ -784,7 +949,11 @@ class Index:
             fork = next((s.fork for s in segments if s.fork), "")
             ids = row.ids if fork else row.ids + tuple(v for s in segments for v in s.links)
             keys = [(sid,) for sid in ids]
-            keys.extend((sid, row.first, row.last) for sid in (*row.ids, fork) if sid)
+            # The same opening and ending can frame different work on a Claude fork.
+            ends = (row.first, row.last)
+            if row.agent == "claude":
+                ends += (row.turns, row.name)
+            keys.extend((sid, *ends) for sid in (*row.ids, fork) if sid)
             for key in keys:
                 other = owners.setdefault((root, row.agent, key), i)
                 if other != i:
@@ -801,16 +970,19 @@ class Index:
             seen.add(i)
             pending, aliases = [i], set()
             turns = row.turns
+            named = row
             while pending:
                 for j in neighbours[pending.pop()] - seen:
                     seen.add(j)
                     pending.append(j)
                     old = ordered[j]
+                    if row.agent == "claude" and old.name_order > named.name_order:
+                        named = old
                     aliases.update(old.ids)
                     aliases.update(old.paths)
                     if (old.first, old.last, old.turns) != (row.first, row.last, turns):
                         turns = None
-            yield replace(row, aliases=tuple(aliases), turns=turns)
+            yield replace(row, aliases=tuple(aliases), turns=turns, name=named.name, name_order=named.name_order)
 
 
 def for_reopen(p):
@@ -827,18 +999,43 @@ def for_reopen(p):
     return row, index.cache[row.paths[0]][0]
 
 
+def excerpt(row, words, item):
+    # Keep the preview used for renewal unchanged. Put a hidden hit near the
+    # beginning of its own short line, even after a long opening paste.
+    # A long title can itself be the first line, cut short on the phone.
+    shown = (item["title"][:12] + "\n" + item["path"]).casefold()
+    hidden = [word for word in words if word not in shown]
+    if not hidden:
+        return
+    for field, text in (("first", row.first), ("last", row.last), ("title", row.title), ("name", row.name)):
+        folded = text.casefold()
+        pos = min((i for word in hidden if (i := folded.find(word)) >= 0), default=-1)
+        if pos < 0:
+            continue
+        if len(folded) != len(text):
+            # A character such as ß can occupy two positions in the search.
+            offset = 0
+            for i, char in enumerate(text):
+                offset += len(char.casefold())
+                if offset > pos:
+                    pos = i
+                    break
+        start = max(0, pos - 6)
+        return dict(field=field, text=("…" if start else "") + " ".join(text[start:start+119].split()))
+
+
 class History:
     """Pages are fixed snapshots. A cold cursor may also await an unscanned suffix."""
 
     def __init__(self, worker, dirs=None):
         self.worker = worker
-        self.index = Index(dirs or roots())
+        self.folders = getattr(worker, "folders", None) or Folders(worker)
+        self.index = Index(dirs or roots(), self.folders)
         self.pool = ThreadPoolExecutor(1, "history")
         self.task = None
         self.stop = threading.Event()
         self.published = asyncio.Event()
         self.refs, self.keys = {}, {}
-        self.folders, self.folder_keys = {}, {}
         self.pages = OrderedDict()
 
     def disconnect(self):
@@ -863,27 +1060,26 @@ class History:
             self.keys[key] = "h_" + secrets.token_urlsafe(18)
         ref = self.keys[key]
         # Launch targets live as long as the worker. Transcript text needn't.
-        self.refs[ref] = replace(row, first="", last="", title="")
+        self.refs[ref] = replace(row, first="", last="", title="", name="")
         return ref
 
     def folder(self, ref):
-        cwd = self.folders.get(ref)
-        require(cwd, "gone")
-        require(os.path.isdir(cwd), "folder_gone")
-        return cwd
+        return self.folders.folder(ref)
 
-    def folder_items(self, rows):
+    async def folder_items(self, rows):
+        found = await self.folders.recent(r.cwd for r in rows)
+        if found and hasattr(self.worker, "persist"):
+            await self.folders.store(self.folders.remember, found.values(), None)
         inbox = self.worker.inbox
         opened = {p["project"] for p in inbox.panes.values()} if inbox.online else set()
         items = []
         for row in rows:
             cwd = row.cwd
-            if cwd not in self.folder_keys:
-                ref = "f_" + secrets.token_urlsafe(18)
-                self.folders[ref] = cwd
-                self.folder_keys[cwd] = ref
+            if cwd not in found:
+                continue
+            ref = self.folders.reference(found[cwd])
             labels = herdr.project_labels({"project": cwd})
-            items.append(dict(ref=self.folder_keys[cwd], name=labels["folder"], path=labels["path"],
+            items.append(dict(ref=ref, name=labels["folder"], path=labels["path"],
                               at=row.at, open=cwd in opened))
         return items
 
@@ -899,7 +1095,7 @@ class History:
         return by_ref, {tid: pane.get("user_title") for tid, pane in panes.items()}, keys
 
     async def select(self, source, start, criteria, labels, floor, limit, serial, folders=False):
-        agent, folder, words = criteria
+        agent, folder, words, before = criteria
         by_ref, titles, _ = labels
         selected = []
         seen = set()
@@ -911,6 +1107,8 @@ class History:
                     return [], None
                 until = time.monotonic() + .001
             row = source[i]
+            if before is not None and row.at >= before:
+                continue
             if floor and (-row.at, row.agent, row.sid) <= floor:
                 continue
             if agent and row.agent != agent:
@@ -925,7 +1123,7 @@ class History:
                 continue
             if words:
                 title = titles.get(row.active(by_ref))
-                text = "\n".join((title or row.title, self.index.display.path(row.cwd), row.first, row.last)).casefold()
+                text = "\n".join((title or "", row.name, row.title, self.index.display.path(row.cwd), row.first, row.last)).casefold()
                 if not all(word in text for word in words):
                     continue
             if len(selected) == limit:
@@ -947,7 +1145,12 @@ class History:
         limit = integer(message.get("limit", 40), 1, 200)
         query = message.get("query", "")
         require(isinstance(query, str) and len(query) <= 512)
-        criteria = agent, folder, tuple(query.casefold().split())
+        before = message.get("before")
+        if before is not None:
+            require(isinstance(before, str) and re.fullmatch(r"[0-9]{1,15}", before))
+            before = int(before)
+        words = tuple(query.casefold().split())
+        criteria = agent, folder, words, before
         after = message.get("after")
         source, offset, floor, search = None, 0, None, None
         if after is not None:
@@ -995,16 +1198,24 @@ class History:
         if source is None and self.task.done():
             self.task.result()
         if folders:
-            return dict(type="folders", nonce=key, items=self.folder_items(rows))
+            return dict(type="folders", nonce=key, items=await self.folder_items(rows))
         by_ref, titles, keys = labels
         items = []
+        until = time.monotonic() + .001
         for row in rows:
+            if words and time.monotonic() >= until:
+                await asyncio.sleep(0)
+                if self.worker.serial != serial:
+                    return
+                until = time.monotonic() + .001
             tid = row.active(by_ref)
             title = titles.get(tid)
             item = dict(ref=self.reference(row), agent=row.agent, at=row.at, open=tid,
-                        title=herdr.display(title)[:96] if title else row.title,
+                        title=herdr.display(title)[:96] if title else row.name or row.title,
                         last=next(iter(row.last.splitlines()), "")[:200],
                         **herdr.project_labels({"project": row.cwd}))
+            if words and (match := excerpt(row, words, item)):
+                item["match"] = match
             if tid in keys:
                 item["openKey"] = keys[tid]
             if row.turns is not None:

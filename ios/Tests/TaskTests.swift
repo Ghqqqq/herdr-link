@@ -72,6 +72,31 @@ import XCTest
         XCTAssertEqual(again.launches.engine(for: .codex).model, "other")
     }
 
+    func testOpeningATerminalLeavesTheAssistantDraftWhereItWas() throws {
+        let (rig, app) = try start([card(), card("term_b", "lumen")])
+        let launches = app.launches, atlas = Launches.Folder(app.store.sessions[0]), lumen = Launches.Folder(app.store.sessions[1])
+        launches.agent = .claude
+        launches.draft = "run tests"
+        let model = EngineChoice(model: "quill", effort: "high")
+        launches.choose(model, for: .claude)
+        launches.mean(atlas)
+        launches.engines.choose(EngineChoice(model: "other"), for: .claude)
+        launches.agent = .shell
+        launches.mean(atlas)
+        launches.mean(lumen)
+        XCTAssertNil(launches.start(.shell, in: lumen, app: app))
+        let order = try XCTUnwrap(rig.current.sent("launch").first)
+        XCTAssertNil(order.text)
+        XCTAssertEqual(order.ref, lumen.like)
+        rig.clock.advance(400)
+        XCTAssertEqual(rig.disk.record?.taskPlan, TaskPlan(kind: .claude, place: atlas.place, engine: model))
+        launches.begin(on: nil, from: "term_b")
+        XCTAssertEqual(launches.agent, .claude)
+        XCTAssertEqual(launches.draft, "run tests")
+        XCTAssertEqual(launches.engine(for: .claude), model)
+        XCTAssertEqual(app.store.taskPlan?.place, atlas.place)
+    }
+
     func testAFolderThatIsNotChosenYetDoesNotLoseTheOldOne() throws {
         let (_, app) = try start([card()])
         app.launches.draft = "x"

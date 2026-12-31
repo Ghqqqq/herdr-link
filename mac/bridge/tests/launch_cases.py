@@ -354,7 +354,7 @@ def launch_codex_remote():
                              codex_host=host_mode) as (phone, server):
                     sources(phone)
                     program = phone.base / "codex"
-                    program.write_text("#!/bin/sh\n[ \"$*\" = --help ] && printf '%s\\n' '  --no-daemon'\n")
+                    program.write_text("#!/bin/sh\n[ \"$*\" = --help ] && printf '%s\\n' '  --no-daemon' '  --remote <URL>'\n")
                     program.chmod(0o700)
                     fields = dict(kind="codex", access=access, model=model, effort="high")
                     expected = []

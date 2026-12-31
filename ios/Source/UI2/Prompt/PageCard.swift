@@ -147,7 +147,8 @@ struct PageBody: View {
                 .opacity(isTurning ? 0.45 : 1).animation(.easeOut(duration: 0.12), value: isTurning)
                 .allowsHitTesting(isStanding)
                 .onGeometryChange(for: CGSize.self) { $0.size } action: { page = CGSize(width: $0.width, height: $0.width == page.width ? max(page.height, $0.height) : $0.height) }
-                .frame(minHeight: flips ? page.height : 0, alignment: .top)
+                // The last page has fewer rows. They stand at the keys that turn, not a screen above them.
+                .frame(minHeight: flips ? page.height : 0, alignment: .bottom)
             if flips { turner(isBusy: choice?.phase == .sending) }
         }
         .background(fill, in: RoundedRectangle.soft(Radius.option))

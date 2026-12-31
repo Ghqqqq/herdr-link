@@ -42,6 +42,7 @@ LEVELS = [
 ]
 BOARD = (60, 18)        # smallest window for the board
 DECIDES = {"yes", "widen", "no", "confirm", "local_prompt", "send_write"}  # also every "pick:"
+REFUSE_IN_WRITING = "拒绝并说明原因"
 
 
 # ---------- times and names ----------
@@ -119,6 +120,7 @@ class Block:
         self.w, self.left = w, left
         self.rows = []
         self.ask = None
+        self.plan_offer = None
         self.need = None
         self.note = None        # the failed answer that is told here in full
         self.face = self.whose = None
@@ -182,12 +184,21 @@ def head(d, row, w, left, on, num, decided, spelled_out):
 GOES_ON = "还在做"
 
 
-def request(d, row, w, on, level, num, cap=None, *, write_only=False):
+def plan_offer(d, row):
+    prompt = row["prompt"]
+    if prompt and prompt["kind"] == "plan" and not (d.cramped or d.writing or row["torn"]) and d.answering(row) == "open":
+        sealed = seal(prompt)
+        ask = read(sealed)
+        if not (ask.elsewhere or ask.unclear):
+            return row["who"], row["terminal_id"], sealed
+
+
+def request(d, row, w, on, level, num, cap=None, *, write_only=False, reading=False):
     """A request in w columns. Only the selected one is spelled out and can be answered.
 
     Without cap the card shows everything the bridge has sent. When that does
     not fit, cap is the number of rows it may take: then it shows the beginning,
-    has no answer buttons and leaves the rest to the session.
+    has no answer buttons and leaves the rest to the plan reader or the session.
     """
     left = 9 if w >= 56 else 6
     block = Block(w, left)
@@ -197,7 +208,7 @@ def request(d, row, w, on, level, num, cap=None, *, write_only=False):
     rows, who = head(d, row, w, left, on, num, flow and flow["phase"], on and prompt and not flow)
     block.rows += rows
     if on and d.renaming == row["pane_id"] and d.rename_target():
-        draft = fit(d.draft, w-left-4)
+        draft = tail(d.draft, w-left-4)
         block.rows[0][3:] = [Piece(left, draft, INK, True)]
         block.cursor = left+width(draft), 0
     note = d.outcome_of(row)
@@ -232,12 +243,27 @@ def request(d, row, w, on, level, num, cap=None, *, write_only=False):
 
     body, alarm = spell(seal(prompt), left, room)
     state = d.answering(row)
+    if form := row.get("form"):
+        current = form["current"]
+        held = not flow and current.get("held") == prompt["id"]
+        before = [f"第 {n} 题：{a['answer']}" for n, a in sorted(form["steps"].items())
+                  if (n < form["at"] or n == form["at"] and held) and a.get("answer")]
+        if before:
+            block.text(fit("已写，等整张表一起发", room))
+            for answer in before:
+                block.text(fit(" ".join(answer.split()), room), QUIET)
+        if not (held or flow or d.writing) and (answer := current.get("answer") or current.get("text")):
+            block.text(fit("上次写的："+" ".join(answer.split()), room))
+        if not flow and any(o.get("endsBatch") is True for o in prompt["options"]):
+            block.text(fit("拒绝或取消会结束整张表", room))
     if row["optional"] and not flow:
         body = (*body, [Piece(left, "不急，它还在继续做", QUIET)])
     if cap is None:
+        if reading:
+            block.body = len(block.rows), len(body)
         block.rows += [*body, *warning]
         block.note = warning and note
-        if len(block.rows) > d.height:
+        if not reading and len(block.rows) > d.height:
             return block            # far too long. It is measured like this, but never drawn
         lost = ask.elsewhere
         if not lost and (ask.unclear or not faithful(who["who"])):
@@ -254,8 +280,18 @@ def request(d, row, w, on, level, num, cap=None, *, write_only=False):
             block.face = (rows[0][3].text, where(row), ["".join(p.text for p in line) for line in body],
                           [(label(o), hint_of(prompt, o)) for o in prompt["options"]])
         return block
-    tell = lambda rest: fold(f"还有 {rest} 行没有显示，到会话里看完再回答" if rest > 0 else
-                             "这里放不下全部内容，到会话里看完再回答", room)
+    if ask.kind == "plan" and flow:
+        block.rows += progress(flow, left, room)
+        block.add(*enter(row, left))
+        return block
+    block.plan_offer = plan_offer(d, row)
+
+    def tell(rest):
+        if block.plan_offer:
+            return fold((f"还有 {rest} 行，" if rest > 0 else "")+"按 L 翻页或到会话里看完再回答", room)
+        return fold(f"还有 {rest} 行没有显示，到会话里看完再回答" if rest > 0 else
+                    "这里放不下全部内容，到会话里看完再回答", room)
+
     fixed = len(block.rows)+len(tell(99999))+1
     block.note = len(warning) <= max(0, cap-fixed-1) and warning and note
     warning = warning[:max(0, cap-fixed-1)]
@@ -275,6 +311,10 @@ def request(d, row, w, on, level, num, cap=None, *, write_only=False):
 
 
 def sent(flow):
+    if flow["written"] and flow["prompt"]["kind"] == "approval":
+        return "已拒绝，原因已送达" if flow["phase"] == "done" else "正在发送拒绝原因"
+    if (form := flow.get("form")) and not (form["ends"] or flow["quick"]):
+        return "已写，等整张表一起发" if flow["phase"] == "done" else "正在记下回答"
     return f"{flow['said']}已送达" if flow["phase"] == "done" else f"已{flow['said']}，正在送达"
 
 
@@ -448,9 +488,10 @@ def buttons(prompt, index, armed, state, lost, left, w, pid, write_only=False):
         text = " 按 W 确认放宽 " if armed else f" Y {fit(verb(prompt, chosen), max(8, min(40, w-left-8)))} "
         groups.append([(text, ON, True, FILL, "widen" if armed else "yes")])
     if no and can and not write_only:
-        groups.append([("N", INK, True, None, "no"), ("取消" if choice else "拒绝", DIM, False, None, "no")])
+        action = "取消整张表" if no.get("endsBatch") is True else "取消" if choice else "拒绝"
+        groups.append([("N", INK, True, None, "no"), (action, DIM, False, None, "no")])
     if can and prompt.get("freeText") is True:
-        groups.append([("E 填写", INK, True, None, "write")])
+        groups.append([("E "+(REFUSE_IN_WRITING if prompt["kind"] == "approval" else "填写"), INK, True, None, "write")])
     go = "go:"+pid
     groups.append([("↵", INK, True, None, go),
                    ("打开会话" if prompt["kind"] != "text" or can else "去会话里回答", DIM, False, None, go)])
@@ -502,9 +543,8 @@ def controls(d, row, block, prompt, state, lost, blank, write_only=False):
     rows = buttons(prompt, index, can and d.is_armed(row), state, lost, left, w, pid, write_only)
     height = tallest(seal(prompt), left, w) if not write_only and (can or state == "swapped") else len(rows)
     if writing:
-        field, cursor = write_field(d.write_draft, left, w)
+        rows, cursor = write_field(d.write_draft, left, w, prompt["kind"] == "approval")
         block.cursor = cursor, len(block.rows)
-        rows = [field]
     rows += [[] for _ in range(height-len(rows))]
     block.rows += rows+offered(denial(prompt, left, w, choose) if choice else extras(prompt, index, left, w, choose), choose)
     if row["flow"]:
@@ -533,24 +573,30 @@ def unsent(c, d, x, y, w, bg=BG):
     why = d.msg or ("正在重新连接" if lost else "这个问题已经结束" if d.cut_off() else "窗口再大一些才能发送")
     if not d.msg:
         why = why+"，没有发送" if w >= 64 else "没有发送"
+    if width(why) > w-18:
+        why = "没有发送"
     end = c.put(x, y, why, INK, bg, True, n=w-10)
     at = c.right(x+w, y, "Esc 收起", DIM, bg)
     c.hit(at, y, 8, 1, "esc")
     c.put(end+2, y, tail(d.write_draft, at-end-5), DIM, bg, under=True)
 
 
-def write_field(value, left, w):
+def write_field(value, left, w, approval):
     """The controls give their row to the input. Keep the end of the answer at the cursor."""
-    send, close = "↵ 发送", "Esc 关闭"
+    send, close = "↵ "+(REFUSE_IN_WRITING if approval else "发送"), "Esc 关闭"
     right = w-(1 if w < 32 else 3)-width(close)
     at = right-(1 if w < 32 else 2)-width(send)
+    if approval and at-left < 10:
+        shown = tail(value, right-left-2)
+        return [[Piece(left, shown, INK, True), Piece(right, close, DIM, act="esc")],
+                [Piece(left, send, INK, True, act="send_write")]], left+width(shown)
     start = left+6 if at-left >= 18 else left
     shown = tail(value, at-start-2)
-    field = [Piece(left, "回答", DIM)] if start > left else []
+    field = [Piece(left, "原因" if approval else "回答", DIM)] if start > left else []
     if shown:
         field.append(Piece(start, shown, INK, True))
     field += [Piece(at, send, INK, True, act="send_write"), Piece(right, close, DIM, act="esc")]
-    return field, start+width(shown)
+    return [field], start+width(shown)
 
 
 def paint_block(c, block, x, y, on, padded, act):
@@ -576,7 +622,7 @@ def paint_block(c, block, x, y, on, padded, act):
                 c.spin(x+dx, y+i)
             if action:
                 c.hit(x+dx, y+i, end-x-dx, 1, action)
-            if claim and block.ask:
+            if claim and (block.ask or c.plan_part):
                 c.claims.append((x+dx, y+i, text, claim))
     if block.animal and len(block.rows) > 3:
         c.pixels(x+1, y+1, block.animal)
@@ -587,7 +633,9 @@ def paint_block(c, block, x, y, on, padded, act):
         c.notes.append(block.note["n"])
     c.notice = c.notice or block.notice
     y += len(block.rows)
-    if block.ask:
+    if block.plan_offer:
+        c.plan_offer = block.plan_offer
+    if block.ask or c.plan_part:
         c.ask, c.need, c.whose, c.face = block.ask, block.need, block.whose, block.face
         c.proof = (x, top, w, y-top, [row[x:x+w] for row in c.cells[top:y]]) if y <= c.h else None
     return y
@@ -596,12 +644,13 @@ def paint_block(c, block, x, y, on, padded, act):
 def intact(c):
     """Whether this page, as the terminal gets it, shows all of what it asks: the card stands as it was
     drawn, every part can be read character by character, and there is something to press."""
-    if c.ask:
+    if c.ask or c.plan_part:
         if not c.proof:
             return False
         x, y, w, h, cells = c.proof
-        if [row[x:x+w] for row in c.cells[y:y+h]] != cells or not any(
-                c.offers(action) for action in ("yes", "widen", "write", "send_write")):
+        if [row[x:x+w] for row in c.cells[y:y+h]] != cells:
+            return False
+        if c.ask and not any(c.offers(action) for action in ("yes", "widen", "write", "send_write")):
             return False
     elif not (c.offers("confirm") or c.offers("local_prompt")):
         return False
@@ -666,7 +715,7 @@ def session(c, d, row, x, y, w, on, side):
         c.spin(x+6, y)
     end = x+w-2
     if d.renaming == pid and d.rename_target():
-        at = c.put(x+9, y, d.draft, INK, bg, True, n=w-14, under=True)
+        at = c.put(x+9, y, tail(d.draft, w-14), INK, bg, True, under=True)
         c.cursor = (at, y)
         return
     c.right(end, y, timing(row, d.now), QUIET, bg)
@@ -1073,8 +1122,8 @@ def strip(c, d, x, y, w, rows):
     at = x if w < 85 else x+4+gap
     handset = "手机"+(phone.short if w >= 70 else "")
     room = x+w-at-18-4*gap-width(handset)  # O, U 账号, F, M 远控, I and the phone status
-    hint = "刷新 " if room >= 35 and not d.manager.refreshing else ""
-    keep = min(width(place_name(d.place())), 18)
+    hint = "刷新 " if room >= 35 and not d.manager.refreshing and not low else ""
+    keep = min(width(place_name(d.place())), 10 if low else 18)
     summary = hint+d.manager.summary(room-keep-width(hint))
     if d.manager.refreshing and "正在刷新" not in summary:
         summary = d.manager.summary(room-4)
@@ -1089,7 +1138,7 @@ def footer(c, d, x, y, w):
     if d.renaming and not d.rename_target():
         # A name that is being typed is never cut off, or its letters would be taken for keys.
         at = c.put(x, y, "这个会话已经关闭", INK, bold=True)
-        at = c.put(at+2, y, d.draft, DIM, n=w-30, under=True)
+        at = c.put(at+2, y, tail(d.draft, w-30), DIM, under=True)
         c.cursor = (at, y)
         at = c.right(x+w, y, "Esc 结束", DIM)
         c.hit(at, y, 8, 1, "esc")
@@ -1101,7 +1150,7 @@ def footer(c, d, x, y, w):
     elif d.find:
         c.put(x, y, "/", INK, bold=True)
         done = "Tab 停在这里   " if d.query else ""
-        at = c.put(x+2, y, fit(d.query, w-28-width(done)) or "", INK, bold=True)
+        at = c.put(x+2, y, tail(d.query, w-28-width(done)), INK, bold=True)
         c.cursor = (at, y)
         if not d.query:
             c.put(at+1, y, "找名称、目录或助手", QUIET)
@@ -1126,6 +1175,8 @@ def footer(c, d, x, y, w):
                  ("V", "列表" if d.mode == "board" else "看板", "toggle"), ("R", "改名", "rename")]
         if w < 90:
             items = items[1:]
+        if c.plan_offer:
+            items.insert(0, ("L", "看计划", "plan"))
         gap = 3
         room = w-(17 if w >= 70 else 8)
         while gap > 1 and sum(width(a+b)+1+gap for a, b, _ in items) > room:
@@ -1143,24 +1194,46 @@ def footer(c, d, x, y, w):
 
 # ---------- the board ----------
 
-def board(c, d, x, y, w, bottom):
+def board(c, d, x, y, w, bottom, main):
     groups = d.groups()
     gap = 3 if w >= 72 else 2
     size = (w-2*gap)//3
     c.columns = [[r["pane_id"] for r in g] for g in groups]
     if d.trouble:
-        c.right(x+w, max(0, y-1), fit(d.trouble, w if y else w-size-gap), QUIET)
+        y = max(1, y)
+        c.right(x+w, y-1, fit(d.trouble, w), QUIET)
         c.troubled = True
     y = notices(c, d, x, y, w)
+    need = groups[0]
+    picked = next((r for r in need if r["pane_id"] == d.picked), None)
+    card = None
+    if picked:
+        spare = bottom-y-1-(len(need) > 1)
+        # A narrow column can fit the buttons without leaving room to type between them.
+        if size >= 30 and not d.cramped:
+            card = request(d, picked, size, True, LEVELS[1], " ")
+        if not card or len(card.rows)+1 > spare:
+            # Above the columns the question gets the same reading width as in the list.
+            full = None if d.cramped else request(d, picked, main, True, LEVELS[-1], " ")
+            if full and len(full.rows) < bottom-y:
+                full.number(c.number(d.picked))
+                y = paint_block(c, full, x, y, True, 0, "pickrow:"+d.picked)
+                y += bottom-y >= 5
+                groups[0] = [r for r in need if r is not picked]
+            else:
+                card = request(d, picked, size, True, LEVELS[3], " ", max(4, spare-2))
     lowest = y
     order = {r["pane_id"]: i for i, r in enumerate(d.filtered())}
     numbers = []
     for i, rows in enumerate(groups):
         cx, cy = x+i*(size+gap), y
-        heading(c, d, cx, cy, size, GROUPS[i], len(rows), i)
+        heading(c, d, cx, cy, size, GROUPS[i], len(c.columns[i]), i)
         cy += 1
+        if bottom-cy < (1 if i == 0 else 3):
+            lowest = max(lowest, cy)
+            continue
         if i == 0:
-            cy = asked(c, d, rows, cx, cy, size, bottom)
+            cy = asked(c, d, rows, cx, cy, size, bottom, card)
             lowest = max(lowest, cy)
             continue
         cy += 1
@@ -1186,7 +1259,7 @@ def board(c, d, x, y, w, bottom):
                 c.spin(cx+4, cy)
             when = timing(row, d.now) if size >= 34 else ""
             if d.renaming == pid and d.rename_target():
-                at = c.put(cx+6, cy, d.draft, INK, bg, True, n=size-9, under=True)
+                at = c.put(cx+6, cy, tail(d.draft, size-9), INK, bg, True, under=True)
                 c.cursor = (at, cy)
             else:
                 c.put(cx+6, cy, row["title"], tone(row), bg, tone(row) == INK, n=size-9-width(when))
@@ -1221,16 +1294,11 @@ def board(c, d, x, y, w, bottom):
     return lowest
 
 
-def asked(c, d, rows, x, y, w, bottom):
+def asked(c, d, rows, x, y, w, bottom, card):
     """The column of requests. The selected one is whole or says that it is not."""
-    level = LEVELS[1]
-    blocks = [(r, request(d, r, w, r["pane_id"] == d.picked, level, " ")) for r in rows]
+    blocks = [(r, card if r["pane_id"] == d.picked else request(d, r, w, False, LEVELS[1], " ")) for r in rows]
     at = next((k for k, (r, _) in enumerate(blocks) if r["pane_id"] == d.picked), None)
     room = bottom-y
-    if at is not None:
-        spare = room-1 if len(rows) > 1 else room
-        if d.cramped or len(blocks[at][1].rows)+1 > spare:
-            blocks[at] = rows[at], request(d, rows[at], w, True, LEVELS[3], " ", max(4, spare-2))
     tall = [len(b.rows)+1 for _, b in blocks]
     start = 0
     while at is not None and start < at and sum(tall[start:at+1]) > room-1:
@@ -1256,17 +1324,19 @@ def home(c, d):
     low = H < 24
     foot = H-1 if low else H-2
     as_board = d.mode == "board" and W >= BOARD[0] and H >= BOARD[1]
-    wide = total >= 122 and H >= 27 and not as_board
+    main = total
+    if total >= 122 and H >= 27:
+        right = min(44, max(32, total*24//100))
+        apart = 8 if total >= 146 else 5
+        main = total-right-apart
+    wide = main < total and not as_board
     y = 0 if low else 1
     strip_at = foot-2
     end = foot-1 if wide else strip_at-(0 if low else 1)
     if wide:
-        right = min(44, max(32, total*24//100))
-        apart = 8 if total >= 146 else 5
-        main = total-right-apart
         last = max(sessions(c, d, x, y, main, end), column(c, d, x+main+apart, y, right, end))
     elif as_board:
-        last = board(c, d, x, y, total, end)
+        last = board(c, d, x, y, total, end, main)
     else:
         last = sessions(c, d, x, y, total, end)
     if not wide:
@@ -1320,12 +1390,13 @@ def folder_browser(c, d):
 
 KEYLIST = (
     ("回答请求", (("Y", "批准，或选定当前选项"), ("N", "拒绝"), ("← →", "换一个选项。放宽权限的选项还要按 W 确认"),
+              ("L", "看长计划，按 PgUp、PgDn 翻页，看完再回答"),
               ("↵", "打开会话，在里面看或回答"))),
     ("会话", (("↑ ↓  Tab", "选择"), ("↵  1–9", "打开"), ("空格", "看它的回答，在那里直接回复"), ("退格", "回到刚才的会话"), ("/", "搜索"), ("R", "改名"),
             ("B", "只看需要你的"), ("V", "看板与列表"), ("X", "收起没有送到的回答"))),
     ("新开", (("C  A  G", "Codex、Claude Code、Antigravity。这个目录里已有的会话会直接打开"),
             ("Shift+字母", "另开一个"), ("T", "终端"), ("O", "换一个目录"),
-            ("P", "新会话完全放行，还是每次询问。已经开着的不变"))),
+            ("P", "新会话完全放行，还是按需询问。已经开着的不变"))),
     ("其他", (("U", "账号与用量"), ("F", "刷新额度"), ("M", "远程控制"), ("I", "手机"), (",", "设置：壁纸、图标、新会话用什么模型"),
              ("D", "手机上切换单栏和双栏"), ("Q  Esc", "返回"))),
     ("在任何标签页", (("Ctrl+B  ↵", "回到首页"), ("Ctrl+B  Shift+C / A", "打开 Codex、Claude Code"),
@@ -1383,13 +1454,13 @@ def layout(d, cols, rows):
     c.place where its card and its buttons are."""
     d.cramped, d.height = False, rows
     c = compose(d, cols, rows)
-    if c.ask and not intact(c):
+    if (c.ask or c.plan_part) and not intact(c):
         # Something stands on the card or it was cut. Then it is only shown, not answered.
         d.cramped = True
         c = compose(d, cols, rows)
         d.cramped = False
     wants = None if d.leaving else c.wants
-    if c.ask and (c.ask["picks"] or d.writing) and not d.leaving:
+    if c.ask and (c.ask["picks"] or c.offers("no") or d.writing) and not d.leaving:
         wants = d.mark(d.row(c.ask["pane"]))
     whole = intact(c)
     if c.wants and not whole:
@@ -1428,7 +1499,9 @@ def compose(d, cols, rows):
     if not d.s:
         c.put(1, 1, d.trouble or "正在连接 Herdr", DIM)
         return c
-    if mobile.phone_layout(c, d):
+    if d.view == "plan":
+        d.subpage.draw(c)
+    elif mobile.phone_layout(c, d):
         mobile.render(c, d)
         if d.writing and not (d.view or c.offers("send_write")):
             c.told = True

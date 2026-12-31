@@ -46,6 +46,12 @@ struct SendTrouble: Equatable {
             screen = refusal.preview
             draft = refusal.draft.flatMap { $0.isEmpty ? nil : $0 }
             let ways = refusal.ways(item.deliveryCode)
+            if refusal.readOnly == true {
+                // Only a count or a placeholder can be read. Taking it out would destroy it.
+                reason = (item.isFill ? "没有填进去。" : "没有发出去。") + "Mac 的输入框里有附件或折叠的长文，这里搬不走。先在 Mac 上发掉或删掉，再发这条"
+                steps = [.again(twice: item.mayDuplicate), .putBack, .terminal]
+                return
+            }
             if !ways.isEmpty || !screen.isEmpty {
                 reason = (item.isFill ? "没有填进去。" : "没有发出去。") + Self.sentence(ways)
                 steps = (ways.isEmpty ? [.again(twice: item.mayDuplicate)] : ways.map(Step.go)) + [.putBack, .terminal]

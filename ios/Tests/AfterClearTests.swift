@@ -239,6 +239,30 @@ import XCTest
         XCTAssertNil(mac.sent("send").last?.key)
     }
 
+    func testAnUnseenConversationWithHistoryCannotTakeTheQueueAfterAGap() throws {
+        for restartApp in [false, true] {
+            let rig = Rig(), store = try start(rig), chat = store.conversation(rig.id)
+            let command = try send(restartApp ? "/clear" : "/new", in: chat)
+            let waiting = try send("one", in: chat)
+            chat.draft = "two"
+            rig.current.emit(HostMessage(type: "result", id: rig.id, nonce: command, status: "pending"))
+            rig.current.closed?(nil)
+            let live = try restartApp ? restart(rig) : store
+            if !restartApp { rig.current.welcome() }
+            keepAlive(rig.current)
+            var resumed = card("unseen")
+            resumed.lastItem = "earlier"
+            if restartApp { rig.current.inbox([card("old")]) }
+            rig.current.inbox([resumed])
+            rig.current.emit(HostMessage(type: "result", id: rig.id, nonce: command, status: "delivered"))
+            rig.clock.advance(11_000)
+            XCTAssertTrue(rig.current.sent("send").isEmpty)
+            XCTAssertEqual(rig.disk.record?.outbox.last?.deliveryCode, "changed")
+            XCTAssertEqual(live.conversation(rig.id).recovery(waiting), .retarget)
+            XCTAssertEqual(live.conversation(rig.id).draftTarget, .newConversation)
+        }
+    }
+
     func testPendingCommandAndEarlyCardSurviveRestartWithoutRedispatch() throws {
         let rig = Rig(), store = try start(rig), chat = store.conversation(rig.id)
         let command = try send("/clear", in: chat)

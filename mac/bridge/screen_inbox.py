@@ -76,6 +76,15 @@ class ScreenInbox:
         if command and navigation and not stamp[2] and tid in self.menus:
             return arbiter.digest((stamp[0], command[2], navigation))[:32]
 
+    def unknown_panel(self, p, view):
+        # Retain the same unrecognized page after revoking the command.
+        # A changed view may be the return from transcript browsing.
+        tid = p["terminal_id"]
+        return bool(view and p["agent_status"] in ("idle", "done", "blocked")
+                    and (tid in self.commands or tid in self.dialogs and self.previews.get(tid) == herdr.screen_lines(view))
+                    and view.text.strip()
+                    and prompts.draft(p["kind"], view) is None and not prompts.clear(p["kind"], view))
+
     def inspect_command(self, p, record=None, *, background=False):
         tid = p["terminal_id"]
         with nullcontext(record) if record else arbiter.record(tid, background=background) as locked:
@@ -101,6 +110,8 @@ class ScreenInbox:
             self.screen_engine(p, view)
         command = self.commands.get(tid)
         navigation = None
+        if not pending and not parsed and self.unknown_panel(p, view):
+            pending = True
         if command:
             _, state, text, at, _ = command
             during = (p["kind"] == "claude" and state == "working" and turn(p)
@@ -177,7 +188,7 @@ class ScreenInbox:
         ident = previous["id"] if same else secrets.token_urlsafe(16)
         self.appearances[tid] = stamp
         self.parsed[tid] = parsed
-        prompt = dict(parsed.prompt, id=ident, assurance="checked")
+        prompt = dict(parsed.prompt, id=ident, assurance="checked", waitID=arbiter.digest(stamp[0])[:24])
         if prompt != previous:
             self.prompts[tid] = prompt
             self.changed.set()
@@ -253,11 +264,32 @@ class ScreenInbox:
         else:
             self.due[tid] = min(self.due[tid], since + 3)
 
+    def background_turn(self, p, version):
+        tid = p["terminal_id"]
+        if (p["agent_status"] != "working" or p.get("launch_pending") or p.get("newborn") or p.get("focused")
+                or (p.get("scroll") or {}).get("offset_from_bottom") or tid in self.unread
+                or tid in self.launches or tid in self.commands or tid in self.menus
+                or tid in self.dialogs or tid in self.pages or tid in self.prompts
+                or tid in self.worker.engines.waiting or any(op.tid == tid for op in self.worker.acting)):
+            return
+        active = self.worker.feeds.active
+        terminal = getattr(self.worker, "term", None)
+        if active and active["id"] == tid or terminal and terminal.tid == tid:
+            return
+        session = self.sessions.panes.get(tid)
+        if (session and session.background_turn and not session.moving() and not session.covered
+                and session.backend.state == "working" and session.backend.turn == session.running
+                and {"requests", "turn"} <= session.backend.can and not session.backend.requests
+                and not getattr(session.backend, "terminal_request", False) and not session.plan()):
+            return (version, session.background_turn, p.get("focused"),
+                    p["rect"].get("width"), p["rect"].get("height"), herdr.viewport_rows(p))
+
     async def screen_check(self, p, version):
         tid = p["terminal_id"]
         try:
             inspect = self.inspect_command if self.command_active(p) else herdr.inspect_dialog
-            parsed, pending, stamp, view = await self.worker.io(inspect, p, background=True)
+            options = dict(working=work) if (work := self.background_turn(p, version)) else {}
+            parsed, pending, stamp, view = await self.worker.io(inspect, p, background=True, **options)
         except Exception as exc:
             if not self.online or version != self.versions.get(tid):
                 return

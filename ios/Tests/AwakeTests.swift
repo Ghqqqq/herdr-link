@@ -5,6 +5,7 @@ import SwiftUI
 @MainActor private final class TestStage: Backstage {
     var interrupted: ((Bool) -> Void)?
     var powerChanged: (() -> Void)?
+    var failed: (() -> Void)?
     var isSparing = false
     var plays = false, borrows = 0, canPlay = true, canBorrow = true
     private(set) var over: (@MainActor () -> Void)?
@@ -83,6 +84,45 @@ import SwiftUI
         XCTAssertFalse(stage.plays)
         XCTAssertTrue(macs.accepts, "It has just answered")
         XCTAssertEqual(rig.sockets.count, 1)
+    }
+
+    func testBackgroundTaskKeepsTheLineAfterTheReply() throws {
+        let stage = TestStage(), (rig, macs) = try online(.done, stage: stage), line = rig.current
+        var reply = card(rig, .done)
+        reply.background = 1
+        line.inbox([reply])
+        macs.scene(.background)
+        stage.lapse()
+        rig.clock.advance(620_000)
+        XCTAssertTrue(stage.plays)
+        XCTAssertFalse(line.ended)
+        XCTAssertFalse(reply.canStopTurn)
+    }
+
+    /// Starting the sound can take seconds, so it does not hold up the way out. Then it may turn out that there is none.
+    func testASoundThatDoesNotComeLeavesTheHalfMinute() throws {
+        let stage = TestStage(), (rig, macs) = try online(.working, stage: stage), line = rig.current
+        macs.scene(.background)
+        XCTAssertNil(macs.awake?.lingers)
+        stage.failed?()
+        XCTAssertFalse(stage.plays)
+        XCTAssertEqual(macs.awake?.lingers, Awake.moment)
+        XCTAssertFalse(line.ended, "What is left of the half minute still counts")
+        stage.lapse()
+        XCTAssertTrue(line.ended)
+        XCTAssertTrue(macs.awake?.isOver == true)
+        stage.failed?()
+        macs.scene(.active)
+        XCTAssertFalse(macs.awake?.isAway == true)
+    }
+
+    func testASoundThatDoesNotComeWithoutAnyTime() throws {
+        let stage = TestStage(), (rig, macs) = try online(.working, stage: stage), line = rig.current
+        stage.canBorrow = false
+        macs.scene(.background)
+        XCTAssertFalse(line.ended)
+        stage.failed?()
+        XCTAssertTrue(line.ended, "Nothing is left to go on with")
     }
 
     func testWithoutAReasonItLetsGo() throws {
@@ -639,6 +679,292 @@ import SwiftUI
         XCTAssertEqual(rig.current.sent("term.close").count, 1)
         macs.scene(.active)
         XCTAssertEqual(rig.current.sent("term.open").count, 2)
+    }
+
+    // MARK: The open conversation behind other apps
+
+    func testFeedRestsAtThreeSecondsAndReopensOnTheReturnPong() throws {
+        let (rig, macs) = try online(.working, stage: TestStage()), line = rig.current, chat = macs.conversation(rig.id)
+        chat.open()
+        line.snapshot(chat.id, items: [.init(id: "i1", kind: .assistant)])
+        let start = line.writes.count
+        macs.scene(.background)
+        rig.clock.advance(2_000)
+        XCTAssertEqual(line.writes.count, start)
+        macs.scene(.active)
+        rig.clock.advance(1_000)
+        XCTAssertFalse(chat.isStale)
+        XCTAssertTrue(line.sent("feed.close").isEmpty)
+        XCTAssertEqual(line.sent("feed.open").count, 1)
+
+        macs.scene(.background)
+        rig.clock.advance(2_999)
+        XCTAssertTrue(line.sent("feed.close").isEmpty)
+        rig.clock.advance(1)
+        XCTAssertEqual(line.sent("feed.close").map(\.id), [chat.id])
+        XCTAssertFalse(macs.front.subscribed(chat))
+        XCTAssertTrue(chat.isStale)
+        rig.clock.advance(1_000)
+        line.onWrite = nil
+        macs.scene(.inactive)
+        let check = try XCTUnwrap(line.sent("ping").last?.t)
+        line.emit(.init(type: "pong", t: check - 1))
+        XCTAssertEqual(line.sent("feed.open").count, 1)
+        XCTAssertEqual(chat.items.map(\.id), ["i1"])
+        line.emit(.init(type: "pong", t: check))
+        XCTAssertEqual(line.sent("feed.open").last, PhoneMessage(type: "feed.open", id: chat.id, gen: "g1", cursor: "c1", limit: 60))
+        XCTAssertFalse(macs.accepts)
+        line.emit(.init(type: "feed.delta", id: chat.id, gen: "g1", cursor: "c2", items: [.init(id: "i2", kind: .assistant)], turn: .working))
+        XCTAssertEqual(chat.items.map(\.id), ["i1", "i2"])
+        XCTAssertFalse(chat.isStale)
+        macs.scene(.active)
+        XCTAssertEqual(line.sent("feed.open").count, 2)
+    }
+
+    func testReturnPongDuringPowerSavingGraceOnlyOpensTheFeed() throws {
+        let stage = TestStage(), (rig, macs) = try online(.working, stage: stage), line = rig.current
+        stage.isSparing = true
+        macs.conversation(rig.id).open()
+        line.snapshot(rig.id)
+        macs.scene(.background)
+        rig.clock.advance(4_000)
+        XCTAssertFalse(stage.plays)
+        XCTAssertEqual(line.sent("feed.close").count, 1)
+        line.onWrite = nil
+        macs.scene(.inactive)
+        XCTAssertEqual(line.sent("feed.open").count, 1)
+        line.emit(.init(type: "pong", t: try XCTUnwrap(line.sent("ping").last?.t)))
+        XCTAssertEqual(line.sent("feed.open").last?.cursor, "c1")
+        XCTAssertFalse(macs.delivers)
+        XCTAssertFalse(macs.accepts)
+        macs.scene(.active)
+        XCTAssertEqual(line.sent("feed.open").count, 2)
+    }
+
+    func testAnOwnerChangeDuringGraceStillClosesTheSubscription() throws {
+        let rig = Rig(), store = try rig.online(), line = rig.current, chat = store.conversation(rig.id)
+        store.lingers = { 25 }
+        chat.open()
+        line.snapshot(chat.id, items: [.init(id: "i1", kind: .assistant)])
+        store.scene(.background)
+        rig.clock.advance(1_000)
+        var replacement = rig.card()
+        replacement.key = "other"
+        line.inbox([replacement])
+        XCTAssertTrue(chat.items.isEmpty)
+        XCTAssertTrue(line.sent("feed.close").isEmpty)
+        rig.clock.advance(2_000)
+        XCTAssertEqual(line.sent("feed.close").map(\.id), [chat.id])
+        XCTAssertEqual(line.sent("feed.open").count, 1)
+        answer(line)
+        store.scene(.active)
+        XCTAssertEqual(line.sent("feed.open").last, PhoneMessage(type: "feed.open", id: chat.id, limit: 60))
+    }
+
+    func testTenMinutesOfBusyFeedAway() throws {
+        let (rig, macs) = try online(.working, stage: TestStage()), line = rig.current, chat = macs.conversation(rig.id)
+        var open = false, sent = 0, bytes = 0, full = 0
+        line.onWrite = { [weak line] message in
+            if message.type == "ping" { line?.emit(.init(type: "pong", t: message.t)) }
+            if message.type == "feed.open" { open = true }
+            if message.type == "feed.close" { open = false }
+        }
+        chat.open()
+        line.snapshot(chat.id)
+        macs.scene(.background)
+        // The same fake host produces one row per second, after that second's timers.
+        for n in 1...600 {
+            rig.clock.advance(1_000)
+            let text = #"{"type":"feed.delta","id":"term_a","gen":"g1","cursor":"c\#(n+1)","items":[{"id":"i\#(n)","kind":"assistant","text":"working"}],"turn":"working"}"#
+            full += text.utf8.count
+            guard open else { continue }
+            bytes += text.utf8.count
+            sent += 1
+            line.emit(try XCTUnwrap(HostMessage.decode(text)))
+        }
+        XCTAssertEqual(full, 83_186)
+        XCTAssertEqual(sent, 2)
+        XCTAssertEqual(bytes, 270)
+        XCTAssertEqual(chat.request.cursor, "c3")
+        XCTAssertEqual(line.sent("feed.close").count, 1)
+        XCTAssertTrue(macs.isBusy)
+        XCTAssertFalse(line.ended)
+        macs.scene(.inactive)
+        XCTAssertTrue(open)
+        XCTAssertEqual(line.sent("feed.open").last?.cursor, "c3")
+    }
+
+    func testAnHourAwayKeepsBothDuoColumnsAndTheUnreadEnd() throws {
+        for reader in ["automatic", "above", "end"] {
+            let automatic = reader == "automatic"
+            let (rig, macs) = try online(.working, stage: TestStage()), line = rig.current, chat = macs.conversation(rig.id)
+            let router = Router(store: macs)
+            router.adapt(to: .pair)
+            let rows = (1...239).map { FeedItem(id: "older\($0)", kind: .assistant) } + [FeedItem(id: "i1", kind: .assistant)]
+            line.snapshot(chat.id, items: rows, more: true)
+            if !automatic { router.engage() }
+            XCTAssertFalse(macs.isUnread(chat.id))
+            let place = ReadingPlace(gen: "g1", item: "older3", spot: .init(row: "older3", depth: 12, height: 80), mark: "i1")
+            if reader == "above" {
+                router.shows(end: false, of: chat.id)
+                router.keep(place, of: chat.id)
+            }
+            router.isBehind = true
+            macs.scene(.background)
+            rig.clock.advance(3_600_000)
+            XCTAssertTrue(macs.isBusy)
+            var done = card(rig, .done)
+            done.lastItem = "end"
+            done.preview = "做完了"
+            line.inbox([done])
+            router.markVisible()
+            XCTAssertFalse(macs.isBusy)
+            XCTAssertTrue(macs.isUnread(chat.id))
+            XCTAssertEqual(macs.sessions.first?.preview, done.preview)
+            macs.scene(.active)
+            router.isBehind = false
+            router.markVisible()
+            XCTAssertEqual(router.route.stack, [.inbox, .session])
+            XCTAssertEqual(router.route.session, chat.id)
+            XCTAssertEqual(router.isAutomatic, automatic)
+            XCTAssertTrue(macs.isUnread(chat.id))
+            XCTAssertEqual(chat.items, rows)
+            XCTAssertEqual(line.sent("feed.open").last?.cursor, "c1")
+            line.emit(.init(type: "feed.delta", id: chat.id, gen: "g1", cursor: "c3",
+                            items: [.init(id: "more", kind: .assistant), .init(id: "end", kind: .assistant)], turn: .idle))
+            XCTAssertEqual(chat.items.map(\.id), rows.map(\.id) + ["more", "end"])
+            XCTAssertNil(chat.newsOnReturn)
+            router.markVisible()
+            XCTAssertEqual(macs.isUnread(chat.id), reader != "end")
+            if automatic { router.engage() }
+            if reader == "above" {
+                XCTAssertEqual(router.places[chat.id], place)
+                router.shows(end: true, of: chat.id)
+            }
+            XCTAssertFalse(macs.isUnread(chat.id))
+        }
+    }
+
+    func testBackgroundReconnectAndChangedOwnerCannotReopenTheOldFeed() throws {
+        for changed in [false, true] {
+            let (rig, macs) = try online(.working, stage: TestStage()), original = rig.current, chat = macs.conversation(rig.id)
+            var owner = card(rig, .working)
+            owner.key = "first"
+            original.inbox([owner])
+            chat.open()
+            original.snapshot(chat.id, items: [.init(id: "old", kind: .assistant)])
+            macs.scene(.background)
+            rig.clock.advance(4_000)
+            original.closed?(nil)
+            let replacement = rig.current
+            XCTAssertFalse(original === replacement)
+            XCTAssertNil(try XCTUnwrap(replacement.sent("hello").first).open)
+            replacement.welcome()
+            if changed { owner.key = "other" }
+            replacement.inbox([owner])
+            rig.path.changed?()
+            replacement.emit(.init(type: "pong", t: try XCTUnwrap(replacement.sent("ping").last?.t)))
+            XCTAssertTrue(replacement.sent("feed.open").isEmpty)
+            macs.scene(.inactive)
+            let check = try XCTUnwrap(replacement.sent("ping").last?.t)
+            macs.scene(.background)
+            replacement.emit(.init(type: "pong", t: check))
+            XCTAssertTrue(replacement.sent("feed.open").isEmpty, "An abandoned return")
+            macs.scene(.active)
+            replacement.emit(.init(type: "pong", t: try XCTUnwrap(replacement.sent("ping").last?.t)))
+            XCTAssertEqual(replacement.sent("feed.open").count, 1)
+            let request = try XCTUnwrap(replacement.sent("feed.open").last)
+            XCTAssertEqual(request.id, chat.id)
+            XCTAssertEqual(request.gen, changed ? nil : "g1")
+            XCTAssertEqual(request.cursor, changed ? nil : "c1")
+            if changed {
+                XCTAssertTrue(chat.items.isEmpty)
+                replacement.snapshot(chat.id, items: [.init(id: "new", kind: .assistant)], gen: "g2")
+                XCTAssertEqual(chat.items.map(\.id), ["new"])
+            }
+        }
+    }
+
+    func testOnlyTheConversationStillInTheWindowReturns() throws {
+        let (rig, macs) = try online(.working, stage: TestStage()), line = rig.current
+        let first = macs.conversation(rig.id), next = macs.conversation("term_b")
+        line.inbox([card(rig, .working), rig.card(next.id)])
+        first.open()
+        line.snapshot(first.id, items: [.init(id: "i1", kind: .assistant)])
+        macs.scene(.background)
+        rig.clock.advance(4_000)
+        next.open()
+        first.close()
+        line.snapshot(first.id, gen: "late")
+        XCTAssertEqual(line.sent("feed.open").map(\.id), [first.id])
+        XCTAssertEqual(line.sent("feed.close").map(\.id), [first.id])
+        macs.scene(.active)
+        XCTAssertEqual(line.sent("feed.open").map(\.id), [first.id, next.id])
+        XCTAssertNil(line.sent("feed.open").last?.cursor)
+        line.snapshot(next.id, items: [.init(id: "other", kind: .assistant)], gen: "g2")
+        XCTAssertEqual(next.items.map(\.id), ["other"])
+        XCTAssertEqual(first.items.map(\.id), ["i1"])
+    }
+
+    func testAProbeCannotKeepTheFeedOpenOrWakeItInTheBackground() throws {
+        let (rig, macs) = try online(.working, stage: TestStage()), line = rig.current, chat = macs.conversation(rig.id)
+        chat.open()
+        line.snapshot(chat.id, items: [.init(id: "i1", kind: .assistant)])
+        macs.scene(.background)
+        rig.clock.advance(2_500)
+        line.onWrite = nil
+        rig.path.changed?()
+        let probe = try XCTUnwrap(line.sent("ping").last?.t)
+        rig.clock.advance(500)
+        XCTAssertEqual(line.sent("feed.close").map(\.id), [chat.id])
+        line.emit(.init(type: "pong", t: probe))
+        line.snapshot(chat.id, gen: "late")
+        XCTAssertTrue(chat.isStale)
+        XCTAssertEqual(chat.items.map(\.id), ["i1"])
+        var other = card(rig, .working)
+        other.key = "new"
+        line.inbox([other])
+        XCTAssertTrue(chat.items.isEmpty)
+        XCTAssertEqual(line.sent("feed.open").count, 1)
+        answer(line)
+        macs.scene(.active)
+        XCTAssertEqual(line.sent("feed.open").last, PhoneMessage(type: "feed.open", id: chat.id, limit: 60))
+    }
+
+    func testLatePageCannotMoveTheCursorAcrossFeedRest() async throws {
+        let (rig, macs) = try online(.working, stage: TestStage()), line = rig.current, chat = macs.conversation(rig.id)
+        chat.open()
+        line.snapshot(chat.id, items: [.init(id: "i1", kind: .user)], more: true)
+        var late = HostMessage(type: "feed.page", id: chat.id, gen: "g1", cursor: "late", items: [.init(id: "old", kind: .user)], hasMore: false)
+        line.onWrite = { [weak line] request in
+            guard request.type == "feed.before" else { return }
+            late.nonce = request.nonce
+            macs.scene(.background)
+            rig.clock.advance(4_000)
+            XCTAssertTrue(chat.isStale)
+            line?.emit(late)
+        }
+        let arrived = await chat.loadOlder()
+        XCTAssertFalse(arrived)
+        XCTAssertNotNil(late.nonce)
+        answer(line)
+        macs.scene(.active)
+        XCTAssertEqual(line.sent("feed.open").last?.cursor, "c1")
+        line.emit(.init(type: "feed.delta", id: chat.id, gen: "g1", cursor: "c2", items: [], turn: .working))
+        line.emit(late)
+        XCTAssertEqual(chat.items.map(\.id), ["i1"])
+        XCTAssertEqual(chat.request.cursor, "c2")
+        XCTAssertTrue(chat.hasMore)
+        line.onWrite = { [weak line] request in
+            if request.type == "feed.before" {
+                var page = late
+                page.nonce = request.nonce
+                line?.emit(page)
+            }
+        }
+        let retried = await chat.loadOlder()
+        XCTAssertTrue(retried)
+        XCTAssertEqual(chat.items.map(\.id), ["old", "i1"])
     }
 
     // MARK: Notices

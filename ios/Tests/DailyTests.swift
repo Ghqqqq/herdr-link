@@ -333,13 +333,13 @@ final class DailyTests: XCTestCase {
 
     // MARK: Refused messages
 
-    @MainActor private func refused(_ code: String, screen: [String]? = nil, draft: String? = nil, canClose: Bool? = nil) throws -> (Rig, AppStore, Conversation, String) {
+    @MainActor private func refused(_ code: String, screen: [String]? = nil, draft: String? = nil, canClose: Bool? = nil, readOnly: Bool? = nil) throws -> (Rig, AppStore, Conversation, String) {
         let (rig, store, chat) = try online()
         chat.draft = "mine"
         chat.send(.submit)
         let sent = try XCTUnwrap(rig.current.sent("send").first)
         var result = HostMessage(type: "result", id: rig.id, nonce: sent.nonce, status: "rejected", code: code, message: "x")
-        (result.screen, result.draft, result.canClose) = (screen, draft, canClose)
+        (result.screen, result.draft, result.canClose, result.draftReadOnly) = (screen, draft, canClose, readOnly)
         rig.current.emit(result)
         return (rig, store, chat, try XCTUnwrap(sent.nonce))
     }
@@ -381,6 +381,17 @@ final class DailyTests: XCTestCase {
         XCTAssertEqual(rig.current.sent("send").last?.mac, MacText(text: "half a thought", do: .join))
         XCTAssertEqual(rig.current.sent("send").last?.text, "mine")
         XCTAssertEqual(chat.draft, "")
+    }
+
+    /// Attachments and a folded paste stand there. The phone sees only how many, so it offers nothing that would take them out.
+    @MainActor func testADraftThatOnlyTheMacCanMove() throws {
+        let (_, _, chat, nonce) = try refused("draft", draft: "已附加 2 个文件", readOnly: true)
+        let shown = try trouble(chat, nonce)
+        XCTAssertEqual(shown.draft, "已附加 2 个文件")
+        XCTAssertEqual(shown.steps, [.again(twice: false), .putBack, .terminal])
+        XCTAssertTrue(shown.reason.contains("搬不走"))
+        XCTAssertFalse(chat.retry(nonce, by: .aside))
+        XCTAssertFalse(chat.retry(nonce, by: .join))
     }
 
     /// The text of the Mac is on disk here before the message leaves, also beside a draft.

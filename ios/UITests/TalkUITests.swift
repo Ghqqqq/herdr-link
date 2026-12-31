@@ -465,6 +465,27 @@ final class TalkUITests: XCTestCase {
         XCTAssertEqual(wait("readerText").value as? String, "A sentence worth quoting.")
     }
 
+    func testSelectOnlyTheThirdBlockAndTheRawDiff() {
+        let third = "begin\n\tlet a = 1\n\t\tprint(a)\nend"
+        let message = ["one", "two", third].map { "```swift\n\($0)\n```" }.joined(separator: "\n\n")
+        let diff = "@@ -1 +1 @@\n-\tlet a = 1\n+\tlet a = 2\n"
+        host.add(session, title: "Select", items: [TalkHost.item("a", "assistant", ["text": message]), edit("change", "a.swift")])
+        host.body("change", diff, diff: true)
+        open(session)
+        saying("print(a)").press(forDuration: 1.1)
+        app.buttons["选择文字"].firstMatch.tapAtRest()
+        XCTAssertEqual(wait("readerText").value as? String, third)
+        item("panelDone").tapAtRest()
+        XCTAssertTrue(item("readerText").disappears(within: 4))
+        wait("edit-change").tap()
+        see("新增：")
+        saying("新增：").press(forDuration: 1.1)
+        app.buttons["选择文字"].firstMatch.tapAtRest()
+        XCTAssertEqual(wait("readerText").value as? String, diff)
+        item("diffMode").tapAtRest()
+        wait("diffPage")
+    }
+
     /// Wide tables, code and paths stay inside of the column.
     func testNothingPushesThePageAside() {
         let wide = "| a | b | c | d | e |\n|---|---|---|---|---|\n" + (1...3).map { "| `atlas-index --verify --all` | 1,840 ms | a rather long explanation \($0) | 410 ms | another long explanation |" }.joined(separator: "\n")

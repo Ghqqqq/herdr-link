@@ -309,6 +309,38 @@ func TestV2Forbidden(t *testing.T) {
 	}
 }
 
+func TestV2BuildInWelcomeOnly(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "build.json")
+	previous := macBuild
+	t.Cleanup(func() { macBuild = previous })
+	for _, data := range []string{"", `{"version":"3.6.0","number":21,"source":"0123456789ab","tested":true}`} {
+		if data != "" {
+			if err := os.WriteFile(path, []byte(data), 0600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		macBuild = readMacBuild(path)
+		g := newV2Gateway(t)
+		c := dialLive(t, g, "v2")
+		welcome := readV2(t, c, "welcome")
+		if data == "" {
+			if _, present := welcome["build"]; present {
+				t.Fatal("unversioned host supplied a build")
+			}
+		} else {
+			build, ok := welcome["build"].(map[string]any)
+			if !ok || build["version"] != "3.6.0" || build["number"] != float64(21) || build["source"] != "0123456789ab" || build["tested"] != true {
+				t.Fatal(welcome)
+			}
+		}
+		sendV2(t, c, `{"type":"ping","t":123}`)
+		if readV2(t, c, "pong")["build"] != nil {
+			t.Fatal("build outside welcome")
+		}
+		c.CloseNow()
+	}
+}
+
 func TestV2ReconnectAndIdle(t *testing.T) {
 	g := newV2Gateway(t)
 	g.v2.idle = 350 * time.Millisecond

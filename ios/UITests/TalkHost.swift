@@ -81,6 +81,12 @@ final class TalkHost {
     var firstFolders: [[Message]] = []
     private(set) var folderAsks = 0
     var folderTakes = 0.0
+    /// What is in every folder of the Mac, by path. Nil: it cannot be walked through yet.
+    var tree: [String: [String]]?
+    /// Folders that macOS keeps closed, with the code it answers.
+    var closed: [String: String] = [:]
+    var walkTakes = 0.0
+    private(set) var madeFolders: [String] = []
     /// Sessions that this Mac does not close, by id: code and sentence. And how long one takes.
     var keeps: [String: (code: String, message: String)] = [:]
     var closeTakes = 0.0
@@ -298,6 +304,10 @@ final class TalkHost {
         }
     }
 
+    func live(_ id: String, _ lines: [String]) {
+        queue.sync { write(["type": "live", "id": id, "lines": lines, "at": Int(Date().timeIntervalSince1970 * 1000)]) }
+    }
+
     /// The next message is refused with this status, code and sentence.
     func refuse(_ status: String, _ code: String, _ message: String, change values: Message = [:], showing more: Message = [:]) {
         queue.sync { refusal = ["status": status, "code": code, "message": message, "change": values, "more": more] }
@@ -312,8 +322,9 @@ final class TalkHost {
 
     // MARK: Protocol
 
+    var usage: [Message] = []
     private var inbox: Message {
-        var inbox: Message = ["type": "inbox", "rev": 12, "sessions": cards, "usage": [Message](), "route": "direct", "rtt": 20]
+        var inbox: Message = ["type": "inbox", "rev": 12, "sessions": cards, "usage": usage, "route": "direct", "rtt": 20]
         if let loss { inbox["health"] = ["herdr": loss] }
         return inbox
     }
@@ -352,7 +363,7 @@ final class TalkHost {
     private func write(_ message: Message) {
         var message = message
         if message["type"] as? String == "welcome" {
-            let more = ["close.clean", keepsForLater ? "send.next" : nil, recallsQueued ? "send.recall" : nil, past == nil ? nil : "history", folders == nil ? nil : "launch.folders", models == nil ? nil : "engine", look == nil ? nil : "look"].compactMap { $0 }
+            let more = ["close.clean", keepsForLater ? "send.next" : nil, recallsQueued ? "send.recall" : nil, past == nil ? nil : "history", folders == nil ? nil : "launch.folders", tree == nil ? nil : "folders.browse", models == nil ? nil : "engine", look == nil ? nil : "look"].compactMap { $0 }
             if !more.isEmpty { message["features"] = (message["features"] as? [String] ?? []) + more }
         }
         guard let link, let data = try? JSONSerialization.data(withJSONObject: message) else { return }
@@ -428,10 +439,34 @@ final class TalkHost {
     }
 
     /// Starts something new, or goes on with an old conversation. A `refusal` counts for it.
+    private func path(of message: Message) -> String {
+        (message["ref"] as? String).map { String($0.dropFirst(3)) } ?? message["path"] as? String ?? ""
+    }
+
+    private func spot(_ path: String) -> Message {
+        let places = ["~": "home", "~/Desktop": "desktop", "~/Documents": "documents", "~/Downloads": "downloads", "/Volumes/T7": "volume"]
+        var spot: Message = ["ref": "f_w" + path, "name": path.split(separator: "/").last.map(String.init) ?? path, "path": path]
+        if let place = places[path] { spot["place"] = place }
+        if path.hasSuffix("atlas") || path.hasSuffix("kites") { spot["repo"] = true }
+        return spot
+    }
+
+    private func walk(_ message: Message, _ nonce: String) -> Message {
+        let path = path(of: message)
+        guard !path.isEmpty else {
+            return ["type": "folders.list", "nonce": nonce, "items": ["~", "~/Desktop", "~/Documents", "~/Downloads", "/Volumes/T7"].map(spot)]
+        }
+        if let code = closed[path] { return ["type": "result", "nonce": nonce, "status": "rejected", "code": code] }
+        guard let inside = tree?[path] else { return ["type": "result", "nonce": nonce, "status": "rejected", "code": "folder_gone"] }
+        var answer: Message = ["type": "folders.list", "nonce": nonce, "here": spot(path), "items": inside.map { spot(path + "/" + $0) }]
+        if path.contains("/") { answer["up"] = spot(path.split(separator: "/").dropLast().joined(separator: "/")) }
+        return answer
+    }
+
     private func launch(_ message: Message, _ nonce: String) {
         launches.append(message)
         let chat = past?.first { $0["ref"] as? String == message["resume"] as? String }
-        let place = message["folder"].map { ref in folders?.first { $0["ref"] as? String == ref as? String } }
+        let place = message["folder"].map { ref in folders?.first { $0["ref"] as? String == ref as? String } ?? (ref as? String).flatMap { $0.hasPrefix("f_w") ? spot(String($0.dropFirst(3))) : nil } }
         var result: Message = ["type": "result", "nonce": nonce, "status": "delivered"]
         if refusal.isEmpty, let place, place == nil { refusal = ["status": "rejected", "code": "gone", "message": "没有这个目录"] }
         if !refusal.isEmpty {
@@ -514,6 +549,15 @@ final class TalkHost {
             guard let folders else { return }
             let answer: Message = ["type": "folders", "nonce": nonce, "items": firstFolders.isEmpty ? folders : firstFolders.removeFirst()]
             if folderTakes > 0 { queue.asyncAfter(deadline: .now() + folderTakes) { [self] in write(answer) } } else { write(answer) }
+        case "folders.list":
+            let answer = walk(message, nonce)
+            if walkTakes > 0 { queue.asyncAfter(deadline: .now() + walkTakes) { [self] in write(answer) } } else { write(answer) }
+        case "folders.make":
+            let base = path(of: message), name = message["name"] as? String ?? ""
+            madeFolders.append(name)
+            let exists = tree?[base]?.contains(name) == true
+            if !exists { tree?[base, default: []].append(name); tree?[base + "/" + name] = [] }
+            write(["type": "result", "nonce": nonce, "status": exists ? "rejected" : "delivered", "folder": spot(base + "/" + name)].merging(exists ? ["code": "exists"] : [:]) { $1 })
         case "engine.list":
             let card = cards.first { $0["id"] as? String == id }, kind = message["kind"] as? String ?? card?["agent"] as? String ?? "claude"
             write(["type": "engine", "nonce": nonce, "kind": kind, "rev": "r", "current": card?["engine"] ?? Message(), "models": models?[kind] ?? [], "shared": sharesEngine])

@@ -435,6 +435,29 @@ final class AskTests: XCTestCase {
         XCTAssertEqual(Ask.file(of: "--- a/x.py\n+++ /dev/null\n@@ -1 +0,0 @@\n-a"), "x.py")
     }
 
+    func testFileFragmentsNameTheOperationAndKeepBothReplacements() {
+        let pair = "@@ -1,1 +1,1 @@\n-a\n+A\n@@ -1,1 +1,1 @@\n-b\n+B\n"
+        for (kind, name, word) in [(Ask.Preview.overwrite, "Overwrite this file?", "覆盖"),
+                                   (.append, "Append to this file?", "追加"), (.replace, "Accept this file edit?", "替换")] {
+            var p = prompt("file", .approval, name, detail: "notes.txt", diff: kind == .replace ? pair : "@@ -0,0 +1,1 @@\n+A\n")
+            p.assurance = .bound
+            for preview in [nil, kind.rawValue] {
+                p.preview = preview
+                let ask = Ask(p, agent: .agy)
+                XCTAssertEqual(ask.preview, kind)
+                XCTAssertTrue(ask.lead.contains(word))
+                XCTAssertEqual(ask.body, "notes.txt")
+                XCTAssertTrue(ask.notes.joined().contains(kind == .replace ? "上下文" : "原文"))
+                XCTAssertFalse(ask.isIncomplete)
+            }
+            p.diff = nil
+            XCTAssertTrue(Ask(p).isIncomplete)
+            XCTAssertFalse(AnswerGate.fits(.option("1"), picture(p)))
+        }
+        XCTAssertEqual(DiffRows.parsed(pair).rows.map(\.text), ["a", "A", "", "b", "B"])
+        XCTAssertNil(Ask(prompt("file", .approval, "Accept this file edit?", diff: pair)).preview)
+    }
+
     /// The Mac sends the beginning of a long question as title and all of it as detail.
     func testALongQuestionStandsOnce() {
         let whole = String(repeating: "两边的结果偶尔会差几条，", count: 20) + "\n你希望怎样切换？"
@@ -524,6 +547,45 @@ final class AskTests: XCTestCase {
         XCTAssertEqual(PromptChoices(first).picks.map(\.id), ["1", "2"])
     }
 
+    @MainActor func testOnlyFoldableCardsMeasureLines() throws {
+        var edit = Samples.diff
+        edit.diff = "@@ -0,0 +1,600 @@\n" + String(repeating: "+new line\n", count: 600)
+        var measure = TextMeasure(prompt: edit.id)
+        XCTAssertEqual(measure.fold(isWhole: true, of: edit), .unknown)
+        for whole in [false, true] {
+            if whole { measure.rows = TextMeasure.lines(edit) }
+            let before = PromptBody.meteredLines
+            let window = try feedWindow(ScrollView {
+                PromptBody(prompt: edit, ask: Ask(edit), before: [], isWhole: whole, measure: .constant(measure))
+                    .environment(Pane(.session))
+            })
+            defer { window.isHidden = true }
+            if whole {
+                XCTAssertEqual(measure.fold(isWhole: true, of: edit), .whole)
+                XCTAssertEqual(PromptBody.meteredLines - before, 0)
+            } else { XCTAssertGreaterThan(PromptBody.meteredLines, before) }
+        }
+    }
+
+    func testEarlierAnswersSayTheEntireQuestionAndAnswer() {
+        let step = Trail.Step(id: 1, question: "只处理这个文件吗？", answer: "是，保留其他文件")
+        XCTAssertEqual(step.spoken(kept: true), "第 1 题，只处理这个文件吗？ 已暂存的回答：是，保留其他文件")
+        XCTAssertEqual(step.spoken(kept: false), "第 1 题，只处理这个文件吗？ 已回答：是，保留其他文件")
+    }
+
+    @MainActor func testEarlierQuestionsWrapWithLargeType() {
+        let next = prompt("two", .choice, "下一题？", detail: nil, step: "2/2")
+        func height(_ question: String, _ answer: String) -> CGFloat {
+            let step = Trail.Step(id: 1, question: question, answer: answer)
+            let body = PromptBody(prompt: next, ask: Ask(next), before: [step], isWhole: true, measure: .constant(TextMeasure()))
+                .environment(Pane(.session)).dynamicTypeSize(.accessibility5)
+            return UIHostingController(rootView: body).sizeThatFits(in: CGSize(width: 230, height: 4000)).height
+        }
+        let short = height("继续吗？", "是")
+        XCTAssertGreaterThan(height(String(repeating: "是否继续处理这个文件？", count: 4), "是"), short + 40)
+        XCTAssertGreaterThan(height("继续吗？", String(repeating: "只处理这个文件。", count: 4)), short + 40)
+    }
+
     func testTrail() {
         var trail = Trail()
         let one = prompt("1", .choice, "Format?", step: "1/3"), two = prompt("2", .choice, "Checks?", step: "2/3"), three = prompt("3", .choice, "Name?", step: "3/3")
@@ -538,6 +600,48 @@ final class AskTests: XCTestCase {
         XCTAssertTrue(trail.before(prompt("x", .choice, "Other?", step: "2/4")).isEmpty)
         trail.answered(prompt("y", .choice, "Only one?", step: "1/1"), with: "x")
         XCTAssertEqual(trail.steps.count, 1)
+    }
+
+    func testOnlyGroupedAnswersAreKept() {
+        var p = prompt("q", .choice, "Fruit?", step: "1/2", options: [option("a", "Apple"), option("b", "取消请求", .reject)], free: true)
+        p.assurance = .bound
+        p.optional = true
+        XCTAssertNil(p.batchAction)
+        XCTAssertEqual(Decisions.choice(p, .option("a")), .option("Apple"))
+        p.batch = "batch"
+        p.options[1].endsBatch = true
+        XCTAssertEqual(p.writeAction, "下一题")
+        XCTAssertEqual(Decisions.choice(p, .text("Pear")).delivered, "已暂存，尚未提交")
+        XCTAssertEqual(Decisions.choice(p, .option("b")), .option("取消请求"))
+        p.step = "2/2"
+        XCTAssertEqual(p.writeAction, "全部提交")
+        XCTAssertEqual(Decisions.choice(p, .option("a")), .submitAll)
+        XCTAssertEqual(Decisions.choice(p, .option("b")), .option("取消请求"))
+    }
+
+    func testRecapIncludesTheTicksThatTravelWithTheWords() {
+        var p = prompt("q", .choice, "Fruit?", step: "1/2", options: [
+            option("1", "[x] Pear", checked: true), option("2", "[ ] Apple", checked: false)
+        ], free: true, multi: true)
+        XCTAssertEqual(Decisions.words(p, .text("Lime")), "Pear、Lime")
+        XCTAssertEqual(Decisions.words(p, .both([], "Lime")), "Lime")
+        p.assurance = .bound
+        XCTAssertEqual(Decisions.words(p, .text("Lime")), "Lime")
+        XCTAssertEqual(Decisions.words(p, .both(["2"], "Lime")), "Apple、Lime")
+    }
+
+    @MainActor func testPlanVerdictsRequireIdenticalBytesAndLeaveOnPurge() {
+        let plain = "# Caf\u{e9} \(UUID())", other = plain.decomposedStringWithCanonicalMapping
+        let lossy = plain + "\n[step](https://example.test/step)"
+        XCTAssertEqual(plain, other)
+        XCTAssertTrue(PlanPage.isExact(plain))
+        XCTAssertFalse(PlanPage.isExact(lossy))
+        XCTAssertEqual(PlanPage.cached(plain), true)
+        XCTAssertEqual(PlanPage.cached(lossy), false)
+        XCTAssertNil(PlanPage.cached(other))
+        Purge.run()
+        XCTAssertNil(PlanPage.cached(plain))
+        XCTAssertNil(PlanPage.cached(lossy))
     }
 
     /// What Markdown would leave out of a plan makes the card show the text itself.
@@ -601,5 +705,30 @@ extension AskTests {
             XCTAssertEqual(OptionWords.meaning(more), rule + "\n" + hint)
         }
         XCTAssertEqual(OptionWords.meaning(option("more", label, .acceptMore, hint: "2")), rule)
+    }
+
+    func testWiderActionsKeepScopeAndUnknownWords() {
+        for p in CapturedPrompt.all.compactMap(\.prompt) where p.kind == .approval {
+            for option in p.options where option.role == .acceptMore {
+                XCTAssertNotNil(OptionWords.action(option), option.label)
+            }
+        }
+        for (label, hint, name) in [
+            ("Yes, and don’t ask again for: make *", "userSettings · Bash(make *)", "允许并记住"),
+            ("Yes, grant these permissions for this session", "a", "本次会话允许"),
+            ("Yes, and always allow (Persist to settings.json)", "PERMISSION_SCOPE_GLOBAL · commands that start with 'make'", "始终允许")
+        ] {
+            let more = option("2", label, .acceptMore, hint: hint)
+            XCTAssertEqual(OptionWords.action(more), name)
+            if hint.count > 1 { XCTAssertTrue(OptionWords.meaning(more)?.contains(hint) == true) }
+            let p = prompt("p", options: [more])
+            XCTAssertFalse(AnswerGate.fits(.option("2"), picture(p)))
+            XCTAssertTrue(AnswerGate.fits(.option("2"), picture(p, asking: more)))
+        }
+        let label = String(repeating: "Yes, but only on Friday ", count: 15)
+        let other = option("2", label, .acceptMore, hint: "Specific scope")
+        XCTAssertNil(OptionWords.action(other))
+        XCTAssertEqual(OptionWords.label(other), label)
+        XCTAssertEqual(OptionWords.meaning(other), "Specific scope")
     }
 }

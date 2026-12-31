@@ -21,6 +21,13 @@ import Observation
     @ObservationIgnored private var settled: (ids: Set<String>, through: Int64)?
     @ObservationIgnored private(set) var changedFrom: Int?
     private(set) var revision = 0
+    // Output can change without changing a single field of the row.
+    private var detailSnapshot = 0
+    @ObservationIgnored private var detailUpdates: [String: Int] = [:]
+    subscript(detail id: String) -> Int {
+        access(keyPath: \.[detail: id])
+        return max(detailSnapshot, detailUpdates[id] ?? 0)
+    }
     /// What waits for the end of the turn does not count: nobody has read it, and this turn is not about it.
     var hasUser: Bool { _ = revision; return users > 0 }
 
@@ -91,7 +98,7 @@ import Observation
     @ObservationIgnored private var page: (nonce: String, readers: [UUID: CheckedContinuation<Bool, Never>], timer: LinkTimer)?
     @ObservationIgnored private var details: [String: (item: String, resume: CheckedContinuation<ItemDetail, Error>, timer: LinkTimer)] = [:]
     @ObservationIgnored private var pictures: [String: (resume: CheckedContinuation<Data, Error>, timer: LinkTimer)] = [:]
-    @ObservationIgnored private var workerDetails: [String: (worker: String, resume: CheckedContinuation<WorkerDetail, Error>, timer: LinkTimer)] = [:]
+    @ObservationIgnored private var workerDetails: [String: (worker: String, previous: WorkerDetail?, resume: CheckedContinuation<WorkerDetail, Error>, timer: LinkTimer)] = [:]
     /// Questions with one answer that only the asker reads, by nonce.
     @ObservationIgnored private var questions: [String: (asked: PhoneMessage, answer: String, resume: CheckedContinuation<HostMessage, Error>, timer: LinkTimer)] = [:]
     /// The newest item of the record each time when a turn had ended. A message that is written then begins the next one.
@@ -141,6 +148,12 @@ import Observation
 
     var request: FeedRequest { needsPictures || cursor == nil ? FeedRequest(id: id) : FeedRequest(id: id, gen: gen, cursor: cursor) }
     var canAskPictures: Bool { store?.abilities.contains("feed.picture") == true || store?.isDemo == true }
+
+    /// A historical notice belongs to this Mac even after another has come to the front.
+    var usageMac: AppStore? {
+        guard let store, store.readsUsage || !store.usage.isEmpty || store.card(id)?.agent == .claude else { return nil }
+        return store
+    }
     var loading: Bool { isStale || page != nil || !details.isEmpty || !workerDetails.isEmpty || !questions.isEmpty }
     var expectsLargeReply: Bool { loading || !pictures.isEmpty }
 
@@ -252,6 +265,11 @@ import Observation
         send(.submit, afterStop: true)
     }
 
+    var hasRefusedFile: Bool {
+        guard let store else { return false }
+        return store.files(in: id).contains { store.desk.problems[$0.id] != nil }
+    }
+
     /// Not before the running turn has ended. The Mac waits for that, not the phone.
     @discardableResult func sendLater() -> Bool {
         send(.submit, afterStop: false, later: true) != nil
@@ -261,6 +279,9 @@ import Observation
         if !afterStop { store?.snags?.button([id, mode.rawValue].hashValue) }
         guard let store, waiting == nil, !isComposing, store.draftTarget(in: id) == .same else { return nil }
         let files = store.files(in: id), reading = store.desk.reading[id] ?? []
+        if afterStop, hasRefusedFile || FileRules.issue(files) != nil { return nil }
+        let card = store.card(id)
+        if mode == .submit, FileRules.inlineIssue(files, text: draft, limit: afterStop || later ? card?.nextMessageLimit : card?.messageLimit) != nil { return nil }
         guard !draft.isEmpty || !files.isEmpty || !reading.isEmpty,
               accepts(afterStop ? .interrupt : later ? .later : mode == .fill ? .fill : .message) else { return nil }
         var item = OutgoingItem(id: id, text: draft, mode: mode, madeAt: store.clock.now.linkMilliseconds)
@@ -302,6 +323,10 @@ import Observation
         guard Set(files.map(\.id)) == waiting.selection, draft == waiting.item.text, !isComposing,
               store.draftTarget(in: id) == .same, !store.uncertainDraft(in: id) || waiting.item.duplicateRisk == true else {
             return cancelPreparation("内容或会话变了，已取消发送")
+        }
+        let card = store.card(id), next = waiting.item.afterStop == true || waiting.item.later == true
+        if waiting.item.mode == .submit, FileRules.inlineIssue(files, text: draft, limit: next ? card?.nextMessageLimit : card?.messageLimit) != nil {
+            return cancelPreparation()
         }
         self.waiting = nil
         enqueue(waiting.item, files, store)
@@ -611,7 +636,7 @@ import Observation
         }
     }
 
-    func workerDetail(_ id: String) async throws -> WorkerDetail {
+    func workerDetail(_ id: String, since previous: WorkerDetail? = nil) async throws -> WorkerDetail {
         guard let store, store.canRequest(self.id) else { throw LinkIssue.disconnected }
         guard !id.isEmpty, unavailable == nil,
               crew?.workers.contains(where: { $0.id == id }) == true ||
@@ -621,8 +646,9 @@ import Observation
         let nonce = UUID().uuidString
         return try await withCheckedThrowingContinuation { resume in
             let timer = store.clock.after(12) { [weak self] in self?.reject(nonce, issue: .timeout) }
-            workerDetails[nonce] = (id, resume, timer)
-            store.write(PhoneMessage(type: "crew.detail", id: self.id, worker: id, nonce: nonce))
+            let held = offers("crew.detail.rev") ? previous : nil
+            workerDetails[nonce] = (id, held, resume, timer)
+            store.write(PhoneMessage(type: "crew.detail", id: self.id, worker: id, logRev: held?.logRev, nonce: nonce))
         }
     }
 
@@ -760,6 +786,14 @@ import Observation
             }
             cursor = nextCursor
             if nextGen != gen { rests = [] }
+            if snapshot {
+                detailUpdates.removeAll()
+                detailSnapshot = revision + 1
+            } else {
+                for row in batch where row.more == true && positions[row.id] != nil {
+                    withMutation(keyPath: \.[detail: row.id]) { detailUpdates[row.id] = revision + 1 }
+                }
+            }
             merge(batch, snapshot: snapshot, sameGeneration: nextGen == gen)
             gen = nextGen
             self.turn = turn
@@ -828,12 +862,21 @@ import Observation
         case "crew.detail":
             guard let nonce = event.nonce, let request = workerDetails[nonce],
                   event.worker == request.worker else { return }
+            if event.unchanged == true {
+                guard let previous = request.previous, let logRev = previous.logRev, event.logRev == logRev else {
+                    reject(nonce, issue: .unavailable)
+                    return
+                }
+                workerDetails[nonce] = nil
+                request.resume.resume(returning: previous)
+                return
+            }
             guard let log = event.log, log.count <= 120, log.allSatisfy({ $0.text.count <= 600 }) else {
                 reject(nonce, issue: .unavailable)
                 return
             }
             workerDetails[nonce] = nil
-            request.resume.resume(returning: WorkerDetail(log: log, report: event.report))
+            request.resume.resume(returning: WorkerDetail(log: log, report: event.report, logRev: event.logRev))
         case "live":
             if turn == .working, let lines = event.lines { live = Array(lines.prefix(3)) }
         default: break

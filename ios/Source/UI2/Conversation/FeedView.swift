@@ -10,6 +10,7 @@ struct FeedView: View {
     @Environment(AppModel.self) private var app
     @Environment(Pane.self) private var pane
     @Environment(\.isCovered) private var isCovered
+    @Environment(\.dynamicTypeSize) private var type
     /// First item that is laid out. nil: only the last few rows, for the first picture.
     @State private var start: String?
     /// How many rows from there. Only while the first picture of an older place is new, nil: all of them.
@@ -126,6 +127,22 @@ struct FeedView: View {
         .onChange(of: memory.found) { toFound() }
         .onChange(of: pane.isShown && !isCovered) { _, visible in if !visible { cancelJump() } }
         .onChange(of: app.router.wantsMessage, initial: true) { _, nonce in want(nonce, in: memory.dealer.deck(chat)) }
+        .onChange(of: app.router.wantsPrompt, initial: true) { _, id in
+            guard id == chat.id, app.router.route.session == chat.id else { return }
+            app.router.wantsPrompt = nil
+            guard card?.state == .needsYou else { return }
+            cancelJump()
+            wanted = nil
+            if memory.worker != nil { memory.worker = nil }
+            if memory.crewOpen { memory.crewOpen = false }
+            // What is only read gives way to the question. What is being written stays.
+            if memory.reading != nil { memory.reading = nil }
+            if memory.changes != nil { memory.changes = nil }
+            if memory.usage != nil { memory.usage = nil }
+            if memory.find.around != nil { memory.find.around = nil }
+            if memory.find.isOpen { memory.find.isOpen = false }
+            memory.keeper.toEnd(animated: false)
+        }
         // The Mac's own list can give it another place.
         .onChange(of: placeOfWanted(deck)) { toWanted() }
     }
@@ -503,6 +520,7 @@ struct FeedView: View {
         guard let wanted else { return }
         let deck = memory.dealer.deck(chat)
         func here() -> Int? {
+            guard self.wanted?.since == wanted.since else { return nil }
             let age = CACurrentMediaTime() - wanted.since
             // Later than this somebody is reading, also without having touched it.
             return age < 3 && FingerWatch.rest > age ? memory.dealer.deck(chat).rows.firstIndex { $0.id == wanted.row } : nil
@@ -526,7 +544,10 @@ struct FeedView: View {
     // MARK: 常用语
 
     /// Decides about the free place. The first letter only takes the row away, so nothing moves for it.
-    private var offersPhrases: Bool { !app.phone.phrases.isEmpty && !chat.isGone && Phrases.fit(card, isWriting: memory.focus.isActive) }
+    /// With very large text and the keyboard one line is left above the editor. It belongs to the answer.
+    private var offersPhrases: Bool {
+        !app.phone.phrases.isEmpty && !chat.isGone && !(type.isAccessibilitySize && memory.focus.isActive) && Phrases.fit(card, isWriting: memory.focus.isActive)
+    }
 
     // MARK: Requests
 
@@ -580,7 +601,10 @@ private struct PhrasePlace: View {
         let isShown = fits && chat.draft.isEmpty && chat.draftTarget == .same && !memory.keeper.isReading
         Color.clear.frame(height: 0).overlay(alignment: .bottom) {
             if isShown {
-                PhraseRow(say: say) { memory.focus.dismiss(); memory.editsPhrases = true }
+                PhraseRow(say: say, insert: { text in
+                    guard Phrases.insert(text, in: chat, for: card, on: app.store.of(chat.id)) else { return }
+                    memory.focus.focus()
+                }) { memory.focus.dismiss(); memory.editsPhrases = true }
                     .fixedSize(horizontal: false, vertical: true)
                     .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { height = $0 }
                     .transition(.opacity)
@@ -647,7 +671,7 @@ private struct FeedTail: View {
                     .padding(.horizontal, -Space.s).padding(.top, 18).id("prompt")
             } else if FeedWords.turn(chat.turn, card, hasRecord: chat.unavailable == nil) == .working, let card {
                 // Without a record the inbox still knows what is going on.
-                LiveRow(lines: chat.unavailable == nil ? chat.live : [card.activity].compactMap { $0 }, since: card.stateAt, frozen: app.frozenAt).padding(.top, Space.m)
+                LiveRow(lines: chat.unavailable == nil ? chat.live : [], activity: card.activity, since: card.stateAt, frozen: app.frozenAt).padding(.top, Space.m)
             } else if let last, !last.isAsk, card?.isPage != true {
                 FeedFooter(at: last.items.last?.at, changed: memory.dealer.latest(chat).map { TurnChanges.key($0, hasMore: chat.hasMore) },
                            showChanges: { memory.changes = last.items.last?.id }, toStart: toStart).padding(.top, Space.m)

@@ -35,12 +35,20 @@ struct ConnectionPanel: View {
                 LinkStoryView(story: story)
                 if let issue = mac.storageIssue { Text(issue).role(.live).foregroundStyle(Tone.bad) }
                 if story.isTrouble, !mac.isDemo {
-                    Button("现在再试一次") { app.reconnect(mac) }.buttonStyle(.pill(.ink)).accessibilityIdentifier("retryLink")
+                    RetryLink(mac: mac)
                 }
                 facts
-                if !mac.isDemo { NodeSignIn(store: mac) }
+                if !mac.isDemo { NodeSignIn(store: mac, macs: app.store) }
                 if mac.isDemo { demo } else { real }
-                Text("Herdr Link \(Self.version)").role(.note).foregroundStyle(Tone.quiet).frame(maxWidth: .infinity)
+                VStack(spacing: Space.xs) {
+                    if !mac.isDemo, let build = mac.macBuild {
+                        let phone = Int(Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "") ?? 0
+                        Text("Mac · \(Words.macBuild(build, newest: app.store.newestBuild(phone: phone)))")
+                            .fixedSize(horizontal: false, vertical: true).accessibilityIdentifier("macBuild")
+                    }
+                    Text("本机 · Herdr Link \(Self.version)")
+                }
+                .role(.note).foregroundStyle(Tone.quiet).frame(maxWidth: .infinity)
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -69,7 +77,7 @@ struct ConnectionPanel: View {
                     .buttonStyle(.fade).accessibilityHint("复制地址")
             }
             if case .online(let route) = mac.link, route.kind == .relay, !mac.isDemo {
-                Text("两台设备在同一个无线局域网里，通常会自己变快。想马上试，在 Mac 的 Herdr Link 里点「测延迟」。").role(.note).foregroundStyle(Tone.quiet)
+                Text("想测延迟，在 Mac 的 Herdr Link 里选「在 Herdr 里打开」，进入「手机」按 T。").role(.note).foregroundStyle(Tone.quiet)
                     .frame(maxWidth: .infinity, alignment: .leading).padding(.top, Space.s)
             }
         }
@@ -96,7 +104,7 @@ struct ConnectionPanel: View {
                 Text(app.store.several ? "忘记 \(app.store.title(mac))？" : "忘记这台 Mac？").role(.section).foregroundStyle(Tone.ink).accessibilityAddTraits(.isHeader)
                 Text("手机上保存的对话\(drafts > 0 ? "、\(drafts) 份草稿" : "")和还没送出的消息会删掉，找不回来。Mac 上的会话照常继续\(app.store.several ? "，别的 Mac 不受影响" : "")。")
                     .role(.live).foregroundStyle(Tone.ink).fixedSize(horizontal: false, vertical: true)
-                Text("以后再连，要重新填写 \(mac.pairedAddress ?? "地址")。Mac 仍然允许这台手机，想收回就在 Mac 的 Herdr Link 里点「撤销授权」。")
+                Text("以后再连，要重新填写 \(mac.pairedAddress ?? "地址")。要收回授权，在 Mac 的 Herdr Link 里选「在 Herdr 里打开」，进入「手机」按 V。")
                     .role(.live).foregroundStyle(Tone.dim).fixedSize(horizontal: false, vertical: true)
             }
             HStack(spacing: Space.s) {

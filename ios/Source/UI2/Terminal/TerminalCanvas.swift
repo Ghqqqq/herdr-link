@@ -9,9 +9,11 @@ import UIKit
     var resized: ((Viewport) -> Void)?
     /// Older output is on the screen.
     var readingChanged: ((Bool) -> Void)?
+    var reachedEnd: (() -> Void)?
     var tapped: (() -> Void)?
     var linkTapped: ((URL) -> Void)?
     var wantsHistory: ((Int) -> Void)?
+    var historyNotice: ((String) -> Void)?
     var wheeled: ((Bool, Int) -> Void)?
     /// A pinch has chosen another size.
     var fontChosen: ((Int) -> Void)?
@@ -57,12 +59,15 @@ import UIKit
     /// Width at which the older output was broken into lines.
     private var historyCols = 0
     private var hasMore = false
+    private var historyLimited = false
+    private var saidLimit = false
     private var isLive = false
     /// The Mac has told at least once what came before.
     private var isKnown = false
     /// More has happened on the Mac than the phone could follow line by line.
     private var isOutdated = true
     private var asked: Date?
+    private var requestedTop: Int?
     private var refreshed: Date?
     /// Lines that left the screen while text was selected.
     private var held: [TerminalRow] = []
@@ -84,7 +89,8 @@ import UIKit
     private let caret = UIView()
     let catcher = CatcherView(frame: .zero)
     private let sizeLabel = UILabel()
-    private var highlight: TerminalSelection?
+    private var highlight: TerminalSelection? { didSet { selectedLink = nil } }
+    private(set) var selectedLink: URL?
     private lazy var handles = [TerminalHandle(isStart: true), TerminalHandle(isStart: false)]
     private lazy var menu = UIEditMenuInteraction(delegate: self)
     private var loupe: UITextLoupeSession?
@@ -121,6 +127,13 @@ import UIKit
     /// Height at the bottom that is covered by the keyboard and extra keys.
     var covered: CGFloat = 0 { didSet { if covered != oldValue { coverChanged(from: oldValue) } } }
     private var fitted: CGSize = .zero
+    private static let wideColumns = 100
+    private var isWide = false
+    private var changingWidth = false
+    private var followsCursor = false
+    private var verticalX: CGFloat?
+    /// In the gap above the keys, outside the rows.
+    weak var widthMark: UIView? { didSet { placeMark() } }
     private var isMoving = false
     private var isReading = false
     private var isPlacing = false
@@ -179,6 +192,7 @@ import UIKit
 
     func close() {
         resized = nil; readingChanged = nil; tapped = nil; linkTapped = nil; wantsHistory = nil; wheeled = nil; fontChosen = nil; menuActions = nil
+        reachedEnd = nil; historyNotice = nil
         catcher.close()
         refresh?.cancel(); linkWork?.cancel(); fitting?.cancel(); leanEnd?.cancel()
         stopGlide()
@@ -190,6 +204,15 @@ import UIKit
     func show(_ frame: TerminalLink.Frame) {
         let before = latest
         latest.apply(frame.bytes, cols: frame.cols, rows: frame.rows, full: frame.full)
+        if latest.cols != before.cols, changingWidth || isReading && isLive {
+            // The history now wraps elsewhere, even if nobody has left the old page.
+            changingWidth = false
+            held = []
+            isKnown = false
+            asked = nil
+            let rows = isReading && latest.cols < historyCols ? Self.deepest : history.count
+            ask(min(Self.deepest, max(384, rows)))
+        }
         let risen = isLive ? latest.risen(from: before) : 0
         if !isLive { goLive() }
         if risen > 0, isKnown, !history.isEmpty || hasMore { held += before.lines.prefix(risen) }
@@ -227,13 +250,16 @@ import UIKit
     /// The connection is gone or the terminal was closed. What was seen stays.
     func goStale() {
         isLive = false
+        requestedTop = nil
+        changingWidth = false
+        followsCursor = false
         isOutdated = true
         accessibilityIdentifier = "terminalLoading"
         dim(true)
     }
 
     /// The row before the screen, for a line that began there.
-    var rowAbove: TerminalRow? { history.last?.cells }
+    var rowAbove: TerminalRow? { historyCols == latest.cols ? history.last?.cells : nil }
     /// Nothing is missing between the older output and the screen.
     var knowsAbove: Bool { isKnown && !isOutdated && (!history.isEmpty || !hasMore) }
 
@@ -288,38 +314,111 @@ import UIKit
         isPlacing = false
     }
 
+    /// Find the same passage after a resize. A reader may be halfway through
+    /// a long line. Keep the character that was at the left of that row.
+    private func reflowShift(to next: [HistoryLine]) -> Int? {
+        guard isReading, historyCols > 0, historyCols != latest.cols else { return nil }
+        let visible = firstReadable - first - movedWhileHidden
+        guard history.indices.contains(visible) else { return nil }
+        let bottom = min(history.count, visible + max(1, Int(opening / ink.cell.height)))
+        var start = visible
+        while start > 0, history[start - 1].cells.runsInto(history[start].cells, cols: historyCols) { start -= 1 }
+        // A blank or a repeated heading tells little. Try the next visible line.
+        while start < bottom {
+            let row = max(visible, start)
+            var end = row
+            while end + 1 < history.count, history[end].cells.runsInto(history[end + 1].cells, cols: historyCols) { end += 1 }
+            let text = history[start...end].map(\.text).joined()
+            let offset = history[start..<row].reduce(0) { $0 + $1.text.utf8.count }
+            if !text.isEmpty, let match = historyRow(text, offset: offset, in: next) { return min(visible, row - match) }
+            start = end + 1
+        }
+        return nil
+    }
+
+    private func historyRow(_ text: String, offset: Int, in next: [HistoryLine]) -> Int? {
+        // Most lines can be ruled out without making cells for the whole history.
+        var found: Int?
+        for index in next.indices where !next[index].plain.isEmpty {
+            let part = next[index].plain
+            guard text.hasPrefix(part) || part.hasPrefix(text) else { continue }
+            if index > 0, next[index - 1].cells.runsInto(next[index].cells, cols: latest.cols) { continue }
+            var last = index, match = index, joined = next[index].text
+            while last + 1 < next.count, next[last].cells.runsInto(next[last + 1].cells, cols: latest.cols) {
+                last += 1
+                if joined.utf8.count <= offset { match = last }
+                joined += next[last].text
+                if joined.utf8.count > text.utf8.count { break }
+            }
+            guard joined == text else { continue }
+            guard found == nil else { return nil }
+            found = match
+        }
+        return found
+    }
+
     func showHistory(_ lines: [String], hasMore: Bool, limit: Int) {
         asked = nil
+        let risen = requestedTop.map { max(0, top - $0) } ?? 0
+        requestedTop = nil
         isOutdated = false
         isKnown = true
         self.hasMore = hasMore
+        // A shorter reply can also be an earlier request still on its way.
+        // Stop when asking for more no longer brings any, or at the deepest request.
+        historyLimited = hasMore && (limit >= Self.deepest || lines.count < limit && lines.count <= history.count)
+        if !historyLimited || lines.count != history.count { saidLimit = false }
+        defer { if historyLimited, isReading, !isSuspended { nearTop(contentOffset.y) } }
         let incoming = lines.suffix(Self.longest)
         if historyCols == latest.cols, incoming.count == history.count,
            zip(history, incoming).allSatisfy({ $0.plain == $1 }) { return }
         var next = incoming.map(HistoryLine.init(plain:))
+        let reflow = reflowShift(to: next)
         // Lines that the phone has seen itself keep their colours. Find where both overlap.
-        // With another width every long line breaks elsewhere, and nothing can be compared.
+        // After a resize only the reading position carries over.
         let known = historyCols == latest.cols ? history : []
         historyCols = latest.cols
         var shift: Int?
         if !known.isEmpty, !next.isEmpty {
-            let probe = known.indices.suffix(40).filter { !known[$0].text.isEmpty }
-            search: for index in probe.reversed() {
+            // If many rows have moved, also look near the top at request time.
+            let earlier = risen >= 40 ? Array(known.indices.dropLast(risen).suffix(7)) : []
+            let probe = earlier + known.indices.suffix(40)
+            search: for index in probe.reversed() where !known[index].text.isEmpty {
                 for place in next.indices.reversed() where next[place].matches(known[index]) {
                     let reach = min(6, index, place)
                     if (0...reach).allSatisfy({ next[place - $0].matches(known[index - $0]) }) { shift = index - place; break search }
                 }
             }
         }
-        var sameEnd = false
+        var sameEnd = false, newerEnd = false
         if let shift {
-            sameEnd = shift + next.count == known.count
+            let end = shift + next.count
+            var matches = true
             for place in next.indices where known.indices.contains(place + shift) {
                 let old = known[place + shift]
                 if next[place].plain == old.plain { next[place] = old }
                 else if next[place].text == old.text { next[place].cells = old.cells }
-                else { sameEnd = false }
+                else { matches = false }
             }
+            // A frame can overtake the history sample. Keep just the rows it
+            // scrolled off after the last line common to both readings.
+            if matches, end < known.count, end >= known.count - risen {
+                next += known[end...]
+            }
+            // A selection still shows the rows in held. Count them only once,
+            // when the selection ends, even if the sample includes some of them.
+            let overlap = end - known.count
+            if matches, overlap > 0, overlap <= held.count,
+               zip(next.suffix(overlap), held).allSatisfy({ $0.text == $1.text }) {
+                next.removeLast(overlap)
+            }
+            sameEnd = matches && shift + next.count == known.count
+            newerEnd = matches && end > known.count
+        }
+        if risen > 0, !known.isEmpty, !sameEnd, !newerEnd {
+            isOutdated = true
+            refreshSoon()
+            return
         }
         if !sameEnd {
             if highlight != nil { clearSelection() }
@@ -331,7 +430,8 @@ import UIKit
             trim()
         } else {
             history = next
-            if let shift { move(by: shift) }
+            if let distance = shift ?? reflow { move(by: distance) }
+            trim()
         }
         redraw()
     }
@@ -359,6 +459,7 @@ import UIKit
     func requestHistory(_ lines: Int) {
         if isSuspended { deferredHistory = lines; return }
         deferredHistory = nil
+        requestedTop = isLive && isKnown ? top : nil
         wantsHistory?(lines)
     }
 
@@ -415,9 +516,25 @@ import UIKit
         }
     }
 
-    private func fit() {
+    func setWide(_ wide: Bool) {
+        guard wide != isWide else { return }
+        isWide = wide
+        changingWidth = isLive && isOnStage && latest.cols != fittedColumns
+        followsCursor = false
+        verticalX = nil
+        if shown.cols == Self.wideColumns { redraw() }
+        tellSize()
+    }
+
+    private var fittedColumns: Int { isWide ? Self.wideColumns : ink.columns(in: fitted.width) }
+
+    private func tellSize() {
         guard fitted != .zero else { return }
-        resized?(Viewport(cols: ink.columns(in: fitted.width), rows: ink.rows(in: fitted.height)))
+        resized?(Viewport(cols: fittedColumns, rows: ink.rows(in: fitted.height)))
+    }
+
+    private func fit() {
+        tellSize()
         // A keyboard that has moved to another screen forgets that suggestions are not wanted.
         if catcher.isFirstResponder { catcher.reloadInputViews() }
     }
@@ -452,13 +569,19 @@ import UIKit
         guard fitted != .zero else { return }
         isPlacing = true
         let height = ink.cell.height
-        let page = CGSize(width: bounds.width, height: CGFloat(history.count) * height + max(CGFloat(shown.rows) * height, opening))
+        // Until a matching picture arrives, the old one still fits as before.
+        let width = isWide && shown.cols == Self.wideColumns ? max(bounds.width, ink.x(shown.cols)) : bounds.width
+        let page = CGSize(width: width, height: CGFloat(history.count) * height + max(CGFloat(shown.rows) * height, opening))
         if movedWhileHidden != 0 {
             if isReading || isMoving { contentOffset.y -= CGFloat(movedWhileHidden) * height }
             movedWhileHidden = 0
         }
         if contentSize != page { contentSize = page }
+        if width == bounds.width, contentOffset.x != 0 { contentOffset.x = 0 }
+        else if !isMoving, contentOffset.x > width - bounds.width { contentOffset.x = width - bounds.width }
         if !isReading, !isMoving { contentOffset.y = rest }
+        if followsCursor { revealCursor() }
+        if widthMark != nil { placeMark() }
         isPlacing = false
         if linksNow { links = findLinks() }
         else if !frameOnly || shown.lines != previous { findLinksSoon() }
@@ -521,7 +644,7 @@ import UIKit
             row.show(number, cells,
                      links: live ? liveLinks(number - top) : nil,
                      chosen: highlight?.columns(in: number, count: cells.count), ink: ink)
-            let frame = CGRect(x: 0, y: y(number), width: bounds.width, height: height)
+            let frame = CGRect(x: 0, y: y(number), width: contentSize.width, height: height)
             if row.frame != frame { row.frame = frame }
             if row.isHidden { row.isHidden = false }
         }
@@ -533,6 +656,20 @@ import UIKit
     }
 
     // MARK: Cursor
+
+    func followCursor() {
+        guard isWide else { return }
+        followsCursor = true
+        revealCursor()
+    }
+
+    private func revealCursor() {
+        guard contentSize.width > bounds.width, isLive, shown.showsCursor, !isReading, !isMoving, highlight == nil else { return }
+        let left = ink.x(shown.cursor.col), right = ink.x(shown.cursor.col + 1)
+        let room = ink.x(3)
+        if left < bounds.minX { contentOffset.x = max(0, left - room) }
+        else if right > bounds.maxX { contentOffset.x = min(contentSize.width - bounds.width, right + room - bounds.width) }
+    }
 
     private func placeCaret() {
         let point = shown.cursor
@@ -556,16 +693,45 @@ import UIKit
 
     // MARK: Scrolling
 
+    private func placeMark() {
+        guard let widthMark else { return }
+        widthMark.isHidden = !isWide || contentSize.width <= bounds.width
+        guard !widthMark.isHidden else { return }
+        let scale = bounds.width / contentSize.width
+        let left = max(0, min(contentOffset.x, contentSize.width - bounds.width))
+        widthMark.frame = CGRect(x: left * scale, y: 0, width: bounds.width * scale, height: 2)
+    }
+
     func scrollViewWillBeginDragging(_ scrollView: UIScrollView) {
         isMoving = true
+        followsCursor = false
+        if contentSize.width > bounds.width {
+            let speed = panGestureRecognizer.velocity(in: self)
+            verticalX = abs(speed.y) > abs(speed.x) ? contentOffset.x : nil
+        }
         // Somebody wants to read. The Mac may have written more in the meantime.
         if isLive, isOutdated { ask(384) }
     }
 
     func scrollViewDidScroll(_ scrollView: UIScrollView) {
         guard !isSuspended, !isPlacing, bounds.size == fitted else { return }
-        if isMoving { reading(contentOffset.y < rest - 3) }
-        if isMoving, isLive, hasMore, history.count < Self.deepest, contentOffset.y < opening { ask(min(Self.deepest, max(384, history.count) * 3)) }
+        if let verticalX, contentOffset.x != verticalX { contentOffset.x = verticalX }
+        if widthMark != nil { placeMark() }
+        if isMoving {
+            reading(contentOffset.y < rest - 3)
+            nearTop(contentOffset.y)
+        }
+    }
+
+    private func nearTop(_ place: CGFloat) {
+        guard isLive, hasMore else { return }
+        guard place < opening else { saidLimit = false; return }
+        if !historyLimited, history.count < Self.deepest {
+            ask(min(Self.deepest, max(384, history.count) * 3))
+        } else if place <= 0.5, !saidLimit {
+            saidLimit = true
+            historyNotice?("已到手机能显示的最早一行，更早的内容请在 Mac 上查看")
+        }
     }
 
     func scrollViewDidEndDragging(_ scrollView: UIScrollView, willDecelerate: Bool) { if !willDecelerate { stopped() } }
@@ -574,6 +740,7 @@ import UIKit
 
     private func stopped() {
         isMoving = false
+        verticalX = nil
         reading(contentOffset.y < rest - 3)
         guard !isReading else { return }
         if abs(contentOffset.y - rest) > 1, !UIAccessibility.isReduceMotionEnabled { UIView.animate(withDuration: 0.22) { self.redraw() } } else { redraw() }
@@ -583,6 +750,7 @@ import UIKit
         guard value != isReading else { return }
         isReading = value
         readingChanged?(value)
+        if !value { reachedEnd?() }
     }
 
     func toEnd(animated: Bool) {
@@ -593,6 +761,7 @@ import UIKit
         // A long way is shortened, otherwise the page rushes by for seconds.
         if animated, rest - contentOffset.y > opening * 3 { contentOffset.y = rest - opening * 1.5 }
         isMoving = false
+        verticalX = nil
         reading(false)
         if animated { UIView.animate(withDuration: 0.3, delay: 0, options: [.curveEaseOut, .allowUserInteraction]) { self.redraw() } } else { setContentOffset(contentOffset, animated: false); redraw() }
     }
@@ -613,7 +782,11 @@ import UIKit
     private var leanEnd: Task<Void, Never>?
 
     override func gestureRecognizerShouldBegin(_ recognizer: UIGestureRecognizer) -> Bool {
-        if recognizer === panGestureRecognizer { return !turnsWheel || contentSize.height > opening + 1 }
+        if recognizer === panGestureRecognizer {
+            if !turnsWheel || contentSize.height > opening + 1 { return true }
+            let speed = panGestureRecognizer.velocity(in: self)
+            return contentSize.width > bounds.width && abs(speed.x) > abs(speed.y)
+        }
         if let pan = recognizer as? UIPanGestureRecognizer {
             let speed = pan.velocity(in: self)
             return turnsWheel && abs(speed.y) > abs(speed.x)
@@ -703,7 +876,7 @@ import UIKit
 
     // MARK: Taps, links, size
 
-    private func point(at place: CGPoint) -> TerminalPoint {
+    func point(at place: CGPoint) -> TerminalPoint {
         TerminalPoint(row: first + Int((place.y / ink.cell.height).rounded(.down)), col: max(0, Int(place.x / ink.cell.width)))
     }
 
@@ -713,7 +886,7 @@ import UIKit
         #if DEBUG
         linkSearches += 1
         #endif
-        return TerminalLinks.find(in: shown.lines)
+        return TerminalLinks.find(in: shown.lines, clipped: true)
     }
 
     private func findLinksSoon() {
@@ -730,12 +903,33 @@ import UIKit
     }
 
     func link(at point: TerminalPoint) -> URL? {
-        let low = max(first, point.row - 6), high = min(end, point.row + 7)
-        guard low < high else { return nil }
+        linkHit(at: point, nearby: true)?.url
+    }
+
+    private func linkHit(at point: TerminalPoint, nearby: Bool) -> (url: URL, selection: TerminalSelection)? {
+        guard let row = line(point.row) else { return nil }
+        let cols = shown.cols
+        let reach = TerminalLinks.searchCells / cols + 1
+        let limit = min(end, point.row + reach + 1)
+        var low = point.row, high = point.row + 1
+        var head = row, tail = row
+        while low > max(first, point.row - reach), let previous = line(low - 1), previous.runsInto(head, cols: cols) {
+            head = previous
+            low -= 1
+        }
+        while high < limit, let next = line(high), tail.runsInto(next, cols: cols) {
+            tail = next
+            high += 1
+        }
         let rows = (low..<high).compactMap(line)
         // A finger is wider than a letter.
-        let found = TerminalLinks.find(in: rows, cols: shown.cols)
-        for col in [0, -1, 1, -2, 2] { if let hit = found.first(where: { $0.contains(TerminalPoint(row: point.row - low, col: point.col + col)) }) { return hit.url } }
+        let found = TerminalLinks.find(in: rows, cols: cols, clipped: high == limit)
+        for col in nearby ? [0, -1, 1, -2, 2] : [0] {
+            guard let hit = found.first(where: { $0.contains(TerminalPoint(row: point.row - low, col: point.col + col)) }),
+                  let start = hit.spans.first, let end = hit.spans.last else { continue }
+            return (hit.url, TerminalSelection(from: .init(row: low + start.row, col: start.cols.lowerBound),
+                                               to: .init(row: low + end.row, col: end.cols.upperBound)))
+        }
         return nil
     }
 
@@ -776,16 +970,22 @@ import UIKit
 
     // MARK: Selection
 
+    func select(at point: TerminalPoint) -> Bool {
+        guard let line = line(point.row) else { return false }
+        let hit = linkHit(at: point, nearby: false)
+        highlight = hit?.selection ?? TerminalSelection.word(at: point, in: line)
+        selectedLink = hit?.url
+        placeRows(); placeHandles()
+        return true
+    }
+
     @objc private func longPress(_ recognizer: UILongPressGestureRecognizer) {
         let place = recognizer.location(in: self)
         switch recognizer.state {
         case .began:
-            guard let line = line(point(at: place).row) else { return }
-            let word = TerminalSelection.word(at: point(at: place), in: line)
+            guard select(at: point(at: place)) else { return }
             Haptic.tick.play()
-            highlight = word
             loupe = UITextLoupeSession.begin(at: place, fromSelectionWidgetView: nil, in: self)
-            placeRows(); placeHandles()
         case .changed: extend(to: place, moving: false)
         case .ended:
             loupe?.invalidate(); loupe = nil
@@ -798,27 +998,32 @@ import UIKit
     }
 
     private var slide: CADisplayLink?
-    private var slideSpeed: CGFloat = 0
+    private var slideSpeed = CGVector.zero
     private var finger: CGPoint = .zero
     private var movesStart = false
 
     /// Moves one end of the selection. Near the edge the page follows.
-    private func extend(to place: CGPoint, moving start: Bool) {
+    func extend(to place: CGPoint, moving start: Bool) {
         guard var selection = highlight else { return }
-        finger = CGPoint(x: place.x, y: place.y - contentOffset.y)
+        followsCursor = false
+        finger = CGPoint(x: place.x - contentOffset.x, y: place.y - contentOffset.y)
         movesStart = start
         var point = point(at: place)
         point.row = min(end - 1, max(first, point.row))
         let half = place.x / ink.cell.width - CGFloat(point.col) >= 0.5
-        if start { selection.from = min(TerminalPoint(row: point.row, col: point.col + (half ? 1 : 0)), TerminalPoint(row: selection.to.row, col: max(0, selection.to.col - 1))) }
-        else { selection.to = max(TerminalPoint(row: point.row, col: point.col + (half ? 1 : 0)), TerminalPoint(row: selection.from.row, col: selection.from.col + 1)) }
+        point.col = min(shown.cols, point.col + (half ? 1 : 0))
+        if start { selection.from = min(point, TerminalPoint(row: selection.to.row, col: max(0, selection.to.col - 1))) }
+        else { selection.to = max(point, TerminalPoint(row: selection.from.row, col: selection.from.col + 1)) }
         if selection != highlight {
             highlight = selection
             placeRows(); placeHandles()
         }
         loupe?.move(to: place, withCaretRect: CGRect(x: ink.x(start ? selection.from.col : selection.to.col), y: y(start ? selection.from.row : selection.to.row), width: 2, height: ink.cell.height), trackingCaret: false)
-        slideSpeed = finger.y < 36 ? -(36 - finger.y) * 9 : finger.y > opening - 36 ? (finger.y - opening + 36) * 9 : 0
-        if slideSpeed == 0 { stopSliding() } else if slide == nil {
+        func speed(_ distance: CGFloat, _ length: CGFloat) -> CGFloat {
+            distance < 36 ? (distance - 36) * 9 : distance > length - 36 ? (distance - length + 36) * 9 : 0
+        }
+        slideSpeed = CGVector(dx: contentSize.width > bounds.width ? speed(finger.x, bounds.width) : 0, dy: speed(finger.y, opening))
+        if slideSpeed == .zero { stopSliding() } else if slide == nil {
             let link = CADisplayLink(target: self, selector: #selector(slideStep))
             link.add(to: .main, forMode: .common)
             slide = link
@@ -828,10 +1033,14 @@ import UIKit
     private func stopSliding() { slide?.invalidate(); slide = nil }
 
     @objc private func slideStep(_ link: CADisplayLink) {
-        let next = contentOffset.y + slideSpeed * CGFloat(link.targetTimestamp - link.timestamp)
-        contentOffset.y = max(0, min(contentSize.height - opening, next))
+        slideSelection(by: CGFloat(link.targetTimestamp - link.timestamp))
+    }
+
+    func slideSelection(by time: CGFloat) {
+        let next = CGPoint(x: contentOffset.x + slideSpeed.dx * time, y: contentOffset.y + slideSpeed.dy * time)
+        contentOffset = CGPoint(x: max(0, min(contentSize.width - bounds.width, next.x)), y: max(0, min(contentSize.height - opening, next.y)))
         reading(contentOffset.y < rest - 3)
-        extend(to: CGPoint(x: finger.x, y: finger.y + contentOffset.y), moving: movesStart)
+        extend(to: CGPoint(x: finger.x + contentOffset.x, y: finger.y + contentOffset.y), moving: movesStart)
     }
 
     private func placeHandles() {
@@ -876,9 +1085,16 @@ import UIKit
         menu.dismissMenu()
         keepHeld()
         redraw()
+        if !isReading { reachedEnd?() }
     }
 
     var hasSelection: Bool { highlight != nil }
+
+    var selectedLinkText: String? {
+        guard let selectedLink else { return nil }
+        guard let file = MacFile(url: selectedLink) else { return selectedLink.absoluteString }
+        return file.path + (file.line.map { ":\($0)" } ?? "") + (file.column.map { ":\($0)" } ?? "") + file.tail
+    }
 
     var selectedText: String {
         guard let highlight else { return "" }
@@ -889,7 +1105,10 @@ import UIKit
     }
 
     func copySelection() {
-        let text = selectedText
+        copyText(selectedText)
+    }
+
+    private func copyText(_ text: String) {
         guard !text.isEmpty else { return }
         UIPasteboard.general.string = text
         Haptic.tick.play()
@@ -910,7 +1129,7 @@ import UIKit
     }
 
     override func canPerformAction(_ action: Selector, withSender sender: Any?) -> Bool {
-        action == #selector(paste(_:)) && isLive && UIPasteboard.general.hasStrings
+        action == #selector(paste(_:)) && isLive
     }
 
     override func paste(_ sender: Any?) {
@@ -921,9 +1140,10 @@ import UIKit
     private func showMenu() {
         guard let highlight else { return }
         let from = y(highlight.from.row)
-        let middle = highlight.from.row == highlight.to.row ? (ink.x(highlight.from.col) + ink.x(highlight.to.col)) / 2 : bounds.width / 2
+        let middle = highlight.from.row == highlight.to.row ? (ink.x(highlight.from.col) + ink.x(highlight.to.col)) / 2 : bounds.midX
+        let x = max(bounds.minX, min(bounds.maxX, middle))
         let visible = max(contentOffset.y + 40, min(contentOffset.y + opening - 40, from))
-        menu.presentEditMenu(with: UIEditMenuConfiguration(identifier: nil, sourcePoint: CGPoint(x: middle, y: visible)))
+        menu.presentEditMenu(with: UIEditMenuConfiguration(identifier: nil, sourcePoint: CGPoint(x: x, y: visible)))
     }
 
     // MARK: VoiceOver reads line by line
@@ -937,14 +1157,16 @@ import UIKit
     }
 
     /// Lines in the opening, as text.
-    private var readable: [String] {
+    private var readableRows: [TerminalRow] {
         let height = ink.cell.height
-        let low = max(first, first + Int((contentOffset.y / height).rounded())), high = min(end, first + Int(((contentOffset.y + opening) / height).rounded(.down)))
+        let low = firstReadable, high = min(end, first + Int(((contentOffset.y + opening) / height).rounded(.down)))
         guard low < high else { return [] }
-        var rows = (low..<high).map { line($0)?.text ?? "" }
-        while rows.last?.isEmpty == true { rows.removeLast() }
+        var rows = (low..<high).map { line($0) ?? [] }
+        while rows.last?.text.isEmpty == true { rows.removeLast() }
         return rows
     }
+
+    private var readable: [String] { readableRows.map(\.text) }
 
     private var firstReadable: Int { max(first, first + Int((contentOffset.y / ink.cell.height).rounded())) }
 
@@ -959,7 +1181,7 @@ import UIKit
     }
 
     func accessibilityFrame(forLineNumber lineNumber: Int) -> CGRect {
-        UIAccessibility.convertToScreenCoordinates(CGRect(x: 0, y: y(firstReadable + lineNumber), width: bounds.width, height: ink.cell.height), in: self)
+        UIAccessibility.convertToScreenCoordinates(CGRect(x: bounds.minX, y: y(firstReadable + lineNumber), width: bounds.width, height: ink.cell.height), in: self)
     }
 
     func accessibilityPageContent() -> String? { readable.joined(separator: "\n") }
@@ -967,21 +1189,32 @@ import UIKit
     /// One opening up or down, for the menu and for VoiceOver.
     func page(older: Bool) {
         if turnsWheel { wheeled?(older, max(1, shown.rows - 2)); return }
-        if isOutdated, isLive { ask(384) }
-        let place = max(0, min(rest, contentOffset.y + (older ? -1 : 1) * (opening - ink.cell.height)))
+        let step = max(ink.cell.height, opening - ink.cell.height)
+        let place = max(0, min(rest, contentOffset.y + (older ? -step : step)))
         reading(place < rest - 3)
-        setContentOffset(CGPoint(x: 0, y: place), animated: !UIAccessibility.isReduceMotionEnabled && !UIAccessibility.isVoiceOverRunning)
+        // A reply can prepend lines before a scroll animation reaches its target.
+        let animate = window != nil && !(older && hasMore && place < opening) && !UIAccessibility.isReduceMotionEnabled && !UIAccessibility.isVoiceOverRunning
+        setContentOffset(CGPoint(x: contentOffset.x, y: place), animated: animate)
+        if older { nearTop(place) }
+        if isOutdated, isLive { ask(384) }
     }
 
     /// Everything that is in the opening, for “拷贝画面”.
-    var visibleText: String { readable.joined(separator: "\n") }
+    var visibleRowsText: String { readable.joined(separator: "\n") }
+
+    var visibleText: String {
+        let rows = readableRows
+        guard let last = rows.last else { return "" }
+        let selection = TerminalSelection(from: .init(row: 0, col: 0), to: .init(row: rows.count - 1, col: last.count))
+        return TerminalSelection.text(Array(rows.enumerated()), selection, cols: shown.cols)
+    }
 
     override func accessibilityActivate() -> Bool { tapped?(); return true }
 
     override func accessibilityScroll(_ direction: UIAccessibilityScrollDirection) -> Bool {
         guard direction == .up || direction == .down else { return false }
         page(older: direction == .down)
-        UIAccessibility.post(notification: .pageScrolled, argument: isReading ? "较早的内容" : "最新的画面")
+        if !saidLimit || direction == .up { UIAccessibility.post(notification: .pageScrolled, argument: isReading ? "较早的内容" : "最新的画面") }
         return true
     }
 }
@@ -989,7 +1222,10 @@ import UIKit
 extension TerminalCanvas: @preconcurrency UIEditMenuInteractionDelegate {
     func editMenuInteraction(_ interaction: UIEditMenuInteraction, menuFor configuration: UIEditMenuConfiguration, suggestedActions: [UIMenuElement]) -> UIMenu? {
         guard highlight != nil else { return nil }
-        let own = [UIAction(title: "拷贝") { [weak self] _ in self?.copySelection() }, UIAction(title: "全选") { [weak self] _ in self?.chooseAll() }]
+        var own = [UIAction(title: "拷贝") { [weak self] _ in self?.copySelection() }, UIAction(title: "全选") { [weak self] _ in self?.chooseAll() }]
+        if let selectedLinkText {
+            own.insert(UIAction(title: "拷贝链接") { [weak self] _ in self?.copyText(selectedLinkText) }, at: 0)
+        }
         // Pasting comes from the system, because then iOS does not ask for permission.
         return UIMenu(children: own + suggestedActions + (menuActions?(selectedText) ?? []))
     }
@@ -997,9 +1233,9 @@ extension TerminalCanvas: @preconcurrency UIEditMenuInteractionDelegate {
     func editMenuInteraction(_ interaction: UIEditMenuInteraction, targetRectFor configuration: UIEditMenuConfiguration) -> CGRect {
         guard let highlight else { return .null }
         let area = CGRect(x: highlight.from.row == highlight.to.row ? ink.x(highlight.from.col) : 0, y: y(highlight.from.row),
-                          width: highlight.from.row == highlight.to.row ? ink.x(highlight.to.col) - ink.x(highlight.from.col) : bounds.width,
+                          width: highlight.from.row == highlight.to.row ? ink.x(highlight.to.col) - ink.x(highlight.from.col) : contentSize.width,
                           height: CGFloat(highlight.to.row - highlight.from.row + 1) * ink.cell.height)
-        let visible = area.insetBy(dx: 0, dy: -14).intersection(CGRect(x: 0, y: contentOffset.y, width: bounds.width, height: opening))
+        let visible = area.insetBy(dx: 0, dy: -14).intersection(CGRect(origin: contentOffset, size: CGSize(width: bounds.width, height: opening)))
         return visible.isNull ? .null : visible
     }
 }

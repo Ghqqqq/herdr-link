@@ -95,6 +95,7 @@ final class LocalTunnel: @unchecked Sendable {
     #if DEBUG
     private var starts = 0
     var listeners: (ports: Set<UInt16>, attempts: Int) { queue.sync { (Set(doors.keys), starts) } }
+    func isListening(_ port: UInt16) -> Bool { queue.sync { doors[port]?.isOpen == true } }
     #endif
 
     // MARK: Control
@@ -178,6 +179,16 @@ final class LocalTunnel: @unchecked Sendable {
             guard keeps != on else { return }
             keeps = on
             if on { tend() } else { dropSpares() }
+        }
+    }
+
+    /// Use the connection prepared before the tap, without replacing it.
+    func fileOnly() {
+        queue.async { [self] in
+            keeps = false
+            letGo()
+            sweep()
+            while spares.count > 1 { spares.removeLast().link.cancel() }
         }
     }
 

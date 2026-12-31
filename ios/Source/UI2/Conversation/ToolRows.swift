@@ -12,7 +12,7 @@ struct ActivityRow: View {
         let open = memory.isOpen(key)
         VStack(alignment: .leading, spacing: 0) {
             if FeedWords.isBare(items) {
-                line.frame(maxWidth: .infinity, minHeight: Size.touch, alignment: .leading).padding(.vertical, -5)
+                line.frame(maxWidth: .infinity, minHeight: Size.touch, alignment: .leading)
             } else {
                 FoldLine(open: open) {
                     memory.dealer.keep(items[0].id)
@@ -122,7 +122,7 @@ struct ToolStep: View {
             words
             Spacer(minLength: Space.s)
             if item.state == .failed { Text(retried ? "重试成功" : "失败").role(.note).foregroundStyle(retried ? Tone.quiet : Tone.bad) }
-            if item.state == .cancelled { Text("没有运行").role(.note).foregroundStyle(Tone.quiet) }
+            if item.state == .cancelled { Text("没有完成").role(.note).foregroundStyle(Tone.quiet) }
             if item.state == .running { MarkView(mark: .working) }
             if item.more == true, !alone { Chevron(open: memory.isOpen(key)) }
         }
@@ -197,7 +197,10 @@ struct DetailView: View {
         switch memory.detail(item, in: chat) {
         case .diff(let diff, let isPart):
             if diff.rows.isEmpty { note("没有可以显示的改动") }
-            else { DiffView(diff: diff, isPart: isPart) { memory.reading = Reading(title: item.label ?? "改动", kind: .diff(diff), isPart: isPart) } }
+            else {
+                let read = { (raw: Bool) in memory.reading = Reading(title: item.label ?? "改动", kind: .diff(diff), isPart: isPart, rawDiff: raw) }
+                DiffView(diff: diff, isPart: isPart, select: { read(true) }, open: { read(false) })
+            }
         case .output(let text, let preview, let isPart):
             if text.isEmpty { note("没有输出") } else {
                 output(preview, (isPart ? "看收到的" : "看全部") + (preview.hidden > 0 ? " \(preview.lines) 行" : isPart ? "部分" : ""), isPart: isPart) {
@@ -205,10 +208,10 @@ struct DetailView: View {
                 }
             }
         case .long(let page):
-            let open = { memory.reading = Reading(title: page.isDiff ? item.label ?? "改动" : "输出", kind: .pages(PagedText(item: item, first: page))) }
+            let read = { (raw: Bool) in memory.reading = Reading(title: page.isDiff ? item.label ?? "改动" : "输出", kind: .pages(PagedText(item: item, first: page)), rawDiff: raw) }
             switch page.content {
-            case .diff(let diff): DiffView(diff: diff, isLong: true, open: open)
-            case .output(let text): output(OutputText.Preview(text, end: page.tail), "分页看全部", open: open)
+            case .diff(let diff): DiffView(diff: diff, isLong: true, select: { read(true) }, open: { read(false) })
+            case .output(let text): output(OutputText.Preview(text, end: page.tail), "分页看全部") { read(false) }
             }
         case .failed(let reason):
             HStack(spacing: Space.s) {
@@ -239,6 +242,9 @@ struct DetailView: View {
                     }
                     .role(.diff).foregroundStyle(Tone.dim).padding(.horizontal, Space.m).padding(.vertical, 10)
                 }
+                if isPart {
+                    Text("只收到开头，结尾没有传来").role(.note).foregroundStyle(Tone.dim).padding(.horizontal, Space.m).padding(.vertical, Space.xs)
+                }
                 if preview.isCut || isPart {
                     Text(key).role(.liveStrong).foregroundStyle(Tone.ink)
                         .frame(maxWidth: .infinity, minHeight: Size.touch).hairline(.top)
@@ -249,7 +255,8 @@ struct DetailView: View {
             .clipShape(RoundedRectangle.soft(Radius.code))
         }
         .buttonStyle(FadeStyle(pressed: 0.7))
-        .accessibilityLabel(preview.isLong ? "很长的输出" : "输出，\(preview.lines) 行").accessibilityHint("打开全部").accessibilityIdentifier("output-\(item.id)")
+        .accessibilityLabel(preview.isLong ? "很长的输出" : "输出，\(preview.lines) 行")
+        .accessibilityHint(isPart ? "只收到开头，查看收到的部分" : "打开全部").accessibilityIdentifier("output-\(item.id)")
     }
 }
 
@@ -275,7 +282,7 @@ struct EditRow: View {
                         memory.toggle(key, steps: items)
                         if !isList { memory.load(items[0], from: chat) }
                     } label: { line }
-                } else { HStack(spacing: Space.s) { line }.frame(maxWidth: .infinity, minHeight: Size.touch, alignment: .leading).padding(.vertical, -5) }
+                } else { HStack(spacing: Space.s) { line }.frame(maxWidth: .infinity, minHeight: Size.touch, alignment: .leading) }
             }
             .accessibilityIdentifier("edit-\(id)")
             if open {

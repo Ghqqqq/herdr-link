@@ -1,5 +1,11 @@
 import SwiftUI
 
+extension Macs {
+    func newestBuild(phone: Int) -> Int {
+        all.reduce(phone) { max($0, $1.macBuild?.number ?? 0) }
+    }
+}
+
 /// The settings of the home on the Mac, in its own words and order.
 struct MacLook: Codable, Equatable {
     struct Choice: Codable, Hashable, Identifiable {

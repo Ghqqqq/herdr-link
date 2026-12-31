@@ -54,7 +54,7 @@ struct PairingScreen: View {
                 LinkStoryView(story: story, isLarge: true)
                 VStack(spacing: Space.s) {
                     if story.isTrouble {
-                        Button("现在再试一次") { app.reconnect() }.buttonStyle(.pill(.ink)).accessibilityIdentifier("retryLink")
+                        RetryLink(mac: app.store.front)
                     }
                     Button("改地址") {
                         address = app.store.pairedAddress ?? address
@@ -96,7 +96,7 @@ struct PairingScreen: View {
         VStack(alignment: .leading, spacing: Space.l) {
             VStack(alignment: .leading, spacing: Space.xs) {
                 Text("连接你的 Mac").role(.hero).accessibilityAddTraits(.isHeader)
-                Text("在 Mac 的菜单栏打开 Herdr Link，允许这台手机，再把面板上 100 开头的地址填到这里。").role(.live).foregroundStyle(Tone.dim)
+                Text(LinkStory.setup).role(.live).foregroundStyle(Tone.dim)
                     .fixedSize(horizontal: false, vertical: true)
             }
             MacAddressField(address: $address, problem: problem ?? app.store.storageIssue, focused: $focused, connect: connect)
@@ -105,7 +105,7 @@ struct PairingScreen: View {
                 Button("连接", action: connect).buttonStyle(.pill(.ink)).disabled(PairingInput.now(address).address == nil).accessibilityIdentifier("connect")
                 Button("先看演示") { app.startDemo(latency: 300) }.buttonStyle(.pill(.raised)).accessibilityIdentifier("demo")
             }
-            Text("两台设备要登录同一个 Tailscale 账号。允许后，这台手机可以操作 Mac 上的终端，只连接你自己的 Mac。").role(.note).foregroundStyle(Tone.quiet)
+            Text("先打开手机上的 Tailscale App，和 Mac 登录同一个账号。允许后，这台手机可以操作 Mac 上的终端，只连接你自己的 Mac。").role(.note).foregroundStyle(Tone.quiet)
                 .fixedSize(horizontal: false, vertical: true)
         }
     }

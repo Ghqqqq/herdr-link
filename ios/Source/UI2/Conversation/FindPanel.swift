@@ -68,7 +68,7 @@ struct FindPanel: View {
     private var field: some View {
         HStack(spacing: Space.s) {
             Image(systemName: "magnifyingglass").font(.system(size: 17, weight: .medium)).foregroundStyle(Tone.dim).accessibilityHidden(true)
-            TextField("找你和助手说过的话", text: $find.query, prompt: Text("你和助手说过的话").font(TextRole.live.font).foregroundStyle(Tone.quiet))
+            TextField("找你和助手说过的话", text: $find.query, prompt: Text("你和助手说过的话").font(TextRole.live.font).foregroundStyle(Tone.hint))
                 .role(.said).autocorrectionDisabled().textInputAutocapitalization(.never).submitLabel(.search).focused($isWriting)
                 .onSubmit { find.now() }
                 .accessibilityIdentifier("findField")

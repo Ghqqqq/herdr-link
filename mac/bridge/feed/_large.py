@@ -287,24 +287,26 @@ def _line_exceeds(fd, offset, end, limit):
     return pos < end
 
 
-def _scan_json_line(fd, offset, log_end):
+def _scan_json_line(fd, offset, log_end, *, header=None):
     marker = f"__HERDR_SPAN_{token_hex(8)}_"
     skeleton = bytearray()
     str_buf = bytearray()
     spans = []
-    hasher = sha256()
+    hasher = sha256() if header is None else None
     quoted = escaped = str_large = done = False
     str_start = 0
     pos = offset
     while pos < log_end:
-        chunk = os.pread(fd, min(BLOCK, log_end - pos), pos)
+        chunk = header or os.pread(fd, min(BLOCK, log_end - pos), pos)
+        header = None
         if not chunk:
             return None
         nl = chunk.find(b"\n")
         if nl >= 0:
             chunk = chunk[:nl + 1]
             done = True
-        hasher.update(chunk)
+        if hasher:
+            hasher.update(chunk)
         end = 0
         for quote in re.finditer(b'"', chunk):
             i = quote.start()
@@ -361,7 +363,7 @@ def _scan_json_line(fd, offset, log_end):
         return None
     if not isinstance(row, dict):
         return None
-    return pos - offset, hasher.digest(), row, marker, spans
+    return pos - offset, hasher and hasher.digest(), row, marker, spans
 
 
 def _piece(value, marker, spans):

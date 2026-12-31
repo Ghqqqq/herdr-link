@@ -20,6 +20,7 @@ import SwiftUI
     private(set) var column: Column?
     var query = "" { didSet { if query != oldValue { search() } } }
     var agent: AgentKind? { didSet { if agent != oldValue { search() } } }
+    var week: Range<Int64>? { didSet { if week != oldValue { search() } } }
     private(set) var phase = Phase.ready
     /// Counts how often something else was looked for.
     private(set) var searches = 0
@@ -41,21 +42,31 @@ import SwiftUI
     /// Looks at another Mac, with the same words and the same assistant.
     func look(at mac: AppStore) {
         guard mac !== store else { return }
-        let query = query, agent = agent
+        let query = query, agent = agent, week = week
         clear()
         change(to: mac)
         all.chats = mac.keptHistory
         self.query = query
         self.agent = agent
+        self.week = week
         // Words and assistant ask by themselves.
         if isPlain { fetch() }
     }
 
     var chats: [PastChat] { (found ?? all).chats }
-    private var isPlain: Bool { agent == nil && query.allSatisfy(\.isWhitespace) }
+    private var isPlain: Bool { agent == nil && week == nil && query.allSatisfy(\.isWhitespace) }
+
+    /// Local Mondays. A week can be an hour shorter or longer when the clock changes.
+    nonisolated static func lastWeek(now: Date = Date(), calendar: Calendar = .current) -> Range<Int64>? {
+        var calendar = calendar
+        calendar.firstWeekday = 2
+        guard let end = calendar.dateInterval(of: .weekOfYear, for: now)?.start,
+              let start = calendar.date(byAdding: .weekOfYear, value: -1, to: end) else { return nil }
+        return start.linkMilliseconds..<end.linkMilliseconds
+    }
 
     /// What was looked for when one was opened. Whoever comes back from it goes on with the same list.
-    @ObservationIgnored private var left: (query: String, agent: AgentKind?)?
+    @ObservationIgnored private var left: (query: String, agent: AgentKind?, week: Range<Int64>?)?
 
     /// “/resume” alone. The list of the assistant has over a thousand entries on some Macs, ten at a
     /// time and without a search. With a name behind it the Mac can do it. Pure, tested.
@@ -81,6 +92,7 @@ import SwiftUI
         self.column = column
         query = before?.query ?? words
         agent = kind ?? before?.agent
+        week = before?.week
         // Not after the pause that waits for more letters.
         fetch()
     }
@@ -110,6 +122,7 @@ import SwiftUI
     private func clear() {
         query = ""
         agent = nil
+        week = nil
         task?.cancel()
         all = Listing()
         found = nil
@@ -123,7 +136,7 @@ import SwiftUI
     private func search() {
         refusal = nil
         searches += 1
-        found = isPlain ? nil : Listing(chats: all.chats.filter { $0.matches(query, agent) }, open: all.open)
+        found = isPlain ? nil : Listing(chats: all.chats.filter { week?.contains($0.at) != false && $0.matches(query, agent) }, open: all.open)
         if isPlain, isFresh {
             task?.cancel()
             phase = .ready
@@ -151,23 +164,29 @@ import SwiftUI
     private func fetch(from start: Listing? = nil, after pause: Duration = .zero) {
         task?.cancel()
         phase = .loading
-        task = Task { [query, agent] in
+        task = Task { [query, agent, week] in
             if pause > .zero { try? await Task.sleep(for: pause) }
             var list = start ?? Listing()
-            let enough = list.chats.count + Self.page
+            let enough = max(self.chats.count, list.chats.count + Self.page)
             repeat {
                 guard !Task.isCancelled else { return }
                 // Older bridges send only the terminal. Never give an old
                 // reply the key of a card that arrived while we waited.
                 let before = store.sessions
-                let answer = await store.history(query, agent, after: list.after)
+                let answer: HostMessage?
+                if let week, store.abilities.contains("history.recall") {
+                    answer = await store.ask(PhoneMessage(type: "history.list", limit: Self.page, before: String(week.upperBound),
+                                                          query: String(query.prefix(200)), after: list.after, agent: agent))
+                } else {
+                    answer = await store.history(query, agent, after: list.after)
+                }
                 guard !Task.isCancelled else { return }
                 guard let chats = answer?.chats else {
                     // The Mac does not know this place any more: from the beginning.
                     if start != nil, answer != nil { fetch() } else { phase = .failed }
                     return
                 }
-                for chat in chats where !list.chats.contains(where: { $0.ref == chat.ref }) {
+                for chat in chats where week?.contains(chat.at) != false && !list.chats.contains(where: { $0.ref == chat.ref }) {
                     list.chats.append(chat)
                     if let id = chat.open {
                         if let key = chat.openKey {
@@ -177,12 +196,13 @@ import SwiftUI
                         }
                     }
                 }
-                list.after = answer?.after
+                // Newest first, including on a Mac without the upper bound.
+                if let week, let last = chats.last, last.at < week.lowerBound { list.after = nil }
+                else { list.after = answer?.after }
                 // The first time the Mac knows only some of them. The list grows
                 // with them, but one that is there already never gets shorter.
                 if list.chats.count >= self.chats.count || list.after == nil { take(list) }
             } while list.after != nil && list.chats.count < enough
-            take(list)
             phase = .ready
         }
     }
@@ -198,7 +218,7 @@ import SwiftUI
 
     /// Why one did not open, and what can be done instead.
     struct Refusal: Equatable {
-        enum Way { case again, new, sessions }
+        enum Way { case again, new, list, sessions }
         var chat: PastChat
         var reason: String
         var way: Way
@@ -208,7 +228,10 @@ import SwiftUI
             self.chat = chat
             switch code {
             case "folder_gone": (self.reason, way) = ("它的目录已经不在 Mac 上了，不能接着聊", .new)
-            case "gone": (self.reason, way) = ("Mac 上已经没有这个对话了", .new)
+            // Only its number is gone. The list has just been read again and may well have it.
+            case "gone": (self.reason, way) = ("没能确认是原来那个对话，请在列表里重新选", .list)
+            case "denied": (self.reason, way) = (FolderBrowser.words(.denied), .again)
+            case "waiting": (self.reason, way) = (FolderBrowser.words(.waiting), .again)
             default: (self.reason, way) = reason.map { ($0, .again) } ?? ("没有收到 Mac 的回音。先看看会话列表里有没有它", .sessions)
             }
         }
@@ -226,7 +249,7 @@ import SwiftUI
         if let id = chat.open, let owner = (found ?? all).open[chat.ref], chats.contains(chat),
            let card = store.sessions.first(where: { $0.id == id && $0.agent == owner.agent }),
            card.key == owner.key || card.replaces(owner.key, for: owner.agent) {
-            left = (query, agent)
+            left = (query, agent, week)
             close()
             app.router.open(id)
             return
@@ -254,7 +277,7 @@ import SwiftUI
             var reason: String?
             switch pending.state {
             case .done:
-                left = (query, self.agent)
+                left = (query, self.agent, week)
                 return close()
             case .rejected(let said): reason = said
             case .unknown, .sending: break

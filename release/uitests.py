@@ -1,6 +1,6 @@
 """Runs the screen tests of the iPhone app on several simulators at once.
 
-    python3 release/uitests.py [--build] [--on 17,duo] [--lanes 17=2,duo=3] [--off] [--spare name,...] [Class | Class/test ...]
+    python3 release/uitests.py [--build] [--smoke] [--on 17,duo] [--lanes 17=2,duo=3] [--off] [--spare name,...] [Class | Class/test ...]
 
 Every device kind gets lanes, each lane its own simulator. The tests are dealt
 out by the time they took before, so the lanes end together. Tests that measure
@@ -14,13 +14,18 @@ the next run; --off shuts those down that this run started.
 """
 import argparse
 from concurrent.futures import ThreadPoolExecutor
+import hashlib
 import json
 import os
+from pathlib import Path
 import re
 import signal
 import subprocess
 import sys
 import time
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from package import digest
 
 HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 IOS, LAB = os.path.join(HERE, "ios"), os.path.join(HERE, ".lab", "tmp")
@@ -33,6 +38,7 @@ CACHE = os.path.expanduser("~/Library/Caches/herdr-link")
 BUILT, TREE = (os.path.join(CACHE, k+os.path.basename(HERE)) for k in ("ui-", "tree-"))
 KINDS = {"17": ("iPhone-17", "iPhone-17-Pro"), "duo": ("iPhone-Duo",)}
 FIRST = {"17": "HL-Foundation-17", "duo": "HL-Foundation-Duo"}      # these run what must run alone
+SMOKE = ("InboxUITests/testPairingExplainsARefusalAndGoesOnByItself", "MacsUITests/testAddingNamingAndForgetting")
 USUAL = ("InboxUITests", "AccessUITests", "CloseUITests", "ClearCrewUITests", "ShellUITests", "Shell2UITests", "Shell3UITests",
          "WalkUITests", "WebUITests", "MacsUITests", "AwakeUITests", "PictureUITests", "AskUITests", "DailyUITests",
          "DrawerUITests", "EngineUITests", "FileUITests", "HistoryUITests", "SettingsUITests", "TalkUITests", "TermUITests",
@@ -141,29 +147,47 @@ def run(folder, name, sim, todo, plan):
     return ended, lane.returncode
 
 
+def fingerprint(root):
+    root = Path(root)
+    parts = ["ios/project.yml", "ios/Source", "ios/Resources", "ios/Tests", "ios/UITests", "ios/NodeBridge", "assets"]
+    if (root / "ios/_build/Node").is_dir():
+        parts.append("ios/_build/Node")
+    return hashlib.sha256("".join(digest(root / part) for part in parts).encode()).hexdigest()
+
+
 def main():
     p = argparse.ArgumentParser()
     p.add_argument("--build", action="store_true")
-    p.add_argument("--on", default="17,duo")
+    p.add_argument("--smoke", action="store_true", help="pairing and adding a Mac on Duo")
+    p.add_argument("--on")
     p.add_argument("--lanes", default="17=2,duo=3")
     p.add_argument("--off", action="store_true")
     p.add_argument("--spare", default="", help="names of simulators to leave alone, with commas")
     p.add_argument("names", nargs="*")
     a = p.parse_args()
+    if a.smoke:
+        if a.names or a.on not in (None, "duo"):
+            p.error("--smoke runs its own two tests on Duo")
+        a.on, a.names = "duo", SMOKE
+    a.on = a.on or "17,duo"
     signal.signal(signal.SIGINT, stop)
     signal.signal(signal.SIGTERM, stop)
     began = time.time()
     folder = os.path.join(LAB, "uitests", time.strftime("%Y%m%d-%H%M%S"))
     os.makedirs(folder)
+    receipt = Path(BUILT) / "screen-build.json"
+    stale = "Screen test build missing or out of date. Run again with --build."
     if a.build:
+        receipt.unlink(missing_ok=True)
         os.makedirs(TREE, exist_ok=True)
-        subprocess.run(["rsync", "-a", "--delete", "--exclude", "_build", "--exclude", "*.xcodeproj",
+        subprocess.run(["rsync", "-ac", "--delete", "--delete-excluded", "--exclude", "_build", "--exclude", "*.xcodeproj",
                         IOS, os.path.join(HERE, "assets"), TREE], check=True)
         source = os.path.join(TREE, "ios")
         node = os.path.join(IOS, "_build", "Node")          # the built-in connection, as in the app that is delivered
         if os.path.isdir(node):
             os.makedirs(os.path.join(source, "_build"), exist_ok=True)
-            subprocess.run(["rsync", "-a", "--delete", node, os.path.join(source, "_build")], check=True)
+            subprocess.run(["rsync", "-ac", "--delete", node, os.path.join(source, "_build")], check=True)
+        copied = fingerprint(TREE)
         subprocess.run(["xcodegen", "generate", "--quiet"], cwd=source, stdin=subprocess.DEVNULL, check=True)
         with open(os.path.join(folder, "build.log"), "w") as f:
             code = subprocess.run(["nice", "-n", "5", "/usr/bin/xcodebuild", "build-for-testing", "-project", "HerdrLink.xcodeproj", "-scheme", "HerdrLink",
@@ -172,8 +196,21 @@ def main():
         if code:
             sys.exit("The build failed, see "+f.name)
         print(f"built in {time.time()-began:.0f} s", flush=True)
-    products = os.path.join(BUILT, "Build", "Products")
-    plan = max((os.path.join(products, n) for n in os.listdir(products) if n.endswith(".xctestrun")), key=os.path.getmtime)
+    products = Path(BUILT) / "Build/Products"
+    plan = max(products.glob("*.xctestrun"), key=os.path.getmtime, default=None)
+    if plan is None:
+        sys.exit(stale)
+    stamp = dict(source=fingerprint(HERE), plan=plan.name, digest=digest(plan))
+    if a.build:
+        if stamp["source"] != copied:
+            sys.exit(stale)
+        receipt.write_text(json.dumps(stamp))
+    else:
+        try:
+            if json.loads(receipt.read_bytes()) != stamp:
+                sys.exit(stale)
+        except (ValueError, OSError):
+            sys.exit(stale)
 
     every, wanted = tests(), a.names or USUAL
     unknown = [n for n in wanted if not any(t == n or t.startswith(n+"/") for t in every)]

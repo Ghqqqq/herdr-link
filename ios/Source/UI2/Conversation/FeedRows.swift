@@ -475,6 +475,8 @@ struct DiffRows: Equatable, Sendable {
         var text: String
         /// Goes on with the line above it.
         var isMore = false
+        /// A continuation has no view of its own once the line no longer wraps.
+        var lineID: Int { id < 0 ? -id / 1_000 : id }
     }
 
     /// The same for lines that break: nothing is left out. In pieces, because one picture has a limit.

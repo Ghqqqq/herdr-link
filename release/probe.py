@@ -1,9 +1,11 @@
 """Read-only Herdr snapshot and disposable v2 worker. Never use the real ledger."""
+from contextlib import contextmanager
 import json
 import os
 from pathlib import Path
 import secrets
 import selectors
+import shutil
 import socket
 import subprocess
 import sys
@@ -41,6 +43,20 @@ def scratch(*, socket_suffix=""):
         parent = Path("/private/tmp")
     parent.mkdir(parents=True, exist_ok=True)
     return Path(subprocess.check_output(["/usr/bin/mktemp", "-d", parent / "XXXXXX"], text=True).strip())
+
+
+@contextmanager
+def temporary(work, keep_failed=False):
+    try:
+        yield work
+    except BaseException:
+        if keep_failed:
+            print("已保留本次失败的构建目录：", work, file=sys.stderr)
+        else:
+            shutil.rmtree(work)
+        raise
+    else:
+        shutil.rmtree(work)
 
 
 def live(p):
@@ -106,6 +122,7 @@ def probe(worker, path, work, panes):
 if __name__ == "__main__":
     if len(sys.argv) != 2 or not LAB_SOCKET.is_socket() or LAB_SOCKET.resolve() != LAB_SOCKET:
         sys.exit("隔离 Herdr 不可用，已停止。")
-    probe(Path(sys.argv[1]).resolve(), LAB_SOCKET, scratch(),
-          rpc(LAB_SOCKET, "session.snapshot")["snapshot"]["panes"])
+    with temporary(scratch()) as work:
+        probe(Path(sys.argv[1]).resolve(), LAB_SOCKET, work,
+              rpc(LAB_SOCKET, "session.snapshot")["snapshot"]["panes"])
     print("隔离 Herdr 已通过桥接握手、收件箱和心跳检查。")

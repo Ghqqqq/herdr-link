@@ -256,6 +256,76 @@ final class TaskUITests: WalkCase {
         XCTAssertEqual(host.launches[0]["text"] as? String, "go on there")
     }
 
+    /// As in the Finder: in, back, by the way above, a new one, and a task where nobody has ever been.
+    func testWalkThroughTheFoldersOfTheMac() {
+        folders()
+        add(a, "Atlas site", in: "~/work/atlas")
+        host.tree = ["~": ["Desktop", "Documents", "Downloads", "Music", "work"], "~/work": ["atlas", "kites", "lumen", "notes 2026"],
+                     "~/work/atlas": ["docs", "src"], "~/work/atlas/src": (1...16).map { "part \($0)" }, "~/work/kites": [], "~/Documents": ["Papers"]]
+        host.closed = ["~/Desktop": "waiting", "~/Downloads": "denied"]
+        start()
+        newTask(in: a)
+        item("taskDraft").enter("begin here")
+        tap("folder")
+        tap("folderBrowse")
+        // It opens where the task would start now.
+        wait("spot-src")
+        shot("walk-atlas", after: 0.5)
+        tap("spot-src")
+        wait("folderFilter").tapAtRest()
+        item("folderFilter").enter("part 1")
+        XCTAssertTrue(eventually(3) { !self.item("spot-part 2").exists && self.item("spot-part 10").exists })
+        shot("walk-found", after: 0.5)
+        tap("folderUp")
+        wait("spot-docs")
+        app.buttons["work"].firstMatch.tapAtRest()
+        wait("spot-kites")
+        shot("walk-work", after: 0.5)
+        tap("spot-kites")
+        XCTAssertTrue(app.staticTexts["里面没有文件夹"].appears(within: 4))
+        tap("folderNew")
+        wait("folderName").enter("spring")
+        shot("walk-new", after: 0.5)
+        tap("folderMake")
+        XCTAssertTrue(eventually(4) { self.item("folderChoose").label.contains("spring") })
+        XCTAssertEqual(host.madeFolders, ["spring"])
+        tap("folderChoose")
+        gone("folderChoose")
+        says("folder", "spring")
+        XCTAssertEqual(text, "begin here")
+        shot("walk-chosen", after: 0.5)
+        tap("startTask")
+        XCTAssertTrue(eventually(6) { self.host.launches.count == 1 })
+        XCTAssertEqual(host.launches[0]["folder"] as? String, "f_w~/work/kites/spring")
+        XCTAssertEqual(host.launches[0]["text"] as? String, "begin here")
+    }
+
+    /// macOS keeps some folders closed, and asks for them on its own screen.
+    func testFoldersThatTheMacKeepsClosed() {
+        folders()
+        add(a, "Atlas site", in: "…/a/long/way/atlas")
+        host.tree = ["~": ["Desktop", "Documents", "Downloads", "work"], "~/Desktop": ["Pictures"]]
+        host.closed = ["~/Desktop": "waiting", "~/Downloads": "denied"]
+        start()
+        tap("newTask")
+        tap("folder")
+        tap("folderBrowse")
+        wait("spot-Desktop")
+        shot("walk-places", after: 0.5)
+        tap("spot-Desktop")
+        XCTAssertTrue(item("folderRetry").appears(within: 4))
+        shot("walk-waiting", after: 0.5)
+        host.closed["~/Desktop"] = nil
+        tap("folderRetry")
+        wait("spot-Pictures")
+        tap("folderPlaces")
+        tap("spot-Downloads")
+        XCTAssertTrue(app.staticTexts.matching(NSPredicate(format: "label CONTAINS '隐私与安全性'")).firstMatch.appears(within: 4))
+        XCTAssertFalse(item("folderChoose").exists)
+        tap("folderUp")
+        wait("folderText")
+    }
+
     /// The folder on the screen is meant from the first letter on, whatever the Mac says about it later.
     func testAFolderDoesNotChangeUnderTheWords() {
         folders()
@@ -301,7 +371,7 @@ final class TaskUITests: WalkCase {
         wait("taskDraft")
         tap("folder")
         wait("folderText")
-        let names = ["First one", "Second one"].map { name in app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH 'folder-' AND label CONTAINS %@", "和「\(name)」")).firstMatch }
+        let names = ["First one", "Second one"].map { name in app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH 'folder-' AND label CONTAINS %@", "同目录 · \(name)")).firstMatch }
         for name in names { XCTAssertTrue(name.appears(within: 4)) }
         settle()
         let before = names.map(\.frame.minY), lumen = item("folder-lumen").frame.minY

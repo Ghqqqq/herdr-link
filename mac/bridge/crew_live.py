@@ -88,6 +88,8 @@ class Live:
         self.cache = crew._Cache()
         self._rooms = []
         self._posts, self._history, self._cursors = {}, {}, {}
+        self._previews = {}
+        self._expanded = {}
         self._revision = self._snapshot = self._sent = self.current_round = None
         for store in self.reader._stores:
             if host == "claude":
@@ -104,6 +106,8 @@ class Live:
         self._rooms.clear()
         self._posts.clear()
         self._history.clear()
+        self._previews.clear()
+        self._expanded.clear()
         self._cursors.clear()
         self.cache.entries.clear()
         self._revision = self._snapshot = self._sent = self.current_round = None
@@ -172,7 +176,7 @@ class Live:
                 events, _, _, commands, touched = crew_agy._turn_data(raw, start, crew._number(raw.get("turnCount")) or 1)
                 evidence, touched = crew_agy._job_evidence(crew_agy._current(raw, events, start), events, commands, touched)
                 if "files" in view.info and raw.get("turnCount", 1) != 1:
-                    view.info["files"] = paths(self.display, touched, raw.get("cwd"))
+                    view.info["files"] = paths(self.display, touched, raw.get("cwd"), confirmed=True)
                 return _evidence(view, evidence)
             if raw.get("id") != p.stem or raw.get("sessionId") != self.conversation:
                 return
@@ -221,8 +225,6 @@ class Live:
             if not view:
                 continue
             history.append((view, index, job.path, None))
-            if "summary" in view.info:
-                worker["summary"] = view.info["summary"]
             for key in ("tokensIn", "tokensOut"):
                 if key in view.info:
                     totals[key] = totals.get(key, 0) + view.info[key]
@@ -233,30 +235,60 @@ class Live:
     def _doing(self, worker):
         """There is room for the command itself, not only for the name of its program as on the phone."""
         if worker["state"] in ("running", "waiting"):
-            last, latest = None, -1
+            last, moved = None, 0
             for view, number, *_ in self._history[worker["id"]]:
-                for (turn, at), row in _timed(view.rows.values()):
-                    if (number or turn) != worker["round"] or at < latest:
-                        continue
-                    if row["kind"] in ("command", "message", "tool", "edit"):
-                        last, latest = row, at
+                if (number or view.action_turn) == worker["round"]:
+                    moved = max(moved, view.moved)
+                    last = view.action or last
                 if (number or worker["round"]) == worker["round"] and view.current:
                     last = view.current
+                    moved = max(moved, last.get("at", 0))
             if last and last["kind"] == "command" and worker["state"] == "running":
                 worker["activity"] = last["text"].strip().split("\n")[0][:300]
             elif last:
                 worker["activity"] = crew._label(last["kind"], last["text"])
             if last and last.get("at"):
                 worker["activityAt"] = last["at"]
+            if moved:
+                worker["movedAt"] = moved // 1000
         return worker
 
-    def _one(self, info):
+    def _preview(self, info):
+        """Keep only the vetted action of an active worker outside the history window."""
+        ident = info["id"]
+        source = self.reader._sources[ident]
+        if isinstance(source, list):
+            job = source[-1]
+            root = job.root or job.path.parents[3]
+            files = self._files[root]
+            index = root / "crew" / self.conversation / "jobs" / (job.id + ".json")
+            stamp = job.path, files.stamp(job.path) if job.path else None, files.stamp(index) if job.root else None
+        elif isinstance(source, Path):
+            stamp = source, self.reader._claude.logs[source].stamp
+        elif self.host == "codex" and ident in source.threads:
+            log = source.native.logs.get(ident)
+            stamp = source.root, log and log.file, log and log.stamp
+        else:
+            prefix, _, key = ident.removeprefix("fugato:").partition("-")
+            path = (source.folder / "jobs" / (key + ".json") if prefix == "job"
+                    else source.root / "conversations" / (key + ".db"))
+            stamp = path, source.cache.entries.get(path, (None,))[0]
+        generation = stamp, info["round"], info["roundAt"]
+        cached = self._previews.get(ident)
+        if not cached or cached[0] != generation:
+            worker = self._doing(self._one(info, preview=True))
+            self._forget(ident)
+            action = {k: worker[k] for k in ("activity", "activityAt", "movedAt", "queued") if k in worker}
+            self._previews[ident] = generation, action
+        return _worker(info) | self._previews[ident][1]
+
+    def _one(self, info, preview=False):
         worker = _worker(info)
         ident = worker["id"]
         source = self.reader._sources[ident]
         history = self._history[ident] = []
         if isinstance(source, list):
-            self._chain(worker, source, history)
+            self._chain(worker, source[-1:] if preview else source, history)
             return worker
         view = None
         if isinstance(source, Path):
@@ -266,8 +298,15 @@ class Live:
             if not log.capture:
                 parent = self.reader._claude.logs[source.parents[1].with_suffix(".jsonl")]
                 tool = self.reader._claude.cache.entries[meta][1]["tool"]
-                log = crew._Transcript(self.conversation, ident, capture=Native(ident, self.display))
+                # A preview loses its visible history, but the next append
+                # can still start at the last verified transcript boundary.
+                log = self._expanded.pop(source, None)
+                if log is None:
+                    log = crew._Transcript(self.conversation, ident, capture=Native(ident, self.display))
                 log.refresh(source, parent.notices.get(ident, []) + parent.notices.get(tool, []))
+                self._expanded[source] = log
+                if len(self._expanded) > 16:
+                    del self._expanded[next(iter(self._expanded))]
             view = log.capture
             def metadata(p):
                 data = crew._json(p)
@@ -328,9 +367,14 @@ class Live:
             if path:
                 self.cache.entries.pop(path, None)
 
+    def _partial(self, ident):
+        if self.host == "codex":
+            log = self.reader._sources[ident].native.logs.get(ident)
+            return log and log.more
+
     def _open(self, ident):
         source = self.reader._sources.get(ident)
-        if source is None:
+        if source is None or self._partial(ident):
             return
         if ident in self._history:
             self._history[ident] = self._history.pop(ident)
@@ -367,16 +411,20 @@ class Live:
         # An append can change just a plan, output or option. The phone's
         # unchanged summary alone is insufficient to decide whether to parse.
         if self.host == "claude":
+            for path in self._expanded.keys() - reader._claude.logs.keys():
+                del self._expanded[path]
             stamps = [s.version for s in reader._stores], [l.stamp for l in reader._claude.logs.values()]
         else:
             stamps = [s.cache.revision for s in reader._stores]
             if self.host == "codex":
-                stamps.extend(l.stamp for s in reader._stores for l in s.native.logs.values())
+                stamps.extend((l.stamp, l.more) for s in reader._stores for l in s.native.logs.values())
         revision = (reader.workers, stamps, rooms, title)
         if revision == self._revision:
             return
         for key in self._history.keys() - reader._sources.keys():
             self._forget(key)
+        for key in self._previews.keys() - reader._sources.keys():
+            del self._previews[key]
         small = len(reader.workers) <= 8
         with ExitStack() as stack:
             roots = {store.root for store in reader._stores}
@@ -384,12 +432,20 @@ class Live:
             workers = []
             for info in reader.workers:
                 ident = info["id"]
+                if self._partial(ident):
+                    # Crew retains the last verified state until it reaches the new tail.
+                    workers.append(next((w for w in self._snapshot["workers"] if w["id"] == ident), _worker(info)))
+                    continue
                 if (small or ident in self._history or info["state"] == "waiting"
                         or (info["state"] == "running" and len(self._history) < _KEPT)):
+                    self._previews.pop(ident, None)
                     worker = self._doing(self._one(info))
                     if not small and len(self._history) > _KEPT:
                         self._forget(ident)
+                elif info["state"] == "running":
+                    worker = self._preview(info)
                 else:
+                    self._previews.pop(ident, None)
                     worker = _worker(info)
                 workers.append(worker)
             self._files = {}
@@ -484,9 +540,11 @@ class Live:
                     else:
                         root, sid, agent = store.root, worker_id, None
                         log = store.native.logs[worker_id]
+                        if log.more:
+                            return result()
                     files = crew._Files(root, stack)
                     if files.stamp(path) == log.stamp:
-                        with files.open(path, 256 * crew._MB) as stream:
+                        with files.open(path, None if self.host == "codex" else 256 * crew._MB) as stream:
                             return native_output(stream, ref, self.display, sid, agent)
             except BAD:
                 break

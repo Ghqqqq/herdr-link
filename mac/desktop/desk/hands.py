@@ -1,9 +1,10 @@
-"""Everything that can take time: Herdr, processes, files. One background thread.
+"""One background thread for Herdr and local work. Folder reads can outlive it.
 
 The input loop asks and goes on. Results come back through a pipe and are taken
 on the loop's own thread, so nothing else in the home needs a lock.
 """
 from collections import deque
+from concurrent.futures import Future
 import os
 import threading
 import time
@@ -14,6 +15,39 @@ class Late(Exception):
 
     def __init__(self):
         super().__init__("late")
+
+
+_reading = set()
+_lock = threading.Lock()
+
+
+def read_folder(key, work, *args):
+    # A volume or permission dialog can wait past the deadline and even past exit.
+    with _lock:
+        if key in _reading or len(_reading) >= 4:
+            raise Late()
+        _reading.add(key)
+    future = Future()
+
+    def run():
+        try:
+            try:
+                value = work(*args)
+            finally:
+                with _lock:
+                    _reading.remove(key)
+        except Exception as error:
+            future.set_exception(error)
+        else:
+            future.set_result(value)
+
+    try:
+        threading.Thread(target=run, name="desk-folder", daemon=True).start()
+    except RuntimeError:
+        with _lock:
+            _reading.remove(key)
+        raise Late() from None
+    return future
 
 
 class Job:
@@ -42,7 +76,7 @@ class Hands:
         return self.reader
 
     def ask(self, name, work, *args, then=None, failed=None, limit=3, label="", again=False, first=False, group="",
-            drop=None):
+            drop=None, directory=None):
         """Run work(*args). A job of the same name that is still open is kept, or with again given up.
 
         group: with again, every open job of this group is given up. first: before all that wait.
@@ -51,6 +85,7 @@ class Hands:
         if self.closed or self.busy(name) and not again:
             return False
         job = Job(name, work, args, then, failed, limit, label, group, drop)
+        job.directory = directory
         if again:
             self.give_up([other for other in self.open if other.group == job.group or other.name == name])
         self.open.append(job)
@@ -103,16 +138,26 @@ class Hands:
                 if self.closed:
                     return
                 job = self.jobs.popleft()
-            ended = self.run(job)
-            with self.bell:             # after closing, the pipe may already belong to somebody else
-                if self.closed:
-                    self.throw(*ended[:2])
-                    return
-                self.done.append(ended)
+            if job.directory is None:
+                self.deliver(self.run(job))
+            else:
                 try:
-                    os.write(self.writer, b".")
-                except OSError:
-                    pass                # already readable
+                    read = read_folder(job.directory, self.run, job)
+                except Late as error:
+                    self.deliver((job, None, error, time.monotonic()))
+                else:
+                    read.add_done_callback(lambda future: self.deliver(future.result()))
+
+    def deliver(self, ended):
+        with self.bell:             # after closing, the pipe may already belong to somebody else
+            if self.closed:
+                self.throw(*ended[:2])
+                return
+            self.done.append(ended)
+            try:
+                os.write(self.writer, b".")
+            except OSError:
+                pass                # already readable
 
     @staticmethod
     def run(job):

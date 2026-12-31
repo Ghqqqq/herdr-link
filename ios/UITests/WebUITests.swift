@@ -492,6 +492,28 @@ final class WebUITests: WalkCase {
         }
     }
 
+    func testLinksInShortAndLongMarkdownTablesOpenBesideTheFile() {
+        let token = lab.share { request in
+            let count = request.path == "/docs/grid.md" ? 9 : 300
+            if request.path == "/docs/guide.md" { return .text("# Right folder") }
+            let link = count == 9 ? "[More](list.md)" : "[Guide](guide.md)"
+            let rows = (1...count).map { "| \($0) | \($0 == 9 ? link : "ok") |" }
+            return .text("| Key | Value |\n|---|---|\n" + rows.joined(separator: "\n"))
+        }
+        host.share = { path in
+            let clean = path.hasPrefix("./") ? String(path.dropFirst(2)) : path
+            return .page(token: token, path: "/" + clean, name: (clean as NSString).lastPathComponent)
+        }
+        talk("See [Grid](docs/grid.md).")
+        open()
+        link("Grid").tap()
+        XCTAssertTrue(labelled("表格，9 行").appears(within: 8))
+        link("More").tap()
+        link("Guide").tap()
+        XCTAssertTrue(labelled("Right folder").appears(within: 8))
+        XCTAssertEqual(host.askedFiles.suffix(2), ["./docs/list.md", "./docs/guide.md"])
+    }
+
     func testMarkdownSourceSwitchAndLogEnd() throws {
         let token = lab.share { request in
             switch request.path {

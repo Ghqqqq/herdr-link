@@ -93,6 +93,70 @@ import WebKit
 
     // MARK: One list
 
+    func testBuildFromWelcomeAndAnOlderPhone() throws {
+        let text = #"{"type":"welcome","features":["feed"],"build":{"version":"3.6.0","number":21,"source":"0123456789ab","tested":true}}"#
+        let welcome = try XCTUnwrap(HostMessage.decode(text))
+        let build = try XCTUnwrap(welcome.build)
+        XCTAssertEqual(build.number, 21)
+        XCTAssertEqual(build.source, "0123456789ab")
+        XCTAssertEqual(Words.macBuild(build, newest: 20), "Herdr Link 3.6.0")
+        XCTAssertEqual(Words.macBuild(build, newest: 21), "Herdr Link 3.6.0")
+        XCTAssertEqual(Words.macBuild(build, newest: 22), "Herdr Link 3.6.0 · 版本较旧，在那台 Mac 上更新后功能才齐")
+        struct Earlier: Decodable { var type: String, features: [String] }
+        let older = try JSONDecoder().decode(Earlier.self, from: Data(text.utf8))
+        XCTAssertEqual(older.type, "welcome")
+        XCTAssertEqual(older.features, ["feed"])
+        let malformed = try XCTUnwrap(HostMessage.decode(#"{"type":"welcome","features":["feed"],"build":42}"#))
+        XCTAssertNil(malformed.build)
+        XCTAssertEqual(malformed.features, ["feed"])
+    }
+
+    func testBuildComparisonFollowsEachMacEvenOffline() async throws {
+        let r = rig(), macs = try await r.both()
+        let first = macs.all[0], second = macs.all[1]
+        XCTAssertEqual(first.macBuild, .legacy)
+        XCTAssertEqual(Words.macBuild(.legacy, newest: 21), "版本较旧，在那台 Mac 上更新后功能才齐")
+        let older = MacBuild(version: "3.6.0", number: 21, source: "abcdef012345")
+        let newer = MacBuild(version: "3.7.0", number: 22, source: "012345abcdef")
+        r.socket(TwoMacs.one).emit(HostMessage(type: "welcome", build: older, features: ["close.clean"]))
+        r.socket(TwoMacs.two).emit(HostMessage(type: "welcome", build: newer))
+        XCTAssertTrue(first.closesSeveral)
+        XCTAssertFalse(second.closesSeveral)
+        XCTAssertEqual(macs.newestBuild(phone: 20), 22)
+        XCTAssertEqual(macs.newestBuild(phone: 23), 23)
+        macs.scene(.background)
+        await r.drain()
+        let again = r.make()
+        await r.drain()
+        XCTAssertEqual(again.all.compactMap(\.macBuild), [older, newer])
+        XCTAssertEqual(again.newestBuild(phone: 20), 22)
+        r.socket(TwoMacs.two).welcome()
+        XCTAssertEqual(again.all[1].macBuild, .legacy)
+        XCTAssertEqual(again.newestBuild(phone: 20), 21)
+        again.forget(again.all[0])
+        XCTAssertEqual(again.newestBuild(phone: 20), 20)
+    }
+
+    func testCacheBeforeBuildNumbersStillLoads() throws {
+        let old = #"{"address":"100.95.2.3","sessions":[],"usage":[],"feeds":{},"abilities":["feed"]}"#
+        let cache = try JSONDecoder().decode(InboxCache.self, from: Data(old.utf8))
+        XCTAssertNil(cache.macBuild)
+        XCTAssertEqual(cache.abilities, ["feed"])
+    }
+
+    func testNoticeUsageStaysWithTheConversation() async throws {
+        let r = rig(), macs = try await r.both()
+        let chat = macs.conversation(macs.sessions[1].id)
+        XCTAssertNil(chat.usageMac)
+        r.socket(TwoMacs.two).emit(HostMessage(type: "welcome", features: ["usage.refresh"]))
+        macs.face(macs.all[1])
+        let selected = try XCTUnwrap(chat.usageMac)
+        macs.face(macs.all[0])
+        XCTAssertTrue(selected === macs.all[1])
+        XCTAssertTrue(chat.usageMac === selected)
+        XCTAssertNil(macs.conversation(macs.sessions[0].id).usageMac)
+    }
+
     func testBothStandInOneListAndKeepTheirNamesApart() async throws {
         let r = rig(), macs = try await r.both()
         XCTAssertEqual(macs.sessions.map(\.title), ["eins", "zwei"])
@@ -101,6 +165,14 @@ import WebKit
         XCTAssertEqual(macs.sessions[0].id, "term_a", "Of the first one everything stays as it was")
         XCTAssertTrue(macs.of(macs.sessions[1].id) === macs.all[1])
         XCTAssertTrue(macs.of("term_a") === macs.all[0])
+    }
+
+    func testAMacIsCalledAfterItsOwner() {
+        for (host, name) in [("annadeMacBook-Pro", "anna"), ("anna的MacBook Air", "anna"), ("Anna’s MacBook Pro", "Anna"), ("bertdeMac-mini", "bert"),
+                             ("Reise-MacBook", "Reise MacBook"), ("Studio-Mac", "Studio Mac"), ("deMacBook", "deMacBook"), ("Claude-MacBook", "Claude MacBook")] {
+            XCTAssertEqual(AppStore.title(of: host), name, host)
+        }
+        XCTAssertEqual(AppStore.title(of: nil), "Mac")
     }
 
     func testOneMacAloneIsAsBefore() async throws {
@@ -447,6 +519,68 @@ import WebKit
         }
     }
 
+    func testPairingAgainKeepsTheNameAndMarksOfARecoveredJournal() async throws {
+        let r = rig(), folder = r.root.appending(path: MacShelf.first), file = folder.appending(path: "phone")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        try Data("?".utf8).write(to: file)
+        let macs = r.make()
+        await r.drain()
+        try macs.pair(TwoMacs.one)
+        await r.drain()
+        let fresh = macs.front
+        fresh.taskDraft = "keep"
+        macs.scene(.background)
+        await r.drain()
+        XCTAssertEqual(try Data(contentsOf: file), Data("?".utf8))
+        let card = r.card(), key = card.readKey(card.key)
+        let old = PhoneRecord(address: TwoMacs.one, name: "desk", read: [key: "old", "term_b": "seen"])
+        try JSONEncoder().encode(old).write(to: file)
+        macs.scene(.active)
+        await r.drain()
+        XCTAssertEqual(macs.all.count, 1)
+        XCTAssertEqual(macs.front.name, "desk")
+        let again = r.make()
+        await r.drain()
+        XCTAssertEqual(again.front.taskDraft, "keep")
+        XCTAssertEqual(again.front.name, "desk")
+        var other = r.card("term_b")
+        other.key = nil
+        r.greet(TwoMacs.one, [card, other])
+        XCTAssertTrue(again.isUnread(again.front.scope + card.id))
+        XCTAssertTrue(again.isUnread(again.front.scope + other.id))
+        await r.drain()
+    }
+
+    func testFailedTwinMergeLeavesTheOriginalJournalIntact() throws {
+        let r = rig(), a = TestDisk(), b = TestDisk()
+        a.record = PhoneRecord(address: TwoMacs.one, name: "desk", read: ["term_a": "old"])
+        b.record = PhoneRecord(address: TwoMacs.one, taskDraft: "keep")
+        b.failWrites = true
+        let macs = onDisks(r, [a, b])
+        XCTAssertEqual(macs.all.count, 1)
+        XCTAssertEqual(macs.front.taskDraft, "keep")
+        XCTAssertEqual(a.record?.name, "desk")
+        XCTAssertEqual(a.record?.read["term_a"], "old")
+        b.failWrites = false
+        macs.scene(.background)
+        XCTAssertEqual(b.record?.name, "desk")
+        XCTAssertEqual(b.record?.read["m1.term_a"], "old")
+        let again = onDisks(r, [a, b])
+        XCTAssertEqual(again.front.name, "desk")
+        XCTAssertEqual(b.record?.read["m1.term_a"], "old")
+    }
+
+    func testNewerTwinKeepsItsChoicesAndFillsEmptyMarks() throws {
+        let r = rig(), a = TestDisk(), b = TestDisk()
+        a.record = PhoneRecord(address: TwoMacs.one, name: "old", read: ["term_a": "seen", "term_b": "before"],
+                               unmarkedKeys: ["conversation codex old"])
+        b.record = PhoneRecord(address: TwoMacs.one, name: "new", read: ["m1.term_a": "", "m1.term_b": "after"])
+        let macs = onDisks(r, [a, b])
+        XCTAssertEqual(macs.front.name, "new")
+        XCTAssertEqual(b.record?.read, ["m1.term_a": "seen", "m1.term_b": "after"])
+        XCTAssertEqual(b.record?.unmarkedKeys, ["conversation codex old"])
+    }
+
     func testANewFolderIsNeverOneThatIsThere() throws {
         let shelf = MacShelf(folders: { [] }, make: { _ in fatalError() }, isTaken: { $0 != "HerdrLink2-mac-12" }, now: { Date(timeIntervalSince1970: 16) })
         XCTAssertEqual(try shelf.next(besides: []), "HerdrLink2-mac-12", "Also when the folders could not be listed")
@@ -488,6 +622,41 @@ import WebKit
         XCTAssertEqual(c.record?.taskDraft, "anderes", "Two texts are never made one")
     }
 
+    func testInterruptedTaskMoveKeepsBothEditsWhenSwitchingOrMoving() throws {
+        for explicit in [false, true] {
+            let r = rig(), a = TestDisk(), b = TestDisk()
+            a.record = PhoneRecord(address: TwoMacs.one, taskDraft: "first", taskID: "task")
+            b.record = PhoneRecord(address: TwoMacs.two)
+            let macs = onDisks(r, [a, b]), launches = Launches(store: macs, defaults: r.defaults)
+            a.failWrites = true
+            launches.turn(to: macs.all[1])
+            a.failWrites = false
+            launches.draft += " edit"
+            r.clock.advance(400)
+            launches.bring(try XCTUnwrap(launches.others.first))
+            XCTAssertEqual(launches.draft, "first")
+            if explicit { launches.move(to: macs.all[1]) } else { launches.turn(to: macs.all[1]) }
+            XCTAssertEqual(launches.draft, explicit ? "first" : "first edit")
+            let cold = onDisks(r, [a, b])
+            let tasks = cold.all.flatMap { [$0.task].compactMap { $0 } + $0.otherTasks }
+            XCTAssertEqual(tasks.map(\.text).sorted(), ["first", "first edit"])
+            XCTAssertEqual(Set(tasks.map(\.id)).count, 2)
+        }
+    }
+
+    func testWalkedFoldersAreClearedWhenLeavingAMacOrForgettingAll() throws {
+        let r = rig(), a = TestDisk(), b = TestDisk()
+        a.record = PhoneRecord(address: TwoMacs.one)
+        b.record = PhoneRecord(address: TwoMacs.two)
+        let macs = onDisks(r, [a, b]), launches = Launches(store: macs, defaults: r.defaults)
+        let other = macs.all[1].scope
+        launches.walked = ["": "~/first", other: "~/second"]
+        launches.leave(macs.front)
+        XCTAssertEqual(launches.walked, [other: "~/second"])
+        launches.forget()
+        XCTAssertTrue(launches.walked.isEmpty)
+    }
+
     func testFolderDiscoveryDoesNotDelayTheFirstRecordOrAllowAnotherPairing() throws {
         let a = Rig(), b = Rig()
         a.disk.record = PhoneRecord(address: TwoMacs.one)
@@ -508,6 +677,143 @@ import WebKit
         XCTAssertEqual(a.sockets.count, 1)
         XCTAssertEqual(b.sockets.count, 1)
         XCTAssertFalse(macs.isLoading)
+    }
+
+    func testWideStartRestoresTheSecondMacInEitherOrder() {
+        for first in [0, 1] {
+            let r = rig(), a = TestDisk(), b = TestDisk()
+            let saved = "m1.term_a", point = ReturnPoint(session: saved, terminal: true, at: r.clock.now, share: 0.6)
+            a.record = PhoneRecord(address: TwoMacs.one)
+            b.record = PhoneRecord(address: TwoMacs.two, focus: saved)
+            a.snapshot = InboxCache(address: TwoMacs.one, sessions: [r.card()], inboxAt: r.clock.now)
+            b.snapshot = InboxCache(address: TwoMacs.two, sessions: [r.card(saved)], inboxAt: r.clock.now)
+            let disks = [a, b]
+            for disk in disks { disk.holdLoad = true }
+            let macs = onDisks(r, disks), app = AppModel(store: macs, options: LaunchOptions([]))
+            app.pane(.inbox).mode = .pair
+            disks[first].finishLoad?()
+            XCTAssertTrue(macs.isLoading)
+            if macs.focus == saved { app.restored(point, now: r.clock.now) }
+            app.router.adapt(to: .pair)
+            disks[1 - first].finishLoad?()
+            XCTAssertFalse(macs.isLoading)
+            app.restored(point, now: r.clock.now)
+            XCTAssertEqual(app.router.route.session, saved)
+            XCTAssertTrue(app.router.route.terminal)
+            XCTAssertEqual(app.router.route.share, 0.6)
+            XCTAssertFalse(app.router.isAutomatic)
+            XCTAssertTrue(macs.front === macs.all[1])
+            app.router.open("term_a")
+            app.restored(point, now: r.clock.now)
+            app.router.adapt(to: .pair)
+            XCTAssertEqual(app.router.route.session, "term_a")
+        }
+    }
+
+    func testBothColumnsChooseTheOldestReachableRequest() async throws {
+        let r = rig(), macs = r.make()
+        await r.drain()
+        try macs.pair(TwoMacs.one)
+        var old = r.card("term_a", "older", .needsYou), new = r.card("term_a", "newer", .needsYou)
+        old.stateAt = r.clock.now.linkMilliseconds - 720_000
+        new.stateAt = r.clock.now.linkMilliseconds - 180_000
+        r.greet(TwoMacs.one, [new])
+        try macs.add(TwoMacs.two)
+        await r.drain()
+        let early = Router(store: macs)
+        early.adapt(to: .pair)
+        XCTAssertEqual(early.route.session, new.id)
+        r.greet(TwoMacs.two, [old])
+        early.follow(macs.sessions)
+        XCTAssertEqual(early.route.session, macs.all[1].sessions.first?.id)
+        early.adapt(to: .single)
+        for reversed in [false, true] {
+            r.socket(TwoMacs.one).inbox([reversed ? old : new])
+            r.socket(TwoMacs.two).inbox([reversed ? new : old])
+            let router = Router(store: macs)
+            let first = try XCTUnwrap(InboxDigest(macs.sessions).waiting.first)
+            XCTAssertEqual(first.title, "older")
+            router.adapt(to: .pair)
+            XCTAssertEqual(router.route.session, first.id)
+            router.adapt(to: .single)
+            let chosen = try XCTUnwrap(macs.sessions.first { $0.id != first.id })
+            router.open(chosen.id)
+            router.follow(macs.sessions)
+            router.adapt(to: .pair)
+            XCTAssertEqual(router.route.session, chosen.id)
+            router.back()
+        }
+        r.socket(TwoMacs.one).closed?(nil)
+        let router = Router(store: macs)
+        router.adapt(to: .pair)
+        XCTAssertEqual(router.route.session, macs.all[1].sessions.first?.id)
+    }
+
+    func testAnAutomaticPreviewStaysAfterTheFirstInboxes() async throws {
+        let r = rig(), macs = try await r.both(), router = Router(store: macs)
+        router.adapt(to: .pair)
+        let preview = try XCTUnwrap(router.route.session)
+        XCTAssertTrue(router.isAutomatic)
+        r.socket(TwoMacs.one).inbox([r.card("term_a", "eins", .needsYou)])
+        router.follow(macs.sessions)
+        XCTAssertEqual(router.route.session, preview)
+        // A reconnect does not start another round of first inboxes.
+        router.adapt(to: .single)
+        r.socket(TwoMacs.one).inbox([r.card()])
+        r.socket(TwoMacs.one).closed?(nil)
+        r.socket(TwoMacs.two).inbox([r.card("term_a", "zwei", .working)])
+        router.adapt(to: .pair)
+        let again = try XCTUnwrap(router.route.session)
+        r.greet(TwoMacs.one, [r.card("another", "older", .needsYou)])
+        XCTAssertTrue(macs.all[0].hasFreshInbox)
+        router.follow(macs.sessions)
+        XCTAssertEqual(router.route.session, again)
+    }
+
+    func testAnEmptyLastInboxAlsoSettlesTheAutomaticPreview() async throws {
+        let r = rig(), macs = r.make()
+        await r.drain()
+        try macs.pair(TwoMacs.one)
+        r.greet(TwoMacs.one, [r.card()])
+        try macs.add(TwoMacs.two)
+        await r.drain()
+        let app = AppModel(store: macs, options: LaunchOptions([]))
+        app.router.adapt(to: .pair)
+        XCTAssertEqual(app.router.route.session, "term_a")
+        // No change of rows for RootView to report.
+        r.greet(TwoMacs.two, [])
+        await r.drain()
+        r.socket(TwoMacs.two).inbox([r.card("term_b", "late", .needsYou)])
+        app.router.follow(macs.sessions)
+        XCTAssertEqual(app.router.route.session, "term_a")
+    }
+
+    func testAnAutomaticPreviewHasTenSecondsForTheLastInbox() async throws {
+        for delay in [9_999, 10_000] {
+            let r = rig(), macs = r.make()
+            await r.drain()
+            try macs.pair(TwoMacs.one)
+            r.greet(TwoMacs.one, [r.card()])
+            try macs.add(TwoMacs.two)
+            await r.drain()
+            r.socket(TwoMacs.two).welcome()
+            let router = Router(store: macs)
+            router.adapt(to: .pair)
+            XCTAssertEqual(router.route.session, "term_a")
+            r.clock.advance(delay)
+            var late = r.card("term_b", "late", .needsYou)
+            late.stateAt = 2
+            r.socket(TwoMacs.two).inbox([late])
+            router.follow(macs.sessions)
+            let other = try XCTUnwrap(macs.all[1].sessions.first?.id)
+            let expected = delay < 10_000 ? other : "term_a"
+            XCTAssertEqual(router.route.session, expected)
+            r.socket(TwoMacs.one).inbox([r.card(), r.card("another", "older", .needsYou)])
+            router.follow(macs.sessions)
+            XCTAssertEqual(router.route.session, expected)
+            XCTAssertTrue(router.isAutomatic)
+            XCTAssertNil(macs.focus)
+        }
     }
 
     func testFirstInboxAppearsWhileTheSecondRecordWaits() async throws {

@@ -48,7 +48,7 @@ CONF = dict(wallpaper=("background-image", "background-image-position", "backgro
 
 NAMES = dict(claude="Claude Code", codex="Codex", agy="Antigravity")
 MODELS = dict(claude=engine.claude_models(), codex=None, agy=[])
-ACCESS = dict(full=("完全放行", "不再询问权限，也信任这个文件夹"), ask=("每次询问", "需要权限时先问你"))
+ACCESS = dict(full=("完全放行", "不再询问权限，也信任这个文件夹"), ask=("按需询问", "按 Mac 上的设置，需要时来问你"))
 FOLLOW = "跟随助手"
 LABELS = dict(wallpaper="壁纸", strength="浓淡", sky="首页天空", icon="Ghostty 图标", fugato="Fugato Live", model="模型", effort="思考深度", access="权限")
 PARTS = ("model", "effort", "access")

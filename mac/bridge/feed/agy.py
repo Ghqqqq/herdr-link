@@ -395,7 +395,14 @@ def _decode(display, idx, kind, status, buf, checksum, detail=False):
         step.items.append(notice("interrupted"))
         step.end = turn, "cancelled"
     elif kind == ERROR or (kind == PLANNER and status in (4, 7)):
-        step.items.append(notice("error"))
+        error = {}
+        if kind == ERROR:
+            try:
+                error["message"] = data.text(1, 2048)
+                error["code"] = data.child(3).text(3, 2048)
+            except FeedUnavailable:
+                pass  # An unfamiliar reason cannot hide the notice.
+        step.items.append(notice("error", error))
     for item in step.items:
         item.setdefault("id", f"{idx}:{item['kind']}")
         if turn:
@@ -490,10 +497,14 @@ class Antigravity(Feed):
         if ids != [(self._path.stem,)]:
             raise FeedUnavailable("no_record")
 
+    @property
+    def has_history(self):
+        return len(self._steps) > _TAIL
+
     def history_changed(self):
         # Only the retained connection can compare these data_version values.
         with _reading():
-            return (len(self._steps) > _TAIL and not self._path.is_symlink()
+            return (self.has_history and not self._path.is_symlink()
                     and identity(self._path.stat()) == self._identity and self._version_now() != self._version)
 
     def _version_now(self):
@@ -787,8 +798,8 @@ class Antigravity(Feed):
             changed = self._changed(cursor)
         if changed is None:
             return None
-        visible, ids = changed
-        self._visible = min(visible, self._visible) if self._last else visible
+        # Only the supplied cursor confirms which pages reached the phone.
+        self._visible, ids = changed
         self.gen = gen
         self._last = self._batch([self._items[k] for k in self._ids[self._visible:] if k in ids])
         return self._last

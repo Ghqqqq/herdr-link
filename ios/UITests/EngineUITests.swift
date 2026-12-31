@@ -192,12 +192,15 @@ final class EngineUITests: WalkCase {
                 check(false)
                 // A second tap at the first one's coordinates must not interrupt the new turn.
                 app.coordinate(withNormalizedOffset: .zero).withOffset(CGVector(dx: before.midX - app.frame.minX, dy: before.midY - app.frame.minY)).tap()
-                let ids = ["addFiles", "dismissKeyboard", "sessionEngine", "slash", "stop", "send"]
+                // With the largest text the words need the place of the shortcuts, at least on the outer screen.
+                let shortcuts = ["sessionEngine", "slash"].filter { size == "L" || item($0).exists }
+                let ids = ["addFiles", "dismissKeyboard"] + shortcuts + ["stop", "send"]
+                if size != "L", position == .outer { XCTAssertEqual(shortcuts, [], name) }
                 let frames = ids.map { wait($0).frame }
                 for frame in frames { XCTAssertGreaterThanOrEqual(min(frame.width, frame.height), 43.5, name) }
                 for (left, right) in zip(frames, frames.dropFirst()) { XCTAssertLessThanOrEqual(left.maxX, right.minX + 0.5, name) }
                 let draft = item("draft").frame
-                XCTAssertGreaterThanOrEqual(item("sessionEngine").frame.minX - draft.minX, size == "L" ? 68 : 44, name)
+                XCTAssertGreaterThanOrEqual(item(shortcuts.first ?? "stop").frame.minX - draft.minX, size == "L" ? 68 : 3 * 53, name)
                 if position == .outer { capture(name) }
                 item("draft").enter(" ")
                 check(false)
@@ -251,7 +254,9 @@ final class EngineUITests: WalkCase {
                     item("draft").tap()
                     wait("dismissKeyboard")
                     settle()
-                    keysStandApart(["addFiles", "dismissKeyboard", "sessionEngine", "slash", "send"], name + "-writing")
+                    keysStandApart(["addFiles", "dismissKeyboard"] + (size == "L" ? ["sessionEngine"] : []) + ["slash", "send"], name + "-writing")
+                    // Three letters of 53 points do not run into the next key.
+                    if size != "L" { XCTAssertGreaterThanOrEqual(item("slash").frame.minX - item("draft").frame.minX, 3 * 50, name) }
                     capture(name + "-writing")
                     guard look == "dark" else { continue }
                     // Higher than one line, both still answer the finger.
@@ -283,13 +288,15 @@ final class EngineUITests: WalkCase {
         for (id, frame) in frames {
             XCTAssertGreaterThanOrEqual(min(frame.width, frame.height), 43.5, "\(id) in \(name)", file: file, line: line)
         }
+        for (left, right) in zip(frames, frames.dropFirst()) {
+            XCTAssertLessThanOrEqual(left.1.maxX, right.1.minX + 0.5, "\(left.0) and \(right.0) in \(name)", file: file, line: line)
+        }
+        // With the largest text the line above the keyboard belongs to the answer.
+        if name.hasSuffix("XXXL-writing") || name.hasSuffix("XXXL-files") { return XCTAssertFalse(item("editPhrases").exists, name, file: file, line: line) }
         // The usual sentences stand above the bar, not on it.
         let above = item("editPhrases").frame
         XCTAssertGreaterThanOrEqual(min(above.width, above.height), 43.5, "editPhrases in \(name)", file: file, line: line)
         XCTAssertLessThanOrEqual(above.maxY, frames[0].1.minY + 0.5, "editPhrases and the bar in \(name)", file: file, line: line)
-        for (left, right) in zip(frames, frames.dropFirst()) {
-            XCTAssertLessThanOrEqual(left.1.maxX, right.1.minX + 0.5, "\(left.0) and \(right.0) in \(name)", file: file, line: line)
-        }
     }
 
     func testNotWithoutTheFeatureOrForAShell() {

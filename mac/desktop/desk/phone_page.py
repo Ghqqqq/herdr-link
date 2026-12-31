@@ -55,6 +55,11 @@ def way_of(facts):
     return route+(f" {ms} 毫秒" if known else "")
 
 
+def primary_online(facts):
+    # phoneOnline counts both identities. Only the chosen one can open SSH.
+    return any(p["id"] == facts.get("chosen") and p["online"] for p in facts["phones"])
+
+
 def standing(link, status):
     """link: the connection to the host, or None. status: what an older host has written to its file."""
     if link is None or not link.online:
@@ -73,6 +78,8 @@ def standing(link, status):
         way = way_of(s)
         return Now("attached", "已连接"+("，"+way if way else ""), "已连接")
     if s.get("enabled"):
+        if s.get("second") and s["second"]["online"] and not primary_online(s):
+            return Now("ready", "仅 App 内置连接在线", "仅 App 在线")
         return (Now("ready", "可以连接，现在没连着", "没连着") if s.get("phoneOnline") else
                 Now("away", "手机不在线", "不在线"))
     if s.get("state") == "NeedsMachineAuth":
@@ -238,10 +245,14 @@ class PhonePage:
         if self.stage != "confirm" or not self.ask or self.link is None or not self.link.online:
             return None
         action, ident = self.ask
+        if action == "second":
+            second = self.facts.get("second")
+            if not second or second["id"] != ident:
+                return None
+            return ("phone", action, ident, second["name"], self.facts.get("address"))
         phone = self.phone(ident) if action == "allow" else self.phone()
         if action == "allow" and (not phone or ident == self.facts.get("chosen")) \
                 or action == "revoke" and not self.facts.get("chosen") \
-                or action == "second" and (self.facts.get("second") or {}).get("id") != ident \
                 or action == "logout" and self.facts.get("state") != "Running":
             return None
         return ("phone", action, ident, phone and (phone["id"], phone["name"], phone["ip"]), self.facts.get("address"))
@@ -397,6 +408,8 @@ class PhonePage:
             return "○", QUIET, "允许过的手机不在这个私网里", ["在手机上打开 Tailscale，登录同一个账号。"], None
         if key == "paused":
             return "■", QUIET, name, ["已暂停。它现在连不进来，授权还在。"], ("继续接入", False)
+        if key in ("ready", "away") and facts.get("second"):
+            return "○", INK if key == "ready" else QUIET, name, [], None
         if key == "away":
             return "○", QUIET, name, ["不在线。在手机上打开 Tailscale。"], None
         if key == "ready":
@@ -412,8 +425,11 @@ class PhonePage:
             rows += words(clean(facts["info"]), room, BAD)
         if facts and not facts.get("available"):
             rows += words("Herdr 现在没有回应，手机打开后看不到会话。", room, BAD)
-        if facts.get("second") and self.now().key in ("ready", "away", "attached"):
-            rows += words("手机 App 的内置连接也允许了。" if facts["second"]["online"] else "手机 App 的内置连接也允许了，现在不在线。", room, QUIET)
+        if facts.get("second") and self.now().key in ("ready", "away", "attached", "paused"):
+            second = facts["second"]
+            primary = "在线" if primary_online(facts) else "现在不在线"
+            app = "在线" if second["online"] else "现在不在线" if second["name"] else "未找到"
+            rows += words(f"Tailscale {primary}，App 内置连接{app}。", room, DIM)
         if self.now().key in ("ready", "attached"):
             said = " ".join(clean(facts.get("check", "")).replace(" ms", " 毫秒").split())
             rows += words(said, room, QUIET) if said else []
@@ -490,6 +506,8 @@ class PhonePage:
                 row += [(dx+n+5, *rest) for dx, *rest in more]
             return rows+block
         else:
+            if facts.get("second") and not primary_online(facts):
+                rows += words("Termius 需要手机上的 Tailscale 在线，请先打开它。", room, LAMP)
             rows += [copying(address, 10)]
             rows[-1].insert(0, (2, "主机", QUIET, False, None, None))
             for label, value in (("端口", "22"), ("用户名", "herdr"), ("密码", "留空，密钥也是")):
@@ -535,13 +553,15 @@ class PhonePage:
             revoke=("撤销这台手机的授权？",
                     ["它会马上断开，也不能再连进来。", "要再用它，得重新允许一次。"], "撤销授权"),
             second=("移除手机 App 的内置连接？",
-                    ["它是 Herdr Link 在手机上自己登录的身份，正在用的话会马上断开。", "手机上 Tailscale App 那条路照旧能用。要再用内置连接，在手机的连接页里重新设一次。"], "移除"),
+                    ["它是 Herdr Link 在手机上自己登录的身份，正在用的话会马上断开。", "手机上 Tailscale 的授权不变。要再用内置连接，在手机的连接页里重新设一次。"], "移除"),
             logout=("让这台 Mac 退出 Tailscale？", ["手机会断开，授权也会撤销。", "要再用手机，得重新登录，再允许一次手机。"], "退出 Tailscale"),
             close=("关闭手机接入？", ["手机现在连着，会马上断开。", "以后只能在这台 Mac 上再打开。"], "关闭接入"))[self.ask[0]]
 
     def subject(self):
         """What has to be read before Y counts: part -> text."""
         action, ident = self.ask
+        if action == "second":
+            return dict(name=self.facts["second"]["name"] or "未找到这台设备", id=ident)
         phone = self.phone(ident) if action == "allow" else self.phone()
         if action in ("logout", "close") or not phone:
             return dict(address="herdr-mac "+self.facts.get("address", ""))

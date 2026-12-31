@@ -1,5 +1,4 @@
 """ScreenDriver attachment pastes and exact editor checks."""
-import asyncio
 import re
 
 import prompts
@@ -13,10 +12,9 @@ IMAGE = re.compile(r"\[Image #([1-9][0-9]*)\] *\Z")
 MEDIA_DRAFT = re.compile(r"已附加 [1-9][0-9]* 个文件(?:\n|$)")
 
 
-def media_draft(agent, mac):
-    # This routes an aside even when the NEW message is text only. The
-    # label alone never authorizes a key: verify the separate row below.
-    return agent == "agy" and mac and MEDIA_DRAFT.match(mac["text"])
+def media_draft(agent, text):
+    # Neither a file count nor an image serial is a copy the phone can keep.
+    return MEDIA_DRAFT.match(text) if agent == "agy" else re.search(r"\[Image #[1-9][0-9]*\]", text)
 
 
 def plan(paths, text):
@@ -91,6 +89,8 @@ class Editor:
             if pictures or prompts.draft(self.agent, view) is not None:
                 self(current, view)
                 return
+            if self.agent == "agy":
+                require(prompts.agy_media(view, override=True) == 0, "bottom")
             require(action.override_seen(self.agent, view, self.part, self.unpadded), "unavailable")
             self.visible = self.prefix + self.part
 
@@ -120,37 +120,6 @@ class Editor:
         await action.empty_editor(p, action.last_draft)
 
 
-async def remove_media(action, p, expected):
-    """agy KeyEscape clears its media list before ordinary Esc handling."""
-    text = expected.partition("\n")[2]
-
-    def match(current, view):
-        action.match_draft(current, view, expected)
-        require(prompts.agy_media(view) and prompts.composer("agy", view) == text, "draft")
-        require(current["agent_status"] in ("idle", "done") and
-                "esc to cancel" not in view.text.rstrip().splitlines()[-1], "draft")
-
-    def inspect(current, view):
-        action.last_draft = prompts.draft("agy", view)
-        require(action.last_draft in (expected, text), "draft")
-        if action.last_draft == text:
-            require(prompts.agy_media(view) == 0, "draft")
-
-    try:
-        action.check_editor = match
-        await action.guarded_write(p, "pane.send_keys", keys=["esc"])
-        action.check_editor = inspect
-        # Only one Escape. A second might cancel a turn or clear text.
-        async with asyncio.timeout(2):
-            while True:
-                await asyncio.sleep(.06)
-                await action.worker.io(action.no_prompt, p)
-                if action.last_draft == text:
-                    return text
-    finally:
-        action.check_editor = None
-
-
 async def send(action, p, mark, text):
     from screen import paste
 
@@ -170,11 +139,7 @@ async def send(action, p, mark, text):
         parts = list(plan(paths, text))
         pictures = any(picture for _, picture in parts)
         if mac and mac["do"] == "aside":
-            old = mac["text"]
-            if media_draft(agent, mac):
-                old = await remove_media(action, p, old)
-            if old:
-                await action.empty_editor(p, old)
+            await action.empty_editor(p, mac["text"])
         elif join:
             def match(current, view):
                 action.match_draft(current, view, mac["text"])

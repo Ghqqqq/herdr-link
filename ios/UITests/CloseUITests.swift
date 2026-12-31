@@ -188,7 +188,7 @@ final class AccessUITests: WalkCase {
         XCTAssertTrue(wait("access").label.contains(value), "It says “\(item("access").label)”", file: file, line: line)
     }
 
-    private func setBack() { if item("access").label.contains("每次询问") { tap("access") } }
+    private func setBack() { if item("access").label.contains("按需询问") { tap("access") } }
 
     func testOneTapChangesItAndItIsKept() {
         launch("--appearance", look, latency: 200)
@@ -204,7 +204,7 @@ final class AccessUITests: WalkCase {
         capture("access-full-\(look)")
         let place = item("startTask").frame
         tap("access")
-        says("每次询问")
+        says("按需询问")
         XCTAssertEqual(item("access").value as? String, "按 Mac 上的设置，需要时来问你")
         XCTAssertEqual(item("startTask").frame, place, "Nothing has moved")
         capture("access-ask-\(look)")
@@ -223,7 +223,7 @@ final class AccessUITests: WalkCase {
     private func says2() {
         tap("agent-claude")
         settle()
-        says("每次询问")
+        says("按需询问")
     }
 
     func testTheQuestionAboutTheFolder() {
@@ -318,6 +318,7 @@ final class ClearCrewUITests: WalkCase {
             item("worker-ito").swipeUp()
         }
         reachable("crewClear")
+        XCTAssertTrue(item("crewClear").label.contains("含 1 个没做完"))
         capture("crew-key-\(look)")
         // One by itself first.
         item("worker-ada").press(forDuration: 1.1)
@@ -333,6 +334,7 @@ final class ClearCrewUITests: WalkCase {
         XCTAssertTrue(item("worker-ito").exists)
         XCTAssertTrue(item("worker-joule").exists)
         XCTAssertFalse(item("crewClear").exists)
+        XCTAssertTrue(item("crewUndo").label.contains("含 1 个没做完"))
         settle()
         capture("crew-after-\(look)")
         XCTAssertEqual(item("crewBar").label, "1 个在跑，1 个在等")
@@ -360,5 +362,9 @@ final class ClearCrewUITests: WalkCase {
         wait("draft", 12)
         settle(2)
         XCTAssertFalse(item("crewBar").exists, "Also after a new start")
+        tap("crewUndo")
+        tap("crewBar")
+        wait("worker-ada")
+        XCTAssertFalse(item("crewUndo").exists)
     }
 }

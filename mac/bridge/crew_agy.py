@@ -6,8 +6,8 @@ import re
 import sqlite3
 import time
 
-from crew import (_ACTIVE, _Cache, _Files, _MB, _QUIET, _answered, _command, _evidence, _gone, _label,
-                  _line, _ms, _number, _report, _reported, _text)
+from crew import (_ACTIVE, _Cache, _Files, _MB, _QUIET, _answered, _asking, _command, _evidence, _gone, _label,
+                  _line, _movement, _ms, _number, _report, _reported, _text)
 from feed import FeedUnavailable, Roots, agy
 from feed._files import valid_id
 from feed._shared import Display, array, obj, string
@@ -101,10 +101,12 @@ def _events(events, start, detail):
                 continue
             finished.add((kind, key))
         log.append(dict(at=at, kind=kind, text=text))
-        if len(log) == (120 if detail else 1):
+        if not detail:
+            return log, _ms(e.get("ts"))
+        if len(log) == 120:
             break
     log.reverse()
-    return log
+    return log, 0
 
 
 def _activity(info, log):
@@ -208,7 +210,7 @@ def _job(job, ident, sid, display, detail, host="antigravity"):
     number = _number(job.get("turnCount")) or 1
     events, first, prompt, commands, files = _turn_data(job, start, number)
     job = _current(job, events, start)
-    log = _events(events, start, detail)
+    log, moved = _events(events, start, detail)
     if detail:
         report = None
         if state not in _ACTIVE:
@@ -232,19 +234,32 @@ def _job(job, ident, sid, display, detail, host="antigravity"):
             info[key] = value
     if (tokens := _number(obj(job.get("usage")).get("totalTokens"))) is not None:
         info["tokens"] = tokens
+    from crew_live_events import current_item, private, question
     pending = obj(job.get("pendingQuestion"))
     if state == "waiting":
         if (_answered(pending, array(job.get("answeredQuestions"))[-100:], events)
                 or (not pending and len(array(job.get("conversationRoots"))) > 1)):
             info["state"] = "running"
-        elif question := _text(pending.get("question"), 500):
-            info["question"] = question
+        elif not private(job) and (text := question(pending).get("text")):
+            info["question"] = text[:500]
+            if details := _asking(pending):
+                info["asking"] = details
     if state not in _ACTIVE:
         if ended := _ms(job.get("completedAt")):
             info["endedAt"] = ended
         if summary := _text(job.get("summary"), 300):
             info["summary"] = summary
     _activity(info, log)
+    if state in _ACTIVE:
+        current = current_item(job, display, job.get("cwd"))
+        if current and current.get("at", start) >= start:
+            info["activity"] = _label(current["kind"], current["text"])
+            info.pop("activityAt", None)
+            if "at" in current:
+                info["activityAt"] = current["at"]
+                moved = max(moved, current["at"])
+        at = max(moved, _ms(pending.get("askedAt") or pending.get("createdAt")))
+        _movement(info, at if at >= start else 0, job.get("status") == "queued")
     owner = obj(job.get("owner"))
     ident = string(owner.get("instanceId"))
     if not re.fullmatch("[a-f0-9]{8,32}", ident):
@@ -455,12 +470,13 @@ class _Store:
                 if info["state"] == "waiting" and expires and time.time_ns() // 1_000_000 >= expires:
                     info = dict(info, state="running")
                     info.pop("question", None)
+                    info.pop("asking", None)
                 if info["state"] in _ACTIVE:
                     if owner not in owners:
                         owners[owner] = _alive(files, self.folder, owner, self.stale)
                     if not owners[owner]:
                         info = dict(info, state="stopped")
-                        for key in ("question", "activity", "activityAt"):
+                        for key in ("question", "asking", "activity", "activityAt"):
                             info.pop(key, None)
                 if ident in verdicts and info.get("endedAt") and verdicts[ident][0] >= info["endedAt"]:
                     info = dict(info, verdict=verdicts[ident][1])
@@ -482,6 +498,8 @@ class _Store:
                     if summary:
                         info["summary"] = summary
                 _activity(info, log)
+                if state == "running" and log:
+                    _movement(info, log[-1]["at"])
                 workers.append(info)
             for path in self.cache.entries.keys() - files.used:
                 del self.cache.entries[path]
@@ -582,7 +600,7 @@ class CodexCrew(AgyCrew):
 
     @property
     def catching_up(self):
-        return any(log.more for store in self._stores for log in store.native.logs.values())
+        return any(s.native.unread or any(log.more for log in s.native.logs.values()) for s in self._stores)
 
     def poll(self):
         thread_ids = set()

@@ -20,15 +20,25 @@ struct ReadingPlace: Equatable {
         /// The first page of something longer.
         case long(ShownPage)
         case failed(String)
+
+        var isShown: Bool {
+            switch self {
+            case .output, .diff, .long: true
+            case .loading, .failed: false
+            }
+        }
     }
 
     @ObservationIgnored private(set) var open: Set<String> = []
-    /// By generation and item: a new generation may use the same id for
-    /// something else.
-    @ObservationIgnored private var details: [String: Detail] = [:]
+    /// Keep only the latest version of each item, even through repeated updates.
+    struct DetailKey: Equatable { var gen: String?; var id: String; var revision: Int }
+    @ObservationIgnored private var details: [String: (key: DetailKey, value: Detail)] = [:]
+    /// Asked for anew while the former words are still shown.
+    @ObservationIgnored private var renewed: [String: DetailKey] = [:]
     private var generation: String?
     /// Something long that is open over the conversation.
     var reading: Reading?
+    var usage: AppStore?
     /// Opening a worker from the list always leaves the selected receipt.
     var selection: WorkerSelection?
     var worker: String? {
@@ -129,35 +139,41 @@ struct ReadingPlace: Equatable {
         return start + quote + "\n"
     }
 
-    static func key(_ item: FeedItem, in chat: Conversation) -> String { (chat.request.gen ?? "") + "/" + item.id }
+    static func key(_ item: FeedItem, in chat: Conversation) -> DetailKey {
+        DetailKey(gen: chat.request.gen, id: item.id, revision: chat[detail: item.id])
+    }
 
-    private subscript(detail key: String) -> Detail? {
+    private subscript(detail key: String) -> (key: DetailKey, value: Detail)? {
         get { access(keyPath: \.[detail: key]); return details[key] }
         set { withMutation(keyPath: \.[detail: key]) { details[key] = newValue } }
     }
 
-    func detail(_ item: FeedItem, in chat: Conversation) -> Detail? { self[detail: Self.key(item, in: chat)] }
+    func detail(_ item: FeedItem, in chat: Conversation) -> Detail? {
+        guard let saved = self[detail: item.id] else { return nil }
+        let key = Self.key(item, in: chat)
+        // A command that still runs says more every second. What it said before stays until the next is here.
+        return saved.key == key || saved.key.gen == key.gen && saved.value.isShown ? saved.value : nil
+    }
 
     /// Drops what was fetched from an earlier record. Rows that are open fetch
     /// their content again.
     func follow(_ gen: String?) {
         guard gen != generation else { return }
         generation = gen
-        let prefix = (gen ?? "") + "/"
-        for key in details.keys where !key.hasPrefix(prefix) { self[detail: key] = nil }
+        for (id, saved) in details where saved.key.gen != gen { self[detail: id] = nil }
     }
 
     /// Fetches output or diff the first time. Shows the row open at once.
     func load(_ item: FeedItem, from chat: Conversation) {
         guard item.more == true else { return }
         // Before anything is awaited: the answer can come after the Mac was forgotten.
-        let gen = chat.request.gen, key = Self.key(item, in: chat), epoch = Purge.epoch
-        follow(gen)
-        switch details[key] {
-        case .loading, .output, .diff, .long: return
-        case .failed, nil: break
-        }
-        self[detail: key] = .loading
+        let key = Self.key(item, in: chat), epoch = Purge.epoch
+        follow(key.gen)
+        let saved = details[item.id]
+        if saved?.key == key {
+            if case .failed = saved?.value {} else { return }
+        } else if renewed[item.id] == key { return }
+        if saved?.value.isShown == true { renewed[item.id] = key } else { self[detail: item.id] = (key, .loading) }
         Task {
             do {
                 let first = chat.pagesBodies ? try await chat.page(of: item) : nil
@@ -169,12 +185,13 @@ struct ReadingPlace: Equatable {
                     let text = OutputText.clean(detail.body)
                     return .output(text, OutputText.Preview(text), isPart: detail.truncated)
                 }.value
-                // The record can be a new one by now.
-                guard chat.request.gen == gen else { return }
-                Motion.expand.run { self[detail: key] = shown }
+                guard Self.key(item, in: chat) == key else { return }
+                renewed[item.id] = nil
+                Motion.expand.run { self[detail: item.id] = (key, shown) }
             } catch {
-                guard chat.request.gen == gen else { return }
-                self[detail: key] = .failed(error.localizedDescription)
+                guard Self.key(item, in: chat) == key else { return }
+                renewed[item.id] = nil
+                self[detail: item.id] = (key, .failed(error.localizedDescription))
             }
         }
     }

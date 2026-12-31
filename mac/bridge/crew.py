@@ -1,6 +1,6 @@
 """Read-only, session-scoped projections of Fugato and Claude subagents."""
 from collections import defaultdict, deque, OrderedDict
-from contextlib import ExitStack
+from contextlib import contextmanager, ExitStack
 from dataclasses import dataclass, field, replace
 from functools import lru_cache
 import json
@@ -152,6 +152,28 @@ def _label(kind, text):
     return _line(text, 160)
 
 
+def _movement(info, at, queued=False):
+    if queued:
+        info["activity"] = "排队中"
+        info.pop("activityAt", None)
+        info.pop("movedAt", None)
+    elif at:
+        info["movedAt"] = at // 1000
+
+
+def _asking(q):
+    details = {}
+    if at := _ms(q.get("askedAt") or q.get("createdAt")):
+        details["at"] = at
+    if expires := _ms(q.get("expiresAt")):
+        details["expiresAt"] = expires
+    if q.get("options"):
+        from crew_live_events import question
+        if options := question(q).get("options"):
+            details["options"] = [label[:120] for label in options[:8]]
+    return details
+
+
 def _decode(data):
     try:
         return obj(json.loads(data))
@@ -226,6 +248,15 @@ class _Files:
         self.dirs = {}
         self.used = set()
 
+    @contextmanager
+    def scoped(self):
+        # Borrow the validated ancestors, release this branch before the next.
+        with ExitStack() as stack:
+            branch = _Files(self.root, stack, self.cache)
+            branch.dirs.update(self.dirs)
+            branch.used = self.used
+            yield branch
+
     def _dir(self, path):
         if path not in self.dirs:
             if path == self.root:
@@ -287,6 +318,11 @@ def _paths(values, display):
     return list(paths)
 
 
+def _completed_edit(item):
+    return (item.get("lifecycle", "completed") == "completed"
+            and item.get("status") in (None, "completed", "success", "applied"))
+
+
 def _edits(job):
     # These are this round's own file-change events, including the compact
     # patch summaries that can survive eviction from the activity window.
@@ -295,8 +331,7 @@ def _edits(job):
             item = obj(raw)
             if item.get("type") not in ("fileChange", "patch", "apply_patch"):
                 continue
-            if (item.get("lifecycle", "completed") != "completed"
-                    or item.get("status") not in (None, "completed", "success", "applied")):
+            if not _completed_edit(item):
                 continue
             yield item.get("path")
             yield from array(item.get("paths"))
@@ -410,7 +445,7 @@ def _result(path, read=_json):
         return result.get("sessionId"), _outcome(result)
 
 
-def _detail_round(job, display, files=None, on_stale=None):
+def _detail_round(job, display, files=None, on_stale=None, now=0):
     # The job may have been replaced or adopted since the last poll. Recheck
     # ownership before loading a report or evaluating any of the activity.
     path = job.path
@@ -443,7 +478,8 @@ def _detail_round(job, display, files=None, on_stale=None):
         workspace = display.path(raw.get("workspaceRoot") or req.get("cwd"))
         root = workspace.rstrip("/") + "/" if workspace else ""
         report["files"] = list(dict.fromkeys(p.removeprefix(root) for p in paths))
-    return _activity(raw, job.info["roundAt"]), report
+    expired = job.expires is not None and job.expires <= now
+    return _activity(raw, job.info["roundAt"], expired), report
 
 
 def _event(e):
@@ -462,8 +498,25 @@ def _event(e):
     return "", ""
 
 
-def _activity(job, start):
+def _activity(job, start, expired=False):
     log = []
+    # The same exchange can be in activity, history and a lingering pending
+    # record. Keep ids local to this round and never join by wording.
+    current = obj(job.get("pendingQuestion") or job.get("question"))
+    questions = [*map(obj, array(job.get("questionHistory"))), current]
+    aliases = {q["callId"]: _question_id(q) for q in questions if string(q.get("callId"))}
+    posted = {}
+
+    def add(kind, text, at, ident=""):
+        key = kind, aliases.get(ident, ident)
+        if ident and key in posted:
+            return posted[key]
+        row = dict(at=at, kind=kind, text=text)
+        log.append(row)
+        if ident:
+            posted[key] = row
+        return row
+
     # Match starts and completions before clipping to the phone's log window.
     pending = defaultdict(deque)
     for raw in array(job.get("activity"))[-500:]:
@@ -477,14 +530,28 @@ def _activity(job, start):
                 pending[key].append(len(log))
             elif e.get("lifecycle") == "completed" and pending[key]:
                 log[pending[key].popleft()] = None
-        log.append(dict(at=_ms(e.get("at")) or start, kind=kind, text=text))
+        ident = string(e.get("questionId") or e.get("callId") or e.get("id")) if kind in ("question", "answer") else ""
+        add(kind, text, _ms(e.get("at") or e.get("ts")) or start, ident)
+    for q in questions:
+        if not q:
+            continue
+        ident = _question_id(q)
+        fallback = _ms(q.get("createdAt")) or _ms(job.get("updatedAt")) or start
+        row = posted.get(("question", ident))
+        if text := _text(q.get("text") or q.get("question")):
+            row = add("question", text, _ms(q.get("askedAt")) or fallback, ident)
+            row["text"] = text  # activity can contain only an excerpt
+        if text := _text(q.get("answer")):
+            add("answer", text, _ms(q.get("answeredAt")) or fallback, ident)
+        if row:
+            if _answered(q):
+                row["resolution"] = "answered"
+            elif (q is current and expired) or _expired(q):
+                row.setdefault("resolution", "expired")
+    for (kind, ident), row in posted.items():
+        if kind == "question" and ("answer", ident) in posted:
+            row["resolution"] = "answered"
     log = [entry for entry in log if entry]
-    for raw in array(job.get("questionHistory")) + [job.get("pendingQuestion")]:
-        q = obj(raw)
-        for key, date, kind in (("text", "askedAt", "question"), ("answer", "answeredAt", "answer")):
-            if text := _text(q.get(key)):
-                at = _ms(q.get(date)) or _ms(q.get("createdAt")) or _ms(job.get("updatedAt")) or start
-                log.append(dict(at=at, kind=kind, text=text))
     log.sort(key=lambda item: item["at"])
     return log[-120:]
 
@@ -503,6 +570,16 @@ def _gone(pid):
 
 def _question_id(q):
     return string(q.get("id") or q.get("questionId") or q.get("callId"))
+
+
+def _expired(q, history=()):
+    if q.get("resolution") in ("expired", "timeout", "timed_out"):
+        return True
+    if key := _question_id(q):
+        asked = _ms(q.get("askedAt") or q.get("createdAt"))
+        return any(_question_id(item) == key and _expired(item)
+                   and _ms(item.get("askedAt") or item.get("createdAt")) >= asked for item in map(obj, history))
+    return False
 
 
 def _answered(q, history=(), activity=()):
@@ -557,6 +634,7 @@ class _Job:
                 info.setdefault("question", self.outcome.question)
         if info["state"] != "waiting":
             info.pop("question", None)
+            info.pop("asking", None)
         if info["state"] not in _ACTIVE:
             info.pop("activity", None)
             info.pop("activityAt", None)
@@ -607,21 +685,33 @@ def _job(path, offset, previous, files=None, *, decode=None, strict=False):
     if state in _ACTIVE:
         pending = job.get("pendingQuestion") or job.get("question")
         q = obj(pending)
+        history = array(job.get("questionHistory"))[-100:]
         question = _text(q.get("text") or q.get("question") or pending, 500)
-        last = max(last, _ms(q.get("askedAt") or q.get("createdAt")), _ms(q.get("answeredAt")))
+        question_at = max(_ms(q.get("askedAt") or q.get("createdAt")), _ms(q.get("answeredAt")))
+        last = max(last, question_at)
         if status == "needs_input":
             pass  # the final report supersedes any in-turn prompt
-        elif _answered(q, array(job.get("questionHistory"))[-100:], array(job.get("activity"))[-500:]):
+        elif _answered(q, history, array(job.get("activity"))[-500:]) or _expired(q, history):
             info["state"] = "running"
         elif question or job.get("phase") == "needs_answer" or state == "waiting":
             info["state"] = "waiting"
             expires = _ms(q.get("expiresAt"))
             if question:
                 info["question"] = question
+            if details := _asking(q):
+                info["asking"] = details
         item = obj(job.get("currentItem"))
         kind, text = _event(item)
-        at = _ms(item.get("at")) or updated
-        last = max(last, at, _ms(obj(next(reversed(array(job.get("activity"))), None)).get("at")))
+        item_at = _ms(item.get("at") or item.get("ts"))
+        at = item_at or updated
+        recent = obj(next(reversed(array(job.get("activity"))), None))
+        recent_at = _ms(recent.get("at") or recent.get("ts"))
+        last = max(last, at, recent_at)
+        # updatedAt can be just a lease renewal, even mid-command.
+        moved = max(recent_at, item_at, question_at)
+        if history:
+            previous_question = obj(history[-1])
+            moved = max(moved, _ms(previous_question.get("answeredAt")), _ms(previous_question.get("askedAt")))
         # currentItem often has only a generic summary such as "shell command".
         # The corresponding activity event has the program or filename.
         if not text:
@@ -638,6 +728,7 @@ def _job(path, offset, previous, files=None, *, decode=None, strict=False):
             kind, text = "tool", "Bash" if kind == "command" else "Edit"
         if text and kind not in ("answer", "question"):
             info.update(activity=_label(kind, text), activityAt=at)
+        _movement(info, moved, status == "queued")
     if ended:
         info["endedAt"] = ended
     lease = _ms(job.get("leaseExpiresAt"))
@@ -1071,6 +1162,7 @@ class _Entry:
     question_at: int | None
     previous_end: int | None
     quiet_stopped: tuple[int, int] | None = None
+    queued: bool = False
 
     def project(self, clock, record):
         job = self.job
@@ -1083,6 +1175,8 @@ class _Entry:
             for key in ("activity", "activityAt", "tools"):
                 if key in record.info:
                     info[key] = record.info[key]
+            if "movedAt" in record.info:
+                info["movedAt"] = max(info.get("movedAt", 0), record.info["movedAt"])
             if question_id and record.question_id and question_id != record.question_id:
                 outcome = replace(outcome, question="")
             elif info["state"] == "waiting" and "endedAt" not in info:
@@ -1090,6 +1184,8 @@ class _Entry:
                     info["state"] = "running"
                 if "question" in record.info:
                     info["question"] = record.info["question"]
+                if "asking" in record.info:
+                    info["asking"] = record.info["asking"] | info.get("asking", {})
                 if expires is None:
                     expires = record.expires
             if quiet is not None:
@@ -1127,6 +1223,10 @@ class _Entry:
                         info["question"] = record.info["question"]
                     else:
                         info.pop("question", None)
+                    if "asking" in record.info:
+                        info["asking"] = record.info["asking"]
+                    else:
+                        info.pop("asking", None)
                     if "endedAt" in record.info:
                         info["endedAt"] = record.info["endedAt"]
         stopped = False
@@ -1142,6 +1242,8 @@ class _Entry:
                 stopped = True
         else:
             self.quiet_stopped = None
+        if self.queued and info["state"] == "running":
+            _movement(info, 0, queued=True)
         # Only the question and inactivity deadlines still need _Job.view.
         return replace(job, info=info, outcome=outcome, pid=None, stopped=stopped, expires=expires,
                        quiet=quiet, question_id=question_id)
@@ -1172,6 +1274,10 @@ def _entry(row, root, sid, ident, offset, previous, now):
         pid = None
     lease_at = _number(row.get("expiresAt"))
     question = obj(row.get("question"))
+    if state == "waiting" and (details := _asking(question)):
+        info["asking"] = details
+    if state == "waiting":
+        _movement(info, _ms(question.get("askedAt")))
     question_at = _number(question.get("expiresAt"))
     question_id = _question_id(question)
     last = max(info["roundAt"], _ms(row.get("updatedAt")), _ms(question.get("askedAt")))
@@ -1202,7 +1308,8 @@ def _entry(row, root, sid, ident, offset, previous, now):
                row["threadId"] if valid_id(row.get("threadId")) else "", run_id,
                info, _Outcome("", None, ""), pid, lease_at, lease, expires,
                round=_number(row.get("round")) or 1, root=root, question_id=question_id, last=last, quiet=quiet)
-    return _Entry(job, directory, question_at, ended if state == "running" else None, quiet_stopped)
+    return _Entry(job, directory, question_at, ended if state == "running" else None, quiet_stopped,
+                  row.get("status") == "queued")
 
 
 class _IndexFiles(_Files):
@@ -1771,6 +1878,8 @@ class _Transcript:
             info["endedAt"] = end
         if state == "running" and self.activity:
             info.update(activity=self.activity, activityAt=self.last)
+        if state == "running":
+            _movement(info, self.last)
         if self.summary:
             info["summary"] = self.summary[:300]
         return info
@@ -1912,10 +2021,8 @@ def _worker(chain, names, verdicts, clock):
                         ("tokens", [j.outcome.tokens for j in chain if j.outcome.tokens is not None])):
         if values:
             info[key] = sum(values)
-    for job in reversed(chain):
-        if job.outcome.summary:
-            info["summary"] = job.outcome.summary
-            break
+    if latest.outcome.summary:
+        info["summary"] = latest.outcome.summary
     finished = latest if info["state"] not in _ACTIVE or "endedAt" in info else (
         chain[-2] if len(chain) > 1 else None)
     if finished:
@@ -1925,7 +2032,7 @@ def _worker(chain, names, verdicts, clock):
     return info, chain
 
 
-def _details(chain, display, on_stale=None, blocked=()):
+def _details(chain, display, on_stale=None, blocked=(), now=0):
     log, report = deque(maxlen=120), None
     latest = max(job.round + n for n, job in enumerate(reversed(chain)))
     for number, job in enumerate(chain, latest - len(chain) + 1):
@@ -1936,7 +2043,7 @@ def _details(chain, display, on_stale=None, blocked=()):
         try:
             with ExitStack() as stack:
                 files = _Files(job.root, stack) if job.root else None
-                events, result = _detail_round(job, display, files, on_stale)
+                events, result = _detail_round(job, display, files, on_stale, now)
         except OSError:
             continue
         log.extend(events)
@@ -2062,7 +2169,7 @@ class Crew:
                             store.discovery.touch(path)
 
                 blocked = {ident for store in self._stores for ident in store.unparsed_index}
-                result = _details(source, self._display, touch, blocked)
+                result = _details(source, self._display, touch, blocked, self._clock.now)
                 if stale:
                     return result
             self._detail = worker_id, result

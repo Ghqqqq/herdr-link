@@ -54,6 +54,7 @@ class Home:
     def __init__(self, root, fake, log):
         self.root, self.fake, self.log = root, fake, log
         self.sock = root / "herdr.sock"
+        self.confirmed = set()
 
     def call(self, method, **params):
         return rpc(self.sock, method, **params)
@@ -70,7 +71,22 @@ class Home:
         s["reference"] = ref
         return s
 
-    def guard(self, session, pane, *, starting=False):
+    def check_replies(self, pid):
+        try:
+            flag = (self.root / "desk-state" / f"replies-{pid}").read_bytes()
+        except FileNotFoundError:
+            if pid in self.confirmed:
+                return
+            try:
+                answer = input("无法检查首页草稿。重开首页会丢失没发出的回复，请先另存。确认继续请输入 y 并回车：")
+            except (EOFError, OSError):
+                answer = ""
+            require(answer.strip().lower() == "y", "已取消，保留原首页。")
+            self.confirmed.add(pid)
+            return
+        require(flag == b"0", "首页有没发出的回复，请先处理草稿再重试。")
+
+    def guard(self, session, pane, *, starting=False, replacing=False):
         members = [p for p in session["panes"] if p["tab_id"] == pane["tab_id"]]
         require(len(members) == 1 and not pane.get("agent") and
                 not any(a.get("pane_id") == pane["pane_id"] for a in session.get("agents", []))
@@ -91,6 +107,8 @@ class Home:
                     proc.get("argv", [])[1:] in ([page] if proc["pid"] == pid else [worker, through])
                     for proc in processes),
                 "首页进程已变化，拒绝关闭。")
+        if replacing:
+            self.check_replies(pid)
         return len(processes) == 2
 
     def plan(self):
@@ -99,7 +117,7 @@ class Home:
         require(len(found) <= 1, "有多个首页，无法安全地确定目标。")
         old = found[0] if found else None
         if old:
-            self.guard(s, old)
+            self.guard(s, old, replacing=True)
         ref = old or s["reference"]
         require(ref, "没有可供首页使用的工作区。")
         return dict(old=identity(old) if old else None, workspace=ref["workspace_id"],
@@ -177,8 +195,12 @@ class Home:
         if p:
             starting = tag and not marked(p) and any(
                 t["tab_id"] == key["tab_id"] and t.get("label") == tag for t in s["tabs"])
-            self.guard(s, p, starting=starting)
-            require(key["terminal_id"] and self.find(self.snapshot(), key), "首页终端已变化，拒绝关闭。")
+            self.guard(s, p, starting=starting, replacing=True)
+            s = self.snapshot()
+            p = self.find(s, key)
+            require(key["terminal_id"] and p, "首页终端已变化，拒绝关闭。")
+            # A confirmation or the final snapshot can take time. Check the live process and draft again.
+            self.guard(s, p, starting=starting, replacing=True)
             self.call("pane.close", pane_id=p["pane_id"])
             require(not self.find(self.snapshot(), key), "首页仍在运行。")
 

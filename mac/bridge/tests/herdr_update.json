@@ -1,0 +1,13 @@
+{
+  "version": "0.10.0",
+  "panes": [
+    {"pane_id":"p1", "terminal_id":"term_first", "agent":"Claude-Code"},
+    {"pane_id":"p2", "terminal_id":"term_second"},
+    {"pane_id":"p3", "terminal_id":"term_third", "agent":"other-tool"},
+    {"pane_id":"p4", "terminal_id":"term_fourth"}
+  ],
+  "agents": [
+    {"pane_id":"p1", "agent_status":"new-state", "agent_session":{"agent":"claude","kind":"id","value":"garden"}},
+    {"pane_id":"p2", "agent":"changed-name", "agent_status":"idle", "agent_session":{"source":"herdr:agy","kind":"id","value":"orchard"}}
+  ]
+}

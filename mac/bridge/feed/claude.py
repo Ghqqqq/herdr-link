@@ -151,6 +151,11 @@ def _result(display, part, result, detail, declined):
     return update
 
 
+def unknown_step(row, sid):
+    return (row.get("sessionId", sid) == sid and not row.get("isSidechain") and not row.get("isMeta")
+            and row["type"] != "api-request-blob" and any(k in row for k in ("message", "content", "text")))
+
+
 def decode(row, pos, display, sid, detail=False, *, workers):
     kind = row.get("type")
     if row.get("sessionId", sid) != sid or row.get("isSidechain"):
@@ -215,7 +220,7 @@ def decode(row, pos, display, sid, detail=False, *, workers):
             add(notice("compacted"))
         elif row.get("subtype") in ("api_error", "error"):
             event.state = "idle"
-            add(notice("error"))
+            add(notice("error", row))
         return event
     if kind == "attachment":
         # What reaches Claude in the middle of a turn has no user row. It is
@@ -236,7 +241,7 @@ def decode(row, pos, display, sid, detail=False, *, workers):
     if kind == "progress":
         return event
     if row.get("isApiErrorMessage"):
-        add(notice("error"))
+        add(notice("error", row))
         event.state = "idle"
         return event
     result = obj(row.get("toolUseResult"))

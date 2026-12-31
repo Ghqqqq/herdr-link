@@ -88,6 +88,25 @@ class Live(unittest.TestCase):
         import usage_live
         self.live = usage_live
 
+    def test_fraction_zero_unknown_and_expired(self):
+        at = 1900000000
+        codex(self.home/"codex", used=99.6, end=at+60)
+        buckets = [dict(id="gemini-5h", remaining_fraction=.004, reset_time=at+1),
+                   dict(id="gemini-weekly", remaining_fraction=0, reset_time=at+60),
+                   dict(id="3p-weekly", remaining_fraction=None)]
+        program(self.home/"agy", f"print(json.dumps(dict(command=dict(data=dict(groups=[dict(buckets={buckets!r})])))))")
+        with patch("time.time", return_value=at):
+            for kind in ("codex", "agy"):
+                self.assertTrue(self.live.refresh(kind))
+            weekly, group = usage.rows()
+        self.assertAlmostEqual(weekly["week"], .4)
+        self.assertNotIn("fiveHour", weekly)
+        self.assertEqual(group["fiveHour"], .4)
+        self.assertEqual(group["week"], 0)
+        self.assertNotIn("fiveHour", usage.current([group], (at+1)*1000)[0])
+        with patch("time.time", return_value=at+60):
+            self.assertFalse(any("week" in row or "fiveHour" in row for row in usage.rows()))
+
     def test_only_week_then_early_reset_and_two_windows(self):
         codex(self.home/"codex")
         self.assertTrue(self.live.refresh("codex"))

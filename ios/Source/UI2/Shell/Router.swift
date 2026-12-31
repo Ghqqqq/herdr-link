@@ -14,17 +14,28 @@ import SwiftUI
     var wantsMessage: String?
     /// A tap on the back key, not the arrival of a new question, moves the list.
     var wantsQuestion: SessionID?
+    /// An explicit notice tap also reaches a feed that never left the screen.
+    var wantsPrompt: SessionID?
     private var questions: [SessionID] = []
     @ObservationIgnored var didRead: ((SessionID) -> Void)?
+    @ObservationIgnored var didChoose: (() -> Void)?
     /// Chosen by the app to fill the second column, not by the user. Until the
     /// user touches it, it does not count as read and is not remembered.
-    private(set) var isAutomatic = false
+    private(set) var isAutomatic = false {
+        didSet {
+            fillingUntil = isAutomatic && store.several && store.all.contains(where: { !$0.hasReceivedInbox })
+                ? store.front.clock.now.addingTimeInterval(10) : nil
+        }
+    }
+    @ObservationIgnored private var fillingUntil: Date?
     /// How high the terminal was left over each conversation.
     @ObservationIgnored private var shares: [SessionID: CGFloat] = [:]
     /// Nobody looks at the app. What opens by itself meanwhile does not count as read.
     @ObservationIgnored var isBehind = false
     /// The conversation whose end cannot be seen: somebody reads further up, or something lies over it.
     @ObservationIgnored private var turnedAway: SessionID?
+    /// The one feed on screen can show a reply before the inbox names it.
+    @ObservationIgnored private var visibleFeedEnd: SessionID?
     /// Where somebody was reading when another conversation came in between.
     @ObservationIgnored private(set) var places: [SessionID: ReadingPlace] = [:]
     @ObservationIgnored private let store: Macs
@@ -37,7 +48,10 @@ import SwiftUI
 
     /// `isShell` is for a session that has just been started. The inbox does not list it yet,
     /// or still as the terminal that it was for a moment before its assistant came.
-    func open(_ id: SessionID, terminal: Bool = false, isShell: Bool? = nil) { show(id, terminal: terminal, automatic: false, isShell: isShell) }
+    func open(_ id: SessionID, terminal: Bool = false, isShell: Bool? = nil) {
+        didChoose?()
+        show(id, terminal: terminal, automatic: false, isShell: isShell)
+    }
 
     private func show(_ id: SessionID, terminal: Bool, automatic: Bool, isShell known: Bool? = nil) {
         let isShell = known ?? store.sessions.first { $0.id == id }.map { $0.agent == .shell } ?? false
@@ -56,6 +70,7 @@ import SwiftUI
         }
         if isAutomatic != automatic { isAutomatic = automatic }
         if isShell {
+            visibleFeedEnd = nil
             shownTerminal = id
             store.focus = id
         } else {
@@ -66,24 +81,30 @@ import SwiftUI
             if terminal { shownTerminal = id }
         }
         route = Route(session: id, isShell: isShell, terminal: terminal && !isShell, share: shares[id] ?? Drawer.half)
-        markVisible()
+        markVisible(following: false)
         pages.warm()
     }
 
     /// The user touched the second column: now it is their session.
     func engage() {
         guard isAutomatic, let id = route.session else { return }
+        didChoose?()
         isAutomatic = false
         store.focus = id
-        markVisible()
+        markVisible(following: false)
     }
 
-    /// Whatever arrives in the session in front of the user counts as read.
-    /// Not in the background, not in a session nobody asked for, and not before
-    /// it was on the screen: a terminal always shows its end, a conversation may not.
-    func markVisible() {
-        guard !isAutomatic, !isBehind, let id = route.session, route.showsTerminal || showsNewest(id) else { return }
-        store.markRead(id)
+    /// A terminal can be reading old output. The conversation beside it may still report its own end.
+    func markVisible(following: Bool = true) {
+        guard !isAutomatic, !isBehind, let id = route.session else { return }
+        if route.showsTerminal {
+            guard let terminal else { return }
+            let live = terminal.pane.isShown && (route.page == nil || !terminal.pane.isSingle) && terminal.rack.followsEnd(of: id)
+            // The inbox or foreground callback can precede the feed's change of visibility.
+            if visibleFeedEnd == id, !terminal.beside.isShown || store.conversation(id).isStale { visibleFeedEnd = nil }
+            guard live || visibleFeedEnd == id else { return }
+        } else if !showsNewest(id) { return }
+        store.markRead(id, following: following)
         if route.page == nil { didRead?(id) }
     }
 
@@ -115,15 +136,22 @@ import SwiftUI
 
     /// Said by the conversation on the screen.
     func shows(end: Bool, of id: SessionID) {
+        if end { places[id] = nil }
+        guard route.session == id, !route.isShell else { return }
+        visibleFeedEnd = end && !store.conversation(id).isStale ? id : nil
         guard end else { turnedAway = id; return }
-        if turnedAway == id { turnedAway = nil }
-        places[id] = nil
-        markVisible()
+        let returned = turnedAway == id
+        if returned { turnedAway = nil }
+        markVisible(following: !returned)
     }
 
     // MARK: Where somebody was reading
 
-    func keep(_ place: ReadingPlace?, of id: SessionID) { places[id] = place }
+    /// The feed disappeared, even when there is no reading place to save.
+    func keep(_ place: ReadingPlace?, of id: SessionID) {
+        if visibleFeedEnd == id { visibleFeedEnd = nil }
+        places[id] = place
+    }
 
     /// Only in the same record, and not while something waits for an answer.
     private func isGood(_ place: ReadingPlace?, in id: SessionID) -> Bool {
@@ -132,8 +160,23 @@ import SwiftUI
         return chat.request.gen == place.gen && chat.items.contains { $0.id == place.item }
     }
 
+    /// The last fresh list can be identical to the cache, with no change of sessions.
+    func finishFilling() {
+        if fillingUntil != nil, store.all.allSatisfy(\.hasReceivedInbox) { follow(store.sessions) }
+    }
+
     /// A request comes first, also when it is answered meanwhile.
     func follow(_ sessions: [SessionCard]) {
+        if let until = fillingUntil {
+            // Include the last Mac's first list. A replacement never restarts the ten seconds.
+            let inTime = store.front.clock.now < until
+            if !inTime || store.all.allSatisfy(\.hasReceivedInbox) { fillingUntil = nil }
+            if inTime, !isBehind, route.page == nil, store.several,
+               let id = Self.suggestion(sessions, remembered: store.partialInbox?.remembered ?? []),
+               id != route.session, sessions.contains(where: { $0.id == id && $0.state == .needsYou }) {
+                show(id, terminal: false, automatic: true)
+            }
+        }
         guard !places.isEmpty else { return }
         for card in sessions where card.state == .needsYou { places[card.id] = nil }
     }
@@ -194,15 +237,16 @@ import SwiftUI
         route = Route(share: route.share)
     }
 
-    /// The session of the terminal rests before anything else can happen to it.
-    @ObservationIgnored var terminalLeft: ((SessionID) -> Void)?
+    @ObservationIgnored var terminal: (rack: TerminalRack, pane: Pane, beside: Pane)?
 
     private func closeTerminal(_ id: SessionID) {
-        terminalLeft?(id)
+        terminal?.rack.rest(id)
         store.terminal(id).close()
     }
 
     private func leave(_ id: SessionID) {
+        visibleFeedEnd = nil
+        if wantsPrompt == id { wantsPrompt = nil }
         closeTerminal(id)
         store.conversation(id).close()
     }
@@ -223,18 +267,20 @@ import SwiftUI
         shownTerminal = nil
         wantsKeyboard = nil
         wantsQuestion = nil
+        wantsPrompt = nil
         questions = []
         isAutomatic = false
         shares = [:]
         places = [:]
         turnedAway = nil
+        visibleFeedEnd = nil
     }
 
     /// Builds the session column while nothing happens, for the session that is
     /// most likely next. The first tap then only has to move it. Nothing is
     /// opened on the Mac and nothing counts as read.
     func prepare() {
-        guard route.session == nil, shownSession == nil, let id = Self.suggestion(store.sessions) else { return }
+        guard route.session == nil, shownSession == nil, let id = suggestion() else { return }
         shownSession = id
     }
 
@@ -284,15 +330,23 @@ import SwiftUI
             let page = route.page == .inbox ? Column.inbox : nil
             if page == nil { closePage() }
             route = Route(page: page)
-        } else if route.session == nil, let id = Self.suggestion(store.sessions) {
+        } else if route.session == nil, !store.isLoading, store.focus == nil, let id = suggestion() {
             // A page from the inbox has the second column already.
             if route.page == nil { show(id, terminal: false, automatic: true) }
         }
     }
 
-    static func suggestion(_ sessions: [SessionCard]) -> SessionID? {
+    private func suggestion() -> SessionID? {
+        Self.suggestion(store.sessions, remembered: store.partialInbox?.remembered ?? [])
+    }
+
+    static func suggestion(_ sessions: [SessionCard], remembered: Set<SessionID> = []) -> SessionID? {
         let agents = sessions.filter { $0.agent != .shell }
-        return (agents.first { $0.state == .needsYou } ?? agents.first { $0.state == .working }
+        let wait = agents.filter { $0.state == .needsYou }.min { a, b in
+            if remembered.contains(a.id) != remembered.contains(b.id) { return !remembered.contains(a.id) }
+            return InboxDigest.waitOrder(a, b)
+        }
+        return (wait ?? agents.first { $0.state == .working }
             ?? agents.max { ($0.lastAt ?? $0.stateAt) < ($1.lastAt ?? $1.stateAt) })?.id
     }
 

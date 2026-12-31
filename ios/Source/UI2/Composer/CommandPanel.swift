@@ -1,5 +1,15 @@
 import SwiftUI
 
+extension Command {
+    var edits: Bool { source != "builtin" || name.hasPrefix("$") || !hint.isEmpty && name != "/resume" }
+    var invocation: String { edits ? name + " " : name }
+    var action: String {
+        if edits { return "放进输入框" }
+        if name == "/resume" { return "选择会话" }
+        return careful ? "会先问一次" : "马上发送"
+    }
+}
+
 /// Finds a command while its name is being typed. Pure, tested.
 enum CommandSearch {
     /// What follows the first “/”, for Codex also “$”. Nil: the text is not the name of a command.
@@ -70,6 +80,8 @@ struct CommandPanel: View {
                     HStack(alignment: .firstTextBaseline, spacing: Space.s) {
                         Text(item.name).role(.path).fontWeight(.semibold).foregroundStyle(Tone.ink).layoutPriority(1)
                         if !item.hint.isEmpty { Text(item.hint).role(.note).foregroundStyle(Tone.quiet) }
+                        Spacer(minLength: 0)
+                        Text(item.action).role(.note).foregroundStyle(Tone.dim).layoutPriority(1)
                     }
                     .lineLimit(1)
                     if !item.about.isEmpty { Text(item.about).role(.note).foregroundStyle(Tone.dim).lines(1) }
@@ -77,7 +89,6 @@ struct CommandPanel: View {
                 .padding(.horizontal, Space.l).padding(.vertical, Space.s)
                 .frame(maxWidth: .infinity, minHeight: 52, alignment: .leading)
                 .accessibilityElement(children: .combine)
-                .accessibilityHint(!item.hint.isEmpty ? "放进输入框" : item.careful ? "会先问一次" : "马上发送")
             }
             .buttonStyle(.fade).accessibilityIdentifier("command-\(item.name)")
             if item != items.last { Color.clear.frame(height: 0).hairline(leading: Space.l) }

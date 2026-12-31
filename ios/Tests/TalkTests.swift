@@ -206,10 +206,94 @@ final class TalkTests: XCTestCase {
 
     func testALongTableShowsItsBeginning() {
         guard case .table(let table) = MarkdownPages.blocks("| 名称 | b |\n|---|---|\n" + (1...300).map { "| row \($0) | x |" }.joined(separator: "\n"))[0].kind else { return XCTFail("No table") }
-        XCTAssertEqual(table.rows.count, TableText.cells / 2)
+        XCTAssertEqual(table.rows.count, 8)
         XCTAssertEqual(table.total, 300)
         XCTAssertEqual(table.source?.split(separator: "\n").count, 301)
         XCTAssertTrue(table.source?.hasSuffix("row 300  x") == true)
+    }
+
+    func testPreviewTablesKeepTheGridAndLinksPastTheFirstPiece() throws {
+        let header = "| 名称 | 位置 |\n|---|---|\n"
+        let rows = (1...300).map { "| 项目 \($0) | \($0 == 9 || $0 == 300 ? "[说明](guide.md)" : "ok") |" }
+        for count in [9, 300] {
+            guard case .table(let table) = MarkdownPages.blocks(header + rows.prefix(count).joined(separator: "\n"))[0].kind else { return XCTFail("No table") }
+            XCTAssertEqual(table.gridRows(whole: false)?.count, 8)
+            let urls: [URL]
+            if count == 9 {
+                let grid = try XCTUnwrap(table.gridRows(whole: true))
+                XCTAssertEqual(grid.count, 9)
+                urls = grid[8][1].runs.compactMap(\.link)
+            } else {
+                XCTAssertNil(table.gridRows(whole: true))
+                let parts = table.full.parts
+                XCTAssertTrue(String(try XCTUnwrap(parts.last).characters).contains("项目 300"))
+                urls = try XCTUnwrap(parts.last).runs.compactMap(\.link)
+            }
+            XCTAssertEqual(urls.compactMap { MacFile(url: $0)?.resolved(beside: "docs/report.md")?.path }, ["docs/guide.md"])
+        }
+    }
+
+    @MainActor func testOriginalCellsAndAddressesInTheTableReader() throws {
+        let url = "https://example.org/guide?id=2&step=3", path = "/tmp/build/fixture/Modules/Search/VeryLongFileName.swift"
+        let lines = (1...120).map { "| row \($0) | " + ($0 == 120 ? "[参考](\(url))" : $0 == 119 ? "`\(path)`" : "ok") + " |" }
+        for count in [2, 120] {
+            let source = "| 名称 | 位置 |\n|---|---|\n" + lines.suffix(count).joined(separator: "\n")
+            guard case .table(let table) = MarkdownPages.blocks(source)[0].kind,
+                  case .table(let opened) = table.whole.kind else { return XCTFail("No table") }
+            XCTAssertEqual(table.rows.count, min(8, count))
+            XCTAssertEqual(opened.total, count)
+            XCTAssertTrue(opened.full.text.contains(path))
+            XCTAssertTrue(opened.full.text.contains(url))
+            XCTAssertFalse(opened.full.text.contains("\u{2060}"))
+            for wraps in [false, true] {
+                let text = TextReader(source: opened.full.text, style: .table(opened), wraps: wraps, quote: { _ in }).attributed
+                let plain = text.string as NSString, link = plain.range(of: "参考")
+                XCTAssertTrue(text.string.contains(path))
+                XCTAssertNotEqual(link.location, NSNotFound)
+                if link.location != NSNotFound { XCTAssertEqual((text.attribute(.link, at: link.location, effectiveRange: nil) as? URL)?.absoluteString, url) }
+                if wraps { XCTAssertTrue(text.string.contains("名称：row 120\n位置：参考")) }
+                else { XCTAssertEqual(text.string, table.full.text) }
+            }
+        }
+    }
+
+    @MainActor func testSelectTwoTabbedLinesFromTheThirdBlockAndOneChange() throws {
+        func selection(_ source: String, _ language: String?, _ words: String) throws -> String? {
+            let view = TextReader.QuotingTextView()
+            view.isEditable = false
+            view.attributedText = TextReader(source: source, style: .code(language), wraps: false, quote: { _ in }).attributed
+            let range = (source as NSString).range(of: words)
+            guard range.location != NSNotFound else { XCTFail("Missing selection"); return nil }
+            view.selectedRange = range
+            return view.text(in: try XCTUnwrap(view.selectedTextRange))
+        }
+        let two = "\tlet a = 1\n\t\tprint(a)", source = "before\n\(two)\nafter"
+        let blocks = MarkdownPages.blocks(["one", "two", source].map { "```swift\n\($0)\n```" }.joined(separator: "\n\n"))
+        guard blocks.count == 3, case .code(let code) = blocks[2].kind, case .code(let text, let language) = code.whole.kind else { return XCTFail("No code") }
+        XCTAssertEqual(text, source)
+        XCTAssertEqual(try selection(text, language, two), two)
+        let change = "+\tlet a = 2"
+        let diff = DiffRows("@@ -1 +1 @@\n-\tlet a = 1\n\(change)\n")
+        XCTAssertEqual(try selection(diff.source, "diff", change), change)
+    }
+
+    func testOnlyFailureNoticesCarryKnownReasons() throws {
+        func item(_ kind: String, _ notice: String, _ reason: String) throws -> FeedItem {
+            try JSONDecoder().decode(FeedItem.self, from: Data(#"{"id":"n","kind":"\#(kind)","notice":"\#(notice)","reason":"\#(reason)","text":"执行出错，请在终端里查看"}"#.utf8))
+        }
+        let limit = try item("notice", "error", "limit"), temporary = try item("notice", "error", "temporary")
+        XCTAssertEqual(FeedWords.failure(limit), "已达到使用限额")
+        XCTAssertEqual(FeedWords.failure(temporary), "服务暂时不可用，稍后再试")
+        XCTAssertEqual(FeedWords.failure(try item("notice", "error", "other")), "执行出错，请在终端里查看")
+        XCTAssertNil(try item("notice", "interrupted", "limit").reason)
+        XCTAssertNil(try item("assistant", "error", "limit").reason)
+        XCTAssertEqual(try JSONDecoder().decode(FeedItem.self, from: JSONEncoder().encode(limit)), limit)
+    }
+
+    func testLiveLinesAndAQuietCommand() {
+        XCTAssertEqual(FeedWords.live(["first", "wrapped", "last"], activity: "running"), ["first", "wrapped", "last"])
+        XCTAssertEqual(FeedWords.live(["  "], activity: "building"), ["building"])
+        XCTAssertEqual(FeedWords.live([], activity: nil), ["正在处理"])
     }
 
     func testAMessageOfTinyPiecesIsBounded() {
@@ -345,7 +429,7 @@ final class TalkTests: XCTestCase {
         XCTAssertEqual(FeedWords.done(tool(.run, "运行 swift", "swift test", state: .running)), "正在运行 swift")
         XCTAssertTrue(FeedWords.isBare([tool(.other, "调用工具")]))
         XCTAssertFalse(FeedWords.isBare([tool(.other, "调用工具"), tool(.run, "x", "y")]))
-        XCTAssertEqual(FeedWords.failures([tool(.run, state: .cancelled)]), "没有运行")
+        XCTAssertEqual(FeedWords.failures([tool(.run, state: .cancelled)]), "没有完成")
         XCTAssertEqual(FeedWords.failures([tool(.run, state: .failed), tool(.run)]), "1 个失败")
         XCTAssertNil(FeedWords.failures([tool(.run)]))
     }
@@ -417,13 +501,15 @@ final class TalkTests: XCTestCase {
         })
         XCTAssertEqual(pieces.map(\.isMore), [false, false, true, true])
         XCTAssertEqual(pieces.map(\.number), [1, 2, nil, nil])
+        XCTAssertEqual(pieces.map(\.lineID), [diff.rows[0].id] + Array(repeating: diff.rows[1].id, count: 3))
         XCTAssertEqual(Set(pieces.map(\.id)).count, pieces.count)
         XCTAssertEqual(DiffRows("@@ -1 +1 @@\n-a\n+b\n").pieces.count, 2)
     }
 
     /// Each kind for itself: whoever wants broken code does not want broken tables.
     func testTheReaderRemembersHowLinesBreak() {
-        let kinds: [Reading.Kind] = [.output("a"), .code("a", language: nil), .table("a"), .diff(DiffRows("a"))]
+        guard case .table(let table) = MarkdownPages.blocks("| a |\n|---|\n| 1 |")[0].kind else { return XCTFail("No table") }
+        let kinds: [Reading.Kind] = [.output("a"), .code("a", language: nil), table.whole.kind, .diff(DiffRows("a"))]
         defer { for kind in kinds { UserDefaults.standard.removeObject(forKey: "readerWraps." + (kind.name ?? "")) } }
         XCTAssertEqual(kinds.map(\.wraps), [true, false, false, false])
         kinds[1].wraps = true
@@ -620,6 +706,30 @@ final class TalkTests: XCTestCase {
         XCTAssertEqual(PastedText.clean("a\tb\r\nc\rd\u{0}e"), "a    b\nc\nde")
         XCTAssertEqual(PastedText.clean("中文 😀\nx"), "中文 😀\nx")
         XCTAssertNil(InputRule.issue(PastedText.clean("if x {\n\treturn\n}"), submit: true))
+    }
+
+    @MainActor func testEditorHeightAfterLargePasteAndEdits() throws {
+        let editor = MessageEditor.EditorView()
+        editor.font = .systemFont(ofSize: 17)
+        let font = try XCTUnwrap(editor.font)
+        editor.text = String(repeating: "text\n", count: 4000)
+        let inset = editor.textContainerInset.top + editor.textContainerInset.bottom
+        XCTAssertEqual(editor.height(for: 320, maxLines: 5), (5 * font.lineHeight + inset).rounded(.up))
+        XCTAssertEqual(editor.height(for: 320, maxLines: 3), (3 * font.lineHeight + inset).rounded(.up))
+        editor.text = "short"
+        let short = editor.height(for: 320, maxLines: 5)
+        XCTAssertLessThan(short, 2 * font.lineHeight + inset)
+        editor.insertText(String(repeating: " word", count: 12))
+        let wide = editor.height(for: 320, maxLines: 5)
+        XCTAssertGreaterThan(wide, short)
+        XCTAssertGreaterThan(editor.height(for: 80, maxLines: 5), wide)
+        editor.font = .systemFont(ofSize: 27)
+        XCTAssertGreaterThan(editor.height(for: 80, maxLines: 5), 5 * font.lineHeight + inset)
+        editor.text = ""
+        let empty = editor.height(for: 80, maxLines: 5)
+        editor.setMarkedText("pin yin pin yin pin yin", selectedRange: NSRange(location: 2, length: 0))
+        XCTAssertGreaterThan(editor.height(for: 80, maxLines: 5), empty)
+        editor.unmarkText()
     }
 
     @MainActor func testKeysOfAHardwareKeyboard() {
@@ -841,8 +951,20 @@ final class TalkTests: XCTestCase {
         XCTAssertEqual(rules().placeholder, "回一句")
         XCTAssertEqual(rules(turn: .working).placeholder, "补充一句")
         XCTAssertEqual(rules(online: false).placeholder, "先写好，连上后送出")
+        XCTAssertNil(rules().brief)
+        XCTAssertEqual(rules(turn: .working).brief, "补一句")
+        XCTAssertEqual(rules(online: false).brief, "先写好")
         XCTAssertEqual(rules(online: false).send, .message)
         XCTAssertNil(rules(gone: true).send)
+    }
+
+    /// 351 points on the outer screen of the Duo: plus and keyboard key at the left, the send key at the right.
+    func testShortcutsMakeRoomForTheWords() {
+        let room: CGFloat = 351 - 92 - 48
+        XCTAssertGreaterThanOrEqual(ComposerRules.shortcuts(in: room, beside: 51), 2, "Usual text: both")
+        XCTAssertEqual(ComposerRules.shortcuts(in: room, beside: 159), 1, "Three letters of 53 points: the command key stays")
+        XCTAssertEqual(ComposerRules.shortcuts(in: room, beside: 212), 0)
+        XCTAssertEqual(ComposerRules.shortcuts(in: 20, beside: 212), 0)
     }
 
     // MARK: Crew
@@ -853,13 +975,16 @@ final class TalkTests: XCTestCase {
 
     func testCrewGroups() {
         let crew = CrewState(run: nil, workers: [member("a", .done, verdict: .accepted), member("b", .running), member("c", .failed), member("d", .waiting),
-                                                 member("e", .done, verdict: .rework), member("f", .done), member("g", .stopped)], confirmedAt: Date())
-        XCTAssertEqual(CrewWords.groups(crew).map { $0.workers.map(\.id) }, [["b"], ["d"], ["c", "g"], ["e", "f", "a"]])
-        XCTAssertEqual(CrewWords.headline(crew), "1 个在跑，1 个在等，4 个已完成，1 个没做完")
-        XCTAssertEqual(CrewWords.state(member("x", .running, round: 2)), "返工中")
+                                                 member("e", .done, verdict: .rework), member("f", .done), member("g", .stopped),
+                                                 member("h", .running, round: 2), member("i", .running, verdict: .rework, round: 2)], confirmedAt: Date())
+        XCTAssertEqual(CrewWords.groups(crew).map { $0.workers.map(\.id) }, [["d"], ["b", "h", "i"], ["c"], ["g"], ["e", "f", "a"]])
+        XCTAssertEqual(CrewWords.headline(crew), "3 个在跑，1 个在等，1 个没做完，1 个已停止，3 个已完成")
+        XCTAssertEqual(CrewWords.state(crew.workers[7]), "第 2 轮")
+        XCTAssertEqual(CrewWords.state(crew.workers[8]), "返工中")
         XCTAssertNil(CrewWords.state(member("x", .running)))
         XCTAssertEqual(CrewWords.state(member("x", .done, verdict: .rework)), "等返工")
         XCTAssertEqual(CrewWords.state(member("x", .done, verdict: .reassigned)), "已转交")
+        XCTAssertEqual(Words.crew(CrewCounts(running: 0, waiting: 0, done: 3, failed: 1)), "3 个 worker 已完成，1 个没做完")
     }
 
     func testCrewEvents() {

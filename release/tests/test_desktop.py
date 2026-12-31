@@ -9,7 +9,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from config_merge import BASELINE, SETTINGS, SHIPPED, merge, undo_merge
 from home import Home, healthy_screen
 from package import ROOT, RUNTIME, copy, package_desk, validate_desk
-from probe import Failure, expected_terminals, scratch
+from probe import Failure, expected_terminals, scratch, temporary
 
 NEW = (ROOT / "mac/desktop/config.toml").read_bytes()
 OLD = BASELINE.encode()
@@ -115,7 +115,7 @@ class Payload(unittest.TestCase):
             self.assertFalse(healthy_screen(" " + warning + "   / 搜索" + body, True))
 
     def test_packaged_home_draws_without_source_fallback(self):
-        work = scratch()
+        work = self.enterContext(temporary(scratch()))
         copy(ROOT / "mac/desktop/desk", work / "mac/desktop/desk")
         copy(ROOT / "mac/bridge", work / "mac/bridge", RUNTIME)
         copy(ROOT / "assets", work / "assets")

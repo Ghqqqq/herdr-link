@@ -8,16 +8,20 @@ struct Shot: Identifiable, Equatable, Sendable {
     let h: Int
     /// Not from the record: a reply names this file on the Mac. Nobody knows its shape before it is there.
     var path: String?
+    var label: String?
     var id: String { "\(item)/\(path ?? String(number))" }
     /// Written as a whole path. A bare name can mean something that does not exist, so it only shows when it does.
     var isCertain: Bool { path.map { $0.hasPrefix("/") || $0.hasPrefix("~") || $0.lowercased().hasPrefix("file:") } ?? true }
 
-    init(item: FeedItem.ID, number: Int, w: Int, h: Int) { (self.item, self.number, self.w, self.h) = (item, number, w, h) }
-    init(item: FeedItem.ID, path: String) { (self.item, number, w, h, self.path) = (item, 0, 4, 3, path) }
+    init(item: FeedItem.ID, number: Int, w: Int, h: Int, label: String? = nil) { (self.item, self.number, self.w, self.h, self.label) = (item, number, w, h, label) }
+    init(item: FeedItem.ID, path: String, label: String? = nil) { (self.item, number, w, h, self.path, self.label) = (item, 0, 4, 3, path, label) }
     var shape: CGFloat { CGFloat(w) / CGFloat(max(1, h)) }
 
     static func all(_ items: [FeedItem]) -> [Shot] {
-        items.flatMap { item in (item.pictures ?? []).enumerated().map { Shot(item: item.id, number: $0.offset, w: $0.element.w, h: $0.element.h) } }
+        items.enumerated().flatMap { index, item in
+            let label = items.count > 1 ? "第 \(index + 1) 步" : nil
+            return (item.pictures ?? []).enumerated().map { Shot(item: item.id, number: $0.offset, w: $0.element.w, h: $0.element.h, label: label) }
+        }
     }
 
     /// The place of a single one, and of one among others. Very long pictures are cut there, never in the viewer.
@@ -152,6 +156,13 @@ struct PictureStrip: View {
     var body: some View {
         Group {
             if shots.count == 1 { tile(shots[0], 1, shots[0].path == nil ? shots[0].alone : nil) }
+            else if shots.count == 2, shots.allSatisfy({ $0.path != nil && $0.isCertain }) {
+                GeometryReader { proxy in
+                    let size = CGSize(width: max(0, (proxy.size.width - Space.s) / 2), height: Shot.named(nil).height)
+                    HStack(spacing: Space.s) { tile(shots[0], 1, size); tile(shots[1], 2, size) }
+                }
+                .frame(height: Shot.named(nil).height + Space.m)
+            }
             else if shots.count < 5 { ViewThatFits(in: .horizontal) { row; strip } }
             else { strip }
         }
@@ -177,8 +188,9 @@ struct PictureStrip: View {
     }
 
     private func tile(_ shot: Shot, _ number: Int, _ size: CGSize?) -> some View {
-        PictureTile(shot: shot, chat: chat, fixed: size, viewing: shot.path != nil && shown != nil) { shown = shot }
-            .accessibilityLabel(shots.count == 1 ? "图片" : "第 \(number) 张图片，共 \(shots.count) 张").accessibilityHint("放大")
+        let position = shots.count == 1 ? nil : "\(number)/\(shots.count)"
+        return PictureTile(shot: shot, chat: chat, fixed: size, position: position, viewing: shot.path != nil && shown != nil) { shown = shot }
+            .accessibilityLabel(shots.count == 1 ? "图片" : ["第 \(number) 张图片，共 \(shots.count) 张", shot.label].compactMap { $0 }.joined(separator: "，")).accessibilityHint("放大")
             .accessibilityIdentifier("picture-\(shot.id)")
     }
 }
@@ -188,6 +200,7 @@ private struct PictureTile: View {
     let chat: Conversation
     /// Nil for one that is named: its own shape decides.
     let fixed: CGSize?
+    let position: String?
     let viewing: Bool
     let open: () -> Void
     @Environment(AppModel.self) private var app
@@ -240,6 +253,18 @@ private struct PictureTile: View {
                 }
             }
             .frame(width: size.width, height: size.height)
+            .overlay(alignment: .bottomLeading) {
+                if let position {
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text(verbatim: position).monospacedDigit().minimumScaleFactor(0.6)
+                        if let label = shot.label { Text(verbatim: label).truncationMode(.middle) }
+                    }
+                    .role(.note).foregroundStyle(Tone.ink).lineLimit(1)
+                    .padding(.horizontal, Space.s).padding(.vertical, Space.xs)
+                    .background(Tone.surface.opacity(0.92), in: RoundedRectangle.soft(Radius.code))
+                    .padding(Space.xs).allowsHitTesting(false).accessibilityHidden(true)
+                }
+            }
             .clipShape(RoundedRectangle.soft(Radius.option))
             .overlay { RoundedRectangle.soft(Radius.option).strokeBorder(Tone.ink.opacity(0.08), lineWidth: 1) }
             .contentShape(Rectangle())

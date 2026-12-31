@@ -93,6 +93,52 @@ def slow_clear(server, agent, delay, *, tid=TID, draft="", draw=editor, strip_es
 
 
 class SendTiming(ClockedSend):
+    async def test_first_unknown_command_panel(self):
+        import herdr
+        for agent in ("claude", "codex", "agy"):
+            for status, panel in (("blocked", "Sign in to continue\nChoose account"),
+                                  ("idle", "Garden report\nResults")):
+                with self.subTest(agent=agent, status=status):
+                    self.window(agent)
+                    box = self.w.inbox
+                    box.command(self.p, "/details")
+                    self.p["agent_status"] = status
+                    self.paint = lambda tid: panel
+                    box.observe(self.p, *box.inspect_command(self.p))
+                    reply = await self.execute(self.op(close=True))
+                    self.assertFalse(self.keys)
+                    self.assertNotIn("canClose", reply)
+                    self.assertEqual(reply["code"], "prompt_pending")
+                    self.assertEqual(box.state(self.p), "needs_you")
+                    self.assertNotIn(TID, box.menus)
+                    self.assertNotIn(TID, box.pages)
+                    self.assertNotIn(TID, box.prompts)
+                    self.assertTrue(box.previews[TID])
+                    box.observe(self.p, *herdr.inspect_dialog(self.p))
+                    self.assertEqual(box.state(self.p), "needs_you")
+                    self.assertEqual((await self.execute(self.op(sure=True)))["code"], "prompt_pending")
+                    self.assertFalse(self.keys)
+
+    async def test_unverified_codex_fold(self):
+        text = "梨" * 1001
+        self.paint = lambda tid: folded("codex", text).replace("38;5;6", "38;5;7") if self.effects else editor("codex")
+        reply = await self.execute(self.op(text))
+        self.assertEqual(self.keys, [text])
+        self.assertEqual((reply["status"], reply["code"]), ("unknown", "draft"))
+        self.assertIn("粘贴", reply["message"])
+        self.assertIn("没有按回车", reply["message"])
+        self.assertIn("Mac", reply["message"])
+        self.assertEqual(self.w.ledger.lookup(reply["nonce"]), reply)
+
+    async def test_unreadable_codex_fold(self):
+        text = "a" * 1001
+        self.paint = lambda tid: " " if self.effects else editor("codex")
+        reply = await self.execute(self.op(text))
+        self.assertEqual(self.keys, [text])
+        self.assertEqual((reply["status"], reply["code"]), ("unknown", "unavailable"))
+        self.assertIn("没有按回车", reply["message"])
+        self.assertEqual(self.w.ledger.lookup(reply["nonce"]), reply)
+
     async def test_backoff_notice_and_expiry(self):
         self.paint = lambda tid: " "
         op = self.op()
@@ -961,6 +1007,16 @@ class OrdinaryUse(unittest.TestCase):
                     record = phone.act("close", "rejected", "draft", clean=True)
                     self.assertIn("没有关闭", record["message"])
                 self.assertEqual([m for m, _, _ in server.effects], ["pane.close"] if clean else [])
+
+    def test_close_only_at_rest(self):
+        for status, text in (("running", "• Working (1s · esc to interrupt)"),
+                             ("unknown", editor("codex")), ("background", editor("codex")),
+                             ("idle", "• Working (1s · esc to interrupt)")):
+            with self.subTest(status=status), fixture(real_worker=True, panes={TID: pane(TID, "codex", status)},
+                                                     screens={TID: text}) as (phone, server):
+                phone.act("close", "rejected", "unavailable", clean=True)
+                self.assertFalse(server.effects)
+                self.assertIn(TID, server.panes)
 
     def test_sure_agy(self):
         with scripted("agy") as (phone, server, effects, frames):

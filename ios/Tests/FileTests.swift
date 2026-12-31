@@ -147,6 +147,56 @@ final class FileTests: XCTestCase {
 
     private let token = "f_" + String(repeating: "a", count: 32)
 
+    @MainActor func testEmptyFileIsRefusedBeforeUploadOrStop() async throws {
+        let rig = Rig(), (store, chat) = try online(rig), mac = rig.current
+        mac.emit(HostMessage(type: "web.ready", nonce: mac.sent("web.open").last?.nonce, port: 43_120, ticket: String(repeating: "a", count: 48)))
+        var card = rig.card()
+        card.agent = .agy
+        card.inlineLimit = 64 << 20
+        card.state = .working
+        card.turn = .working
+        mac.inbox([card])
+        chat.draft = "caption"
+        store.desk.take([FileChoice(isPicture: false) {
+            let copy = try FileDesk.draft("empty.log")
+            try Data().write(to: copy)
+            return copy
+        }], for: rig.id)
+        try await finishReading(store, rig.id)
+        XCTAssertEqual(store.desk.notes[rig.id], "空文件发不了")
+        XCTAssertTrue(store.files(in: rig.id).isEmpty)
+        XCTAssertTrue(mac.sent("file.put").isEmpty)
+
+        // A file saved by an earlier phone can already be in the draft.
+        let empty = file(UUID().uuidString, 0, "application/pdf")
+        try put(store, empty, in: rig.id)
+        XCTAssertEqual(FileRules.issue([empty]), "空文件发不了")
+        XCTAssertTrue(mac.sent("file.put").isEmpty)
+        let actions = Actions(store: store, toaster: Toaster())
+        XCTAssertFalse(actions.interrupt(card, with: chat))
+        XCTAssertFalse(chat.send(.submit))
+        XCTAssertTrue(mac.sent("stop").isEmpty)
+        XCTAssertTrue(mac.sent("send").isEmpty)
+        XCTAssertEqual(chat.draft, "caption")
+    }
+
+    @MainActor func testOnlySendingRenewsAnExpiredDraftUpload() throws {
+        let rig = Rig(), (store, chat) = try online(rig), mac = rig.current
+        mac.emit(HostMessage(type: "web.ready", nonce: mac.sent("web.open").last?.nonce, port: 43_120, ticket: String(repeating: "a", count: 48)))
+        var document = file(UUID().uuidString, 4096, "application/pdf")
+        document.token = token
+        document.tokenAt = rig.clock.now.linkMilliseconds - 86_400_000
+        try put(store, document, in: rig.id)
+        store.desk.advance()
+        XCTAssertTrue(store.filesToBring.isEmpty)
+        XCTAssertEqual(mac.sent("file.put").compactMap(\.file?.size), [])
+        XCTAssertTrue(chat.send(.submit))
+        XCTAssertEqual(mac.sent("file.put").compactMap(\.file?.size), [document.size])
+        XCTAssertTrue(mac.sent("send").isEmpty)
+        store.brought(document.id, as: "f_new")
+        XCTAssertEqual(mac.sent("send").first?.files, ["f_new"])
+    }
+
     @MainActor func testSendingKeepsTheUploadThatBeganInTheDraft() throws {
         let rig = Rig(), (store, chat) = try online(rig), picture = file(UUID().uuidString)
         let mac = rig.current
@@ -257,6 +307,25 @@ final class FileTests: XCTestCase {
     @MainActor private func finishReading(_ store: AppStore, _ id: SessionID) async throws {
         for _ in 0..<100 where store.desk.reading[id]?.isEmpty == false { try await Task.sleep(for: .milliseconds(10)) }
         XCTAssertTrue(store.desk.reading[id]?.isEmpty != false)
+    }
+
+    @MainActor func testPastedPictureReservesItsRecipientBeforeLoading() async throws {
+        let rig = Rig(), (store, chat) = try online(rig)
+        greet(rig, key: "before")
+        let image = NSItemProvider(), bytes = try drawn(32, 32, .png)
+        image.registerDataRepresentation(forTypeIdentifier: UTType.png.identifier, visibility: .all) { done in
+            done(bytes, nil)
+            return nil
+        }
+        let choices = Clipboard.pictures(from: [NSItemProvider(object: "skip" as NSString), image])
+        XCTAssertEqual(choices.count, 1)
+        store.desk.take(choices, for: rig.id)
+        XCTAssertEqual(store.desk.reading[rig.id]?.first?.recipient.key, "before")
+        greet(rig, key: "after")
+        try await finishReading(store, rig.id)
+        XCTAssertEqual(store.files(in: rig.id).count, 1)
+        XCTAssertEqual(chat.draftTarget, .newConversation)
+        XCTAssertFalse(chat.send(.submit))
     }
 
     @MainActor func testSlowPictureKeepsOriginalRecipient() async throws {
@@ -474,6 +543,8 @@ final class FileTests: XCTestCase {
         for one in files { try put(store, one, in: rig.id) }
         XCTAssertEqual(rig.current.sent("file.put").count, 3)
         store.scene(.background)
+        rig.clock.advance(4_000)
+        XCTAssertEqual(rig.current.sent("feed.close").map(\.id), [rig.id])
         let first = try XCTUnwrap(rig.current.sent("file.put").first?.file?.nonce)
         rig.current.emit(HostMessage(type: "file.ready", nonce: first, token: token))
         rig.current.emit(HostMessage(type: "file.done", token: token))

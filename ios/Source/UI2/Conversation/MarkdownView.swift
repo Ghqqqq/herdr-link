@@ -124,6 +124,12 @@ struct CodeBlock: View {
         .background(Tone.surface, in: RoundedRectangle.soft(Radius.code))
         .overlay(alignment: .topTrailing) { CopyKey(text: code.source, label: "复制代码", ground: Tone.surface) }
         .clipShape(RoundedRectangle.soft(Radius.code))
+        .contextMenu {
+            if let read {
+                Button("选择文字", systemImage: "text.cursor") { read(code.whole) }
+                Button("复制代码", systemImage: "doc.on.doc") { UIPasteboard.general.string = code.source }
+            }
+        }
     }
 }
 
@@ -184,6 +190,20 @@ struct CopyKey: View {
     }
 }
 
+extension TableText.Document {
+    /// Keep the original link across a break, even in a single very long cell.
+    var parts: [AttributedString] {
+        let body = linked, plain = body.string as NSString
+        var offset = 0
+        return WholeCode.parts(text).map { part in
+            let range = NSRange(location: offset, length: part.utf16.count)
+            offset = range.upperBound
+            if offset < body.length, plain.character(at: offset) == 10 { offset += 1 }
+            return AttributedString(body.attributedSubstring(from: range))
+        }
+    }
+}
+
 /// Fits into the text when it can. A really wide table moves sideways.
 private struct MarkdownTable: View {
     let table: TableText
@@ -192,31 +212,44 @@ private struct MarkdownTable: View {
     @Environment(\.showsAllCode) private var showsAll
 
     var body: some View {
+        let whole = showsAll || read == nil
         VStack(alignment: .leading, spacing: 0) {
-            if showsAll, let source = table.source {
-                WholeCode(source: source)
-            } else {
+            if let rows = table.gridRows(whole: whole) {
                 ViewThatFits(in: .horizontal) {
-                    grid(floor: 88)
-                    if showsAll { WholeCode(source: TableText.plain([table.header] + table.rows, aligned: false)) }
-                    else { SideScroll(ground: ground, open: read.map { read in { read(table.whole) } }) { grid(floor: 190) } }
+                    grid(rows, floor: 88)
+                    if whole { document }
+                    else { SideScroll(ground: ground, open: read.map { read in { read(table.whole) } }) { grid(rows, floor: 190) } }
                 }
+            } else { document }
+            if !whole, table.source != nil, let read {
+                Button { read(table.whole) } label: { Text("看全部 \(table.total) 行").role(.liveStrong).foregroundStyle(Tone.ink).frame(minHeight: Size.touch) }
+                    .buttonStyle(.fade)
             }
-            if !showsAll, table.source != nil {
-                if let read {
-                    Button { read(table.whole) } label: { Text("看全部 \(table.total) 行").role(.liveStrong).foregroundStyle(Tone.ink).frame(minHeight: Size.touch) }
-                        .buttonStyle(.fade)
-                } else { Text("还有 \(table.total - table.rows.count) 行没有显示。").role(.note).foregroundStyle(Tone.dim).padding(.top, Space.s) }
+        }
+        .contextMenu {
+            if let read {
+                Button("查看表格", systemImage: "tablecells") { read(table.whole) }
+                Button("复制表格", systemImage: "doc.on.doc") { UIPasteboard.general.string = table.full.text }
             }
         }
     }
 
-    private func grid(floor: CGFloat) -> some View {
+    private var document: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            ForEach(Array(table.full.parts.enumerated()), id: \.offset) { _, part in
+                Text(part.characters.isEmpty ? AttributedString(" ") : part).role(.code).foregroundStyle(Tone.ink)
+                    .fixedSize(horizontal: false, vertical: true).frame(maxWidth: .infinity, alignment: .leading)
+            }
+        }
+        .tint(Tone.tint)
+    }
+
+    private func grid(_ rows: [[AttributedString]], floor: CGFloat) -> some View {
         ColumnsLayout(columns: table.header.count, spacing: 14, floor: floor) {
             ForEach(Array(table.header.enumerated()), id: \.offset) {
                 Text($1).role(.note).foregroundStyle(Tone.quiet).marksWords($1, .note).padding(.bottom, 6)
             }
-            ForEach(Array(table.rows.enumerated()), id: \.offset) { index, row in
+            ForEach(Array(rows.enumerated()), id: \.offset) { index, row in
                 Rectangle().fill(Tone.line)
                 ForEach(Array(row.enumerated()), id: \.offset) {
                     Text($1).role(.live).monospacedDigit().marksWords($1, .live).padding(.vertical, 9)

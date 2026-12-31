@@ -131,6 +131,38 @@ import XCTest
         }
     }
 
+    func testLostConfirmationAfterClosingThePanelIsStillUnconfirmed() async throws {
+        let (rig, app, card) = try await rig()
+        app.tuning.show(card.id)
+        app.tuning.choose(EngineChoice(model: "comet", effort: "max"), for: card)
+        app.tuning.close()
+        rig.current.closed?(nil)
+        await turn()
+        XCTAssertEqual(app.toaster.toast?.text, "还没确认换成没有，连上后会再看一次")
+        XCTAssertNil(app.tuning.problems[card.id]?.wanted)
+        var current = card
+        current.engine?.effort = "max"
+        rig.current.welcome()
+        rig.current.inbox([current])
+        XCTAssertEqual(app.store.sessions.first?.engine?.effort, "max")
+        XCTAssertTrue(rig.current.sent("engine.set").isEmpty)
+    }
+
+    func testVerificationNeedsTheRequestedValueFromThisReply() async throws {
+        for value in [nil, SessionEngine(), SessionEngine(model: "comet")] {
+            let (rig, app, card) = try await rig()
+            app.tuning.show(card.id)
+            app.tuning.choose(EngineChoice(model: "comet", effort: "max"), for: card)
+            await answer(rig, "unknown")
+            let question = try XCTUnwrap(rig.current.sent("engine.list").last)
+            rig.current.emit(HostMessage(type: "engine", id: card.id, models: models, current: value, nonce: question.nonce))
+            await turn()
+            XCTAssertEqual(app.tuning.problems[card.id]?.reason, "还没确认换成没有，连上后会再看一次")
+            XCTAssertNil(app.tuning.problems[card.id]?.wanted)
+            XCTAssertNil(app.toaster.toast)
+        }
+    }
+
     func testWhereItIsShown() async throws {
         let (rig, app, card) = try await rig()
         XCTAssertTrue(app.tuning.isOffered(card))

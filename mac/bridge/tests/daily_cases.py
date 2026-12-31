@@ -771,8 +771,8 @@ def more_command_pages():
             if agent == "agy":
                 # The first Esc has restored the editor. A second would
                 # open Rewind, even if the next send asks to close first.
-                frames.extend([("idle", editor(agent, "/resume")), ("idle", "Resume\nLogin?")])
-                phone.act("send", text="/resume")
+                frames.extend([("idle", editor(agent, "/effort")), ("idle", page_screen("agy", "effort"))])
+                phone.act("send", text="/effort")
                 token = phone.wait_card(menu=True)["page"]
                 restored = "\n".join(captures["agy-resume"])
                 frames.append(("blocked", restored))  # status may lag the editor
@@ -817,6 +817,16 @@ def unfamiliar_pages():
         assert "page" not in card and "menu" not in card
         refused = phone.act("send", "rejected", "prompt_pending", text="next", close=True)
         assert "canClose" not in refused and not effects
+        server.change(status="idle", text=editor("claude"))
+        phone.wait_card(state="idle", menu=None)
+        frames.extend([("idle", editor("claude", "/details")), ("blocked", "Sign in to continue\nChoose account")])
+        phone.act("send", text="/details")
+        card = phone.wait_card(state="needs_you")
+        assert card["screen"] and not {"menu", "prompt", "page"}.intersection(card)
+        assert effects == ["\x1b[200~/details\x1b[201~", ["enter"]]
+        effects.clear()
+        # A navigation footer lets us exercise identity and repeated Esc.
+        raw = "▔"*72 + "\n" + raw + "\n  ←/→ to switch · esc to close"
         for end in ("editor", "trust", "limit", "draft", "replaced", "send"):
             server.change(status="idle", text=editor("claude"))
             phone.wait_card(state="idle", menu=None)
@@ -943,7 +953,7 @@ def delayed_menu():
         phone.act("send", text="/model")
         eventually(lambda: echo in server.reads)
         time.sleep(.3)
-        server.change(status="idle", text="An example page\n\n  Nothing to choose here.\n")
+        server.change(status="idle", text=captured("agy", "usage-open"))
         assert phone.wait_card(menu=True)["page"]
         for status, text in (("idle", echo.replace("/model", "/models")), ("working", echo),
                              ("blocked", trust_screen("agy"))):

@@ -32,39 +32,98 @@ struct CodeText: Equatable, Sendable {
 }
 
 /// A table as it stands in the feed. All of its cells are measured at once, so
-/// only so many are shown. The reader has the rest as plain text.
+/// only so many are shown. The reader uses the cells before paths were shortened.
 struct TableText: Equatable, Sendable {
-    static let cells = 240
+    static let preview = 8
     /// Larger ones are not a table for a phone. Core2 has the same limit.
     static let maximum = (columns: 40, cells: 4_000)
 
     var header: [AttributedString]
     var rows: [[AttributedString]]
-    /// Rows of the whole table.
-    var total: Int
-    /// All of it, when rows are missing here.
-    var source: String?
+    var original: [[AttributedString]]
+    var full: Document
+    var total: Int { original.count - 1 }
+    var source: String? { rows.count < total ? full.text : nil }
+
+    /// Files have no reader to open. Keep their former grid limit and never omit a cell.
+    func gridRows(whole: Bool) -> [[AttributedString]]? {
+        guard whole else { return rows }
+        let width = header.count
+        guard width > 0, total <= max(5, 240 / width) + 3, original.allSatisfy({ $0.count <= width }) else { return nil }
+        return original.dropFirst().map { row in row + Array(repeating: AttributedString(), count: width - row.count) }
+    }
 
     static func fits(columns: Int, rows: Int) -> Bool {
         columns > 0 && columns <= maximum.columns && rows < maximum.cells / columns
     }
 
-    /// In columns, as far as their widths stay reasonable.
-    static func plain(_ lines: [[AttributedString]], aligned: Bool = true) -> String {
-        let words = lines.map { $0.map { String($0.characters).replacingOccurrences(of: "\n", with: " ") } }
-        var widths: [Double] = []
-        if aligned {
-            for line in words { for (index, cell) in line.enumerated() {
+    struct Document: Equatable, Sendable {
+        private(set) var text = ""
+        var links: [NSRange: URL] = [:]
+        /// The same row begins at a different UTF-16 offset after wrapping.
+        private(set) var starts: [Int] = []
+        private var length = 0
+
+        mutating func beginRow(wrapped: Bool) {
+            if !starts.isEmpty { write(wrapped ? "\n\n" : "\n") }
+            starts.append(length)
+        }
+
+        func row(at offset: Int) -> Int { starts.lastIndex { $0 <= offset } ?? 0 }
+
+        var linked: NSMutableAttributedString {
+            let result = NSMutableAttributedString(string: text)
+            for (range, url) in links { result.addAttribute(.link, value: url, range: range) }
+            return result
+        }
+
+        mutating func write(_ words: String) {
+            text += words
+            length += words.utf16.count
+        }
+
+        mutating func append(_ cell: AttributedString) {
+            for (url, range) in cell.runs[\.link] {
+                let label = String(cell[range].characters), start = length
+                write(label)
+                guard let url else { continue }
+                let address: String
+                if let file = MacFile(url: url) {
+                    address = file.path + file.tail + (file.line.map { ":\($0)" } ?? "") + (file.column.map { ":\($0)" } ?? "")
+                } else { address = url.absoluteString }
+                if label != address { write(" (\(address))") }
+                links[NSRange(location: start, length: length - start)] = url
+            }
+        }
+    }
+
+    /// Copying always takes the columns. When lines break, put the heading beside each value.
+    static func document(_ lines: [[AttributedString]], wrapped: Bool = false) -> Document {
+        var result = Document(), widths: [Double] = []
+        let headers = lines.first?.map { String($0.characters) } ?? []
+        if !wrapped {
+            for line in lines { for (index, cell) in line.enumerated() {
                 if index == widths.count { widths.append(0) }
-                widths[index] = min(40, max(widths[index], OutputText.columns(cell)))
+                widths[index] = min(40, max(widths[index], OutputText.columns(String(cell.characters))))
             } }
         }
-        return words.map { line in
-            guard aligned else { return line.joined(separator: " | ") }
-            return line.enumerated().map { index, cell in
-                index == line.count - 1 ? cell : cell + String(repeating: " ", count: max(0, Int((widths[index] - OutputText.columns(cell)).rounded(.up))))
-            }.joined(separator: "  ")
-        }.joined(separator: "\n")
+        for (row, line) in lines.enumerated() {
+            result.beginRow(wrapped: wrapped)
+            for (index, cell) in line.enumerated() {
+                if wrapped, row > 0 {
+                    if index > 0 { result.write("\n") }
+                    // A long heading is written in full once, never multiplied by thousands of rows.
+                    let name = index < headers.count ? headers[index] : ""
+                    result.write((name.isEmpty || name.utf8.count > 100 ? "第 \(index + 1) 列" : name) + "：")
+                }
+                result.append(cell)
+                if index < line.count - 1, !wrapped || row == 0 {
+                    let pad = wrapped ? 0 : max(0, Int((widths[index] - OutputText.columns(String(cell.characters))).rounded(.up)))
+                    result.write(String(repeating: " ", count: pad + 2))
+                }
+            }
+        }
+        return result
     }
 }
 
@@ -116,6 +175,7 @@ enum MarkdownPages {
         var linksMac = false
         /// Pictures on the Mac that it names, each once.
         var pictures: [String] = []
+        var pictureLabels: [String: String] = [:]
     }
 
     /// More of them are links, as before.
@@ -166,30 +226,31 @@ enum MarkdownPages {
         if let hit = cache[key] { return hit }
         var budget = Budget()
         let blocks = parse(exact ? text : MarkdownSource.plainLinks(text), depth: 0, &budget, exact)
-        let page = Page(blocks: blocks, isCut: budget.isCut, linksMac: linksMac(blocks), pictures: exact ? [] : pictures(blocks))
+        var page = Page(blocks: blocks, isCut: budget.isCut, linksMac: linksMac(blocks))
+        if !exact { pictures(blocks, in: &page) }
         cache.keep(page, for: key, since: epoch)
         return page
     }
 
-    private static func pictures(_ blocks: [Block]) -> [String] {
-        var found: [String] = []
+    private static func pictures(_ blocks: [Block], in page: inout Page) {
         func look(_ text: AttributedString) {
-            for run in text.runs {
-                guard found.count < mostPictures, let link = run.link, case .file(let file)? = PageAddress(link),
-                      pictureKinds.contains((file.name as NSString).pathExtension.lowercased()), !found.contains(file.path) else { continue }
-                found.append(file.path)
+            for (link, range) in text.runs[\.link] {
+                guard page.pictures.count < mostPictures, let link, case .file(let file)? = PageAddress(link),
+                      pictureKinds.contains((file.name as NSString).pathExtension.lowercased()), !page.pictures.contains(file.path) else { continue }
+                page.pictures.append(file.path)
+                let label = String(text[range].characters)
+                page.pictureLabels[file.path] = label.isEmpty || label.contains("\u{2060}") ? file.name : label
             }
         }
         for block in blocks {
             switch block.kind {
             case .paragraph(let text), .heading(_, let text): look(text)
             case .list(let items): items.forEach { look($0.text) }
-            case .quote(let inside): for path in pictures(inside) where found.count < mostPictures && !found.contains(path) { found.append(path) }
-            case .table(let table): table.rows.forEach { $0.forEach(look) }
+            case .quote(let inside): pictures(inside, in: &page)
+            case .table(let table): table.original.forEach { $0.forEach(look) }
             case .code, .rule: break
             }
         }
-        return found
     }
 
     private static func linksMac(_ blocks: [Block]) -> Bool {
@@ -206,7 +267,7 @@ enum MarkdownPages {
             case .paragraph(let text), .heading(_, let text): return leads(text)
             case .list(let items): return items.contains { leads($0.text) }
             case .quote(let inside): return linksMac(inside)
-            case .table(let table): return table.rows.contains { $0.contains(where: leads) }
+            case .table(let table): return table.original.contains { $0.contains(where: leads) }
             case .code, .rule: return false
             }
         }
@@ -251,12 +312,13 @@ enum MarkdownPages {
         let width = header.count
         // Counted before anything is filled up: a short row is not an error, but
         // fifteen thousand of them below four thousand columns are.
-        guard TableText.fits(columns: width, rows: rows.count) else { return .code(CodeText(TableText.plain([header] + rows, aligned: false), language: nil)) }
-        let room = max(5, TableText.cells / width), count = rows.count > room + 3 ? room : rows.count
+        let original = [header] + rows
+        guard TableText.fits(columns: width, rows: rows.count) else { return .code(CodeText(TableText.document(original).text, language: nil)) }
+        let count = TableText.preview
         let code = TextRole.code.font
         let shown = rows.prefix(count).map { row in (0..<width).map { $0 < row.count ? dressed(row[$0], code: code, exact: exact) : AttributedString() } }
-        return .table(TableText(header: header.map { dressed($0, code: code, exact: exact) }, rows: shown, total: rows.count,
-                                source: count < rows.count ? TableText.plain([header] + rows) : nil))
+        return .table(TableText(header: header.map { dressed($0, code: code, exact: exact) }, rows: shown,
+                                original: original, full: TableText.document(original)))
     }
 
     private static func dressed(_ block: Markdown.Block, _ exact: Bool) -> Block {

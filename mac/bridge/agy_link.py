@@ -58,6 +58,10 @@ class _TerminalOnly(ValueError):
     """Intentionally left to the terminal (unsupported interaction kind or over our limits)."""
 
 
+class _UnknownWrite(ValueError):
+    """Even a familiar screen button could approve a different operation."""
+
+
 _TERMINAL_INTERACTIONS = frozenset((
     "filePermission", "runCommand", "sendCommandInput", "confirmCommand",
     "mcp", "mcpTool", "mcpElicitation", "mcpAuthentication", "elicitation",
@@ -381,6 +385,8 @@ def _permission(value, step):
             ]
         no = "No, cancel"
     elif action in ("write_file", "edit_file"):
+        if action == "write_file" and args.keys() - {"Path", "Content", "Overwrite", "Append", "toolSummary"}:
+            raise _UnknownWrite()
         _check(args["Path"] == target)
         title = "Accept this file edit?"
         create = False
@@ -561,6 +567,8 @@ class _Receipt:
 
 
 class _Conversation:
+    inline_limit = _MAX
+
     def __init__(self, link, target, server, trajectory):
         self.link, self.target, self.server = link, target, server
         self.conversation = target.session_id
@@ -580,6 +588,7 @@ class _Conversation:
         self._checked = {}
         self.echoes = {}
         self._waiting = {}
+        self.unknown_write = False
         self._pending = {}
         self._over = {}
         self._seen = {}
@@ -623,6 +632,8 @@ class _Conversation:
         if step["status"] == _WAIT:
             try:
                 request = _request(step, index, self.trajectory, self.target.cwd)
+            except _UnknownWrite:
+                self._waiting[index] = _UnknownWrite
             except _TerminalOnly:
                 self._waiting[index] = False  # Intentionally left to the terminal.
             except _ERRORS:
@@ -679,7 +690,8 @@ class _Conversation:
                     raise _ShapeError("step_payload") from None
             _check(len(self._pending) == size)
         queued = tuple(item for _, (item, _) in sorted(self._pending.items()))
-        requests = {r.id: r for _, r in sorted(self._waiting.items()) if r}
+        requests = {r.id: r for _, r in sorted(self._waiting.items()) if isinstance(r, Request)}
+        unknown_write = _UnknownWrite in self._waiting.values()
         echoes = {key: f"{i}:user" for i, key in sorted(self._seen.items())}
         if update.get("executorMetadata", {}).get("executionId"):
             self._execution = token(update["executorMetadata"]["executionId"])
@@ -704,9 +716,10 @@ class _Conversation:
         if turn and status in ("RUNNING", "BUSY"):
             can.add("stop")
         new = (frozenset(can), state, turn, requests, queued, echoes, finished)
-        changed = (pending != self._pending or
+        changed = (pending != self._pending or unknown_write != self.unknown_write or
                    new != (self.can, self.state, self.turn, self.requests, self.queued, self.echoes, self.finished))
         if changed:
+            self.unknown_write = unknown_write
             self.can, self.state, self.turn, self.requests, self.queued, self.echoes, self.finished = new
             self.link._attach(self)
             if self._observe:
@@ -720,7 +733,7 @@ class _Conversation:
             health.versioned(_server_version(self.server))
             health.see("stream" if streaming else "poll", "send", True, key="stream")
             health.see("stream", "queue", streaming, () if streaming else ("StreamAgentStateUpdates",), key="queue")
-            if any(v is None for v in self._waiting.values()):
+            if unknown_write or any(v is None for v in self._waiting.values()):
                 health.see("requests", "ask", False, ("requestedInteraction",))
             else:
                 health.see("requests", "ask", True)

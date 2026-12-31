@@ -172,7 +172,7 @@ func (f linkFacts) guidance(route string, latency int) string {
 		if latency > 100 {
 			return "已建立直连，留意两端 Wi-Fi 或蜂窝信号"
 		}
-		return "已建立直连，Termius 可使用原主机"
+		return "已建立直连"
 	}
 	if route == "" {
 		return "检查手机上的 Tailscale 连接，再重新测试"

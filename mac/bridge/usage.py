@@ -147,7 +147,7 @@ def rows():
                 n = group.get(source)
                 deadline = stamp(group.get(reset))
                 if type(n) in (float, int) and 0 <= n <= 100 and (not deadline or deadline > now):
-                    row[field] = round(n)
+                    row[field] = n
                     if deadline:
                         row[field+"At"] = int(deadline*1000)
             result.append(row)

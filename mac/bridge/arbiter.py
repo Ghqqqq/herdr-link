@@ -344,15 +344,54 @@ def claim_request(tid, identity):
         return len(old), previous
 
 
-def claimed(tid, identity):
+class Answers:
+    """One terminal's observations. Only claim_request can authorize a write."""
+    saved = None
+
+    def read(self, file):
+        info = os.fstat(file.fileno())
+        stamp = (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+        saved = self.saved
+        keys = frozenset()
+        if saved:
+            before, last, known = saved
+            if before == stamp:
+                return known
+            # Only the last claim can be rolled back. A refusal and two
+            # new answers can all fall between consecutive observations.
+            if before[:2] == stamp[:2] and 0 < before[2] < info.st_size:
+                file.seek(before[2] - 32)
+                if file.read(32) == last:
+                    keys = known
+                else:
+                    file.seek(0)
+        data = file.read()
+        keys = keys.union(data[i:i+32] for i in range(0, len(data) - 31, 32))
+        if info.st_size % 32 == 0 and file.tell() == info.st_size:
+            self.saved = stamp, data[-32:], keys
+        else:
+            self.saved = None
+        return keys
+
+    def prepare(self, tid):
+        # Load surviving claims with the process check, before the provider
+        # can announce an already answered request during attachment.
+        try:
+            if (directory() / (digest(tid) + ".answers")).exists():
+                with open_file(tid, ".answers") as file:
+                    self.read(file)
+        except OSError:
+            pass
+
+
+def claimed(tid, identity, answers=None):
     """Whether some worker has answered it already, also one before a restart."""
     key = bytes.fromhex(identity)
     try:
         with open_file(tid, ".answers") as claims:
-            old = claims.read()
+            return key in (answers or Answers()).read(claims)
     except OSError:
         return False
-    return any(old[i:i+32] == key for i in range(0, len(old), 32))
 
 
 def release_request(tid, claim):

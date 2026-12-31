@@ -277,6 +277,58 @@ class Read(Case):
         world.turn().turn()
         self.assertTrue(world.desk.row("w1:rev")["unread"], "the next one is")
 
+    def test_only_the_answer_in_the_delivered_frame_is_read(self):
+        world = self.open(turn="working")
+        world.client.talks["term_rev"].update(turn="idle", items=talk("已经完成")["items"])
+        world.pipe.stuck = True
+        world.news(end="first", lastItem="a1", preview="已经完成").settle()
+        self.assertIn("已经完成", world.text())
+        self.assertNotIn("已经完成", world.screen.text())
+        self.assertNotIn("term_rev", world.desk.talks.read)
+        world.pipe.stuck = False
+        world.turn().key("esc")
+        self.assertFalse(world.desk.row("w1:rev")["unread"])
+        world.news(end="second", lastItem="a1", preview=None).key(" ").settle().key("esc")
+        self.assertTrue(world.desk.row("w1:rev")["unread"], "the completion came before the transcript")
+        world.news(end="second", lastItem="a2").key(" ").settle().key("esc")
+        self.assertTrue(world.desk.row("w1:rev")["unread"], "the snapshot still ends at the old answer")
+
+    def test_offscreen_answer_stays_new_until_scrolled_into_view(self):
+        rows = quiet()
+        rows[0].update(state="working", fresh=False)
+        world = self.open(rows=rows, turn="working", answer="较早的内容\n"*100).wheel(3)
+        record = world.client.talks["term_rev"]
+        record["items"].append(dict(id="a2", kind="assistant", text="新的结果"))
+        record["turn"] = "idle"
+        world.news(state="done", fresh=True, end="second", lastItem="a2").settle(1)
+        self.assertNotIn("新的结果", world.text())
+        self.assertIn("有新内容", world.text())
+        world.key("esc")
+        self.assertTrue(world.desk.row("w1:rev")["unread"])
+        world.key(" ").settle()
+        self.assertIn("新的结果", world.text())
+        world.key("esc")
+        self.assertFalse(world.desk.row("w1:rev")["unread"])
+
+    def test_late_tool_after_the_visible_answer_does_not_hide_it(self):
+        world = self.world(answer="整理好了", more=[dict(id="late", kind="tool", state="ok")])
+        world.news(lastItem="late", end="first", preview="整理好了").key(" ").settle()
+        self.assertIn("整理好了", world.text())
+        world.key("esc")
+        self.assertFalse(world.desk.row("w1:rev")["unread"])
+
+    def test_only_successful_edits_count_as_changed_files(self):
+        def edit(ident, state, path):
+            return dict(id=ident, kind="edit", state=state, files=[dict(path=path)])
+        world = self.open(answer="完成", more=[edit("e2", "cancelled", "a"), edit("e3", "failed", "a"),
+                                               edit("e4", "running", "b")])
+        self.assertIn("3 次修改未完成", world.text())
+        self.assertNotIn("3 步，改了", world.text())
+        world.client.talks["term_rev"]["items"] += [
+            edit("e5", "ok", "a"), edit("e6", "ok", "a"), dict(id="e7", kind="edit", files=[dict(path="c")])]
+        world.news()
+        self.assertIn("6 步，改了 2 个文件，3 次修改未完成", world.text())
+
     def test_the_list_behind_it_stays(self):
         world = self.world().key("/", "审", "tab")
         self.assertEqual([p["pane_id"] for p in world.desk.filtered()], ["w1:rev"])
@@ -654,6 +706,25 @@ class Live(Case):
 
 
 class Reply(Case):
+    def test_upgrade_sees_only_the_presence_of_unsent_replies(self):
+        world = self.open()
+        desk = world.desk
+        flag = Path(os.environ["HERDR_DESK_STATE"]) / f"replies-{os.getpid()}"
+        desk.publish_replies()
+        self.assertEqual(flag.read_bytes(), b"0")
+        world.key(*"写了一半", "esc")
+        desk.publish_replies()
+        self.assertEqual(flag.read_bytes(), b"1")
+        world.key(" ").settle().key("enter")
+        desk.publish_replies()
+        self.assertEqual(flag.read_bytes(), b"1")
+        self.result(world, "done")
+        desk.publish_replies()
+        self.assertEqual(flag.read_bytes(), b"0")
+        desk.write_drafts["other"] = "留在另一道题里"
+        desk.publish_replies()
+        self.assertEqual(flag.read_bytes(), b"1")
+
     def key_of(self, world, tid="rev"):
         return next(c["key"] for c in world.client.sessions if c["id"] == "term_"+tid)
 
@@ -750,7 +821,49 @@ class Reply(Case):
         self.assertEqual(len(world.replies()), 1, "one after the other")
         self.assertIn("上一条还在送", world.text())
         self.result(world, "rejected", "busy")
-        self.assertEqual(self.page(world).note.text, "甲\n乙")
+        self.assertEqual(self.page(world).note.text, "乙")
+
+    def test_a_failed_reply_waits_beside_the_next_draft(self):
+        for state, words in (("rejected", "上一条没发出：甲 第一行"), ("unknown", "上一条不确定有没有发出，先看一眼终端：甲 第一行")):
+            world = self.open().paste("甲\n第一行").key("enter").paste("乙\n第二行").key("left")
+            self.result(world, state, "busy")
+            note = self.page(world).note
+            self.assertEqual((note.text, note.at), ("乙\n第二行", 4))
+            self.assertIn(words, world.text())
+            world.key("esc", " ").settle().key("enter")
+            self.assertEqual([r[4] for r in world.replies()], ["甲\n第一行", "乙\n第二行"])
+            self.assertEqual(note.text, "甲\n第一行")
+            self.assertIn("不确定" if state == "unknown" else "正忙", world.text())
+            self.result(world, "rejected", "offline")
+            self.assertIn("上一条没发出：乙 第二行", world.text())
+            world.key("clearline", "back", "back")
+            self.assertEqual(note.text, "乙\n第二行")
+            self.assertEqual(len(world.replies()), 2)
+
+    def test_a_late_receipt_only_removes_its_own_draft(self):
+        for kept in (True, False):
+            world = self.open().key("甲", "enter")
+            if kept:
+                world.paste("甲\n乙")
+            self.result(world, "unknown")
+            if not kept:
+                world.paste("\n乙")
+            ticket = world.replies()[0][-1]
+            ticket.nonce = "late"
+            world.client.talks["term_rev"]["items"].append(dict(id="u2", kind="user", text="甲", nonce=ticket.nonce))
+            world.news()
+            self.assertEqual(self.page(world).note.text, "甲\n乙")
+            self.assertNotIn("不确定", world.text())
+            world.key("enter")
+            self.assertEqual([r[4] for r in world.replies()], ["甲", "甲\n乙"])
+            self.assertEqual(self.page(world).note.text, "")
+
+    def test_clearing_an_identical_next_draft_still_restores_the_warning(self):
+        world = self.open().key("甲", "enter", "甲")
+        self.result(world, "unknown").key("back")
+        self.assertEqual(self.page(world).note.text, "甲")
+        self.assertIn("再按↵会再发一次", bare(world.text()))
+        self.assertNotIn("上一条不确定", world.text())
 
     def test_an_unknown_result_is_never_called_sent_or_lost(self):
         for size in SIZES:

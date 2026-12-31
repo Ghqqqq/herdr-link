@@ -55,6 +55,10 @@ class Ask:
         elif made:
             sent["title"] = [title[:-1]]
             self.lines.append(Line(("title", 0), title[:-1-len(made[2])], "", made[2], ""))
+        elif self.kind in ("choice", "text") and given and p["detail"].startswith(title):
+            # The title is the beginning of this same question. Prove the entire detail on screen.
+            self.own += [Line(("title", i), s, "", "", "") for i, s in enumerate(sent["title"])]
+            main = len(detail)
         else:
             self.lines += [Line(("title", i), "", "", s, "") for i, s in enumerate(sent["title"])]
         self.lines += [Line(("detail", i), "", "", s, "") for i, s in enumerate(detail[:main])]

@@ -60,6 +60,8 @@
 
 更新时沿用同一团队和应用标识。首次在手机的 Tailscale App 和 Mac 菜单栏登录同一个账号。到 Herdr 首页的「手机」里允许这台手机，把显示的 Mac 地址填进 Herdr Link。
 
+免费签名通常有效 7 天。若原 Mac 留有[更新脚本需要的配对和签名记录](../release/README.md#iphone)，可在项目根目录运行 `release/sign-iphone.py --when-near 2`。它先准备签名包，再等原手机，最多两小时。让两台设备连同一 Wi-Fi，或让 Mac 连手机热点。解锁、保持亮屏，保存草稿，从多任务界面划掉 Herdr Link。等终端确认新版在运行。没有这些记录时，仍用 Xcode 更新。
+
 要用内置连接，先按[项目首页](../README.zh-CN.md#试一试)放好 Go。在仓库根目录填好本地模块缓存，再构建内置连接和 App。
 
 ```sh

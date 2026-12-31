@@ -56,7 +56,7 @@ struct UserRow: View {
 
     /// Without the marks of files, which mean nothing in another message.
     private func menu(_ ask: FeedWords.Ask, isSpoken: Bool = false) -> some View {
-        let hasFiles = ask.pictures > 0 || item.text?.contains("/link-files/") == true || app.store.of(chat.id).files(of: item, in: chat.id) != nil
+        let hasFiles = ask.pictures > 0 || item.pictures?.isEmpty == false || item.text?.contains("/link-files/") == true || app.store.of(chat.id).files(of: item, in: chat.id) != nil
         let canReuse = !item.recorded && !item.nonceEcho && !item.mayDuplicate
         return MessageMenu(text: hasFiles ? ask.text : item.text ?? "", chat: canReuse ? chat : nil, memory: memory,
                            clipped: item.clipped == true, isOwn: true, hasFiles: hasFiles, isSpoken: isSpoken)
@@ -283,7 +283,7 @@ struct AssistantRow: View {
             if item.clipped == true { Text(FeedWords.remainder).role(.note).foregroundStyle(Tone.dim).padding(.top, Space.xs) }
             // An older Mac cannot give them. There they stay links.
             let paths = app.store.of(chat.id).abilities.contains("feed.picture") ? page.pictures : []
-            if !paths.isEmpty { PictureStrip(shots: paths.map { Shot(item: item.id, path: $0) }, chat: chat) }
+            if !paths.isEmpty { PictureStrip(shots: paths.map { Shot(item: item.id, path: $0, label: page.pictureLabels[$0]) }, chat: chat) }
         }
             .frame(maxWidth: .infinity, alignment: .leading)
             .watchesLinks(page, row: item.id, in: chat.id, app.router.pages)
@@ -326,6 +326,8 @@ struct MessageMenu: View {
                         Image(systemName: "square.and.pencil")
                     }
                 }
+                // Among the actions of VoiceOver a menu would turn the whole message into a button. It has the long press.
+                if !clipped, !isSpoken { OtherSession(text: text, from: chat.id, hasFiles: hasFiles) }
             } else { Button("引用", systemImage: "text.quote") { memory.quote(text, into: chat) } }
         }
         Button("选择文字", systemImage: "text.cursor") { memory.reading = Reading(title: "选择文字", kind: .words(copy)) }

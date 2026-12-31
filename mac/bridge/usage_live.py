@@ -23,7 +23,8 @@ def window(out, short, percent, reset):
         if not when:
             return
         out["fiveHourResetsAt" if short else "resetsAt"] = when
-    out["fiveHourRemainingPercent" if short else "remainingPercent"] = round(percent)
+    # Drop binary conversion noise without rounding a positive fraction to zero.
+    out["fiveHourRemainingPercent" if short else "remainingPercent"] = float(f"{percent:.12g}")
 
 
 def codex(result):

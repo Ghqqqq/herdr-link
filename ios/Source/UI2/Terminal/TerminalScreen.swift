@@ -18,6 +18,8 @@ private struct TerminalBody: View {
     @State private var waits = false
     @State private var showsDropped = false
     @State private var closes = false
+    @State private var startsTask = false
+    @State private var startsOn: AppStore?
     /// Of the header on the whole screen.
     @State private var headerHeight: CGFloat = Size.touch
     /// 0 follows the text size of the system.
@@ -27,6 +29,7 @@ private struct TerminalBody: View {
     private var card: SessionCard? { app.store.card(session.id) }
     /// A terminal that the inbox does not list yet is treated like a shell when it was opened as one.
     private var isShell: Bool { card.map { $0.agent == .shell } ?? app.router.route.isShell }
+    private var hasFolder: Bool { card.map { $0.agent == .shell && !$0.folder.isEmpty } ?? false }
     private var isOpen: Bool { app.router.route.session == session.id && app.router.route.showsTerminal }
     /// A page lies on it. In two columns it stands beside it, and both can be used.
     private var isBelowPage: Bool { app.router.route.page == .terminal && pane.isSingle }
@@ -45,27 +48,42 @@ private struct TerminalBody: View {
         .coordinateSpace(.named("terminal"))
         .background { Tone.screen.ignoresSafeArea() }
         .rail(bar)
-        .panel("粘贴多行内容", isPresented: Binding { pasting != nil } set: { if !$0 { pasting = nil } }) {
+        .panel(pasting?.text.contains("\n") == true ? "粘贴多行内容" : "粘贴内容", isPresented: Binding { pasting != nil } set: { if !$0 { pasting = nil } }) {
             if let pasting {
                 PasteReview(paste: pasting, isReady: isReady || !pasting.target.isShell, line: session.commandLine, prefix: prefix, cancel: { self.pasting = nil }, run: insert)
             }
         }
         .panel("关闭会话", isPresented: $closes, asks: true) { ClosePanel(id: session.id, column: .terminal) { closes = false } }
+        .panel("新任务", isPresented: $startsTask, scrolls: false) {
+            NewTaskPanel(here: session.id, on: startsOn) { startsTask = false }
+        }
+        .reopensTask(isFree: !startsTask && !closes && pasting == nil && app.history.column != .terminal) { mac in
+            guard isOpen, isShell, canEdit() else { return }
+            startsOn = mac
+            startsTask = true
+        }
+        .showsHistory()
         .onAppear(perform: connect)
-        .onChange(of: app.isBehind, initial: true) { _, behind in app.terminals.isBehind = behind }
         .onChange(of: isOpen, initial: true) { _, open in
             if open {
                 session.open()
                 pasting = session.unsent
                 session.unsent = nil
-            } else { session.rest(); endCheck(); pasting = nil; showsDropped = false }
+            } else { session.rest(); endCheck(); pasting = nil; showsDropped = false; startsTask = false }
         }
         .onChange(of: session.link.ready) { _, ready in session.readyChanged(ready, online: app.canAct) }
+        .onChange(of: isOpen && pane.isShown && !isBelowPage && isReady) { _, visible in
+            if visible { app.router.markVisible() }
+        }
         .onChange(of: app.canAct) { _, online in if online { session.cameOnline() } }
-        .onChange(of: fontSize) { _, size in session.canvas.setFont(size) }
+        .onChange(of: fontSize, initial: true) { _, size in
+            session.canvas.setFont(size)
+            app.terminals.drawer.line = session.canvas.ink.cell.height
+        }
         .onChange(of: session.glances) { look() }
         .onChange(of: session.dropped) { warnDropped() }
         .onChange(of: isReady) { _, ready in
+            if !ready, session.link.unconfirmed { showsDropped = false }
             guard ready else { if !session.isRenewing { endCheck() }; return }
             Task { [view = session.link.view] in
                 try? await Task.sleep(for: .seconds(3))
@@ -73,7 +91,7 @@ private struct TerminalBody: View {
             }
         }
         // A key that is held down must not go on behind something else.
-        .onChange(of: isBelowPage || pasting != nil || closes) { _, covered in if covered { session.canvas.catcher.release(); session.keyboard.dismiss() } }
+        .onChange(of: isBelowPage || pasting != nil || closes || startsTask) { _, covered in if covered { session.canvas.catcher.release(); session.keyboard.dismiss() } }
         .onChange(of: pasting?.runs == true) { _, runs in
             prefix = runs ? FirstRun(session.commandLine) : nil
             session.followsLine = runs || check != nil
@@ -84,8 +102,13 @@ private struct TerminalBody: View {
 
     private func connect() {
         let keyboard = session.keyboard, canvas = session.canvas, catcher = canvas.catcher
-        canvas.tapped = { keyboard.toggle() }
+        canvas.tapped = { if canEdit() { keyboard.toggle() } }
+        canvas.reachedEnd = { [weak app, id = session.id] in
+            guard let app, app.router.route.session == id, app.router.route.showsTerminal else { return }
+            app.router.markVisible()
+        }
         canvas.linkTapped = { url in follow(url) }
+        canvas.historyNotice = { [toaster = app.toaster] in toaster.show($0, in: .terminal) }
         keyboard.view = catcher
         catcher.keyboard = keyboard
         catcher.typed = { text in
@@ -128,7 +151,7 @@ private struct TerminalBody: View {
     private var back: BarItem {
         BarItem(isDrawer ? "chevron.down" : "chevron.left", isShell ? "返回收件箱" : isDrawer ? "收起终端" : "返回对话", id: "terminalBack") { app.router.back() }
     }
-    private var options: BarItem { BarItem(menu: "ellipsis", "终端选项", id: "terminalMore", state: [fontSize, chosenSize, isShell, isDrawer, pane.isSingle, pane.size.height >= Drawer.least, card.map(app.actions.canClose)]) { more } }
+    private var options: BarItem { BarItem(menu: "ellipsis", "终端选项", id: "terminalMore", state: [fontSize, chosenSize, session.isWide, isReady, isShell, hasFolder, isDrawer, pane.isSingle, pane.size.height >= Drawer.least, card.map(app.actions.canClose)]) { more } }
 
     /// A drawer closes where the key stands that has opened it.
     private var bar: BarSet { isDrawer ? BarSet(second: options, first: back) : BarSet(top: back, first: options) }
@@ -177,11 +200,11 @@ private struct TerminalBody: View {
             Button("放大", systemImage: "textformat.size.larger") { resize(1) }.disabled(fontSize >= TerminalInk.sizes.upperBound)
         }
         if chosenSize != 0 { Button("字号跟随系统", systemImage: "arrow.uturn.backward") { chosenSize = 0 } }
-        Button("拷贝画面文字", systemImage: "doc.on.doc") {
-            UIPasteboard.general.string = session.canvas.visibleText
-            Haptic.tick.play()
-            app.toaster.show("已拷贝", in: .terminal)
-        }
+        Button(session.isWide ? "恢复宽度" : "看宽一点", systemImage: session.isWide ? "arrow.uturn.backward" : "arrow.left.and.right") {
+            if canEdit() { session.toggleWidth() }
+        }.disabled(!isReady)
+        Button("拷贝画面文字", systemImage: "doc.on.doc") { copy(session.canvas.visibleText) }
+        Button("按原行拷贝", systemImage: "text.alignleft") { copy(session.canvas.visibleRowsText) }
         Section {
             Button("上一页", systemImage: "chevron.up") { session.canvas.page(older: true) }
             Button("下一页", systemImage: "chevron.down") { session.canvas.page(older: false) }
@@ -189,10 +212,23 @@ private struct TerminalBody: View {
         if !isDrawer, !isShell, pane.isSingle, pane.size.height >= Drawer.least {
             Button("只占下半屏", systemImage: "rectangle.bottomhalf.inset.filled") { app.router.pull(to: Drawer.half) }
         }
+        if hasFolder {
+            Button("在这里开新任务", systemImage: "square.and.pencil") {
+                guard isOpen, hasFolder, canEdit() else { return }
+                startsOn = nil
+                startsTask = true
+            }
+        }
         // An assistant is closed from its conversation, a shell has only this place.
         if isShell, let card, app.actions.canClose(card) {
-            Button("关闭会话", systemImage: "xmark", role: .destructive) { closes = true }
+            Button("关闭会话", systemImage: "xmark", role: .destructive) { if canEdit() { closes = true } }
         }
+    }
+
+    private func copy(_ text: String) {
+        UIPasteboard.general.string = text
+        Haptic.tick.play()
+        app.toaster.show("已拷贝", in: .terminal)
     }
 
     private func resize(_ step: Int) { chosenSize = min(TerminalInk.sizes.upperBound, max(TerminalInk.sizes.lowerBound, fontSize + step)) }
@@ -207,7 +243,7 @@ private struct TerminalBody: View {
         return pane.size.height - pane.insets.top - top - below
     }
 
-    private static let gap: CGFloat = 6
+    private static let gap = Drawer.gap
 
     private var screen: some View {
         GeometryReader { proxy in
@@ -216,6 +252,12 @@ private struct TerminalBody: View {
             CanvasHolder(canvas: session.canvas, covered: full - visible, isPulled: pane.isPulled).frame(width: proxy.size.width, height: full)
         }
         .padding(.horizontal, Margin.bar).padding(.bottom, Self.gap)
+        .overlay(alignment: .bottom) {
+            if session.isWide {
+                WidthMark(canvas: session.canvas).frame(height: 2).padding(.bottom, 2).padding(.horizontal, Margin.bar)
+                    .allowsHitTesting(false).accessibilityHidden(true)
+            }
+        }
         .overlay(alignment: .top) { if pane.leads { LinkStrip().padding(.horizontal, Margin.bar).background(Tone.screen) } }
         .overlay(alignment: .top) {
             // Lines come out below the handle, cut wherever the drawer stands.
@@ -236,9 +278,10 @@ private struct TerminalBody: View {
 
     @ViewBuilder private var state: some View {
         if session.isLost, app.canAct {
+            let failed = session.closeCode == "input_failed"
             VStack(spacing: Space.m) {
-                Text("Mac 没有送来画面").role(.live).foregroundStyle(Tone.ink)
-                Button("再试一次") { session.open() }.buttonStyle(.pill(.raised)).fixedSize().accessibilityIdentifier("retryTerminal")
+                Text(failed ? "终端连接已断开" : session.closeCode == "busy" ? "Mac 正忙，暂时打不开终端" : "Mac 没有送来画面").role(.live).foregroundStyle(Tone.ink)
+                Button(failed ? "重新连接" : "再试一次") { session.open() }.buttonStyle(.pill(.raised)).fixedSize().accessibilityIdentifier("retryTerminal")
             }
             .padding(Space.xl).background(Color(uiColor: Self.deck), in: RoundedRectangle.soft(Radius.card))
         } else if !session.isLive, waits, !session.canvas.hasPicture {
@@ -261,8 +304,8 @@ private struct TerminalBody: View {
                 }
                 .padding(.horizontal, Space.m).padding(.top, Space.m).transition(.opacity)
             }
-            else if showsDropped { notice("Mac 正忙着送出你的消息，刚才的按键没有送到", id: "droppedKeys") }
-            KeyBar(keyboard: session.keyboard, agent: card?.agent ?? .shell, ready: isReady || session.isRenewing, canEdit: canEdit, press: press, type: { session.canvas.catcher.typed?($0) }, paste: { paste($0, for: $1) }, target: { session.target })
+            else if showsDropped { notice("刚才的按键没有送到，请先看终端", id: "droppedKeys") }
+            KeyBar(keyboard: session.keyboard, agent: card?.agent ?? .shell, ready: isReady || session.isRenewing, canEdit: canEdit, press: press, type: { session.canvas.catcher.typed?($0) }, beginPaste: beginPaste, drawer: app.terminals.drawer)
         }
         .background { Color(uiColor: Self.deck).ignoresSafeArea() }
         .motion(.strip, value: check != nil)
@@ -286,6 +329,11 @@ private struct TerminalBody: View {
     private func press(_ pressed: ControlKey) {
         guard canEdit() else { return }
         let key = isShell && pressed == .newline ? ControlKey.enter : pressed
+        // Only the named program may receive this Return. It earns no shell trust.
+        if key == .enter, isShell, check == nil, let program = session.link.program, !TerminalPrompt.isPrivate(session.canvas.latest) {
+            if !session.press(.enter, program: program) { Haptic.failure.play() }
+            return
+        }
         // Also later a line that nobody can have seen yet is shown first.
         if key == .enter, isShell, check != nil || !session.isTrusted || !session.isFamiliar {
             if check != nil { run(); return }
@@ -328,6 +376,7 @@ private struct TerminalBody: View {
     }
 
     private func warnDropped() {
+        guard !session.link.unconfirmed else { return }
         Haptic.failure.play()
         showsDropped = true
         let count = session.dropped
@@ -339,12 +388,19 @@ private struct TerminalBody: View {
 
     // MARK: Paste, links, quotes
 
-    private func paste(_ text: String, for target: PasteTarget) {
+    private func beginPaste() -> (String) -> Void {
+        let target = session.target, view = session.link.view, n = session.link.lastSequence
+        return { text in
+            paste(text, for: target, review: session.link.view != view || session.link.lastSequence != n || check != nil)
+        }
+    }
+
+    private func paste(_ text: String, for target: PasteTarget, review: Bool = false) {
         guard isOpen, canEdit() else { return }
         endCheck()
         guard let paste = TerminalPaste(text) else { app.toaster.show("剪贴板里没有文字", in: .terminal); return }
         if paste.text.isEmpty, let problem = paste.problem { app.toaster.show(problem, in: .terminal); return }
-        if let draft = session.paste(paste, for: target) { pasting = draft }
+        if let draft = session.paste(paste, for: target, review: review) { pasting = draft }
     }
 
     private func insert() {
@@ -387,9 +443,24 @@ private struct TerminalBody: View {
     }
 
     private func follow(_ url: URL) {
+        guard canEdit() else { return }
         session.keyboard.dismiss()
         app.router.openPage(url, from: session.id, over: .terminal)
     }
+}
+
+private struct WidthMark: UIViewRepresentable {
+    let canvas: TerminalCanvas
+
+    func makeUIView(context: Context) -> UIView {
+        let track = UIView(), mark = UIView()
+        mark.backgroundColor = Tone.Role.screenInk.uiColor.withAlphaComponent(0.45)
+        mark.layer.cornerRadius = 1
+        track.addSubview(mark)
+        return track
+    }
+
+    func updateUIView(_ view: UIView, context: Context) { canvas.widthMark = view.subviews.first }
 }
 
 /// The view belongs to the session, so it survives every change of the layout.

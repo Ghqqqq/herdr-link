@@ -108,7 +108,7 @@ class FolderTrust(unittest.TestCase):
                     # Start on the ordinary Codex composer with no trust dialog.
                     Timeline(server, phone.base, {}, "codex").accepted = clock()
                     program = phone.base / "codex"
-                    program.write_text("#!/bin/sh\n[ \"$*\" = --help ] && echo '  --no-daemon'\n")
+                    program.write_text("#!/bin/sh\n[ \"$*\" = --help ] && echo '  --remote <URL>'\n")
                     program.chmod(0o700)
                     request = dict(kind="codex", access=access, text="one")
                     if resume:
@@ -134,7 +134,7 @@ class FolderTrust(unittest.TestCase):
                 folder.mkdir(parents=True)
                 (root / ".git").write_text("gitdir: ../other")
                 program = phone.base / "codex"
-                program.write_text("#!/bin/sh\n[ \"$*\" = --help ] && echo '  --no-daemon'\n")
+                program.write_text("#!/bin/sh\n[ \"$*\" = --help ] && echo '  --remote <URL>'\n")
                 program.chmod(0o700)
                 server.panes[TID]["cwd"] = str(folder)
                 server.start_screen = trust_screen("codex", str(folder), root=str(root))

@@ -125,7 +125,7 @@ private struct HistoryRow: View, Equatable {
     var body: some View {
         // One that is open in a session can be reached without its folder.
         let gone = chat.gone == true && chat.open == nil
-        let last = RowText.flat(chat.last ?? "")
+        let last = RowText.flat(chat.preview)
         let title = RowText.saysNothing(chat.title, chat.agent) ? Words.agent(chat.agent) : chat.title
         Button(action: open) {
             HStack(alignment: .top, spacing: Space.m) {
@@ -156,7 +156,7 @@ private struct HistoryRow: View, Equatable {
     }
 
     private func footer(_ gone: Bool) -> Text {
-        var place = "\(Words.agent(chat.agent)) 在 \(chat.folder == "~" ? "主目录" : chat.folder)"
+        var place = "\(Words.agent(chat.agent)) \(Words.at(chat.place))"
         if gone { return Text("目录已经不在了，\(place)") }
         if let access { place = "\(Launches.name(access))，\(place)" }
         guard chat.open != nil else { return Text(place) }
@@ -213,6 +213,7 @@ private struct HistoryEnd: View {
 
     private func nothing(_ history: History) -> String {
         let query = history.query.trimmingCharacters(in: .whitespacesAndNewlines)
+        if history.week != nil { return query.isEmpty ? "上周没有对话" : "上周没有找到「\(query)」" }
         return query.isEmpty ? "这里还没有以前的对话" : "没有找到「\(query)」。这里只找\(Self.scope)。"
     }
 }
@@ -226,7 +227,7 @@ private struct HistoryBar: View {
         HStack(spacing: Space.s) {
             HStack(spacing: Space.s) {
                 Image(systemName: "magnifyingglass").font(.system(size: 17, weight: .medium)).foregroundStyle(Tone.dim)
-                TextField("找以前的对话，\(HistoryEnd.scope)", text: $history.query, prompt: Text(HistoryEnd.scope).font(TextRole.live.font).foregroundStyle(Tone.quiet))
+                TextField("找以前的对话，\(HistoryEnd.scope)", text: $history.query, prompt: Text(HistoryEnd.scope).font(TextRole.live.font).foregroundStyle(Tone.hint))
                     .role(.said).autocorrectionDisabled().textInputAutocapitalization(.never).submitLabel(.done)
                     .accessibilityIdentifier("historySearch")
                 if !history.query.isEmpty {
@@ -239,6 +240,16 @@ private struct HistoryBar: View {
             .padding(.horizontal, Space.l).frame(minHeight: Size.bar)
             .floating(in: Capsule())
             HStack(spacing: 0) {
+                Button {
+                    history.week = history.week == nil ? History.lastWeek() : nil
+                    Haptic.tick.play()
+                } label: {
+                    Text("上周").role(.note).foregroundStyle(history.week == nil ? Tone.dim : Tone.ink)
+                        .lineLimit(1).minimumScaleFactor(0.7).frame(width: Size.touch, height: Size.touch)
+                        .background(history.week == nil ? .clear : Tone.raised, in: Circle())
+                }
+                .buttonStyle(.fade).accessibilityLabel("只看上周")
+                .accessibilityAddTraits(history.week == nil ? [] : .isSelected).accessibilityIdentifier("historyLastWeek")
                 ForEach([AgentKind.claude, .codex, .agy], id: \.self) { kind in choice(kind) }
             }
             .padding(.horizontal, 3).frame(height: Size.bar)
@@ -275,7 +286,7 @@ private struct HistoryRefusal: View {
                     .accessibilityIdentifier("historyIssue")
             }
             HStack(spacing: Space.s) {
-                Button("知道了") { Motion.strip.run { app.history.refusal = nil } }.buttonStyle(.pill(.raised))
+                if refusal.way != .list { Button("知道了") { Motion.strip.run { app.history.refusal = nil } }.buttonStyle(.pill(.raised)) }
                 Button(way, action: go).buttonStyle(.pill(.ink)).accessibilityIdentifier("historyWay")
             }
         }
@@ -289,6 +300,7 @@ private struct HistoryRefusal: View {
         switch refusal.way {
         case .again: return "再试一次"
         case .new: return "开个新的"
+        case .list: return "回列表"
         case .sessions: return "看会话列表"
         }
     }
@@ -296,6 +308,7 @@ private struct HistoryRefusal: View {
     private func go() {
         switch refusal.way {
         case .again: app.history.open(refusal.chat, app: app)
+        case .list: Motion.strip.run { app.history.refusal = nil }
         case .new:
             app.history.close()
             app.launches.openPanel(for: refusal.chat.agent, on: app.history.store, in: pane.column)

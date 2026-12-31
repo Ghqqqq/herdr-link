@@ -112,6 +112,44 @@ import XCTest
         XCTAssertNil(chat.items.last?.delivery)
     }
 
+    func testASendAcrossFeedRestMatchesItsEchoOnce() throws {
+        for inFlight in [true, false] {
+            let (rig, store, chat) = try online(), message = try plain("a", chat, rig)
+            store.lingers = { nil }
+            store.scene(.background)
+            rig.clock.advance(3_000)
+            XCTAssertEqual(rig.current.sent("feed.close").map(\.id), [chat.id])
+            if inFlight {
+                echo(rig, "u1", "a", nonce: message.nonce)
+                XCTAssertEqual(line(chat.items.last, store), "发送中")
+                XCTAssertTrue(chat.isStale)
+            }
+            rig.current.emit(try result(message, #""status":"delivered","into":"turn""#))
+            XCTAssertFalse(store.hasOutgoing)
+            store.scene(.active)
+            XCTAssertEqual(rig.current.sent("feed.open").last?.cursor, inFlight ? "c-u1" : "c1")
+            echo(rig, "u1", "a", nonce: message.nonce)
+            XCTAssertEqual(chat.items.map(\.id), ["i1", "u1"])
+            XCTAssertEqual(line(chat.items.last, store), "已补充到本轮")
+            XCTAssertEqual(rig.current.sent("send"), [message])
+        }
+    }
+
+    func testAHeldMessageFollowsTheInboxWhileTheFeedRests() throws {
+        let (rig, store, chat) = try online(), message = try later("a", chat, rig)
+        rig.current.emit(try result(message, waiting))
+        store.lingers = { nil }
+        store.scene(.background)
+        rig.clock.advance(4_000)
+        XCTAssertTrue(chat.isStale)
+        rig.current.emit(try inbox(rig, state: "done", turn: "idle"))
+        rig.clock.advance(1_100)
+        XCTAssertEqual(rig.current.sent("send"), [message, message], "The same nonce asks about the held message")
+        rig.current.emit(try result(message, #""status":"delivered","into":"new""#))
+        XCTAssertEqual(line(chat.items.last, store), "已送达")
+        XCTAssertEqual(rig.current.sent("feed.open").count, 1)
+    }
+
     func testAnOlderMacSaysWhatItSaidBefore() throws {
         let (rig, store, chat) = try online([]), message = try plain("a", chat, rig)
         rig.current.emit(try result(message, #""status":"delivered""#))
@@ -412,6 +450,52 @@ import XCTest
         XCTAssertEqual(rig.current.sent("send").map(\.when), ["next", "next"], "Another try waits as the first one did")
     }
 
+    func testAfterTurnRetryNeedsAMacThatCanWait() throws {
+        let (rig, _, chat) = try online(), message = try later("first", chat, rig)
+        rig.current.emit(try result(message, #""status":"rejected","code":"prompt_pending""#))
+        let nonce = try XCTUnwrap(message.nonce)
+        rig.current.closed?(nil)
+        rig.current.emit(HostMessage(type: "welcome", features: []))
+        rig.current.emit(try inbox(rig))
+        XCTAssertEqual(chat.recovery(nonce), .draftOnly)
+        XCTAssertFalse(chat.retry(nonce))
+        XCTAssertTrue(rig.current.sent("send").isEmpty)
+        XCTAssertTrue(chat.putBack(nonce))
+        XCTAssertEqual(chat.draft, "first")
+    }
+
+    func testAnInboxAloneCannotRestoreThePreviousMacsAfterTurnAbility() throws {
+        let (rig, _, chat) = try online(), message = try later("first", chat, rig)
+        rig.current.emit(try result(message, waiting))
+        rig.current.closed?(nil)
+        rig.current.emit(try inbox(rig))
+        XCTAssertTrue(rig.current.sent("send").isEmpty)
+        rig.current.emit(HostMessage(type: "welcome", features: ["send.next"]))
+        XCTAssertEqual(rig.current.sent("send"), [message])
+    }
+
+    func testAnOlderMacDoesNotGetAHeldOrLocallyQueuedAfterTurnSend() throws {
+        let (rig, _, chat) = try online(), held = try later("held", chat, rig)
+        rig.current.emit(try result(held, waiting))
+        let first = try plain("first", chat, rig)
+        chat.draft = "later"
+        XCTAssertTrue(chat.sendLater())
+        let queued = try XCTUnwrap(chat.items.last?.nonce)
+        rig.current.closed?(nil)
+        rig.current.emit(HostMessage(type: "welcome", features: []))
+        rig.current.emit(try inbox(rig))
+        rig.current.result(first)
+        rig.current.emit(try inbox(rig, state: "done", turn: "idle"))
+        rig.clock.advance(1_100)
+        XCTAssertTrue(rig.current.sent("send").allSatisfy { $0 == first })
+        XCTAssertNil(rig.disk.record?.outbox.first { $0.nonce == queued }?.attemptedAt)
+        rig.current.closed?(nil)
+        rig.current.emit(HostMessage(type: "welcome", features: ["send.next"]))
+        rig.current.emit(try inbox(rig))
+        XCTAssertEqual(Set(rig.current.sent("send").compactMap(\.nonce)), [try XCTUnwrap(held.nonce), queued])
+        XCTAssertTrue(rig.current.sent("send").allSatisfy { $0.when == "next" })
+    }
+
     /// The line under what was said last stays there. Dealt again in part it is the same as from the beginning.
     func testTheLastWordStandsAboveWhatWaits() {
         func said(_ id: String, later: Bool = false) -> FeedItem { FeedItem(id: id, kind: .user, text: id, nonce: id, delivery: later ? .sending : nil, later: later) }
@@ -534,6 +618,22 @@ import XCTest
         XCTAssertEqual(chat.items.map(\.id), ["i1", "u1", "u2"])
         rig.clock.advance(20_000)
         XCTAssertEqual(rig.current.sent("send.cancel").count, 2)
+    }
+
+    func testAnotherConversationsTurnCannotTakeTheQueueHead() throws {
+        let (rig, store, chat) = try online(both)
+        let message = try queued("first", chat, rig)
+        rig.current.emit(try inbox(rig, state: "done", turn: "idle"))
+        var other = try XCTUnwrap(store.card(rig.id))
+        other.key = "other"
+        other.state = .working
+        other.turn = .working
+        rig.current.inbox([other])
+        rig.current.emit(try inbox(rig, state: "done", turn: "idle"))
+        XCTAssertTrue(canTakeBack(chat.items.first { $0.nonce == message.nonce }, store))
+        XCTAssertTrue(store.holdsMessage(in: rig.id))
+        chat.recall(try XCTUnwrap(message.nonce), now: false)
+        XCTAssertEqual(rig.current.sent("send.cancel").first?.target, message.nonce)
     }
 
     /// The next turn takes the first one. The key of that goes, also when the end of the last turn was never seen.

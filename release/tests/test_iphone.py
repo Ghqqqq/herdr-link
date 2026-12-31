@@ -32,6 +32,7 @@ def row(udid=UDID, transport="wired", mode="enabled", paired="paired"):
 class Phone(unittest.TestCase):
     def setUp(self):
         self.enterContext(patch.object(phone, "OUT", Path(self.enterContext(tempfile.TemporaryDirectory()))))
+        self.enterContext(patch.dict(os.environ, HOME=str(phone.OUT)))
 
     def test_only_exact_paired_wired_device(self):
         self.assertEqual(phone.choose([row()], TARGET), "pinned")
@@ -113,7 +114,7 @@ class Phone(unittest.TestCase):
                 phone.build(TARGET, generic=True)
 
     def test_empty_node_cache_explains_how_to_fill_it(self):
-        work = phone.scratch()
+        work = self.enterContext(phone.temporary(phone.scratch()))
         script = work / "ios/NodeBridge/build.sh"
         script.parent.mkdir(parents=True)
         shutil.copy2(HERE.parent / "ios/NodeBridge/build.sh", script)
@@ -156,7 +157,7 @@ class Phone(unittest.TestCase):
                     self.assertEqual(attempts, [phone.VERSION])
 
     def flow(self, fail):
-        work = phone.scratch()
+        work = self.enterContext(phone.temporary(phone.scratch()))
         old = work / "old.app"
         new = work / "new.app"
         expiry = datetime.now(timezone.utc) + timedelta(days=3)
@@ -230,6 +231,64 @@ class Phone(unittest.TestCase):
 
 
 class Renewal(unittest.TestCase):
+    def expired_upgrade(self, transport="wired"):
+        old = ("3.5.0", "20")
+        self.old = self.now - timedelta(hours=1)
+        with patch.object(phone, "VERSION", old):
+            self.seed(changed=True)
+        def visit(*args, **kwargs):
+            if args == ("list", "devices"):
+                return {"devices": [row(transport=transport)]}
+            if args[1:3] == ("info", "apps") and not self.installs:
+                with patch.object(phone, "VERSION", old):
+                    return self.device_result(*args, **kwargs)
+            return self.device_result(*args, **kwargs)
+        self.enterContext(patch.object(phone, "device_result", visit))
+
+    def test_expired_previous_build_needs_explicit_consent(self):
+        self.expired_upgrade()
+        with patch("builtins.input", return_value="n") as ask, self.assertRaises(phone.Failure):
+            phone.main(["--install"])
+        self.assertFalse(self.installs)
+        ask.assert_called_once()
+        self.assertIn("无法回退", self.messages[-1])
+        with patch("builtins.input", return_value="y"):
+            phone.main(["--install"])
+        self.installed(self.offer)
+
+    def test_expired_when_near_rechecks_after_consent(self):
+        self.expired_upgrade("localNetwork")
+        self.enterContext(patch("select.select", return_value=([phone.sys.stdin], [], [])))
+        with patch("builtins.input", return_value="y"), \
+                patch.object(phone, "installed_version", side_effect=[("3.5.0", "20"), ("3.5.0", "19")]), \
+                self.assertRaisesRegex(phone.Failure, "状态有变化"):
+            phone.main(["--when-near"])
+        self.assertFalse(self.installs)
+        with patch("builtins.input", return_value="y"):
+            phone.main(["--when-near"])
+        self.installed(self.offer)
+
+    def test_expired_consent_cannot_outlive_wait(self):
+        self.expired_upgrade()
+        elapsed = 0
+        def idle(readers, writers, errors, timeout):
+            nonlocal elapsed
+            elapsed += timeout
+            return [], [], []
+        with patch("select.select", idle), patch.object(phone.time, "monotonic", lambda: elapsed), \
+                patch("builtins.input", side_effect=AssertionError("unbounded wait")), \
+                self.assertRaisesRegex(phone.Failure, "等待时间"):
+            phone.main(["--when-near", "0.001"])
+        self.assertAlmostEqual(elapsed, 3.6)
+        self.assertFalse(self.installs)
+
+    def test_unverified_backup_does_not_offer_expiry_exception(self):
+        self.expired_upgrade()
+        (self.out / "01" / phone.APP / "Info.plist").write_bytes(b"changed")
+        with patch("builtins.input", side_effect=AssertionError), self.assertRaisesRegex(phone.Failure, "原版本备份"):
+            phone.main(["--install"])
+        self.assertFalse(self.installs)
+
     def setUp(self):
         self.home = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
         self.enterContext(patch.dict(os.environ, HOME=str(self.home)))

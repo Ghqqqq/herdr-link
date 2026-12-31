@@ -156,6 +156,52 @@ final class ShellTests: XCTestCase {
         XCTAssertNil(app.store.focus)
     }
 
+    @MainActor func testALaterChoiceCancelsAPendingNoticeTap() throws {
+        let rig = Rig(), app = AppModel(store: try rig.online())
+        app.show("late")
+        app.router.open(rig.id)
+        rig.current.inbox([rig.card(), rig.card("late")])
+        app.openTarget()
+        XCTAssertEqual(app.router.route.session, rig.id)
+    }
+
+    @MainActor func testOnlyATappedQuestionLeavesTheReadingPlaceAndWorkerPanel() async throws {
+        let rig = Rig(), app = AppModel(store: try rig.online()), pane = app.pane(.session)
+        pane.isShown = true
+        var waiting = rig.card()
+        waiting.state = .needsYou
+        waiting.prompt = Prompt(id: "p", fp: "fp", kind: .text, title: "下一步？", options: [], freeText: true, assurance: .bound)
+        rig.current.inbox([waiting])
+        app.router.open(rig.id)
+        let chat = app.store.conversation(rig.id), memory = FeedMemory(), keeper = memory.keeper
+        let items = (0..<8).map { FeedItem(id: "part\($0)", kind: .assistant, text: String(repeating: "一段很长的回复。", count: 80)) }
+        rig.current.snapshot(rig.id, items: items)
+        chat.draft = "留在这里"
+        let window = try feedWindow(FeedView(chat: chat, card: waiting, memory: memory).environment(app).environment(pane))
+        defer { window.isHidden = true }
+        for _ in 0..<100 where keeper.height(of: "part3") == 0 || keeper.request == nil { try await Task.sleep(for: .milliseconds(10)) }
+        let scroll = try XCTUnwrap(keeper.viewport)
+        XCTAssertNotNil(keeper.request)
+        for covered in [false, true] {
+            keeper.restore(.init(row: "part3", depth: 12, height: keeper.height(of: "part3")))
+            let here = scroll.contentOffset.y
+            if covered { memory.crewOpen = true; memory.worker = "w" }
+            app.sceneChanged(.inactive)
+            app.sceneChanged(.active)
+            await Task.yield()
+            XCTAssertTrue(keeper.isReading)
+            XCTAssertEqual(memory.crewOpen, covered)
+            XCTAssertEqual(scroll.contentOffset.y, here, accuracy: 1)
+            app.herald.opened?(rig.id)
+            for _ in 0..<100 where keeper.isReading || memory.crewOpen || memory.worker != nil { try await Task.sleep(for: .milliseconds(10)) }
+            XCTAssertFalse(keeper.isReading)
+            XCTAssertGreaterThan(scroll.contentOffset.y, here)
+            XCTAssertFalse(memory.crewOpen)
+            XCTAssertNil(memory.worker)
+            XCTAssertEqual(chat.draft, "留在这里")
+        }
+    }
+
     @MainActor func testNoticeWaitsBeforeItAppears() async throws {
         let watch = LinkWatch()
         let wait = Task { await watch.follow(.updating) }
@@ -200,5 +246,177 @@ final class ShellTests: XCTestCase {
         XCTAssertEqual(count, 2)
         app.forget()
         XCTAssertEqual(count, 3)
+    }
+}
+
+@MainActor final class RouterTests: XCTestCase {
+    private var rig: Rig!
+    private var app: AppModel!
+    private var chat: Conversation { app.store.conversation(rig.id) }
+
+    override func setUp() async throws {
+        rig = Rig()
+        app = AppModel(store: try rig.online(), options: LaunchOptions([]))
+        app.pane(.session).mode = .pair
+        app.pane(.session).isShown = true
+    }
+
+    override func tearDown() async throws {
+        app?.terminals.forget()
+        app?.router.pages.forget()
+        app = nil
+        rig = nil
+    }
+
+    private func readTerminalHistory() {
+        app.router.open(rig.id, terminal: true)
+        app.pane(.terminal).mode = .pair
+        app.pane(.terminal).isShown = true
+        let terminal = app.terminals.session(rig.id), canvas = terminal.canvas
+        canvas.frame = CGRect(x: 0, y: 0, width: 366, height: 500)
+        canvas.layoutIfNeeded()
+        terminal.open()
+        let view = terminal.link.view
+        rig.current.emit(.init(type: "term.ready", id: rig.id, view: view))
+        rig.current.emit(.init(type: "term.frame", id: rig.id, cols: 48, rows: 30, full: true, bytes: Data("output".utf8), view: view))
+        XCTAssertTrue(app.terminals.followsEnd(of: rig.id))
+        canvas.showHistory((0..<80).map(String.init), hasMore: false, limit: 384)
+        canvas.page(older: true)
+        XCTAssertTrue(terminal.isReading)
+        rig.current.snapshot(rig.id, items: [.init(id: "i1", kind: .assistant)])
+        app.router.shows(end: true, of: rig.id)
+    }
+
+    private func reply() {
+        rig.current.emit(.init(type: "feed.delta", id: rig.id, gen: "g1", cursor: "c2",
+                               items: [.init(id: "i2", kind: .assistant)], turn: .idle))
+        XCTAssertEqual(chat.items.last(where: { !$0.isLocal })?.id, "i2")
+        XCTAssertFalse(chat.isStale)
+        XCTAssertEqual(app.store.card(rig.id)?.lastItem, "i1")
+    }
+
+    private func inbox() {
+        var done = rig.card()
+        done.state = .done
+        done.lastItem = "i2"
+        rig.current.inbox([done])
+        XCTAssertTrue(app.store.isUnread(rig.id))
+        app.router.markVisible()
+    }
+
+    func testFeedReplyBeforeInboxBesideTerminalHistory() {
+        readTerminalHistory()
+        reply()
+        app.router.shows(end: true, of: rig.id)
+        inbox()
+        XCTAssertFalse(app.store.isUnread(rig.id))
+    }
+
+    func testLocalRowStaysLastWhileTheReplyArrives() throws {
+        readTerminalHistory()
+        chat.draft = "继续"
+        XCTAssertTrue(chat.send(.submit))
+        let last = try XCTUnwrap(chat.items.last)
+        XCTAssertTrue(last.isLocal)
+        app.router.shows(end: true, of: rig.id)
+        reply()
+        XCTAssertEqual(chat.items.last?.id, last.id)
+        // The last row did not change, so the feed has nothing to report.
+        inbox()
+        XCTAssertFalse(app.store.isUnread(rig.id))
+    }
+
+    func testReturnToTheVisibleReplyBesideTerminalHistory() {
+        let previous = ReturnPoint.load()
+        defer { if let previous { previous.save() } else { ReturnPoint.clear() } }
+        readTerminalHistory()
+        reply()
+        app.router.shows(end: true, of: rig.id)
+        app.sceneChanged(.background, now: rig.clock.now)
+        inbox()
+        XCTAssertTrue(app.store.isUnread(rig.id))
+        app.sceneChanged(.inactive, now: rig.clock.now)
+        rig.current.emit(.init(type: "pong", t: rig.current.sent("ping").last?.t))
+        app.sceneChanged(.active, now: rig.clock.now)
+        XCTAssertTrue(app.terminals.session(rig.id).isReading)
+        XCTAssertFalse(app.store.isUnread(rig.id))
+    }
+
+    func testScrolledOrCoveredFeedStopsCountingBesideTerminalHistory() {
+        readTerminalHistory()
+        // Both scrolling up and covering the feed with a panel report false.
+        app.router.shows(end: false, of: rig.id)
+        reply()
+        inbox()
+        XCTAssertTrue(app.store.isUnread(rig.id))
+        app.router.shows(end: true, of: rig.id)
+        XCTAssertFalse(app.store.isUnread(rig.id))
+    }
+
+    func testHiddenFeedCannotReadTheLaterInbox() {
+        readTerminalHistory()
+        reply()
+        app.router.shows(end: true, of: rig.id)
+        app.pane(.session).isShown = false
+        inbox()
+        XCTAssertTrue(app.store.isUnread(rig.id))
+        app.pane(.session).isShown = true
+        app.router.markVisible()
+        XCTAssertTrue(app.store.isUnread(rig.id))
+    }
+
+    func testDisappearingAtTheEndWithoutASavedPlace() {
+        readTerminalHistory()
+        reply()
+        app.router.shows(end: true, of: rig.id)
+        app.router.keep(nil, of: rig.id)
+        inbox()
+        XCTAssertTrue(app.store.isUnread(rig.id))
+    }
+
+    func testStaleFeedNeedsANewReportEvenWhenItContainsTheReply() {
+        readTerminalHistory()
+        reply()
+        app.router.shows(end: true, of: rig.id)
+        chat.suspend()
+        inbox()
+        app.router.shows(end: true, of: rig.id)
+        XCTAssertTrue(app.store.isUnread(rig.id))
+        rig.current.snapshot(rig.id, items: [.init(id: "i2", kind: .assistant)])
+        app.router.markVisible()
+        XCTAssertTrue(app.store.isUnread(rig.id))
+        app.router.shows(end: true, of: rig.id)
+        XCTAssertFalse(app.store.isUnread(rig.id))
+    }
+
+    func testAutomaticPreviewDoesNotReadTheLaterInbox() {
+        app.router.adapt(to: .pair)
+        XCTAssertTrue(app.router.isAutomatic)
+        rig.current.snapshot(rig.id, items: [.init(id: "i1", kind: .assistant)])
+        reply()
+        app.router.shows(end: true, of: rig.id)
+        inbox()
+        XCTAssertTrue(app.store.isUnread(rig.id))
+        app.router.engage()
+        XCTAssertFalse(app.store.isUnread(rig.id))
+    }
+
+    func testLeavingTheFeedForgetsItsEnd() {
+        readTerminalHistory()
+        reply()
+        let other = rig.card("term_b")
+        rig.current.inbox([rig.card(), other])
+        app.router.open(other.id, terminal: true)
+        rig.current.snapshot(other.id, items: [.init(id: "i2", kind: .assistant)])
+        var done = other
+        done.lastItem = "i2"
+        rig.current.inbox([rig.card(), done])
+        app.router.shows(end: true, of: rig.id)
+        app.router.markVisible()
+        XCTAssertTrue(app.store.isUnread(other.id))
+        app.router.open(rig.id, terminal: true)
+        rig.current.snapshot(rig.id, items: [.init(id: "i2", kind: .assistant)])
+        inbox()
+        XCTAssertTrue(app.store.isUnread(rig.id))
     }
 }

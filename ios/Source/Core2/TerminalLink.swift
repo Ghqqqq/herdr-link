@@ -33,14 +33,16 @@ import Observation
     private(set) var hasMore = false
     @ObservationIgnored var onFrame: ((Frame) -> Void)?
     @ObservationIgnored var onHistory: (([String], Bool) -> Void)?
+    @ObservationIgnored var onClosed: ((String?) -> Void)?
     @ObservationIgnored private weak var store: AppStore?
     @ObservationIgnored private var viewport = Viewport(cols: 48, rows: 30)
     @ObservationIgnored private var requestedSize: Viewport?
     @ObservationIgnored private var sizeCheck: LinkTimer?
     @ObservationIgnored private(set) var extendedKeys = false
+    @ObservationIgnored private(set) var program: String?
     /// Only the uncertainty survives leaving the view, never the keys.
     var unconfirmed = false
-    @ObservationIgnored private var attached = false
+    @ObservationIgnored private(set) var attached = false
     @ObservationIgnored private var tagged = false
     private var awaitingEcho = Set<Int>()
     private var droppedKeys = Set<Int>()
@@ -102,8 +104,8 @@ import Observation
         store.write(PhoneMessage(type: "term.size", id: id, cols: viewport.cols, rows: viewport.rows, view: view))
     }
 
-    @discardableResult func key(_ key: ControlKey, view expected: Int? = nil, for recipient: Recipient? = nil) -> Bool {
-        input(PhoneMessage(type: "term.key", id: id, key: key.rawValue, agent: recipient?.agent, to: recipient?.key), expected: expected)
+    @discardableResult func key(_ key: ControlKey, view expected: Int? = nil, for recipient: Recipient? = nil, program: String? = nil) -> Bool {
+        input(PhoneMessage(type: "term.key", id: id, key: key.rawValue, agent: recipient?.agent, to: recipient?.key, program: program), expected: expected)
     }
 
     @discardableResult func text(_ text: String, view expected: Int? = nil, for recipient: Recipient? = nil) -> Bool {
@@ -154,6 +156,7 @@ import Observation
         let sendClose = release && attached
         sizeCheck = nil
         extendedKeys = false
+        program = nil
         if !awaitingEcho.isEmpty { unconfirmed = true }
         attached = false
         ready = false
@@ -176,6 +179,7 @@ import Observation
         hasMore = false
         onFrame = nil
         onHistory = nil
+        onClosed = nil
         onDropped = nil
     }
 
@@ -192,13 +196,18 @@ import Observation
             extendedKeys = event.features?.contains("term.keys") == true
             ready = true
             syncSize()
-        case "term.closed": detach(release: false)
+        case "term.closed":
+            detach(release: false)
+            onClosed?(event.code)
         case "term.echo":
             guard ready, let n = event.n, event.echo != nil || event.dropped == true,
                   awaitingEcho.contains(n) else { return }
             // A negative echo flag still acknowledges input. Only dropped
             // means the Mac did not pass this exact key to the terminal.
-            if event.dropped == true { droppedKeys.insert(n) }
+            if event.dropped == true {
+                droppedKeys.insert(n)
+                if pendingReturns.contains(n) { program = nil }
+            }
             awaitingEcho.remove(n)
             pendingReturns.remove(n)
             highestReply = max(n, highestReply)
@@ -215,6 +224,9 @@ import Observation
             if sizeCheck != nil {
                 guard full, cols == viewport.cols, rows == viewport.rows else { return }
                 sizeCheck = nil
+            }
+            if full || event.program != nil {
+                program = store?.abilities.contains("term.program") == true && event.program?.isEmpty == false ? event.program : nil
             }
             onFrame?(Frame(bytes: bytes, cols: cols, rows: rows, full: full))
         case "term.history":

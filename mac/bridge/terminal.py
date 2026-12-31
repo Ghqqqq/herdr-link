@@ -31,6 +31,29 @@ def size(message):
     return integer(message.get("cols"), 24, 200), integer(message.get("rows"), 6, 90)
 
 
+def foreground_program(p):
+    """Only a known full-screen program, including the pager of man or git."""
+    if p["kind"] != "shell" or p["unsupported"] or p["launch_pending"]:
+        return None
+    try:
+        info = herdr.process(p)
+        group = integer(info["foreground_process_group_id"], 2)
+        if group == integer(info["shell_pid"], 2):
+            return None
+        program = None
+        for proc in info["foreground_processes"]:
+            name = (proc.get("name") or proc.get("argv0") or "").rsplit("/", 1)[-1]
+            if name in ("man", "git", "mandoc", "groff", "nroff", "col"):
+                continue
+            if program or name not in ("less", "more", "most", "vi", "vim", "nvim", "nano", "pico",
+                                       "emacs", "top", "htop", "btop"):
+                return None
+            program = arbiter.digest((p["pane_id"], group, integer(proc["pid"], 2), name, proc.get("started_at")))
+        return program
+    except Exception:
+        return None
+
+
 def links(text):
     urls = []
     for match in LINK.finditer(text):
@@ -90,6 +113,8 @@ class Keys:
     data: bytearray
     numbers: list[int]
     to: tuple | None = None  # agent and recipient, when the phone names them
+    program: str | None = None
+    attempted: bool = False
 
 
 class Terminal:
@@ -110,6 +135,8 @@ class Terminal:
         self.proc = None
         self.task = None
         self.pane = None
+        self.program = None
+        self.probe = None
 
     def active(self):
         return self.worker.term is self or self.draining == self.worker.serial
@@ -127,6 +154,9 @@ class Terminal:
     def expect_frame(self):
         if self.watchdog:
             self.watchdog.cancel()
+        # A slow process list must never hold up the first picture or a resize.
+        if self.pane["kind"] == "shell":
+            self.probe = self.worker.io(foreground_program, self.pane)
         self.watchdog = self.worker.loop.call_later(5, self.close, True, "busy")
 
     def retire(self):
@@ -166,6 +196,9 @@ class Terminal:
         # A missing reply can mean a partial command. Fence even batches
         # behind resize/scroll barriers before releasing the manual lock.
         # These acknowledgments must survive invalidation of the view.
+        # Queue overflow can close us while the RPC is still in another thread.
+        if self.sending:
+            self.unwritten.difference_update(self.sending[1].numbers)
         for number in sorted(self.unwritten):
             self.worker.send(dict(type="term.echo", id=self.tid, view=self.view,
                                   n=number, echo=False, dropped=True))
@@ -257,7 +290,11 @@ class Terminal:
         if self.watchdog:
             self.watchdog.cancel()
             self.watchdog = None
-        self.send("frame", cols=self.dims[0], rows=self.dims[1], full=full, bytes=content)
+        identified = self.probe is not None and self.probe.done()
+        if identified:
+            self.program, self.probe = self.probe.result(), None
+        self.send("frame", cols=self.dims[0], rows=self.dims[1], full=full, bytes=content,
+                  **({"program": self.program} if (full or identified) and self.program else {}))
 
     def accept(self, message):
         kind = message["type"]
@@ -282,17 +319,20 @@ class Terminal:
             if "agent" in message or "to" in message:
                 to = message.get("agent"), message.get("to")
                 require(all(isinstance(s, str) and 0 < len(s) <= 128 for s in to))
+            program = message.get("program")
+            if program is not None:
+                require(kind == "term.key" and key == "enter" and isinstance(program, str) and 0 < len(program) <= 128)
             self.n = n
             generation = None
             if not self.worker.writing(self.tid):
                 # Only borrow our own generation while this view actually
                 # holds the exclusive marker, never while waiting for it.
                 if self.sending and not self.sending[0].closed:
-                    generation = self.sending[1]
+                    generation = self.sending[1].generation
                 else:
                     generation = arbiter.generation(self.marker)
             self.unwritten.add(n)
-            return self.input("input", n=n, generation=generation, raw=raw, to=to)
+            return self.input("input", n=n, generation=generation, raw=raw, to=to, program=program)
         if kind == "term.size":
             self.wanted = size(message)
             return self.resize(self.wanted)
@@ -315,18 +355,19 @@ class Terminal:
                         self.close(code="busy")
                     return
 
-    async def input(self, op, n=None, generation=None, raw=None, to=None, **params):
+    async def input(self, op, n=None, generation=None, raw=None, to=None, program=None, **params):
         batch = None
         if n is not None:
             if generation is None:
                 self.unwritten.discard(n)
                 return self.send("echo", n=n, echo=False, dropped=True)
             tail = self.waiting
-            if tail and tail.generation == generation and tail.to == to and len(tail.data) + len(raw) <= 4096:
+            if (tail and not (program or tail.program) and tail.generation == generation
+                    and tail.to == to and len(tail.data) + len(raw) <= 4096):
                 tail.data.extend(raw)
                 tail.numbers.append(n)
                 return
-            batch = Keys(generation, bytearray(raw), [n], to)
+            batch = Keys(generation, bytearray(raw), [n], to, program)
         # Only combine adjacent inputs still waiting for the previous RPC.
         # Resize and scroll are ordering barriers. Never delay the first key.
         self.waiting = batch
@@ -361,8 +402,13 @@ class Terminal:
                     raise
                 if not self.active():
                     return
+                if batch.attempted:
+                    self.unwritten.difference_update(batch.numbers)
+                    return self.fail_input()
                 if isinstance(exc, Reject) and (str(exc) == "changed" or str(exc) == "busy"
                         and (not writing or self.worker.writing(self.tid))):
+                    if batch.program and batch.program == self.program:
+                        self.program = None
                     self.unwritten.difference_update(batch.numbers)
                     for number in batch.numbers:
                         self.send("echo", n=number, echo=False, dropped=True)
@@ -406,12 +452,16 @@ class Terminal:
                         continue
                 else:
                     raise Reject("changed")
+                if batch.program:
+                    require(self.program == batch.program and foreground_program(current) == batch.program, "changed")
                 require(self.active() and not self.worker.writing(self.tid), "busy")
                 require(not record.backend_waiting(), "changed")
                 record.rotate()
+                # From sendall onwards a missing reply proves nothing about delivery.
+                batch.attempted = True
                 yield
 
-        self.sending = marker, batch.generation
+        self.sending = marker, batch
         write = self.worker.io(herdr.api, "pane.send_text", pane_id=self.pane["pane_id"],
                                text=batch.data.decode(), guard=guard)
         try:

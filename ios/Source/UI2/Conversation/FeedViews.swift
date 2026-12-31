@@ -23,7 +23,8 @@ struct FeedRowView: View, Equatable {
                 Text(FeedWords.time(time)).role(.note).monospacedDigit().foregroundStyle(Tone.quiet)
                     .frame(maxWidth: .infinity).padding(.bottom, Space.l)
             }
-            content
+            // Take space only at the outside of a group, never between its buttons.
+            content.padding(.vertical, row.isLine ? -5 : 0)
             // Just where the line stood while this was the last turn, so a new message moves nothing.
             if let changed { FeedFooter(at: row.items.last?.at, changed: changed, showChanges: { memory.changes = row.items.last?.id }).padding(.top, Space.m).transition(.identity) }
         }
@@ -43,7 +44,7 @@ struct FeedRowView: View, Equatable {
         case .plan(let item):
             if let page { PlanRow(item: item, page: page, memory: memory) }
             else { reserved }
-        case .notice(let item): NoticeRow(item: item)
+        case .notice(let item): NoticeRow(item: item, chat: chat, memory: memory)
         case .dispatch(let items): DispatchRow(items: items, memory: memory)
         case .worker(let item): WorkerEventRow(item: item, memory: memory)
         case .reports(let items): ReportsRow(items: items, memory: memory)
@@ -60,7 +61,7 @@ struct FeedRowView: View, Equatable {
     static func gap(_ row: FeedRow, after previous: FeedRow?) -> CGFloat {
         guard let previous else { return 0 }
         switch (previous.isLine, row.isLine) {
-        case (true, true): return 0
+        case (true, true): return 10
         case (false, true), (true, false): if case .user = row { return 28 } else { return 9 }
         case (false, false): if case .user = row { return 30 } else { return 16 }
         }
@@ -78,8 +79,7 @@ private extension FeedRow {
 }
 
 /// The line that opens tools, changes and workers. 44 points to touch, and the
-/// line itself never moves when it opens. Lines may overlap a little, so that
-/// several of them read as one list.
+/// line itself never moves when it opens.
 struct FoldLine<Label: View>: View {
     var open: Bool?
     let action: () -> Void
@@ -96,7 +96,7 @@ struct FoldLine<Label: View>: View {
             .frame(minHeight: Size.touch)
         }
         .buttonStyle(.fade)
-        .padding(.vertical, type.isAccessibilitySize ? 3 : -5)
+        .padding(.vertical, type.isAccessibilitySize ? Space.s : 0)
         .accessibilityValue(open.map { $0 ? "已展开" : "已收起" } ?? "")
     }
 }
@@ -182,16 +182,23 @@ private struct PlanRow: View {
 
 private struct NoticeRow: View {
     let item: FeedItem
+    let chat: Conversation
+    let memory: FeedMemory
     @Environment(AppModel.self) private var app
 
     var body: some View {
         switch item.notice {
         case .error, nil:
+            let mac = item.reason == .limit ? chat.usageMac : nil
             HStack(alignment: .firstTextBaseline, spacing: Space.s) {
-                Label(item.text ?? "执行出错", systemImage: "exclamationmark.triangle").foregroundStyle(Tone.bad)
+                Label(FeedWords.failure(item), systemImage: "exclamationmark.triangle").foregroundStyle(Tone.bad)
                 Spacer(minLength: 0)
-                Button { app.router.openTerminal() } label: { Text("打开终端").fontWeight(.semibold).foregroundStyle(Tone.ink).frame(minHeight: Size.touch) }
-                    .buttonStyle(.fade).padding(.vertical, -12)
+                Button {
+                    if let mac { memory.usage = mac } else { app.router.openTerminal() }
+                } label: {
+                    Text(mac == nil ? "打开终端" : "查看额度").fontWeight(.semibold).foregroundStyle(Tone.ink).frame(minHeight: Size.touch)
+                }
+                .buttonStyle(.fade).padding(.vertical, -4).layoutPriority(1)
             }
             .role(.live).fixedSize(horizontal: false, vertical: true)
         case .interrupted: quiet("已停止")
@@ -219,20 +226,35 @@ private struct NoticeRow: View {
 /// words can change without moving anything.
 struct LiveRow: View {
     let lines: [String]
+    let activity: String?
     let since: Int64
     let frozen: Date?
     @Environment(\.accessibilityReduceMotion) private var reduced
+    @Environment(\.feedKeeper) private var keeper
+    @State private var open = false
 
     var body: some View {
-        HStack(alignment: .firstTextBaseline, spacing: 10) {
-            MarkView(mark: .working, frozen: frozen != nil).alignmentGuide(.firstTextBaseline) { $0[VerticalAlignment.center] + 5 }
-            Text(PathWords.home(lines.last ?? "正在处理")).role(.live).foregroundStyle(Tone.dim).lines(1)
-                .contentTransition(reduced ? .identity : .opacity).animation(.easeOut(duration: 0.18), value: lines.last)
-            Spacer(minLength: Space.s)
-            ElapsedText(start: since, frozen: frozen).role(.note).monospacedDigit().foregroundStyle(Tone.quiet)
+        let preview = FeedWords.live(lines, activity: activity)
+        let text = open ? preview.joined(separator: "\n") : preview.last ?? ""
+        Button {
+            keeper?.willMoveRows()
+            open.toggle()
+        } label: {
+            HStack(alignment: .firstTextBaseline, spacing: 10) {
+                MarkView(mark: .working, frozen: frozen != nil).alignmentGuide(.firstTextBaseline) { $0[VerticalAlignment.center] + 5 }
+                Text(verbatim: PathWords.home(text)).role(.live).foregroundStyle(Tone.dim)
+                    .lineLimit(open ? 3 : 1, reservesSpace: true).truncationMode(open ? .head : .tail).multilineTextAlignment(.leading)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .contentTransition(reduced ? .identity : .opacity).animation(.easeOut(duration: 0.18), value: text)
+                Spacer(minLength: Space.s)
+                ElapsedText(start: since, frozen: frozen).role(.note).monospacedDigit().foregroundStyle(Tone.quiet)
+                Chevron(open: open)
+            }
+            .frame(minHeight: Size.touch)
         }
-        .frame(minHeight: 30)
-        .accessibilityElement(children: .combine)
+        .buttonStyle(.fade).padding(.vertical, open ? 0 : -7)
+        .contextMenu { Button("复制进度", systemImage: "doc.on.doc") { UIPasteboard.general.string = preview.joined(separator: "\n") } }
+        .accessibilityValue(open ? "已展开" : "已收起")
         .accessibilityIdentifier("liveRow")
     }
 }

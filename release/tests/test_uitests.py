@@ -1,6 +1,7 @@
 """The screen test runner, without Xcode or simulators."""
 from contextlib import redirect_stdout
 import io
+import json
 from pathlib import Path
 import sys
 import tempfile
@@ -32,10 +33,13 @@ class ScreenTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder:
             products = Path(folder) / "Build" / "Products"
             products.mkdir(parents=True)
-            (products / "fake.xctestrun").touch()
+            plan = products / "fake.xctestrun"
+            plan.touch()
+            (Path(folder) / "screen-build.json").write_text(json.dumps(
+                dict(source="fixture", plan=plan.name, digest=uitests.digest(plan))))
             sim = dict(name="test", udid="fake", state="Booted")
             with patch.multiple(uitests, BUILT=folder, LAB=folder, TIMES=str(Path(folder) / "times.json"),
-                                LIVE=[], taken=set, simulators=lambda kind: [sim]), \
+                                LIVE=[], taken=set, simulators=lambda kind: [sim], fingerprint=lambda root: "fixture"), \
                     patch.object(uitests.signal, "signal"), patch.object(uitests.subprocess, "run"), \
                     patch.object(uitests.subprocess, "Popen", start), redirect_stdout(out), \
                     patch.object(sys, "argv", ["uitests.py", "--on", kinds, self.test_name, *names]), \

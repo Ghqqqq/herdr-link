@@ -6,61 +6,96 @@ import SafariServices
 /// offered to the Mac from its own node, never from a text field.
 struct NodeSignIn: View {
     let store: AppStore
+    var macs: Macs?
+    var adding = false
     @State private var candidate: NodeOwner.Confirmation?
     @State private var signingOut = false
+    @State private var switching = false
 
     private var node: NodeOwner { store.node }
     private var isOn: Bool { store.phone.connectionWay == .builtIn }
+    private var name: String { macs?.title(store) ?? store.title }
+    private var affected: String { macs?.affected ?? name }
 
     var body: some View {
         @Bindable var owner = node
         VStack(alignment: .leading, spacing: Space.m) {
-            if !node.available {
-                // Only after an update to a build without it.
-                if isOn {
-                    Text("这个版本没有内置连接。").role(.live).foregroundStyle(Tone.dim)
-                    Button("改用 Tailscale App") { store.phone.connectionWay = .external }.buttonStyle(.pill(.raised))
+            if node.available || isOn {
+                if let way = store.usingWay {
+                    words("\(name) · \(way.label)").accessibilityIdentifier("activeWay")
                 }
-            } else if !isOn {
-                title("内置连接")
-                words("让 Herdr Link 自己连 Mac。不用再开 Tailscale App，也不会和别的 VPN 抢位置。")
-                Button("开始设置") { store.phone.connectionWay = .builtIn }.buttonStyle(.pill(.raised)).accessibilityIdentifier("nodeStart")
-            } else if node.state == .ready {
-                title("内置连接")
-                if store.usingWay == .builtIn {
-                    words("正在用它。手机上的 Tailscale App 可以关掉了。").accessibilityIdentifier("activeWay")
-                } else {
-                    words(store.fallingBack ? "这次没有连上，先走 Tailscale App。" : "已经设好，正在连。").accessibilityIdentifier("activeWay")
-                    Button("现在试内置连接") { store.tryNode() }.buttonStyle(.pill(.raised)).accessibilityIdentifier("nodeRetry")
+                if isOn, node.available {
+                    if node.state == .permission {
+                        title("让\(name)允许内置连接")
+                        permission
+                    } else if node.state == .ready, store.usingWay == .external {
+                        Button("现在试内置连接") { store.tryNode() }.buttonStyle(.pill(.raised)).accessibilityIdentifier("nodeRetry")
+                    }
+                    if let issue = node.issue { Text(issue).role(.live).foregroundStyle(Tone.bad).fixedSize(horizontal: false, vertical: true).accessibilityIdentifier("nodeIssue") }
+                    words(externalAdvice)
                 }
-                ways
-            } else {
-                title("设置内置连接")
-                VStack(alignment: .leading, spacing: Space.l) {
-                    step(1, "登录 Tailscale", progress > 1 ? .done : .now) { signIn }
-                    step(2, "让 Mac 认识它", progress > 2 ? .done : progress == 2 ? .now : .later) { permission }
-                    step(3, "以后自己连上", .later) { EmptyView() }
-                }
-                if let issue = node.issue { Text(issue).role(.live).foregroundStyle(Tone.bad).fixedSize(horizontal: false, vertical: true).accessibilityIdentifier("nodeIssue") }
-                ways
+                if !adding { phoneSettings }
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .motion(.strip, value: node.state).motion(.strip, value: isOn)
+        .onAppear {
+            // Another Mac may have signed in while this one slept.
+            if node.state == .signedOut || node.state == .expired { node.wake() }
+        }
         .sheet(item: $owner.browser, onDismiss: { node.dismissBrowser() }) { item in
             LoginBrowser(url: item.url).ignoresSafeArea()
         }
-        .confirmationDialog("让这部手机直接连 Mac？", isPresented: Binding(get: { candidate != nil }, set: { if !$0 { candidate = nil } }),
+        .confirmationDialog("让这部手机直接连\(name)？", isPresented: Binding(get: { candidate != nil }, set: { if !$0 { candidate = nil } }),
                             titleVisibility: .visible, presenting: candidate) { id in
             Button("允许") { store.confirmNode(id) }
             Button("取消", role: .cancel) {}
         } message: { _ in
             Text("Mac 会多认一个身份，就是这个 App 自己。以前设过的内置连接会被换掉，Tailscale App 那条路照旧能用。")
         }
-        .confirmationDialog("退出后，这部手机上的内置身份会删掉。要让 Mac 也不再认它，在 Mac 的手机页里移除。", isPresented: $signingOut, titleVisibility: .visible) {
+        .confirmationDialog("退出会删除这台手机的内置身份，影响\(affected)。要移除 Mac 上的内置连接，在各台 Mac 的「手机」页按 B。", isPresented: $signingOut, titleVisibility: .visible) {
             Button("退出登录", role: .destructive) { node.stop(signOut: true) }
             Button("取消", role: .cancel) {}
         }
+        .confirmationDialog("切换会影响\(affected)，正在传的文件可能中断。", isPresented: $switching, titleVisibility: .visible) {
+            Button(isOn ? "用回 Tailscale App" : "开始设置内置连接") { store.phone.connectionWay = isOn ? .external : .builtIn }
+            Button("取消", role: .cancel) {}
+        }
+    }
+
+    private var externalAdvice: String {
+        let names = macs?.needsExternal ?? (store.usingWay == .builtIn ? [] : [name])
+        if names.isEmpty { return "已用上内置连接，可以关掉手机上的 Tailscale App。" }
+        return "\(names.joined(separator: "、"))的内置连接还没连上，请先开着 Tailscale App。"
+    }
+
+    private func switchWay() {
+        if macs?.several == true { switching = true }
+        else { store.phone.connectionWay = isOn ? .external : .builtIn }
+    }
+
+    private var phoneSettings: some View {
+        VStack(alignment: .leading, spacing: Space.m) {
+            title("这台手机的连接设置")
+            if macs?.several == true { words("登录、退出和切换连接方式都会影响\(affected)。") }
+            if !node.available {
+                words("这个版本没有内置连接。")
+                Button("改用 Tailscale App", action: switchWay).buttonStyle(.pill(.raised))
+            } else if !isOn {
+                words("内置连接不占用 VPN。先用 Tailscale App 连上，再请每台 Mac 分别允许。")
+                Button("开始设置", action: switchWay).buttonStyle(.pill(.raised)).accessibilityIdentifier("nodeStart")
+            } else {
+                if progress < 3 {
+                    step(1, "登录 Tailscale", progress > 1 ? .done : .now) { signIn }
+                }
+                if progress == 1 {
+                    step(2, "让每台 Mac 允许内置连接", .later) { EmptyView() }
+                    step(3, "以后自己连上", .later) { EmptyView() }
+                }
+                ways
+            }
+        }
+        .padding(.top, Space.s).accessibilityElement(children: .contain).accessibilityIdentifier("phoneConnectionSettings")
     }
 
     // MARK: Steps
@@ -112,7 +147,7 @@ struct NodeSignIn: View {
     }
 
     @ViewBuilder private var permission: some View {
-        if node.canAsk {
+        if store.offersApproval {
             if node.pending == nil {
                 words("现在这条连接还通着，点一下就行。")
                 Button("请 Mac 允许") { candidate = node.candidate }.buttonStyle(.pill(.ink)).accessibilityIdentifier("allowNode")
@@ -137,7 +172,7 @@ struct NodeSignIn: View {
 
     private var ways: some View {
         HStack(spacing: Space.s) {
-            Button("用回 Tailscale App") { store.phone.connectionWay = .external }.buttonStyle(.pill(.raised)).accessibilityIdentifier("nodeStop")
+            Button("用回 Tailscale App", action: switchWay).buttonStyle(.pill(.raised)).accessibilityIdentifier("nodeStop")
             if node.identity != nil { Button("退出登录") { signingOut = true }.buttonStyle(.pill(.raised)).accessibilityIdentifier("nodeSignOut") }
         }
     }

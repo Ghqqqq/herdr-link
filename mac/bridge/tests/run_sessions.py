@@ -732,6 +732,21 @@ class Sessions(unittest.IsolatedAsyncioTestCase):
                 self.assertIs(op.driver, SCREEN)
                 self.assertFalse(self.b.calls)
 
+    async def test_focus_changes_the_action_but_not_the_wait(self):
+        self.provider.drop()
+        def shown(appearance, fp, change):
+            parsed = SimpleNamespace(prompt=dict(fp=fp, kind="choice"))
+            self.w.inbox.observe(self.p, parsed, True, (appearance, change, False))
+            return self.card()["prompt"]
+        first = shown("a", "first", 1)
+        moved = shown("a", "second", 2)
+        again = shown("b", "second", 2)
+        self.assertNotEqual(first["id"], moved["id"])
+        self.assertNotEqual(first["fp"], moved["fp"])
+        self.assertTrue(first.get("waitID"))
+        self.assertEqual(first["waitID"], moved["waitID"])
+        self.assertNotEqual(moved["waitID"], again["waitID"])
+
     async def test_request_ownership_and_stale_buttons(self):
         inbox = self.w.inbox
         self.provider.drop()
@@ -781,8 +796,31 @@ class Sessions(unittest.IsolatedAsyncioTestCase):
         self.b.state, self.b.terminal_request, self.b.terminal_optional = "needs_you", True, True
         self.change()
         self.assertEqual(self.card()["state"], "needs_you")
+        self.assertIs(self.card().get("blocking"), False)
         self.assertFalse(self.s.fenced or self.s.locked)
         self.assertEqual((await self.op("send").execute())["status"], "delivered")
+
+    async def test_terminal_blocker_precedes_optional_question(self):
+        for timed in (True, False):
+            with self.subTest(timed=timed):
+                raw = dict(questions=[]) if timed else dict(item=dict(delivery="async", questions=[{}]))
+                question = Question('["ask","fruit",0]', "Which fruit?", (Option("a", "Apple"),))
+                aside = replace(ASK, id="cx_aside", kind="choice", questions=(question,), optional=True, raw=raw)
+                self.b.state, self.b.requests = "needs_you", {aside.id: aside}
+                self.change()
+                shown = self.card()["prompt"]
+                self.b.terminal_request, self.b.terminal_optional = True, False
+                self.change()
+                card = self.card()
+                self.assertTrue(self.s.locked)
+                self.assertFalse(self.s.fenced)
+                self.assertNotIn("prompt", card)
+                self.assertNotIn("screen", card)
+                self.assertIs(card.get("blocking"), True)
+                self.b.terminal_request = False
+                self.change()
+                self.assertEqual(self.card()["prompt"], shown)
+                self.assertNotIn("blocking", self.card())
 
     async def test_terminal_only_question_has_neither_screen_guess_nor_preview(self):
         self.b.state, self.b.terminal_request = "needs_you", True
@@ -1015,8 +1053,10 @@ class Sessions(unittest.IsolatedAsyncioTestCase):
             Question(name, f"Which {name}?", (Option("a", "Apple"), Option("b", "Pear"))) for name in ("first", "second")))
         self.b.requests = {two.id: two}
         self.change()
+        first = self.card()["prompt"]
         self.assertEqual((await self.op("answer").execute())["status"], "delivered")
         step = self.card()["prompt"]
+        self.assertNotEqual(step.get("waitID"), first.get("waitID"))
         self.assertEqual(step["title"], "Which second?")
         self.b.requests = {two.id: two, ASK.id: ASK}
         self.change()
@@ -1251,6 +1291,79 @@ class Sessions(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("prompt", self.card())
         self.cycle()
         self.assertNotIn("prompt", self.card())
+
+    async def test_kept_together_until_the_last_answer(self):
+        self.b.requests = {"q": Request("q", "choice", (
+            Question("fruit", "Fruit?", (Option("a", "Apple"), Option("b", "Pear")), multi=True, free_text=True),
+            Question("notes", "Notes?", free_text=True)))}
+        self.change()
+        first = self.card()["prompt"]
+        self.assertTrue(first.get("batch"))
+        self.assertEqual((await self.op("answer", options=["2"], text="Lime").execute())["status"], "delivered")
+        last = self.card()["prompt"]
+        self.assertEqual((last["batch"], last["step"]), (first["batch"], "2/2"))
+        self.assertFalse(self.b.calls)
+        self.assertEqual((await self.op("answer", text="Three").execute())["status"], "delivered")
+        self.assertEqual(self.b.calls, [("answer", "q", (Answer("fruit", ("b",), "Lime"), Answer("notes", text="Three")))])
+
+    async def test_form_can_end_early_but_async_never_waits_for_a_batch(self):
+        question = Question("fruit", "Fruit?", (Option("1", "Pear"), Option("decline", "拒绝并继续"),
+                                                 Option("cancel", "取消请求", "reject")))
+        form = Request("cx_q", "choice", (question, Question("note", "Notes?", free_text=True)), raw=dict(mode="form"))
+        for key in ("2", "3"):
+            view = sessions.QuestionView("garden", form)
+            self.assertEqual([o.get("endsBatch") for o in view.prompt["options"]], [None, True, True])
+            self.assertIsNotNone(view.accept(dict(option=key)))
+        immediate = replace(form, questions=(replace(question, id='["ask","fruit",0]'),), optional=True,
+                            raw=dict(item=dict(delivery="async", questions=[{}, {}])))
+        view = sessions.QuestionView("garden", immediate)
+        self.assertTrue(view.prompt["optional"])
+        self.assertNotIn("batch", view.prompt)
+        self.assertEqual(view.prompt["step"], "1/2")
+        self.assertIsNotNone(view.accept(dict(option="1")))
+
+    async def test_agy_explanations_require_the_whole_panel_in_order(self):
+        self.p = pane("agy")
+        herdr.process.return_value["foreground_processes"][0].update(name="agy", argv=["agy"])
+        worker, provider = await self.open("agy", "agy")
+        backend = provider.backends[TID]
+        frame = json.loads((HERE / "prompt_screens/lab/agy.json").read_text())["colors-green"]
+        raw = "\n".join(frame["ansi"])
+        panel = prompts.Screen(herdr.parser_text(raw), raw, frame["cols"], frame["rows"], False)
+        screen = prompts.parse("agy", panel).prompt
+        rows = [o for o in screen["options"] if "checked" in o]
+        options = tuple(Option(o["id"], o["label"][4:]) for o in rows)
+        q = Question("1", screen["title"], options, multi=True, free_text=True)
+
+        async def show(question, sample=panel, *, publish=False):
+            backend.requests = {"q": Request("q", "choice", (question,))}
+            provider.changed(TID)
+            def screen(_):
+                if publish:
+                    worker.inbox.last = dict(sessions=[self.card(worker)])
+                return sample
+            with patch.object(herdr, "screen", side_effect=screen):
+                await worker.inbox.check(self.p, worker.inbox.versions[TID])
+            return self.card(worker)["prompt"]
+
+        for other in (replace(q, title=q.title + "?"), replace(q, options=options[::-1]),
+                      replace(q, options=options[:-1]), replace(q, multi=False)):
+            self.assertFalse(any("hint" in o for o in (await show(other))["options"]))
+        first = await show(q, replace(panel, scrolled=True))
+        self.assertFalse(any("hint" in o for o in first["options"]))
+        # Explanations arriving after publication must not move a choice under a finger.
+        await show(replace(q, title=q.title + "?"))
+        late = await show(q, publish=True)
+        self.assertEqual(late, worker.inbox.last["sessions"][0]["prompt"])
+        self.assertFalse(any("hint" in o for o in late["options"]))
+        await show(replace(q, title=q.title + "?"))
+        shown = await show(q)
+        self.assertEqual([o.get("hint") for o in shown["options"]], [o["hint"] for o in rows])
+        self.assertFalse(any(o["checked"] for o in shown["options"]))
+        self.assertEqual(shown["assurance"], "bound")
+        self.assertNotIn(TID, worker.inbox.prompts)
+        self.assertEqual((await self.op("answer", worker, options=["2"]).execute())["status"], "delivered")
+        self.assertEqual(backend.calls, [("answer", "q", (Answer("1", ("2",)),))])
 
     async def test_echo_priority_and_turn_without_append(self):
         feeds = self.w.feeds

@@ -127,6 +127,34 @@ def news():
         assert not server.control
 
 
+def rename_recipient():
+    with fixture() as (client, server, home):
+        assert "history.recall" in client.features
+        record(home).write_bytes(said("start", "First", cwd=str(home)))
+        phone = Phone(home, server)
+        try:
+            phone.wait_card(OTHER, state="idle")
+            recipient = {k: card(client)[k] for k in ("agent", "key")}
+            phone.act("rename", id=OTHER, title="First name", **recipient)
+            server.event("pane.updated")
+            wait(client, lambda: card(client).get("title") == "First name")
+            done(client, client.rename(OTHER, "New name", **recipient))
+            server.panes[OTHER]["agent_session"] = dict(kind="id", value="next")
+            server.event("pane.agent_detected")
+            wait(client, lambda: card(client).get("key") != recipient["key"])
+            refused = done(client, client.rename(OTHER, "Late name", **recipient), "rejected")
+            assert refused.code == "changed"
+            assert [p["label"] for m, p, _ in server.effects if m == "pane.rename"] == ["First name", "New name"]
+            del server.panes[OTHER]
+            server.event("pane.closed", OTHER)
+            phone.get("inbox", lambda _: OTHER not in phone.cards)
+            nonce = phone.issue("history.list", query="~")
+            rows = phone.get("history", lambda m: m["nonce"] == nonce)["items"]
+            assert [(r["title"], r["open"]) for r in rows] == [("New name", None)]
+        finally:
+            phone.finish()
+
+
 def stale_stop():
     with fixture() as (client, server, home):
         server.change(OTHER, "working", "working")
@@ -627,7 +655,7 @@ def send_recover():
 
 def main():
     cases = [sending, unclear, reading, send_recover, slow, quiet_wait, launch_pending, replacement, hold_incomplete_page, heartbeat, unsent, recover_launch, restart, news, dialog, changed_write_in, two_workers, late_ref,
-             stale, stale_stop]
+             stale, stale_stop, rename_recipient]
     if len(sys.argv) == 2:
         case = next(c for c in cases if c.__name__ == sys.argv[1])
         case()

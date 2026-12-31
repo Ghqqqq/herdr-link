@@ -254,7 +254,13 @@ import XCTest
         stage.channel.result(request, "unknown")
         try await stage.wait(0.1)
         XCTAssertEqual(stage.app.decisions.phase(card.id), .uncertain(.text))
-        XCTAssertTrue(chat.draft.contains("Lark") && chat.draft.contains("Robin"), chat.draft)
+        XCTAssertEqual(chat.draft, "Robin")
+        let nonce = try XCTUnwrap(request.nonce)
+        let returned = try XCTUnwrap(chat.items.first { $0.nonce == nonce })
+        XCTAssertEqual(returned.text, "Lark")
+        XCTAssertEqual(returned.delivery, .unknown)
+        XCTAssertEqual(chat.recovery(nonce), .draftOnly)
+        XCTAssertFalse(chat.retry(nonce))
         XCTAssertFalse(stage.app.decisions.answer(words, on: card, with: .text("Lark"), at: .session), "Only the terminal can tell")
     }
 
@@ -334,6 +340,36 @@ import XCTest
         let options = ["Tests", "Docs", "Icons"].enumerated().map { Prompt.Option(id: "\($0.offset + 1)", label: $0.element, role: .neutral, checked: $0.offset == 0) }
         return Prompt(id: id, fp: id, kind: .choice, title: "What belongs to it?", options: options + [.init(id: "continue", label: "Submit", role: .neutral)],
                       freeText: true, assurance: .checked, multi: true)
+    }
+
+    func testChangingTicksAfterSendLeavesTheWordsInTheEditor() async throws {
+        let stage = try Stage()
+        defer { stage.close() }
+        let prompt = ticks("delayed"), card = try await openQuestion(stage, prompt)
+        let chat = stage.app.store.conversation(card.id), decisions = stage.app.decisions
+        let spot = AnswerGate.Spot(session: card.id, place: .session)
+        stage.type("and notes", under: prompt)
+        try await stage.wait(0.1)
+        func editor(in view: UIView) -> MessageEditor.EditorView? {
+            if let field = view as? MessageEditor.EditorView, field.text == chat.draft { return field }
+            return view.subviews.lazy.compactMap { editor(in: $0) }.first
+        }
+        let field = try XCTUnwrap(editor(in: XCTUnwrap(stage.scrollView(.session)?.window)))
+        // Already read, but the keyboard is still moving the card.
+        decisions.gate.close(spot)
+        XCTAssertTrue(field.pressed(.keyboardReturnOrEnter, []))
+        try await stage.wait(0.08)
+        decisions.toggle(prompt.options[1], of: prompt, in: card.id)
+        try await stage.wait(1.1)
+        XCTAssertTrue(answers(stage).isEmpty)
+        XCTAssertEqual(chat.draft, "and notes")
+        XCTAssertTrue(stage.isOpen(.session))
+        // A fresh tap with no further change still works once the card stands.
+        decisions.gate.close(spot)
+        XCTAssertTrue(field.pressed(.keyboardReturnOrEnter, []))
+        try await stage.wait(1.1)
+        XCTAssertEqual(answers(stage).map(\.text), ["and notes"])
+        XCTAssertEqual(answers(stage).first?.options, ["1", "2"])
     }
 
     /// Ticks that were changed on the phone go out together with the words, in one answer.
@@ -611,6 +647,58 @@ import XCTest
         XCTAssertTrue(stage.app.decisions.answer(next, on: other, with: .text("Lark"), at: .session))
         try await stage.wait(0.1)
         XCTAssertEqual(answers(stage).map(\.prompt), ["W2"])
+    }
+
+    func testBoundFormKeepsTicksAndWordsUntilAllAreSent() async throws {
+        let stage = try Stage()
+        defer { stage.close() }
+        var first = ticks("first")
+        first.assurance = .bound
+        first.batch = "batch"
+        first.step = "1/2"
+        first.options.removeLast()
+        first.options[0].checked = false
+        let one = try await openQuestion(stage, first)
+        let decisions = stage.app.decisions
+        decisions.toggle(first.options[1], of: first, in: one.id)
+        stage.type("and examples", under: first)
+        try await stage.wait(0.1)
+        XCTAssertTrue(decisions.answer(first, on: one, with: .text("and examples"), at: .session))
+        XCTAssertEqual(decisions.phase(one.id).heading, "正在暂存")
+        try await stage.wait(0.1)
+        let request = try XCTUnwrap(answers(stage).first)
+        XCTAssertEqual(request.options, ["2"])
+        XCTAssertEqual(request.text, "and examples")
+        stage.channel.result(request)
+        try await stage.wait(0.1)
+        XCTAssertEqual(decisions.phase(one.id), .delivered(.keep))
+        XCTAssertEqual(decisions.phase(one.id).heading, "已暂存")
+        XCTAssertFalse(decisions.accepts(one.id))
+
+        var last = again(words, "last")
+        last.kind = .choice
+        last.assurance = .bound
+        last.batch = first.batch
+        last.step = "2/2"
+        let two = stage.card(prompt: last)
+        stage.show([two])
+        try await stage.wait(0.1)
+        XCTAssertEqual(decisions.phase(two.id), .open(nil))
+        XCTAssertEqual(decisions.answersBefore(last, in: two.id).map(\.answer), ["Docs、and examples"])
+        var unrelated = last
+        unrelated.batch = "other"
+        XCTAssertTrue(decisions.answersBefore(unrelated, in: two.id).isEmpty)
+        let ready = try await stage.opens(.session)
+        XCTAssertTrue(ready)
+        stage.type("Fruit", under: last)
+        try await stage.wait(0.1)
+        XCTAssertTrue(decisions.answer(last, on: two, with: .text("Fruit"), at: .session))
+        try await stage.wait(0.1)
+        XCTAssertEqual(answers(stage).map(\.text), ["and examples", "Fruit"])
+        stage.channel.result(try XCTUnwrap(answers(stage).last))
+        try await stage.wait(0.1)
+        XCTAssertEqual(decisions.phase(two.id), .delivered(.submitAll))
+        XCTAssertEqual(Decisions.Choice.submitAll.delivered, "全部回答已送达")
     }
 
     func testNextQuestionComesAtOnceAndRemembersTheAnswer() async throws {

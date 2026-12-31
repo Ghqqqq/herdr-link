@@ -12,8 +12,8 @@ import subprocess
 import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from package import APP, EXCLUDE, HERE, PANEL, ROOT, RUNTIME, VERSION, copy, manifest, package_desk, stamp, validate
-from probe import Failure, LAB_SOCKET, PYTHON, require, scratch
+from package import APP, EXCLUDE, HERE, PANEL, ROOT, RUNTIME, VERSION, build_stamp, copy, manifest, package_desk, stamp, validate
+from probe import Failure, LAB_SOCKET, PYTHON, require, scratch, temporary
 
 
 def run(*args, cwd=HERE, limit=180):
@@ -57,11 +57,19 @@ def desktop_suites(mac):
 
 
 def build():
-    desk_only = sys.argv[1:] == ["--desk-only"]
+    args = sys.argv[1:]
+    keep = "--keep-failed" in args
+    if keep:
+        args.remove("--keep-failed")
+    desk_only = args == ["--desk-only"]
     # For another Mac: what was tested and pushed here only has to be built there.
-    quick = sys.argv[1:] == ["--quick"]
-    require((not sys.argv[1:] or desk_only or quick) and sys.version_info >= (3, 14), "请使用项目的构建脚本及 Python 3.14。")
-    work = scratch(socket_suffix="sim1234567890/.config/herdr/herdr.sock")
+    quick = args == ["--quick"]
+    require((not args or desk_only or quick) and sys.version_info >= (3, 14), "请使用项目的构建脚本及 Python 3.14。")
+    with temporary(scratch(socket_suffix="sim1234567890/.config/herdr/herdr.sock"), keep) as work:
+        build_in(work, desk_only, quick)
+
+
+def build_in(work, desk_only, quick):
     (work / ".lab/tmp").mkdir(parents=True)  # Worker tests use their own disposable socket directories here.
     for name in list(os.environ):
         if name.startswith(("HERDR_", "HD_", "XDG_", "GOWORK_")):
@@ -79,11 +87,16 @@ def build():
                 result.result()
         output = work / "stage"
         package_desk(work, output, mac / "bridge")
-        print("首页独立检查通过，未生成最终应用。", output.relative_to(ROOT) if output.is_relative_to(ROOT) else output)
+        print("首页独立检查通过，未生成最终应用。")
         return
 
     source = mac / "phone/source"
     swift = mac / "phone/swift"
+    (work / "ios/Tests").mkdir(parents=True)
+    shutil.copy2(ROOT / "ios/project.yml", work / "ios")
+    # The bridge checks what it says against the examples that the phone reads.
+    shutil.copy2(ROOT / "ios/Tests/HostMessages.jsonl", work / "ios/Tests")
+    build = build_stamp(work, tested=not quick)
     info = plistlib.loads((swift / "Info.plist").read_bytes())
     require(info["CFBundleShortVersionString"] == VERSION and info["CFBundleVersion"] == "12"
             and re.search(r'^const appVersion = "3\.0"$', (source / "main.go").read_text(), re.M)
@@ -93,9 +106,15 @@ def build():
     go = ROOT / ".toolchain/go/bin/go"
     run(go, "mod", "verify", cwd=source)
     jobs = [([go, "test", "-count=1", *flags, "./..."], source),
+            ([PYTHON, "-I", "-B", swift / "test_server.py"], swift),
             (["/bin/zsh", mac / "desktop/switcher/test.zsh"], mac),
-            ([PYTHON, "-I", "-B", mac / "qa/legacy.py"], mac),
-            ([PYTHON, "-I", "-B", "-m", "unittest", "discover", "-s", HERE / "tests"], HERE)]
+            ([PYTHON, "-I", "-B", mac / "qa/legacy.py"], mac)]
+    # The installer alone exercises dozens of full swaps. Keep each job within the normal limit.
+    for file in sorted((HERE / "tests").glob("test*.py")):
+        if file.name == "test_install.py":
+            jobs.extend((cmd, HERE) for cmd in parts(file, 6))
+        else:
+            jobs.append(([PYTHON, "-I", "-B", "-m", "unittest", "discover", "-s", file.parent, "-p", file.name], HERE))
     jobs.extend((cmd, mac) for cmd in desktop_suites(mac))
     for folder in (mac / "bridge/tests", mac / "desktop/desk/tests"):
         for file in sorted(folder.glob("run*.py")):
@@ -130,11 +149,19 @@ def build():
         run("/usr/bin/swiftc", "-module-cache-path", work / "SwiftCache", "-O",
             swift / "main.swift", "-o", binaries / "HerdrLink")
         peer.result()
-    shutil.copy2(swift / "Info.plist", app / "Contents/Info.plist")
+    info.update(HerdrHostVersion=VERSION, CFBundleShortVersionString=build["version"], CFBundleVersion=str(build["number"]))
+    (app / "Contents/Info.plist").write_bytes(plistlib.dumps(info))
+    (resources / "build.json").write_text(json.dumps(build))
     shutil.copy2(mac / "phone/icon/HerdrLink.icns", resources)
     copy(mac / "desk", resources / "Phone", RUNTIME)
     copy(mac / "bridge", resources / "Bridge", RUNTIME)
     package_desk(work, output, resources / "Bridge")
+    switcher = mac / "desktop/switcher"
+    if not (switcher / "build/libSwitcherCore.a").is_file():
+        run("/bin/zsh", switcher / "build-core.zsh")
+    run("/bin/zsh", switcher / "build-helper.zsh")
+    shutil.copy2(switcher / "build/AccountBridge", output / "desk")
+    shutil.copy2(switcher / "src/LICENSE", output / "desk/LICENSE-SwitcherCore.txt")
     panel = mac / "desktop/panel"
     run("/bin/zsh", panel / "build.zsh")
     copy(panel / "build" / PANEL, output / PANEL)
@@ -150,7 +177,7 @@ def build():
         print("这台 Mac 没有项目隔离的 Herdr，跳过这项检查。安装时还会检查桥接，不通过就自动恢复原来的版本。", flush=True)
     (output / "ready.json").write_text(json.dumps(manifest(output)))
     validate(output)
-    print("Mac 3.0 构建完成，未安装。", "release/out/" + output.name + "/")
+    print(f"Mac {build['version']}（{build['number']}）构建完成，未安装。", "release/out/" + output.name + "/")
 
 
 if __name__ == "__main__":

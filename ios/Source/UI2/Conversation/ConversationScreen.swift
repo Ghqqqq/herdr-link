@@ -55,12 +55,18 @@ struct ConversationScreen: View {
             .panel(memory.reading?.title ?? "", isPresented: Binding { memory.reading != nil } set: { if !$0 { memory.reading = nil } }, fills: true) {
                 if let reading = memory.reading { ReaderPanel(reading: reading, chat: chat) { memory.quote($0, into: chat) } }
             }
+            .panel("额度", isPresented: Binding { memory.usage != nil } set: { if !$0 { memory.usage = nil } }) {
+                if let mac = memory.usage, app.store.all.contains(where: { $0 === mac }) {
+                    if app.store.several || card?.agent == .claude { SessionUsage(mac: mac, agent: card?.agent) }
+                    else { UsagePanel() }
+                }
+            }
             .panel("常用语", isPresented: Binding { memory.editsPhrases } set: { memory.editsPhrases = $0 }, fills: true) { PhrasesEditor() }
             .panel("重命名", isPresented: $renaming) { if let card { RenamePanel(card: card) { renaming = false } } }
             .panel("关闭会话", isPresented: $closes, asks: true) { ClosePanel(id: id, column: .session) { closes = false } }
             .panel("换成直接连接", isPresented: $reopens, asks: true) { ReopenPanel(id: id, column: .session) { reopens = false } }
             .panel(handsOn ? "交给另一个助手" : "新任务", isPresented: $startsTask, scrolls: false) { NewTaskPanel(here: id, on: startsOn, handsOn: handsOn) { startsTask = false } }
-            .reopensTask(isFree: !startsTask && !renaming && !closes && !reopens && memory.worker == nil && memory.reading == nil && !memory.find.isOpen && memory.changes == nil) { startsOn = $0; handsOn = false; startsTask = true }
+            .reopensTask(isFree: !startsTask && !renaming && !closes && !reopens && memory.worker == nil && memory.reading == nil && memory.usage == nil && !memory.find.isOpen && memory.changes == nil) { startsOn = $0; handsOn = false; startsTask = true }
             .opensPages(from: id, over: .session)
             .onChange(of: pane.isShown, initial: true) { _, isShown in
                 if isShown { app.store.snags?.shown(chat, rows: chat.items.count) }
@@ -82,7 +88,7 @@ struct ConversationScreen: View {
         VStack(spacing: Space.s) {
             ConversationHeader(card: card, title: card.map(app.actions.title) ?? "会话", bar: bar(chat, card))
                 .accessibilitySortPriority(2)
-                .frame(height: sharesSky ? max(Size.touch, app.sky.height - pane.insets.top - 8) : nil, alignment: .top)
+                .frame(minHeight: sharesSky ? max(Size.touch, app.sky.height - pane.insets.top - 8) : nil, alignment: .top)
                 .padding(.top, pane.insets.top > 30 ? 0 : 8)
             VStack(spacing: 0) {
                 HealthLine(HealthNote(card), isWriting: memory.focus.isActive, isTall: memory.focus.isTall, seen: app.phone.healthRead).padding(.horizontal, Space.s)
@@ -94,6 +100,8 @@ struct ConversationScreen: View {
                             if memory.crewOpen { Color.clear.frame(height: 58) } else { CrewBar(crew: crew, memory: memory) }
                         }
                             .onGeometryChange(for: CGFloat.self) { $0.frame(in: .named("session")).minY } action: { crewTop = $0 }
+                    } else if let all = chat.crew, let crew, let hidden = CrewWords.hidden(all, listed: crew) {
+                        CrewUndo(id: id, label: hidden)
                     }
                 }
             }
@@ -240,12 +248,13 @@ struct ConversationHeader: View {
             VStack(alignment: .leading, spacing: 0) {
                 Text(title).role(.name).foregroundStyle(Tone.ink).lines(1).accessibilityAddTraits(.isHeader)
                 if let card {
-                    let state = app.actions.progress(card.id) ?? Words.state(card)
+                    let decision = card.state == .needsYou ? app.decisions.phase(card.id).heading : nil
+                    let state = app.actions.progress(card.id) ?? decision ?? Words.state(card)
                     LinkCaption(active: pane.leads) {
                         ViewThatFits(in: .horizontal) {
                             if card.mac != nil { Text("\(state)，\(Words.whole(card))") }
                             Text("\(state)，\(Words.place(card))")
-                            Text("\(state)，在 \(card.folder)")
+                            Text("\(state)，\(Words.at(card.folder))")
                             Text(state)
                         }.foregroundStyle(Tone.dim).lines(1)
                     }.role(.note)

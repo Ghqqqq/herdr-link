@@ -78,6 +78,8 @@ class Canvas:
         self.spins = []       # cells of the running marks. Nothing else ever changes by itself
         self.columns = None   # board: pane ids per column
         self.ask = None       # the request that is spelled out on screen, with its options
+        self.plan_offer = None  # a complete plan too long for its card
+        self.plan_part = None   # which rows of it this frame carries
         self.wants = None     # what a page asks to have confirmed
         self.says = None      # who gets what is written on this page
         self.claims = []      # (x, y, text, part): what has to be read there before a decision

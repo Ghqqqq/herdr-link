@@ -127,12 +127,60 @@ final class Shell3Tests: XCTestCase {
 
     // MARK: 21
 
+    @MainActor func testReturningToATerminalReadsOnlyItsVisibleEnd() throws {
+        let rig = Rig(), app = try model(rig, [rig.card()])
+        defer { app.terminals.forget(); app.router.pages.forget() }
+        app.router.open(rig.id, terminal: true)
+        app.pane(.terminal).isShown = true
+        let terminal = app.terminals.session(rig.id), canvas = terminal.canvas
+        canvas.frame = CGRect(x: 0, y: 0, width: 366, height: 500)
+        canvas.layoutIfNeeded()
+        terminal.open()
+        let view = terminal.link.view
+        rig.current.emit(HostMessage(type: "term.ready", id: rig.id, view: view))
+        rig.current.emit(HostMessage(type: "term.frame", id: rig.id, cols: 48, rows: 30, full: true, bytes: Data("answer".utf8), view: view))
+        func returnWithResult(_ n: Int, unread: Bool) {
+            app.sceneChanged(.background, now: rig.clock.now)
+            XCTAssertTrue(canvas.isSuspended)
+            var card = rig.card()
+            card.lastItem = "i\(n)"
+            card.state = .done
+            rig.current.inbox([card])
+            XCTAssertTrue(app.store.isUnread(rig.id))
+            app.sceneChanged(.inactive, now: rig.clock.now)
+            rig.current.emit(HostMessage(type: "pong", t: rig.current.sent("ping").last?.t))
+            app.sceneChanged(.active, now: rig.clock.now)
+            XCTAssertFalse(canvas.isSuspended)
+            XCTAssertEqual(app.store.isUnread(rig.id), unread)
+        }
+        canvas.showHistory((0..<80).map(String.init), hasMore: false, limit: 384)
+        canvas.page(older: true)
+        XCTAssertTrue(terminal.isReading)
+        returnWithResult(2, unread: true)
+        app.router.markVisible()
+        XCTAssertTrue(app.store.isUnread(rig.id))
+        app.router.read(rig.id)
+        XCTAssertFalse(app.store.isUnread(rig.id))
+        canvas.toEnd(animated: false)
+        canvas.choose(.init(from: .init(row: 0, col: 0), to: .init(row: 0, col: 6)))
+        returnWithResult(3, unread: true)
+        canvas.clearSelection()
+        app.pane(.terminal).isShown = false
+        returnWithResult(4, unread: true)
+        app.pane(.terminal).isShown = true
+        returnWithResult(5, unread: false)
+    }
+
     @MainActor func testAWarmReturnAfterFourHoursOpensTheInbox() throws {
         for hours in [0.1, 3.9, 4.1, 9] {
             let rig = Rig()
             let app = try model(rig, [rig.card()])
             app.router.open(rig.id, terminal: true)
-            app.store.terminal(rig.id).open(cols: 80, rows: 30)
+            let terminal = app.terminals.session(rig.id)
+            defer { app.terminals.forget() }
+            terminal.canvas.frame = CGRect(x: 0, y: 0, width: 366, height: 500)
+            terminal.canvas.layoutIfNeeded()
+            terminal.open()
             let left = rig.clock.now
             app.sceneChanged(.inactive, now: left)
             app.sceneChanged(.background, now: left)
@@ -145,6 +193,13 @@ final class Shell3Tests: XCTestCase {
             var card = rig.card()
             card.lastItem = "i2"
             rig.current.inbox([card])
+            app.router.markVisible()
+            XCTAssertTrue(app.store.isUnread(rig.id), "A connection alone has shown nothing")
+            if let view = rig.current.sent("term.open").first?.view {
+                app.pane(.terminal).isShown = true
+                rig.current.emit(HostMessage(type: "term.ready", id: rig.id, view: view))
+                rig.current.emit(HostMessage(type: "term.frame", id: rig.id, cols: 48, rows: 30, full: true, bytes: Data("answer".utf8), view: view))
+            }
             app.router.markVisible()
             let stays = hours < 4
             XCTAssertEqual(app.router.route.stack, stays ? [.inbox, .session, .terminal] : [.inbox], "\(hours) h")

@@ -19,14 +19,31 @@ struct InboxDigest: Equatable {
     var waiting: [SessionCard]
     var groups: [Group]
     var unread: Set<SessionID>
+    /// Unread results in the order of the rows, including a failed send that moved up.
+    var results: [SessionID]
     var title: String
     var subtitle: String
     var isKnown: Bool
     var missing: String?
+    /// The title alone says it: nothing runs, nothing waits, nothing is new.
+    var isIdle = false
     var remembered: Set<SessionID>
 
     var working: [SessionCard] { groups.first { $0.day == .now }?.cards ?? [] }
     var recent: [SessionCard] { groups.filter { $0.day != .now }.flatMap(\.cards) }
+
+    /// A request takes about two rows. Measuring the list would move the key as it scrolls.
+    var showsResultJump: Bool {
+        !results.isEmpty && groups.reduce(waiting.count * 2) { $0 + $1.cards.count } > 8
+    }
+
+    func nextResult(after id: SessionID?) -> SessionID? {
+        guard let id, !results.isEmpty else { return results.first }
+        // A swipe may have just marked that row read. It still has its place in the list.
+        let rows = recent
+        guard let index = rows.firstIndex(where: { $0.id == id }) else { return results.first }
+        return rows[(index + 1)...].first { unread.contains($0.id) }?.id ?? results.first
+    }
 
     static func waitOrder(_ a: SessionCard, _ b: SessionCard) -> Bool { (a.began, a.id) < (b.began, b.id) }
 
@@ -49,6 +66,9 @@ struct InboxDigest: Equatable {
         groups = (working.isEmpty ? [] : [Group(title: "进行中", count: active, day: .now, cards: working)])
             + Self.days(recent, first: Set(stuck.keys), now: now, calendar: calendar)
         self.unread = unread
+        results = unread.isEmpty ? [] : groups.filter { $0.day != .now }.flatMap { group in
+            group.cards.compactMap { unread.contains($0.id) ? $0.id : nil }
+        }
 
         // The sentence follows the Mac, like the sun does.
         let sessions = partial == nil ? sessions : sessions.filter { !remembered.contains($0.id) }
@@ -60,7 +80,7 @@ struct InboxDigest: Equatable {
         let background = sessions.reduce(0) { $0 + ($1.background ?? 0) }
         let tasks = background > 0 ? Words.background(background) : nil
         let otherTasks = background > 0 ? "\(background) 个后台任务" : nil
-        let news = sessions.filter { $0.state != .needsYou && $0.state != .working && unread.contains($0.id) }.count
+        let news = remembered.isEmpty ? results.count : results.lazy.filter { !remembered.contains($0) }.count
         let trouble = stuck.isEmpty ? nil : Words.stuck(sessions.compactMap { stuck[$0.id] })
         isKnown = known || partial != nil || !sessions.isEmpty
         if !isKnown {
@@ -98,6 +118,7 @@ struct InboxDigest: Equatable {
             title = "\(partial.total - partial.missing) 台 Mac 已连接"
             subtitle = ""
         } else {
+            isIdle = true
             title = "都忙完了"
             subtitle = "没有任务在跑，也没有事等你"
         }
@@ -164,6 +185,8 @@ struct RowText: Equatable {
     var title: String
     /// What it does, what came out of it, or what was typed and not sent.
     var line: String?
+    /// When the ordinary line is already taken by a draft or a background task.
+    var preview: String?
     var isDraft = false
     /// Files that wait with the draft, or are all of it.
     var files = 0
@@ -184,10 +207,18 @@ struct RowText: Equatable {
         self.files = files
 
         // The agent is not written twice.
-        let place = bare && card.unsupportedAgent != true ? (card.folder.isEmpty ? "" : "在 \(card.folder)") : Words.place(card)
+        let place = bare && card.unsupportedAgent != true ? (card.folder.isEmpty ? "" : Words.at(card.folder)) : Words.place(card)
         alert = stuck.map(Words.stuck)
         if live {
-            line = Words.activity(card)
+            if card.mainTrouble {
+                line = [Words.state(card), card.crew.map(Words.crew), card.background.map(Words.background)].compactMap { $0 }.joined(separator: "，")
+            } else if let crew = card.crew, crew.failed > 0 {
+                var parts = ["\(crew.failed) 个没做完"]
+                if crew.running > 0 { parts.append("\(crew.running) 个在跑") }
+                if crew.waiting > 0 { parts.append("\(crew.waiting) 个等主会话") }
+                if let count = card.background { parts.append(Words.background(count)) }
+                line = parts.joined(separator: "，")
+            } else { line = Words.activity(card) }
             footer = [alert ?? (draft == nil && files == 0 ? nil : "有草稿"), place].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: "，")
         } else {
             isNew = unread && alert == nil && card.outcome == nil
@@ -203,6 +234,10 @@ struct RowText: Equatable {
             } else if unread || bare {
                 // What was read already is not repeated, unless the name says nothing.
                 line = Words.activity(card)
+            }
+            if unread, card.outcome == nil, isDraft || card.background != nil, let result = card.preview {
+                let text = Self.flat(result)
+                if !text.isEmpty { preview = text }
             }
         }
         line = line.map(Self.flat).flatMap { $0.isEmpty ? nil : $0 }
@@ -229,7 +264,13 @@ struct RowText: Equatable {
 
     /// One line without the marks of Markdown that make no sense in a list.
     static func flat(_ text: String) -> String {
-        var line = text.split(whereSeparator: \.isNewline).lazy.map { $0.trimmingCharacters(in: .whitespaces) }.first { !$0.isEmpty } ?? ""
+        var rest = text[...], line = ""
+        while !rest.isEmpty {
+            let end = rest.firstIndex(where: \.isNewline) ?? rest.endIndex
+            line = rest[..<end].trimmingCharacters(in: .whitespaces)
+            if !line.isEmpty || end == rest.endIndex { break }
+            rest = rest[rest.index(after: end)...]
+        }
         for mark in ["**", "`"] { line = line.replacingOccurrences(of: mark, with: "") }
         if let lead = line.range(of: "^(#{1,6}|>|[-*•]) +", options: .regularExpression) { line.removeSubrange(lead) }
         return line

@@ -34,6 +34,8 @@ struct NewTaskPanel: View {
     @State private var refusal: String?
     @State private var asking: Launches.FirstCommand?
     @State private var isFinding = false
+    /// Instead of the open and the recent ones: one folder after the other.
+    @State private var walks = false
     /// The assistant that was there before the last tap.
     @State private var known: AgentKind?
     /// The panel for model and effort lies over this one.
@@ -84,7 +86,7 @@ struct NewTaskPanel: View {
         }
         .motion(.strip, value: isFinding)
         .motion(.strip, value: isTuning)
-        .onChange(of: isFinding) { _, opens in if opens, knowsMore { Task { await mac.loadFolders() } } }
+        .onChange(of: isFinding) { _, opens in if opens, knowsMore { Task { await mac.loadFolders(keeping: place.isRecent ? place.path : nil) } } else if !opens { walks = false } }
         // So that the list is there before anybody asks for it.
         .task(id: Wish(mac: mac.scope, agent: mac.accepts ? app.launches.agent : nil)) { if mac.accepts { await app.launches.engines.load(app.launches.agent) } }
         .task(id: Wish(mac: mac.scope, agent: mac.accepts ? .shell : nil)) { await mac.askLook() }
@@ -179,8 +181,17 @@ struct NewTaskPanel: View {
             if let issue = issue ?? refusal ?? (isThere || isChecking ? nil : missing(place)) {
                 Text(issue).role(.note).foregroundStyle(Tone.bad).fixedSize(horizontal: false, vertical: true).accessibilityIdentifier("taskIssue")
             }
-            HStack(spacing: Space.xs) {
-                ForEach([AgentKind.claude, .codex, .agy, .shell], id: \.self) { kind in choice(kind, isLow: isLow) }
+            VStack(spacing: Space.xs) {
+                HStack(spacing: Space.xs) {
+                    ForEach([AgentKind.claude, .codex, .agy, .shell], id: \.self) { kind in choice(kind, isLow: isLow) }
+                }
+                let model = agent == .agy ? launches.engine(for: agent).model ?? mac.look?.start(agent).model : nil
+                let reading = UsageLevel.launch(agent, model: model, usage: mac.hasConfirmedInbox ? mac.usage : [])
+                if !reading.isEmpty || !type.isAccessibilitySize {
+                    Text(reading.isEmpty ? " " : reading).role(.note).foregroundStyle(Tone.dim)
+                        .lineLimit(type.isAccessibilitySize ? 2 : 1, reservesSpace: !type.isAccessibilitySize)
+                        .minimumScaleFactor(0.7).accessibilityIdentifier(reading.isEmpty ? "" : "taskUsage").accessibilityHidden(reading.isEmpty)
+                }
             }
             // Both keep their place for a shell, so that nothing jumps below the finger.
             let rows = VStack(spacing: 0) {
@@ -309,19 +320,21 @@ struct NewTaskPanel: View {
     /// Where it starts, and the key. One line also with very large text.
     private var startLine: some View {
         let launches = app.launches, agent = launches.agent, folders = folders, place = place, isThere = isThere
+        let detail = detail(place), caption = Self.caption(place, mac: isTight ? app.store.title(mac) : nil, detail: detail)
         return HStack(spacing: Space.s) {
             if isTight { macKey }
             // One way for all of them, also before the Mac has said which ones there are.
             if knowsMore || folders.count > Self.many {
-                Button { isFinding = true } label: { folderLabel(place, isThere || isChecking, detail(place)) }.buttonStyle(.fade)
+                Button { isFinding = true } label: { folderLabel(place, isThere || isChecking, caption, detail) }.buttonStyle(.fade)
+                    .layoutPriority(detail == nil ? 0 : 1)
                     .accessibilityLabel(spoken(place, isThere || isChecking)).accessibilityIdentifier("folder")
             } else {
                 let options = folders.map { folder in
                     Option(folder: folder, sessions: Launches.unclear(folder, mac.sessions).map { .init(folder: Launches.Folder($0), name: Self.beside(app.actions.title($0))) })
                 }
-                let detail = detail(place)
-                StillMenu(state: [options, place, isThere, detail, type]) { choices(options, isThere ? place : nil) } face: { folderLabel(place, isThere, detail) }
+                StillMenu(state: [options, place, isThere, caption, detail, type]) { choices(options, isThere ? place : nil) } face: { folderLabel(place, isThere, caption, detail) }
                     .equatable()
+                    .layoutPriority(detail == nil ? 0 : 1)
                     .accessibilityLabel(spoken(place, isThere)).accessibilityIdentifier("folder")
             }
             Button {
@@ -331,6 +344,7 @@ struct NewTaskPanel: View {
                 } else { start(nil) }
             } label: { Text(startLabel(agent, isBlank: isBlank)).lineLimit(1).minimumScaleFactor(0.5) }
             .buttonStyle(.pill(.ink))
+            .frame(minWidth: 2 * Size.touch)
             .disabled(!mac.accepts || !isThere || isFresh || focus.isMarked || issue != nil)
             .accessibilityIdentifier("startTask")
         }
@@ -349,8 +363,18 @@ struct NewTaskPanel: View {
 
     /// Folders, or model and effort: they lie over the panel, which keeps its size.
     @ViewBuilder private var pageAbove: some View {
-        if isFinding {
+        if isFinding, walks {
+            FolderBrowser(walk: FolderWalk(mac), start: walked, back: { walks = false }) { spot in
+                app.launches.walked[mac.scope] = spot.path
+                if spot.path != "~" { mac.found(spot) }
+                choose(spot.path == "~" ? .home : Launches.Folder(RecentFolder(spot)))
+                if app.launches.agent != .shell { focus.focus() }
+                (walks, isFinding) = (false, false)
+            }
+            .transition(.opacity)
+        } else if isFinding {
             FolderFinder(rows: FolderRows(folders, mac.sessions), folders: folders, sessions: mac.sessions, chosen: isThere ? place : nil, knowsMore: knowsMore, title: app.actions.title,
+                         browse: mac.browsesFolders && mac.accepts ? { walks = true } : nil,
                          search: mac.hasHistory ? { look(for: $0) } : nil, terminal: mac.accepts ? { goThere() } : nil) { choice in
                 if let choice { choose(choice) }
                 // The keyboard goes back to the task before the field is gone.
@@ -365,6 +389,12 @@ struct NewTaskPanel: View {
             }
             .transition(.opacity)
         }
+    }
+
+    /// The folder that is chosen now, otherwise where somebody was the last time.
+    private var walked: String? {
+        if let path = place.path, !path.hasPrefix("…"), isThere { return path }
+        return app.launches.walked[mac.scope]
     }
 
     /// A conversation from before goes on in its folder, whether anybody is there or not.
@@ -453,11 +483,13 @@ struct NewTaskPanel: View {
     private func askFolders() async {
         hasAsked = false
         guard mac.accepts, knowsMore else { return }
-        await mac.loadFolders()
+        // Asked again for the folder that is chosen by then.
+        var far: String? { place.isRecent ? place.path : nil }
+        await mac.loadFolders(keeping: far)
         // The first answer can come before the Mac has read everything. Nothing is said to be gone after that one.
         if !isBlank, !isThere, !Task.isCancelled {
             try? await Task.sleep(for: .seconds(1))
-            if !Task.isCancelled { await mac.loadFolders() }
+            if !Task.isCancelled { await mac.loadFolders(keeping: far) }
         }
         guard !Task.isCancelled else { return }
         hasAsked = true
@@ -501,14 +533,20 @@ struct NewTaskPanel: View {
     private func detail(_ place: Launches.Folder) -> String? {
         if let lost { return knowsMore ? "上次的 \(lost) 找不到了" : "上次的 \(lost) 没开着" }
         if isChecking { return isSlow ? "正在核对" : place.parent.map(Self.inside) }
+        if let card = Launches.unclear(place, mac.sessions).first(where: { $0.id == place.like }) {
+            return Self.beside(app.actions.title(card))
+        }
         if isTight { return app.store.title(mac) }
-        if let parent = place.parent { return Self.inside(parent) }
-        guard let card = Launches.unclear(place, mac.sessions).first(where: { $0.id == place.like }) else { return nil }
-        return Self.beside(app.actions.title(card))
+        return place.parent.map(Self.inside)
     }
 
     fileprivate static func inside(_ parent: String) -> String { "在 \(parent) 里" }
-    fileprivate static func beside(_ title: String) -> String { "和「\(title)」在同一个目录" }
+    static func beside(_ title: String) -> String { "同目录 · \(title)" }
+
+    static func caption(_ place: Launches.Folder, mac: String?, detail: String?) -> String {
+        if let mac, detail != mac { return "\(mac) · \(place.told)" }
+        return detail == place.parent.map(inside) ? place.title : place.told
+    }
 
     private func spoken(_ place: Launches.Folder, _ isThere: Bool) -> String {
         isThere ? "目录，" + [place.title, detail(place)].compactMap { $0 }.joined(separator: "，") : "目录，还没有选"
@@ -547,7 +585,7 @@ struct NewTaskPanel: View {
         Binding { isOn } set: { _ in choose(option) }
     }
 
-    private func folderLabel(_ place: Launches.Folder, _ isThere: Bool, _ detail: String?) -> some View {
+    private func folderLabel(_ place: Launches.Folder, _ isThere: Bool, _ caption: String, _ detail: String?) -> some View {
         HStack(spacing: 6) {
             // Large text needs the room for the name.
             if !type.isAccessibilitySize {
@@ -555,15 +593,11 @@ struct NewTaskPanel: View {
             }
             VStack(alignment: .leading, spacing: 0) {
                 // Without a second line for it the name says itself which of two it is.
-                let says = type.isAccessibilitySize || detail != place.parent.map(Self.inside), isPair = isThere && !type.isAccessibilitySize && detail != nil
-                Text(isThere ? says ? place.told : place.title : "选目录").role(.liveStrong).foregroundStyle(Tone.ink).lineLimit(1).truncationMode(.middle)
-                    // Above a second line it would only get what the start key leaves, and be cut without need.
-                    .frame(maxWidth: isPair ? 140 : nil, alignment: .leading).fixedSize(horizontal: isPair, vertical: false)
+                Text(isThere ? type.isAccessibilitySize ? place.told : caption : "选目录").role(.liveStrong).foregroundStyle(Tone.ink).lineLimit(1).truncationMode(.middle)
                 // Inside of the button, so that the panel is as high for every folder.
                 // Very large text cuts it to nothing. The menu and VoiceOver say it.
                 if isThere, !type.isAccessibilitySize, let detail {
                     Text(detail).font(.caption2).foregroundStyle(Tone.dim).lineLimit(1).truncationMode(.middle)
-                        .frame(maxWidth: 140, alignment: .leading).fixedSize(horizontal: true, vertical: false)
                 }
             }
             Image(systemName: "chevron.up.chevron.down").font(.system(.caption2, weight: .semibold)).foregroundStyle(Tone.dim)
@@ -574,7 +608,12 @@ struct NewTaskPanel: View {
 
     private func choice(_ kind: AgentKind, isLow: Bool) -> some View {
         let selected = kind == app.launches.agent
-        return Button { app.launches.agent = kind; Haptic.tick.play() } label: {
+        return Button {
+            // Restore the text's folder before the change of assistant saves it.
+            if app.launches.agent == .shell, kind != .shell, !isBlank, folder?.place != mac.taskPlan?.place { look() }
+            app.launches.agent = kind
+            Haptic.tick.play()
+        } label: {
             VStack(spacing: 6) {
                 AnimalView(kind: kind, pose: selected ? .look : .rest)
                 Text(kind == .claude ? "Claude" : Words.agent(kind)).role(.note).fontWeight(selected ? .semibold : .regular)
@@ -663,6 +702,8 @@ private struct FolderFinder: View {
     /// Also those where nobody is.
     let knowsMore: Bool
     let title: (SessionCard) -> String
+    /// Through all folders of the Mac. Nil: an older Mac cannot show them.
+    let browse: (() -> Void)?
     /// Ways on when it is not there. Nil: this Mac cannot do that now.
     let search: ((String) -> Void)?
     let terminal: (() -> Void)?
@@ -712,6 +753,18 @@ private struct FolderFinder: View {
             }
             ScrollView {
                 LazyVStack(spacing: 0) {
+                    if text.isEmpty, let browse {
+                        Button(action: browse) {
+                            HStack(spacing: Space.m) {
+                                Image(systemName: "macwindow").font(.system(.subheadline)).foregroundStyle(Tone.ink).frame(minWidth: 22)
+                                Text("浏览 Mac 上的文件夹").role(.nameRead).foregroundStyle(Tone.ink)
+                                Spacer(minLength: 0)
+                                Image(systemName: "chevron.right").font(.system(.caption2, weight: .bold)).foregroundStyle(Tone.quiet)
+                            }
+                            .padding(.horizontal, Space.xs).frame(minHeight: Size.touch).contentShape(Rectangle())
+                        }
+                        .buttonStyle(.fade).hairline(leading: 38).accessibilityIdentifier("folderBrowse")
+                    }
                     if misses { heading("没有这个路径。同名的目录：", above: Space.xs) }
                     ForEach(lines) { line in
                         if line.id == first { heading("最近用过") }
@@ -741,7 +794,9 @@ private struct FolderFinder: View {
                             if let search {
                                 Button("找那里以前的对话") { search(name) }.accessibilityIdentifier("folderHistory")
                             }
-                            if let terminal {
+                            if let browse {
+                                Button("浏览 Mac 上的文件夹", action: browse).accessibilityIdentifier("folderBrowseInstead")
+                            } else if let terminal {
                                 Button("开个终端，自己过去") { terminal() }.accessibilityIdentifier("folderTerminal")
                             }
                         }

@@ -12,6 +12,7 @@ struct Screenful: Equatable {
     var insets = EdgeInsets()
     /// The hinge, in window coordinates. Only set when it runs from top to bottom.
     var division: CGRect?
+    var typingRoom = Drawer.room(keys: KeyBar.typing(extra: false), line: 17, hasRail: false)
 }
 
 /// Where the user is.
@@ -50,8 +51,13 @@ enum Drawer {
     static let low: CGFloat = 0.38, high: CGFloat = 0.72
     /// A phone on its side is too low for both.
     static let least: CGFloat = 560
-    /// Room above a keyboard for the handle, some lines and the keys.
-    static let typing: CGFloat = 206
+    static let gap: CGFloat = 6
+
+    /// The handle, both margins of the canvas, and the lift above the keyboard.
+    static func room(keys: CGFloat, line: CGFloat, hasRail: Bool) -> CGFloat {
+        let handle = (hasRail ? 26 : Size.touch) + Space.xs
+        return (handle + 2 * gap + 8 * line + keys + Space.s).rounded(.up)
+    }
 
     /// The finger has left it at `share` and moved down with `speed` screens in a second. 0: it closes.
     static func rest(_ share: CGFloat, speed: CGFloat) -> CGFloat {
@@ -101,7 +107,9 @@ struct Arrangement: Equatable {
         let full = CGRect(origin: .zero, size: screen.size)
         guard mode != .single else {
             let isDrawer = route.share < 1 && !route.isShell && screen.size.height >= Drawer.least
-            let height = isDrawer ? max(screen.size.height * route.share, typing > 0 ? typing + Drawer.typing : 0).rounded() : 0
+            let ceiling = full.height - screen.insets.top - Size.touch
+            let lifted = typing > 0 ? min(ceiling, typing + screen.typingRoom) : 0
+            let height = isDrawer ? max(full.height * route.share, lifted).rounded() : 0
             slots = Dictionary(uniqueKeysWithValues: Column.allCases.map { column in
                 var slot = Slot(frame: full, insets: screen.insets, place: column == stack.last ? .shown : stack.contains(column) ? .under : .aside)
                 guard isDrawer else { return (column, slot) }

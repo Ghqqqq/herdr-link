@@ -8,6 +8,15 @@ Herdr Link 给 [Herdr](https://herdr.dev)（给 agent 用的终端复用器）�
 
 <a href="#手机上">手机上</a> &nbsp;·&nbsp; <a href="#mac-上">Mac 上</a> &nbsp;·&nbsp; <a href="#一家人">一家人</a> &nbsp;·&nbsp; <a href="#怎么连起来的">怎么连起来的</a> &nbsp;·&nbsp; <a href="#试一试">试一试</a> &nbsp;·&nbsp; <a href="README.md">English</a>
 
+### 从这里开始
+
+界面是中文。免费 Apple 签名通常每 7 天要续一次。新任务默认「完全放行」，Codex 还会关闭沙盒。想沿用 Mac 的权限设置，选「每次询问」。
+
+- **离线演示** · [运行模拟器](#试一试)，点「先看演示」，打开一段对话。不用连接 Mac。
+- **第一台 Mac** · 在项目根目录运行 `release/check_mac.zsh`，再[构建并安装](#试一试)。在 Herdr 按 Ctrl+B 再按回车，打开首页的「手机」，允许这台手机。
+- **第二台 Mac** · 在那台 Mac 上重复检查和安装，登录同一个 Tailscale 账号。手机上选「设置 → 添加一台 Mac」，粘贴那台 Mac 的地址，点「添加」，取个名字，点「好」。
+- **更新** · 构建时手机照常用，[安装时只暂停这台 Mac](#试一试)。在原签名 Mac 上运行 `release/sign-iphone.py --when-near`，[等手机连上 Wi-Fi 再更新](release/README.md#iphone)。
+
 ## 手机上
 
 <table>
@@ -135,17 +144,33 @@ open ios/HerdrLink.xcodeproj
 
 选 HerdrLink 和模拟器，运行后点「先看演示」。
 
-Mac 端用 Apple 芯片、macOS 14 或以上。先打开一次 Xcode，选好命令行工具。在 `/opt/homebrew/bin` 装好 Herdr 0.9.5 和 Python 3.14 或以上（`brew install python`）。把 Go 1.27.5 的 darwin-arm64 压缩包解到 `.toolchain/`，用 `.toolchain/go/bin/go version` 核对。Ghostty 1.2 以上可选。
+在项目根目录运行 `release/check_mac.zsh`，只读检查会列出缺少的工具和安装命令。Mac 端用 Apple 芯片、macOS 14 或以上。先打开一次 Xcode，选好命令行工具。在 `/opt/homebrew/bin` 装好 Herdr 0.9.5 和 Python 3.14 或以上（`brew install python`）。把 Go 1.27.5 的 darwin-arm64 压缩包解到 `.toolchain/`，用 `.toolchain/go/bin/go version` 核对。Ghostty 1.2 以上可选。
 
-在 Herdr 打开一个工作区，用 zsh 登录 shell，登录要用的助手。更新时保持菜单栏应用运行，先断开手机远控。在独立的终端窗口里，从项目根目录运行
+在 Herdr 打开一个工作区，用 zsh 登录 shell，登录要用的助手。更新时，除非已关闭接入，请保持菜单栏应用运行。构建期间手机可以一直连着。在独立的终端窗口里，从项目根目录运行
 
 ```sh
-release/build-mac.zsh && release/install-mac.zsh --apply
+release/build-mac.zsh
 ```
 
-构建会先跑 Mac 端测试。更新另一台 Mac 时，构建可以加 `--quick` 跳过测试。构建后可用 `release/install-mac.zsh --check` 预览。更新时会话不会中断，重新打开后才用上新功能。请留好[回滚用的备份](release/README.md)。
+构建会先跑 Mac 端测试。更新另一台 Mac 时，构建可以加 `--quick` 跳过测试。构建成功后，若已开启接入，只在**要更新的 Mac** 菜单栏选「暂停接入」。其他 Mac 照常连接。「忘记这台 Mac」会删除手机上这台 Mac 的草稿和未送出的消息。
+
+安装和回滚都会重开 Mac 首页。先另存没发出的回复、清空草稿，完成前别再在首页输入。旧版首页无法检查草稿，会请你确认。可先用 `release/install-mac.zsh --check` 预览，再安装。
+
+```sh
+release/install-mac.zsh --apply
+```
+
+若刚才为更新暂停了接入，装好后选「继续接入」。选过「关闭接入」或「退出」后，登录不会重开接入。需要时手动打开 Herdr Link，或在 Herdr 首页「手机」选「打开接入」。更新时会话不会中断，重新打开后才用上新功能。请留好[回滚用的备份](release/README.md)。
 
 装到 iPhone 时，在 Xcode 里选自己的个人团队。免费描述文件通常从签发起有效 7 天。在 Mac 菜单栏和手机的 Tailscale App 里登录同一个账号。打开 Herdr 首页的「手机」，允许这台手机，再把 Mac 的 Tailscale IP 地址填进 Herdr Link。内置连接的做法见 [iPhone 说明](ios/README.md)。
+
+### Mac 上的文件夹权限
+
+从 Ghostty 启动 Herdr 后，如果重开 Ghostty，macOS 可能会为每个助手反复询问文件夹访问权限。Herdr Link 启动时会检查 Herdr 服务。如果服务还没运行，会尝试启动它，让 macOS 把这些访问请求归到 `herdr`。已有的服务和窗口会保持原样。
+
+这项设置可选。**开启「完全磁盘访问权限」后，Herdr 里的每个助手都能读取磁盘上的所有文件，包括邮件和信息。** 如果你愿意，在 Mac 菜单栏点 Herdr Link →「文件夹权限…」，把访达中选中的 `herdr` 拖到系统设置里的列表，打开开关。
+
+权限在下次启动 Herdr 服务时生效。「登录时打开」不能保证 Herdr Link 比终端先启动。想让它启动服务，先打开 Herdr Link，等菜单显示「Herdr 已由 Herdr Link 启动」再打开终端。若显示「Herdr 原本就在运行」，这次会沿用原服务。只重开终端不会重启服务。Homebrew 更新 Herdr 后，程序路径会变，需要重新添加新版 `herdr`。
 
 ### 接下来
 

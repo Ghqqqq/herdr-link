@@ -362,6 +362,51 @@ final class TerminalRulesTests: XCTestCase {
         XCTAssertEqual(top, "line 0")
     }
 
+    func testOlderReplyKeepsRowsScrolledSinceTheRequest() {
+        show(page(484))
+        canvas.showHistory((100..<484).map { "line \($0)" }, hasMore: true, limit: 384)
+        canvas.scrollViewWillBeginDragging(canvas)
+        canvas.contentOffset.y = 0
+        canvas.layoutIfNeeded()
+        XCTAssertEqual(asked.last, 1152)
+        for step in 1...3 { show(page(484 + step), full: false) }
+        XCTAssertEqual(canvas.rowAbove?.text, "line 486")
+        canvas.showHistory((0..<485).map { "line \($0)" }, hasMore: false, limit: 1152)
+        canvas.layoutIfNeeded()
+        XCTAssertEqual(top, "line 100")
+        XCTAssertEqual(canvas.keepsake.history.suffix(5).map(\.text), (482..<487).map { "line \($0)" })
+        XCTAssertTrue(canvas.knowsAbove)
+        canvas.showHistory((100..<487).map { "line \($0)" }, hasMore: true, limit: 387)
+        XCTAssertEqual(canvas.keepsake.history.suffix(5).map(\.text), (482..<487).map { "line \($0)" })
+    }
+
+    func testLongScrollAndUnalignedHistoryReply() {
+        show(page(100))
+        canvas.showHistory((40..<100).map { "line \($0)" }, hasMore: true, limit: 60)
+        canvas.requestHistory(384)
+        for step in 1...50 { show(page(100 + step), full: false) }
+        canvas.showHistory((0..<100).map { "line \($0)" }, hasMore: false, limit: 384)
+        XCTAssertEqual(canvas.keepsake.history.map(\.text), (0..<150).map { "line \($0)" })
+        canvas.requestHistory(384)
+        show(page(151), full: false)
+        canvas.showHistory(["another reading"], hasMore: false, limit: 384)
+        XCTAssertEqual(canvas.rowAbove?.text, "line 150")
+        XCTAssertFalse(canvas.knowsAbove)
+    }
+
+    func testOlderReplyWhileScrolledRowsWaitBehindASelection() {
+        show(page(100))
+        canvas.showHistory((40..<100).map { "line \($0)" }, hasMore: true, limit: 60)
+        canvas.requestHistory(384)
+        canvas.choose(TerminalSelection(from: .init(row: 0, col: 0), to: .init(row: 0, col: 8)))
+        for step in 1...3 { show(page(100 + step), full: false) }
+        XCTAssertEqual(canvas.heldCount, 3)
+        canvas.showHistory((0..<101).map { "line \($0)" }, hasMore: false, limit: 384)
+        XCTAssertEqual(canvas.selectedText, "line 100")
+        canvas.clearSelection()
+        XCTAssertEqual(canvas.keepsake.history.map(\.text), (0..<103).map { "line \($0)" })
+    }
+
     /// After a fold every long line breaks elsewhere. Old and new pieces are never mixed.
     func testAnotherWidthStartsAgain() {
         show(page(50))

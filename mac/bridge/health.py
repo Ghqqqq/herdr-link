@@ -120,10 +120,13 @@ class History:
         self.item = self.before_item = None
         self.last_end = None
         self.gaps = []
+        self.unknown = self.before_unknown = 0
 
     def begin(self):
         self.before = self.reply
         self.before_item = self.item
+        if not self.gaps:
+            self.before_unknown = self.unknown
 
     def _matched(self, turn):
         if self.complete == turn:
@@ -151,11 +154,18 @@ class History:
 
     def progress(self):
         self.gaps.clear()
+        self.before_unknown = self.unknown
         self.status.see("records", "history", True)
 
-    def read(self, row, unknown=0):
+    def read(self, row, unknown=0, phases=0):
+        if self.status.program == "codex":
+            # A tool or task_complete still counts as progress when the answer was skipped.
+            self.status.see("records", "history", phases < 2, key="phases")
         first = not self.ready
         self.ready = True
+        if first or unknown < self.unknown:
+            self.before_unknown = unknown
+        self.unknown = unknown
         turn, last, kind, _ = row.get("_record", (None, None, None, False))
         if last and kind in ("assistant", "notice") and self.reply != (turn, last):
             self.reply = turn, last
@@ -179,4 +189,5 @@ class History:
                 elif pturn is None or pturn in self.gaps:
                     self.progress()
         if len(self.gaps) >= 2:
-            self.status.see("records", "history", False, ("step_type",) if unknown else ())
+            field = "step_type" if self.status.program == "agy" else "type"
+            self.status.see("records", "history", False, (field,) if unknown > self.before_unknown else ())

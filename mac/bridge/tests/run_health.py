@@ -629,6 +629,13 @@ class Changes(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(started["args"], [])
         self.assertEqual(started["facts"]["stage"], "help")
         self.assertIn("help", self.report())
+        with (patch.object(herdr, "codex_flags", return_value={"--no-daemon", "--listen"}),
+              patch.object(herdr, "codex_present", return_value=True),
+              patch.object(codex_host, "start", return_value="unix://local") as start):
+            await action.start_agent()
+        start.assert_not_awaited()
+        self.assertEqual(started["args"], ["--no-daemon"])
+        self.assertEqual(started["facts"], dict(stage="help", names=("--remote",)))
         # Agy _watch: transient ConnectionError leaves no health warning; poll shape error does.
         status = health.Status("agy")
         target = replace(a.T, health=status)

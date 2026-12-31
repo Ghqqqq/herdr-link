@@ -87,3 +87,16 @@ home, within eight seconds. It caches successes per version for the worker's
 lifetime and failures for one minute. The digest covers selected calls,
 responses, events and referenced types, ignoring descriptions and key order.
 Failed checks use the screen.
+
+The local report distinguishes CLI help, server startup, a missing private
+socket, initialization, a CLI/server version mismatch, schema generation,
+changed RPCs, title matching and missing thread columns. A missing shared
+socket alone says nothing about a manually started window. Help is read once
+per executable identity, and the existing launch checks whether the server
+actually listens.
+
+When updating the baseline, use the same experimental bundle for
+`SCHEMA_DIGEST` and `METHOD_DIGESTS` in `codex_server.py`. The first comes from
+`_schema_digest` and decides compatibility. The second comes from
+`_method_digests` and identifies changes for the report. Keep the method names
+in the report's allowlist in `trouble.py`.

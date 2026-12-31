@@ -61,6 +61,25 @@ final class CloseNoteTests: XCTestCase {
         return (rig, AppModel(store: store))
     }
 
+    func testBackgroundCountIsCheckedAgainBeforeClosingOneSession() throws {
+        let (rig, app) = try start { [self.card($0)] }
+        var current = app.store.sessions[0]
+        for count in [2, 3] {
+            let seen = current
+            current.background = count
+            rig.current.inbox([current])
+            let refused = app.store.front.close(seen, working: CloseNote(seen).stopsWork)
+            XCTAssertEqual(refused.code, "changed")
+            XCTAssertTrue(rig.current.sent("close").isEmpty)
+        }
+        current.mac = "B"
+        let note = CloseNote(current)
+        XCTAssertEqual(note.place, "Codex 在 Atlas，B")
+        XCTAssertTrue(note.text.contains("后台还有 3 个任务，关闭后可能会中断"))
+        app.actions.close(current, stopsWork: note.stopsWork, from: .inbox)
+        XCTAssertEqual(rig.current.sent("close").map(\.working), [false])
+    }
+
     func testItNamesTheCardAndWhatWasSaid() throws {
         let (rig, app) = try start { [self.card($0), self.card($0, "term_b", .working), self.card($0, "term_s", .shell, key: nil, agent: .shell)] }
         app.actions.close(app.store.sessions[0], stopsWork: false, from: .inbox)

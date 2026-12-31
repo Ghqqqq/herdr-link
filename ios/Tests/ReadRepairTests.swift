@@ -351,6 +351,48 @@ import XCTest
         (view?.subviews ?? []).flatMap { ($0 as? View).map { [$0] } ?? views(kind, below: $0) }
     }
 
+    /// A search result opens near the top. After scrolling far past it, wrapping keeps the line at the top.
+    func testChangingWrapKeepsTheVisibleRow() async throws {
+        let rows = (1...260).map { "Row \($0) " + String(repeating: "wide ", count: 20) }
+        let markdown = "| Key | Value |\n|---|---|\n" + rows.map { "| \($0) | ok |" }.joined(separator: "\n")
+        guard case .table(let table) = MarkdownPages.blocks(markdown)[0].kind else { return XCTFail("No table") }
+        for style in [TextReader.Style.table(table), .code("swift"), .output, .code("diff")] {
+            let source = style == .table(table) ? table.full.text : rows.joined(separator: "\n")
+            func reader(_ wraps: Bool) -> TextReader {
+                TextReader(source: source, style: style, wraps: wraps, quote: { _ in }, words: ["Row 12 "])
+            }
+            let window = try feedWindow(EmptyView())
+            defer { window.isHidden = true }
+            let host = UIHostingController(rootView: reader(false))
+            window.rootViewController = host
+            try await until("shown") {
+                guard let view = self.views(TextReader.ReaderView.self, below: window).first else { return false }
+                return view.text.bounds.height > 0 && view.target == nil
+            }
+            let view = try XCTUnwrap(views(TextReader.ReaderView.self, below: window).first)
+            let text = view.text
+            func position() throws -> CGRect {
+                let range = (text.text as NSString).range(of: "Row 180 ")
+                let offset = try XCTUnwrap(range.location == NSNotFound ? nil : range.location)
+                let start = try XCTUnwrap(text.position(from: text.beginningOfDocument, offset: offset))
+                return text.caretRect(for: start)
+            }
+            UIView.performWithoutAnimation { text.scrollRangeToVisible((text.text as NSString).range(of: "Row 180 ")) }
+            text.layoutIfNeeded()
+            text.contentOffset.y = try position().minY + 2
+            XCTAssertGreaterThan(text.contentOffset.y, text.bounds.height)
+            for wraps in [true, false] {
+                host.rootView = reader(wraps)
+                try await until("wrap changed") { view.wraps == wraps }
+                window.layoutIfNeeded()
+                try await Task.sleep(for: .milliseconds(100))
+                if case .table = style { XCTAssertEqual(text.text.contains("Key：Row 180 "), wraps) }
+                let line = try position()
+                XCTAssertLessThan(abs(line.minY - text.contentOffset.y), line.height, "Row 180 stays at the top")
+            }
+        }
+    }
+
     /// A long message from before what is on the phone: there as well the words are on the screen.
     func testALongMessageFromBefore() async throws {
         let rig = Rig(), app = AppModel(store: try rig.online()), chat = app.store.conversation(rig.id), memory = FeedMemory()

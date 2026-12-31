@@ -35,6 +35,12 @@ struct RecentFolder: Codable, Equatable {
     var at: Int64
     var open: Bool?
 
+    init(ref: String, name: String, path: String, at: Int64, open: Bool? = nil) {
+        (self.ref, self.name, self.path, self.at, self.open) = (ref, name, path, at, open)
+    }
+
+    init(_ spot: FolderSpot) { self.init(ref: spot.ref, name: spot.name, path: spot.path, at: 0) }
+
     /// A line that cannot be read does not cost the others.
     static func page(_ data: Data) -> HostMessage? {
         struct Line: Decodable {
@@ -75,6 +81,11 @@ extension PhoneRecord {
     /// Somebody asks for this text: it stands in the panel now.
     mutating func takeUpTask(_ draft: TaskDraft) {
         guard !draft.text.isEmpty else { return }
+        // A move interrupted between the two journals can leave independently edited copies.
+        if taskID == draft.id, task != draft { taskID = UUID().uuidString }
+        if let index = otherTasks?.firstIndex(where: { $0.id == draft.id }) {
+            otherTasks?[index].id = UUID().uuidString
+        }
         if taskID != draft.id { putTaskAside() }
         show(draft)
     }

@@ -50,7 +50,11 @@ struct MacPills: View {
 
 /// The connection of one Mac in a few words. Pure, tested.
 @MainActor enum MacWords {
-    static func state(_ mac: AppStore) -> String { state(mac.steadyLink, waits: mac.waitingReason != nil) }
+    static func state(_ mac: AppStore) -> String {
+        if mac.linkWait == .checking { return "正在检查连接" }
+        if mac.linkWait == .sessions { return "正在更新会话" }
+        return state(mac.steadyLink, waits: mac.waitingReason != nil)
+    }
 
     nonisolated static func state(_ link: AppStore.Link, waits: Bool) -> String {
         switch link {
@@ -162,12 +166,12 @@ struct AddMacPanel: View {
 
     private var form: some View {
         VStack(alignment: .leading, spacing: Space.l) {
-            Text("在那台 Mac 上打开 Herdr Link，允许这台手机，再把面板上 100 开头的地址填到这里。它的会话会和现在的排在一起。")
+            Text(LinkStory.setup)
                 .role(.live).foregroundStyle(Tone.dim).fixedSize(horizontal: false, vertical: true)
             MacAddressField(address: $address, problem: problem, focused: $focused, connect: connect)
                 .onChange(of: address) { problem = nil }
             Button("添加", action: connect).buttonStyle(.pill(.ink)).disabled(PairingInput.now(address).address == nil).accessibilityIdentifier("addMac")
-            Text("那台 Mac 也要装好 Herdr Link，并登录同一个 Tailscale 账号。").role(.note).foregroundStyle(Tone.quiet)
+            Text("先打开手机上的 Tailscale App，和那台 Mac 登录同一个账号。它的会话会和现在的排在一起。").role(.note).foregroundStyle(Tone.quiet)
                 .fixedSize(horizontal: false, vertical: true)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -177,8 +181,11 @@ struct AddMacPanel: View {
         LinkGuide(mac: mac, isFirst: true) { story in
             VStack(alignment: .leading, spacing: Space.l) {
                 LinkStoryView(story: story)
-                if story.kind == .good {
+                if story.kind == .good || mac.hasInbox {
                     MacNameField(mac: mac)
+                    if mac.phone.connectionWay == .builtIn {
+                        NodeSignIn(store: mac, macs: app.store, adding: true)
+                    }
                     Button("好", action: done).buttonStyle(.pill(.ink)).accessibilityIdentifier("addDone")
                 } else {
                     if mac.phone.connectionWay == .builtIn, case .noTailscale = PhoneNetwork.now {

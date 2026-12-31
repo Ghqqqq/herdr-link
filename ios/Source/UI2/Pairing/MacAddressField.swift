@@ -16,8 +16,6 @@ struct MacAddressField: View {
     let connect: () -> Void
     @Environment(AppModel.self) private var app
     @State private var phone = PhoneNetwork.now
-    /// The system greys its button out when there is nothing to paste. Then it is not shown.
-    @State private var canPaste = UIPasteboard.general.hasStrings
 
     private var input: PairingInput {
         if case .ready(let own) = phone { return PairingInput(address, phone: own) }
@@ -38,7 +36,7 @@ struct MacAddressField: View {
                             let clean = String(PairingInput.plain(value).filter { !$0.isNewline }.prefix(80))
                             if clean != value { address = clean }
                         }
-                    if address.isEmpty, canPaste {
+                    if address.isEmpty {
                         // The Mac copies its address, and both share one clipboard.
                         PasteButton(payloadType: String.self) { texts in
                             guard let text = texts.first else { return }
@@ -48,7 +46,7 @@ struct MacAddressField: View {
                         // The system writes white on it, in both appearances.
                         .tint(Color(uiColor: UIColor(rgb: Tone.Role.dim.light)))
                         .padding(.trailing, 7).accessibilityIdentifier("pasteAddress")
-                    } else if !address.isEmpty {
+                    } else {
                         Button { address = ""; focused.wrappedValue = true } label: {
                             Image(systemName: "xmark.circle.fill").font(.system(size: 17)).foregroundStyle(Tone.dim)
                                 .frame(width: Size.touch, height: Size.touch)
@@ -75,8 +73,6 @@ struct MacAddressField: View {
             while !Task.isCancelled, !app.isBehind {
                 try? await Task.sleep(for: .seconds(1))
                 guard !Task.isCancelled, !app.isBehind else { return }
-                // Asks only whether there is text, never for the text.
-                if canPaste != UIPasteboard.general.hasStrings { canPaste.toggle() }
                 let now = PhoneNetwork.now
                 if now != phone { phone = now }
             }

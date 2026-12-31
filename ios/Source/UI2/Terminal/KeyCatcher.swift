@@ -252,7 +252,7 @@ import UIKit
     }
 
     override func canPerformAction(_ action: Selector, withSender sender: Any?) -> Bool {
-        if action == #selector(paste(_:)) { return UIPasteboard.general.hasStrings }
+        if action == #selector(paste(_:)) { return pasted != nil }
         if action == #selector(copy(_:)) { return copies != nil }
         return super.canPerformAction(action, withSender: sender)
     }

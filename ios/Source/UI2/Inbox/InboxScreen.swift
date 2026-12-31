@@ -32,7 +32,7 @@ struct InboxScreen: View {
         ZStack(alignment: .top) {
             InboxSky(digest: digest, news: news, captioned: !showsStrip, scroll: scroll)
             ScrollViewReader { proxy in
-                list(digest)
+                list(digest, proxy)
                     .onChange(of: app.router.wantsQuestion) { _, id in
                         guard let id else { return }
                         app.router.wantsQuestion = nil
@@ -156,9 +156,9 @@ struct InboxScreen: View {
 
     private var bar: BarSet {
         // The gauge turns into a number when it is getting tight.
-        let low = UsageLevel.low(app.store.usage), sweeps = app.actions.offersSweep
+        let low = UsageLevel.alarm(app.store), sweeps = app.actions.offersSweep
         return BarSet(
-            top: BarItem("gauge.with.dots.needle.33percent", low.map { "额度，还剩 \($0)%" } ?? "额度", id: "usage", alarm: low.map { "\($0)%" }) { sheet = .usage },
+            top: BarItem("gauge.with.dots.needle.33percent", low.map { "额度，\($0.detail)" } ?? "额度", id: "usage", alarm: low?.badge) { sheet = .usage },
             second: BarItem(menu: "ellipsis", "更多", id: "inboxMore", state: [app.store.several, sweeps]) {
                 Button("刷新", systemImage: "arrow.clockwise") { Task { await refresh() } }
                 if sweeps { Button("关闭几个会话", systemImage: "checklist") { sheet = .sweep } }
@@ -172,7 +172,7 @@ struct InboxScreen: View {
 
     // MARK: List
 
-    private func list(_ digest: InboxDigest) -> some View {
+    private func list(_ digest: InboxDigest, _ proxy: ScrollViewProxy) -> some View {
         // One flat list. A session keeps its identity through all groups, so its
         // card moves and shrinks into its row.
         let entries = InboxEntry.list(digest, launches: app.launches.running, problems: app.launches.problems, leftovers: app.store.leftovers)
@@ -194,13 +194,24 @@ struct InboxScreen: View {
         .scrollDismissesKeyboard(.interactively)
         .overlay(alignment: .top) { HorizonFade(scroll: scroll) }
         .padding(.top, pane.isSingle ? 0 : max(0, app.sky.height - pane.insets.top))
-        .safeAreaInset(edge: .bottom, spacing: 0) {
-            if pane.rail == nil {
-                // The keyboard of a panel would push it up in front of the panel.
-                NewTaskBar(hold: hold, action: tapNewTask, history: app.store.hasHistory ? showHistory : nil)
-                    .opacity(isFree ? 1 : 0).animation(.easeOut(duration: 0.12), value: isFree)
-                    .allowsHitTesting(isFree)
+        .safeAreaInset(edge: .bottom, alignment: .trailing, spacing: 0) {
+            // The key can disappear while a finger is down on the new task.
+            VStack(alignment: .trailing, spacing: Space.s) {
+                if digest.showsResultJump {
+                    ResultJump(digest: digest) { proxy.scrollTo($0, anchor: .center) }
+                        .padding(.horizontal, Margin.bar)
+                        .zIndex(1)
+                }
+                if pane.rail == nil {
+                    NewTaskBar(hold: hold, action: tapNewTask, history: app.store.hasHistory ? showHistory : nil)
+                        .padding(.horizontal, Margin.bar)
+                        .background { EdgeFade(edge: .bottom).padding(.top, -20).ignoresSafeArea() }
+                }
             }
+            .animation(nil, value: digest.showsResultJump)
+            // The keyboard of a panel would push it up in front of the panel.
+            .opacity(isFree ? 1 : 0).animation(.easeOut(duration: 0.12), value: isFree)
+            .allowsHitTesting(isFree)
         }
         .onChange(of: digest.groups.map(\.title), initial: true) { _, titles in scroll.titles = titles }
     }
@@ -359,9 +370,12 @@ struct InboxScreen: View {
         guard !Task.isCancelled else { return }
         // The wheel stops now, the sentence stays a little longer.
         switch pull.result(expired: true) {
-        case .answered: tell("刚刚和 Mac 核对过")
-        case .failed: tell(app.store.inboxAt.map { "没有连上，内容截至 \(Words.clock($0))" } ?? "没有连上 Mac")
-        case .partial: tell("只有部分 Mac 回应了")
+        case .answered: tell(pull.confirmation)
+        case .failed:
+            if app.store.several { app.toaster.show(pull.noReply, in: .inbox) }
+            else { tell(pull.noReply + (app.store.inboxAt.map { "，内容截至 \(Words.clock($0))" } ?? "")) }
+        // The subtitle already says how many Macs are missing. Keep it there.
+        case .partial: app.toaster.show(pull.confirmation, in: .inbox)
         case .pending: break
         }
     }
@@ -456,9 +470,12 @@ private struct InboxSky: View {
         let metrics = SkyMetrics(single: pane.isSingle, size: pane.size, top: pane.insets.top, text: text,
                                  keyboard: pane.keyboard > 120, largest: type > .accessibility2)
         let width = pane.isSingle ? pane.size.width : pane.windowWidth
+        // Both columns share this sky. With very large text and the keyboard the answer beside it needs the line,
+        // and that nothing runs is what the title says already.
+        let isShort = !metrics.showsHerd && type.isAccessibilitySize
         let herd = HerdLayout(model.animals, width: pane.size.width, leading: pane.insets.leading + Space.m, trailing: pane.insets.trailing + Space.m)
         let aim = Sky.Aim(size: CGSize(width: width, height: metrics.height), plain: metrics.plain, sunX: herd.sunX,
-                          moon: CGPoint(x: herd.sunX, y: metrics.height - 45), light: model.light, sun: metrics.showsHerd ? model.sun : 0,
+                          moon: isShort ? CGPoint(x: -100, y: -100) : CGPoint(x: herd.sunX, y: metrics.height - 45), light: model.light, sun: metrics.showsHerd ? model.sun : 0,
                           fog: model.fog, dark: scheme != .light,
                           ground: Tone.Role.ground.value(dark: scheme != .light, more: contrast == .increased))
 
@@ -475,8 +492,10 @@ private struct InboxSky: View {
                     .contentTransition(reduced ? .identity : .numericText())
                     .accessibilityAddTraits(.isHeader).accessibilityIdentifier("inboxTitle")
                 LinkCaption(active: pane.leads && captioned && news == nil && digest.missing == nil, isHome: true) {
-                    Text(digest.missing ?? news ?? digest.subtitle).foregroundStyle(Tone.dim).lineLimit(2)
-                        .contentTransition(.opacity).accessibilityIdentifier("inboxSubtitle")
+                    if !(isShort && !pane.isSingle && digest.isIdle && digest.missing == nil && news == nil) {
+                        Text(digest.missing ?? news ?? digest.subtitle).foregroundStyle(Tone.dim).lineLimit(2)
+                            .contentTransition(.opacity).accessibilityIdentifier("inboxSubtitle")
+                    }
                 }.role(.live)
             }
             .motion(.strip, value: news)
@@ -607,6 +626,37 @@ private struct EmptyInbox: View {
     }
 }
 
+/// Looking at a preview neither marks it read nor replaces the open conversation.
+private struct ResultJump: View {
+    let digest: InboxDigest
+    let jump: (SessionID) -> Void
+    @State private var last: SessionID?
+
+    var body: some View {
+        Button {
+            guard let id = digest.nextResult(after: last) else { return }
+            last = id
+            jump(id)
+            if UIAccessibility.isVoiceOverRunning, let card = digest.recent.first(where: { $0.id == id }) {
+                let result = card.outcome == nil ? card.preview.map(RowText.flat) : Words.state(card)
+                UIAccessibility.post(notification: .announcement, argument: [card.title, card.mac, result].compactMap { $0 }.joined(separator: "，"))
+            }
+        } label: {
+            ViewThatFits(in: .horizontal) {
+                Text("\(digest.results.count) 个新结果").fixedSize()
+                Label("\(digest.results.count)", systemImage: "envelope.badge").labelStyle(.titleAndIcon)
+            }
+            .role(.liveStrong).monospacedDigit().foregroundStyle(Tone.ink)
+            .lineLimit(1).minimumScaleFactor(0.65)
+            .frame(width: Size.bar * 2 - Space.m, height: Size.bar).contentShape(Capsule())
+        }
+        .buttonStyle(.fade)
+        .floating(in: Capsule(), interactive: true)
+        .accessibilityLabel("下一个新结果").accessibilityValue("\(digest.results.count) 个未读")
+        .accessibilityIdentifier("nextResult")
+    }
+}
+
 /// The place to speak on this screen, always at the same spot.
 struct NewTaskBar: View {
     let hold: Hold
@@ -636,27 +686,36 @@ struct NewTaskBar: View {
                     .floating(in: Circle(), interactive: true)
             }
         }
-        .padding(.horizontal, Margin.bar)
-        .background { EdgeFade(edge: .bottom).padding(.top, -20).ignoresSafeArea() }
     }
 }
 
 @MainActor struct InboxRefresh {
     enum Result { case pending, answered, partial, failed }
-    private let macs: [AppStore]
+    private let macs: [(mac: AppStore, live: Bool, name: String)]
 
-    init(_ store: Macs) { macs = store.all }
+    init(_ store: Macs) {
+        macs = store.all.map { ($0, $0.isConnected && !$0.isUnsure, store.title($0)) }
+    }
+
+    var confirmation: String {
+        let names = macs.filter { $0.mac.refreshed }.map(\.name)
+        return "已和" + names.joined(separator: "、") + "核对过"
+    }
+    var noReply: String { "还没收到" + macs.map(\.name).joined(separator: "、") + "的回应" }
 
     func result(expired: Bool = false) -> Result {
         var answered = 0
-        for mac in macs {
+        var trying = false
+        for (mac, live, _) in macs {
             if mac.refreshed { answered += 1; continue }
             switch mac.steadyLink {
             case .refused, .none: break
-            case .online, .connecting, .waiting: if !expired { return .pending }
+            case .online, .connecting, .waiting:
+                if live && !expired { return .pending }
+                trying = true
             }
         }
-        if answered == 0 { return .failed }
+        if answered == 0 { return trying && !expired ? .pending : .failed }
         return answered == macs.count ? .answered : .partial
     }
 }

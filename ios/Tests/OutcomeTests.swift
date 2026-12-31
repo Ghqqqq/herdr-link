@@ -316,6 +316,16 @@ extension OutcomeTests {
         XCTAssertGreaterThan(memory.keeper.height(of: "group-s0"), 30)
     }
 
+    @MainActor func testAdjacentTargetsAndTheSingleCompactLine() async throws {
+        let steps = Self.mixed(3), (_, _, _, memory, window) = try await screen(steps + [Self.said("reply")], turn: .idle)
+        defer { window.isHidden = true }
+        let frames = try ["group-s0", "s1", "group-s2"].map { try XCTUnwrap(memory.keeper.measured[$0]) }
+        XCTAssertEqual(frames[0].height, 34, accuracy: 0.5)
+        for (one, two) in zip(frames, frames.dropFirst()) {
+            XCTAssertGreaterThanOrEqual(two.midY - one.midY, Size.touch - 0.5)
+        }
+    }
+
     /// The line below the last reply becomes a part of the conversation with the next message. Nothing moves for it.
     @MainActor func testTheKeyStaysWhenTheNextMessageIsWritten() async throws {
         let items = [Self.asked("u"), Self.edit("e", "~/a.swift"), Self.said("r")]

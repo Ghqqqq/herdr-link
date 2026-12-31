@@ -3,8 +3,10 @@ package main
 import (
 	"bufio"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"io/fs"
 	"log"
@@ -15,6 +17,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 	"unicode/utf8"
 
@@ -435,6 +438,11 @@ func (f *webFile) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if err != nil || webHTML(name) && info.Size() == 0 {
 		http.Error(w, "文件暂时读不出来，请再试一次。", http.StatusServiceUnavailable)
 		return
+	}
+	// Bind a later export to this revision without reading a whole file for a preview.
+	if st, ok := info.Sys().(*syscall.Stat_t); ok {
+		version := sha256.Sum256(fmt.Appendf(nil, "%d:%d:%d:%v:%v", st.Dev, st.Ino, st.Size, st.Mtimespec, st.Ctimespec))
+		w.Header().Set("X-Herdr-File-Version", fmt.Sprintf("%x", version))
 	}
 	content := io.NewSectionReader(webPageReader{file, info, f, name, r.Context()}, 0, info.Size())
 	if f.plain {

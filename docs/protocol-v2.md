@@ -50,6 +50,8 @@ On `conn.open` the worker sends `welcome` and `inbox` **without waiting for the 
 
 `epoch` changes when the worker process changes. `open` in `hello` is optional and equals sending `feed.open`.
 
+The packaged Mac host adds one optional object to `welcome`, for example `"build":{"version":"3.6.0","number":21,"source":"0123456789ab","tested":true}`. The displayed release and increasing build number come from the same project settings as the phone. `source` is a 12-digit hexadecimal digest of the Mac build inputs. `tested` is false for a quick build. Older hosts omit the object and older phones ignore it. The phone remembers the last welcome per Mac for Settings. It compares build numbers with the phone and the other known Macs. It never orders source digests. A welcome without a build counts as older and clears a previous number. Only `features` decides which actions are available. This metadata adds no request or update action.
+
 Heartbeat: the phone sends `{"type":"ping","t":123}` and the **worker** answers `{"type":"pong","t":123}`, so a hung worker is noticed. The host also keeps its WebSocket ping and its periodic authorization check.
 
 Priority in the Go host: messages of type `term.frame`, `term.history`, `feed.page`, `feed.peek`, `feed.detail`, `feed.picture`, `look.picture` and `crew.detail` are bulk. Everything else is sent before queued bulk messages. Order is kept inside each class, except that a queued page moves immediately before the next `feed.delta` for the same conversation. If more than 4 MiB is queued in either class, the host closes the connection.
@@ -66,7 +68,7 @@ SessionCard {
   folderKey?: string    // opaque identity of the full folder, only when path is clipped
   state: "needs_you"|"working"|"done"|"idle"|"stopped"|"shell"
   stateAt: int          // when this state began
-  outcome?: "failed"|"limit"|"stopped" // assistant or service error, usage limit, or interrupted turn
+  outcome?: "failed"|"limit"|"stopped" // assistant or service error, request or usage limit, or interrupted turn
   end?: string          // short opaque identity of the latest completed main turn
   background?: int      // confirmed shells or tasks still running after the main turn, excluding crew
   activity?: string     // one line, ≤ 120: running tool or crew activity
@@ -78,6 +80,8 @@ SessionCard {
   was?: string          // the provisional key of this same conversation before the agent had reported it; text written for it is meant for this one
   turn?: "working"|"idle"   // the main turn itself; "idle" while only its workers are running. Only a working turn can be stopped. Left out for shells
   prompt?: Prompt       // only when state is needs_you and it was parsed safely
+  inlineLimit?: int     // encoded request bytes on a direct file route, under files (section 12)
+  inlineLimitAfterTurn?: int  // encoded request bytes after a running turn, when the route changes (section 12)
   crew?: {running: int, waiting: int, done: int, failed: int}   // section 11, left out on the phone when all are 0
 }
 Usage {
@@ -113,6 +117,8 @@ A client that receives `stale` keeps the sessions it already shows, offers no pr
 
 The Mac reads the current login through each assistant's own CLI. The newest reading wins for the active profile. Other saved Codex profiles keep their cached readings and times. Labels are anonymous, with `Codex` for a login without a saved profile. A weekly limit can be the only window. Each percentage disappears when its own reset time passes. An absent reset time means the service did not give one.
 
+`week` and `fiveHour` are numbers and may be fractional. A positive value below 1 means less than 1% remains. Only zero means spent. An absent value is unknown. A session's `outcome: "limit"` also covers short refusals such as HTTP 429 and gives no evidence of the balance. There is no Claude Code reading here. Its own `/usage` command shows it.
+
 Antigravity reports two active rows, `Antigravity · Gemini` and `Antigravity · Claude 和 GPT`. Older phones can display these like other rows. An older CLI without the usage command supplies no rows.
 
 When `welcome.features` includes `usage.refresh`, the phone can ask for both services at once.
@@ -144,6 +150,7 @@ Item {
   files?: [{path: string, add: int, del: int, op: "create"|"update"|"delete"|"move"}]
   questions?: [{title: string, options: string[], multi: bool, answer?: string}]
   notice?: "error"|"interrupted"|"compacted"
+  reason?: "limit"|"temporary"  // error notice only, for this one recorded failure
   more?: bool           // feed.detail has a body (output or diff)
   nonce?: string        // user item that came from this phone
   worker?: {id: string, name: string, event: "started"|"message"|"finished"}   // kind worker, section 11
@@ -167,6 +174,7 @@ Item {
 ← {"type":"feed.none","id":"term_a","reason":"no_record"|"ambiguous"|"unsupported"}
 ```
 
+- An error notice keeps its generic Chinese `text` for older phones. The optional `reason` identifies a service limit or temporary unavailability. The bridge omits it for an unknown error and never sends the provider's message. It stays with the item across pages and subsequent turns. It requires no new request or feature. A phone can show the usage of the session's Mac and refresh it under the existing `usage.refresh` feature.
 - If `gen` and `cursor` are still valid, the worker answers with `feed.delta` from that cursor, even when it is empty. Otherwise it sends `feed.snapshot` with a new `gen`.
 - `items` in a delta are upserts by `id`, in order. New items go to the end; an existing item keeps its place.
 - Only when applying a page for the pending nonce, current subscription and generation, save its optional `cursor` with the expanded view. Keep the current cursor if absent. For an item already received in a delta, keep its latest value at its position in the page.
@@ -209,19 +217,29 @@ Prompt {
   fp: string            // fingerprint, opaque
   kind: "approval"|"choice"|"plan"|"text"|"menu"
   title: string         // ≤ 160
+  action?: {kind: "overwrite"|"notebook"|"read"|"fetch", subject: string}
   detail?: string       // command, path with optional preview, or other request details, ≤ 4 KiB. Plans allow 24 KiB
   note?: string         // what the agent says about it, for example its description of a command or a reason, ≤ 1 KiB
   warning?: string      // a warning of the agent about this request, ≤ 1 KiB. Always shown, never folded
   diff?: string         // unified diff, ≤ 32 KiB, when it is known
+  preview?: "overwrite"|"append"|"replace"  // Antigravity fragments without file offsets
   step?: string         // “2/3”
+  batch?: string        // opaque id shared by questions submitted together
   more?: true           // part of the question or list is outside the window
-  options: [{id: string, label: string, hint?: string, role: "accept"|"accept_more"|"reject"|"neutral"}]
+  options: [{id: string, label: string, hint?: string, endsBatch?: true, role: "accept"|"accept_more"|"reject"|"neutral"}]
   freeText: bool
   assurance: "bound"|"checked"
 }
 ```
 
 `accept_more` marks an option that grants more than this one request, such as “always allow”. The phone never shows it as the main button.
+
+`action` is an optional display hint on a bound Claude approval. The subject is the file path for an overwrite, notebook edit or read, and the URL for a fetch. The bridge takes both fields from the tool and its inputs. It omits the hint if the action is unknown or the full subject is unavailable in the displayed detail. The title, detail, notes, warning, diff and choices stay intact. A phone or Home that recognizes a kind can use it for a localized heading while keeping the original request visible. Missing and unfamiliar kinds use the original wording. The hint has no effect on the fingerprint or the answer.
+For a bound form with `batch`, `delivered` before the last step means the bridge has kept this answer in memory. The last step submits the whole set. A Codex form option marked `endsBatch` declines or cancels the request immediately, discarding the entries. Step numbers alone say nothing about delivery. Asynchronous Codex follow-ups never have `batch`, even when numbered.
+
+On a Claude Code or Antigravity permission request, an answer in words refuses the request and gives the reason. A plan takes feedback. Before publishing an Antigravity question the bridge may borrow option `hint` from a complete visible panel when the entire question list, step, selection mode and all ordered labels match the bound request. The hints enter the displayed prompt's fingerprint. The screen contributes no controls or selections. Late hints are ignored so the choices stay in place.
+
+With `preview`, each hunk of `diff` starts its own numbering. An overwrite contains the new contents and an append contains just the suffix. Neither supplies the previous file. A replacement pairs the supplied target with its replacement for each fragment, without surrounding lines. All these fields are optional display information. They add no new action.
 
 A question with `more` waits until the whole question fits. There are no answer options or text field while it is cropped. A missing command, file target or edit preview allows only refusal. A long diff may still show whole changed lines with a truncation notice. A replacement patch gets a new prompt id.
 
@@ -281,7 +299,7 @@ After ten continuous seconds in which an ordinary text message would go through 
 → {"type":"send","id":"term_a","nonce":"…","agent":"claude","key":"…","text":"…","mode":"submit","madeAt":1790000000000}
 → {"type":"stop","id":"term_a","nonce":"…","turnAt":1790000000000}
 → {"type":"launch","kind":"codex","ref":"term_a","path":"~/work/api","access":"full","text":"…","nonce":"…"}
-→ {"type":"rename","id":"term_a","title":"…","nonce":"…"}
+→ {"type":"rename","id":"term_a","title":"…","nonce":"…","agent":"claude","key":"…"}
 → {"type":"close","id":"term_a","nonce":"…","agent":"claude","key":"…","working":true}
 ← {"type":"result","nonce":"…","status":"delivered","code":"","message":"","id":"term_a"}
 ```
@@ -306,6 +324,8 @@ Codes: `gone`, `changed`, `draft`, `busy`, `prompt_pending`, `prompt_changed`, `
 The phone may resend `send` with the same nonce after a reconnect. It never resends `answer`, `stop`, `close`, `launch` or terminal keys by itself; it may ask for their outcome with `{"type":"outcome","nonces":["…"]}`, which returns one `result` for each known nonce and `rejected`/`gone` for an unknown one.
 
 **The right recipient.** `send` names the agent the user was writing to, and the `key` of the card. When the terminal now runs something else (above all a plain shell after the agent has ended), the worker rejects with `changed` and writes nothing. A different `key` is accepted in one case only: the message was written while this same agent had not reported a conversation yet, and it has one now. After `/clear` or a new conversation the result is `changed`, and the user decides whether to send it again. A message for a shell is accepted only with `"agent":"shell"`. A `send` without `agent` is `rejected`, `invalid`.
+
+**Rename.** With `history.recall` the phone sends the `agent` and `key` of the card shown when editing began. The worker compares both immediately before changing the pane label and again before saving a conversation name. A different recipient gives `rejected`, `changed` before the pane write or `unknown`, `changed` after it. Neither saves a name. An older phone that omits both fields changes only the pane label. Supplying just one field is `invalid`.
 
 **Closing several.** `close` may carry `"clean": true`. It is then refused with `draft` while the editor of the assistant holds text that nobody has sent. An older bridge ignores the flag, so the phone closes several only with `close.clean` in `welcome.features`.
 
@@ -406,6 +426,8 @@ Keys: `enter`, `esc`, `tab`, `shift-tab`, `space`, `backspace`, `delete`, `up`, 
 
 - The terminal controller is released as soon as the phone closes the view or the connection ends, so the Mac window returns to its own size.
 - `view` is a number the phone chooses for each `term.open` and adds to every `term.*` message; the worker returns it in every `term.*` message, and both sides ignore messages of another view.
+- `term.closed` can arrive before `term.ready`, for example with `code` set to `busy`. It ends the matching opening immediately, even while the phone is showing a cached picture.
+- The phone requests up to 2,048 lines of `term.history`. The bridge also limits a reply to 262,144 bytes of UTF-8 text including three bytes per line. `hasMore` can remain true at either limit.
 - `n` counts up inside one `term.open`. Keys are never resent. While an action such as `send` or `answer` is being carried out on the same terminal, keys are dropped, not queued, and `term.echo` for them carries `"dropped":true`.
 - `term.text` and `term.key` may carry `agent` and `to`, the recipient `key` of the card: a paste says for whom it is. The worker compares both with who is in the terminal immediately before the write. When they differ nothing is written, and `term.echo` carries `"dropped":true`.
 - Text that a program hides (SGR 8) never leaves the Mac as readable text: in `term.history` it comes as blanks.
@@ -416,6 +438,10 @@ Keys: `enter`, `esc`, `tab`, `shift-tab`, `space`, `backspace`, `delete`, `up`, 
 
 `preview.open`, `preview.close`, `preview.ready` and `preview.error` keep their v1 shape and stay in the Go host.
 Detected local links arrive as `{"type":"links","id":"term_a","urls":["http://localhost:5173"]}`.
+
+With `web` in `welcome.features`, the phone can open a mounted file through `web.file` and the HTTP tunnel in [web.md](web.md). Plain text, PDFs and raster images need only the file connection. Local web apps, HTML and SVG can also use `web.watch` for discovery of other ports.
+
+For plain text over 1 MiB, the Mac returns at most the first 1 MiB with `X-Herdr-Truncated: 1`. A large `.log` also advertises `X-Herdr-Tail: available` on that response. Only then may the phone repeat the GET with `X-Herdr-Tail: 1` to read at most the last 1 MiB. The Mac marks that part with both `X-Herdr-Truncated: 1` and `X-Herdr-Tail: 1`. The cut preserves whole UTF-8 characters. A file that has become small is returned whole without either header. No header is required from older clients or hosts. The phone labels the part and size while it is visible and never exports a part as a complete file.
 
 ## 10. Python interfaces inside the bridge
 
@@ -517,7 +543,9 @@ Worker {
   round: int            // 1 for the first assignment, +1 for each follow-up job
   activity?: string     // one line, ≤ 160: what it is doing now
   activityAt?: int
+  movedAt?: int         // Unix seconds on the Mac, unlike the other timestamps
   question?: string     // ≤ 500, only while waiting
+  asking?: {at?: int, expiresAt?: int, options?: string[]} // question times in Unix milliseconds
   summary?: string      // ≤ 300, first lines of its latest report
   verdict?: "accepted"|"rework"|"reassigned"   // latest journal verdict for its latest finished round
   tools?: int; tokens?: int
@@ -527,17 +555,20 @@ Run { goal: string, startedAt: int, criteria: int, closed?: "passed"|"blocked"|"
 
 ```json
 ← {"type":"crew","id":"term_a","run":Run|null,"workers":[Worker]}
-→ {"type":"crew.detail","id":"term_a","worker":"<id>","nonce":"…"}
-← {"type":"crew.detail","id":"term_a","worker":"<id>","nonce":"…","log":[{"at":int,"kind":"message"|"command"|"edit"|"tool"|"report"|"question"|"answer","text":"…","round"?:int}],"report":{"summary":"…","files":["…"],"checks":int,"failedChecks":int,"commands"?:int,"failedCommands"?:int,"unresolvedCommands"?:int,"cumulative"?:true,"verification"?:["…"]}|null}
+→ {"type":"crew.detail","id":"term_a","worker":"<id>","nonce":"…","logRev"?:"…"}
+← {"type":"crew.detail","id":"term_a","worker":"<id>","nonce":"…","logRev":"…","unchanged":true}
+← {"type":"crew.detail","id":"term_a","worker":"<id>","nonce":"…","logRev"?:"…","log":[{"at":int,"kind":"message"|"command"|"edit"|"tool"|"report"|"question"|"answer","text":"…","round"?:int,"resolution"?:"answered"|"expired"}],"report":{"summary":"…","files":["…"],"checks":int,"failedChecks":int,"commands"?:int,"failedCommands"?:int,"unresolvedCommands"?:int,"cumulative"?:true,"verification"?:["…"]}|null}
 ```
 
 - `crew` is sent after `feed.open` and then whenever it changed, at most every 500 ms, while that feed is open. It is always complete: at most 60 workers, running and waiting ones first, then the latest. `crew.detail` is bulk: at most 120 log entries of 600 characters each.
+- `movedAt` gives the last recorded activity of an active worker in whole seconds since 1970 on the Mac. Omit it when unknown and for queued work. A queued job retains the compatible `running` state and says “排队中” in `activity`. A lease renewal alone does not advance `movedAt`.
+- With `crew.detail.rev` in `welcome.features`, a phone holding the last full window may echo its opaque `logRev` (up to 64 printable characters). Only a matching revision of the same worker, run and round with the same log and report can return `unchanged: true`. That reply echoes the revision and omits both bodies. Keep the displayed window. A missing or different revision gives a full reply. Older phones omit the request field and older bridges always send full replies. Discard the window on a changed feed generation, worker, run or round. Mark a retained window stale on refresh failure.
 - **Report evidence.** Under the existing `crew` feature, `report` describes the latest round only. Earlier reports can remain in `log` with their own optional `round`. `commands` counts recorded commands, including searches. `failedCommands` counts explicit failures and nonzero exits. `unresolvedCommands` counts the disjoint subset without an outcome, including interrupted and still running calls. An absent count gives no evidence. Use the current round when identified. A retained total that cannot be split by round carries `cumulative: true` (“累计”). A transferred job never supplies evidence from the old owner.
 - `verification` contains the worker’s own statements (up to 32 strings of 600 characters), shown separately as “它说验证过”. A successful command alone proves no check passed. Older phones compute passes by subtraction, so `checks` and `failedChecks` both carry the number of recorded failures or zero. Older bridges mixed commands and claims in these fields. Show them as older records without inferring passes. An empty file list means no changes were recorded.
 - A new `feed.snapshot` on the same subscription is followed by the current `crew` even when the roster has not changed. A replacement generation can therefore discard the previous roster.
 - Stopped workers retain their own state in the roster. On the local Home connection a roster of only stopped workers has four zero counters, so Home can still open it.
 - **State of the card.** While at least one worker is running or waiting and the main conversation is idle, the card's `state` is `working` and `activity` is, for example, “5 个 worker 在跑”. A dialog of the main session still wins: `needs_you`.
-- A waiting worker asks the main session, not the user. The phone shows the question and never answers it.
+- A waiting worker asks the main session, not the user. The phone shows the question and never answers it. Optional `asking` gives the recorded question time, deadline and up to eight short option labels. The oldest known open question comes first. Within a round, duplicate activity and history records are merged by question id. A log question’s optional `resolution` distinguishes an answer from a timeout.
 - **Feed items.** Dispatching an agent, sending it a message and its completion are `kind: "worker"` items, not tools with raw arguments: `label` is the name, `sub` the task or the first line of the message, `text` the readable summary of a report, never its raw JSON. Automatic notifications never appear as messages from a person.
 - A finished item may carry a one-based `worker.round` from the receipt. Open the selected item by its generation and item id through `feed.detail` when `more` is true. Keep its own `text` if detail is unavailable, even if the job has disappeared. `worker.id` links separately to the current worker and can be shared by several reports.
 - The reader ignores unknown index versions and unsupported private records. It never writes, never runs `fugato`, and never shows full prompts, developer instructions or environment values.
@@ -567,6 +598,9 @@ class Crew:                                        # one per Claude session, use
 - Sources: the conversations that the three assistants keep on this Mac themselves. Sub-agents, workers of Fugato, runs without a person (print, exec and SDK mode, where the record says so) and empty ones are left out. Newest first. `query` looks in title, folder and the first and last message, without case; several words all have to occur.
 - By default only what can be continued: conversations whose folder is missing, temporary or hidden (a part that begins with a dot) appear only while searching, with `gone: true` when the folder is missing. Continuations and equal forks of one conversation are one entry. `turns` is left out when it isn't known for certain.
 - `title` as in the inbox. `last` is the first line of the last message, at most 200 characters. `at` is the last change.
+- With `history.recall` in `welcome.features`, a successful `rename` with the recipient fields of section 7 can supply `title` even after closing the pane. The Mac keeps the chosen name under an opaque key for the verified assistant, store and conversation. No window id, transcript or preview is saved for this. An unresolved or ambiguous session gets only the pane rename. A linked Claude continuation uses the most recent rename along its chain. Independent forks keep their own names. Search includes the chosen name and the original title.
+- With that feature, `history.list` accepts optional `before`, a decimal string of milliseconds since 1970. Results have `at < before`. Keep it unchanged with each cursor. For 上周 the phone chooses the preceding local Monday through the start of this Monday, excluding the latter. It stops when results cross the lower bound. Older bridges receive the usual request and the phone checks both bounds.
+- A search result may also carry `match: {"field":"first","text":"…"}`. The field is `first`, `last`, `title` (the original title) or `name` (the chosen name). The single line around a hit is at most 120 characters. It replaces only the displayed preview. It leaves `last` and the unfiltered page kept on the phone unchanged.
 - `ref` is made by the worker, opaque and only valid for this worker's life; an unknown one is `rejected`, `gone`. The phone never sends a path or an id of its own.
 - `open` names the session when the conversation is open in Herdr now. A `launch` with such a `ref` starts nothing: `delivered`, `id` of that session, code `open`.
 - Optional `openKey` is the recipient key sampled together with `open`. The phone checks it against the current card before opening a session directly. With older bridges it compares the card from before the list request. When the owner changes it asks the Mac via `launch.resume`.
@@ -582,7 +616,7 @@ class Crew:                                        # one per Claude session, use
 ```
 
 - Built-in commands come from a table in the bridge, checked against the installed versions, with a short Chinese line. The user's own commands, skills and prompts are read from the places where the assistant itself looks, with their own description. Skills of a plugin that is switched on carry its name: `/fugato:pair`, `$codex-fugato:fugato-pair`, `/anti-fugato:codex-pair`. Only names that the assistant would offer. `name` is exactly what has to be sent: skills of Codex begin with `$`, everything else with `/`. The phone lists all of them after `/` (for Codex also after `$`) and searches without the first character.
-- `hint`: arguments, empty when there are none. `asks`: it opens a list or a page on the Mac's screen. `careful`: it throws something away or ends the session (`/clear`, `/exit`, `/logout`): the phone asks once.
+- `hint` describes arguments when known. A custom command or skill (`source` other than `builtin`) can take words even without a hint. The phone puts its name and a space in the editor. `asks` opens a list or a page on the Mac's screen. For a `careful` command such as `/clear`, `/exit` or `/logout` the phone asks once.
 - Order: the usual ones first, then the user's own, then the rest by name.
 - A command is sent with `send`. The completion list of the assistant may be open while Return is pressed only when its chosen line is exactly this command.
 
@@ -601,7 +635,7 @@ It is recognised by its form (one cursor, rows of one shape, a last line that na
 ← {"type":"result",…,"status":"rejected","code":"draft","draft":"…"}
 ```
 
-- A refusal because the editor was not recognised carries `screen`: the last 14 lines of what is there, cleaned like `live`. A refusal because something is written there carries `draft`, the text as far as it can be read.
+- A refusal because the editor was not recognised carries `screen`: the last 14 lines of what is there, cleaned like `live`. A refusal because something is written there carries `draft`, the text as far as it can be read. `draftReadOnly: true` with it means that attachments or a folded paste stand there, of which only a summary can be read: neither `join` nor `aside` is offered.
 - `sure`: the user has seen that screen and wants to send. The worker still checks recipient, foreground program and that no known request, trust question or password line is open. It does not demand to recognise the editor. For an Antigravity text message it still checks for local attachments before and after the paste. It pastes, waits, and presses Return when the paste can be seen anywhere in the lower half of the screen or the screen has changed at the cursor; otherwise it presses nothing and says `unknown`.
 - `close`: a page or list that the user's command has opened is still there. The worker presses Esc at most four times and sends only after seeing the empty editor. Each further Esc requires the same page or a recognised parent in the same model picker. A refusal with `prompt_pending` carries `screen`, and `canClose: true` where this helps. A question that the assistant asked by itself is never closed this way.
 - `mac`: only valid when `text` is what is still in the editor. `join`: the message is put behind it with a line break and all is sent. `aside`: the editor is emptied first, seen to be empty, then the message is sent; the phone keeps the old text as a draft of this session, so it is not lost.
@@ -617,7 +651,9 @@ It is recognised by its form (one cursor, rows of one shape, a last line that na
 ```
 
 - At most 25 MiB each, 10 for a message, 200 MiB together. Kept in `~/.config/herdr/link-files/<day>/`, mode 0600, names made safe and unique, removed after 14 days by the worker.
-- `send` with `files` pastes each path on its own, in the way that makes the assistant take it as an attachment, then the text, then one Return. `text` may be empty when there are files. For a shell: not allowed.
+- Under the existing `files` feature a live session card may give `inlineLimit` in bytes for the entire encoded request with files. The direct Antigravity route gives 67,108,864 (64 MiB). Before uploading a selection the phone counts each file as `4 × ceil(bytes / 3)`, adds the UTF-8 caption with JSON escaping and reserves 1,024 bytes for the request plus 256 per media entry. The bridge checks the actual encoded size. The field is absent for a terminal, stale or unknown route and on older bridges. Without it only the ordinary file limits apply.
+- Under the same `files` feature, a polling Antigravity server can take files through the terminal during a turn and directly once idle. While that turn runs, `inlineLimitAfterTurn` gives the direct limit (67,108,864 bytes) for 打断并发送 and 等这轮结束再发. Immediate sends keep the terminal limits. When the field is absent, including on older bridges, both actions use the current limit. The phone checks unsent items again when the route changes, up to their first write. An attempted request keeps its original payload.
+- On the terminal route `send` with `files` pastes each path on its own, then the text, then one Return. `text` may be empty when there are files. Shells cannot take files.
 - A token belongs to this phone, is good for 24 hours and for one message.
 
 
@@ -732,6 +768,10 @@ On the phone, equal kind, stage, agent and code within one minute share a note. 
 
 Everything here is additive. An older phone ignores it, an older bridge does not name it in `welcome.features`, and the phone then behaves as before.
 
+With `term.program`, a `term.frame` may carry an opaque `program` string for a recognized full-screen program, which the phone returns on a `term.key` for Enter outside a private field so the bridge can drop the key unless the same program and foreground group still own the pane immediately before writing.
+For a mounted file (`web.file`), the host may send an opaque `X-Herdr-File-Version` HTTP response header, and when both the preview and export carry it the phone refuses to share or save a different version until it has been shown and selected again.
+On a `needs_you` card, optional `blocking` (boolean) says whether a terminal-only question stops the work, and optional `prompt.waitID` (opaque string) identifies one wait across focus and action changes for timing and notices only, with answers still requiring the exact `id` and `fp`.
+
 ### Find in a conversation (`feed.find`)
 
 ```json
@@ -766,6 +806,7 @@ Everything here is additive. An older phone ignores it, an older bridge does not
 - A held message belongs to the conversation that was open when it came. Before it is written the provider has to say that the window still shows that one; the id of Herdr is not enough, because it can be old after `/clear` or `/resume` at the Mac. Another conversation: `rejected`, `changed`. While the provider is away it stays `waiting`, after the end of the turn for at most a minute, then `changed`. The conversation is kept with the nonce, so the same holds for a replay after a restart of the bridge.
 - With `send.recall` in `welcome.features`, `send.cancel` also takes back a message delivered with `into: "queue"` while Codex still lists it in that conversation's queue, answering `delivered` once removal is confirmed, `rejected`, `busy` when it is no longer listed or cannot be deleted, or `unknown` if the connection breaks during deletion. The original `send` keeps its `delivered`, `into: "queue"` result in the ledger.
 - `when` with a resting session is an ordinary `send`. With `mode: "fill"` it is `invalid`.
+- If Antigravity returns a discarded nonce to its queue, the correction is `unknown`, `restored` (`late: true` only when unsolicited), and the phone asks before retrying until the record confirms it.
 
 ### Folders for a new task (`launch.folders`)
 
@@ -776,7 +817,32 @@ Everything here is additive. An older phone ignores it, an older bridge does not
 ```
 
 - The folders of the conversations in section 12, newest first, each once, at most 40; those that are missing, temporary or hidden are left out. `open` when a session is there now. `ref` is opaque and valid for this worker's life. A folder that has gone meanwhile is `rejected`, `folder_gone`, an unknown `ref` `rejected`, `gone`, and nothing is created.
+- The check of these recent folders has one second for the whole list. A folder that refuses access or is still waiting is left out of that answer.
 - `folder` excludes `ref`, `path`, `folderKey`, `resume` and `reopen`. The session opens in the workspace of an open session of the same folder, otherwise in the focused one.
+
+With `folders.browse` in `welcome.features`:
+
+```json
+→ {"type":"folders.list","nonce":"…"}                      the places to begin
+→ {"type":"folders.list","nonce":"…","ref":"f_…"}          one folder that this worker has named
+→ {"type":"folders.list","nonce":"…","path":"~/work/api"}  one that the Mac has named with this path before, also in an earlier life of the worker
+← {"type":"folders.list","nonce":"…","here":{"ref":"f_…","name":"work","path":"~/work"},"up":{"ref":"f_…","name":"~","path":"~"},"items":[{"ref":"f_…","name":"api","path":"~/work/api","repo":true}],"more":true}
+```
+
+- Without `ref` and `path` there is no `here`: the items are the places, each with `place`: "home", "desktop", "documents", "downloads", "volume" (external disks), in this order, only those that exist. Looking whether they exist must not open them.
+- Items are folders only: no files, no packages (.app, .photoslibrary and what the Finder shows as one file), nothing hidden. A link to a folder counts as that folder and keeps the path as it is written. Order as in the Finder (numbers by value, without case, Chinese after Latin). At most 500, `more` when there are others. `repo` when it has a .git. `up` is absent at a place without a parent that may be shown ("/" is the end).
+- `path` may be a folder named by this Mac on a card, in history, in a folder list or in the result of making a folder, or any ancestor in the same spelling. For `~/work/atlas` the ancestors are `~/work` and `~`. Outside the home folder the chain ends at `/`. A hidden component on that route is allowed. Hidden siblings stay out of the list. An unnamed path, a label containing `[已隐藏]` or a folder that is gone gives `rejected`, `folder_gone`. An unknown ref gives `rejected`, `gone`.
+- A remembered `path` opens the directory there now, even after a disk is mounted again or the directory is replaced. A live `ref` still names only the original directory.
+- macOS can refuse (Desktop, Documents, Downloads, external disks): `rejected`, `denied`. It can also ask on the screen of the Mac and let the call hang for as long as nobody answers there, and a disk can sleep: after 4 seconds `rejected`, `waiting`, while the call may go on in the background. One hanging folder never blocks another request, the inbox, a tap or the end of the worker, and the same folder is not opened a second time while it hangs.
+
+```json
+→ {"type":"folders.make","nonce":"…","ref":"f_…","name":"new-project"}
+← {"type":"result","nonce":"…","status":"delivered","folder":{"ref":"f_…","name":"new-project","path":"~/work/new-project"}}
+```
+
+- A plain name: trimmed, 1 to 255 bytes, no "/", no ":", no control characters, not beginning with a dot; otherwise `invalid`. When it exists already: `rejected`, `exists`, with `folder` of the one that is there. Nothing is ever overwritten or deleted. The same nonce never makes two (ledger like the other actions). Refusals as above.
+- `launch` takes such a `ref` in `folder` in the same way as one from `folders`, for the assistants and for the shell, with the same checks at the moment of the start.
+- Refs are opaque, valid for this worker's life, bound to the folder itself (device and file number), and there are not more than a few thousand of them at once (the oldest unused ones go).
 
 ### What still works (`health`)
 

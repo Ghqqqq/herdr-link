@@ -30,7 +30,7 @@ import XCTest
     func testUnsuccessfulEndsSayWhatHappened() throws {
         var working = try finished("before")
         working.state = .working
-        for (outcome, words) in [("failed", "出错了"), ("limit", "额度用完了"), ("stopped", "已停止")] {
+        for (outcome, words) in [("failed", "出错了"), ("limit", "请求受限"), ("stopped", "已停止")] {
             var card = try finished("a", outcome: outcome)
             XCTAssertFalse(RootView.finished([working], [card]))
             for state in [SessionCard.State.done, .idle] {
@@ -146,14 +146,14 @@ import XCTest
         var next = try finished("b", outcome: "limit")
         herald.follow([next])
         clock.advance(3000)
-        XCTAssertEqual(board.posts.map(\.text), ["额度用完了"])
+        XCTAssertEqual(board.posts.map(\.text), ["请求受限"])
         next.stateAt += 20
         herald.follow([next])
         clock.advance(3000)
         XCTAssertEqual(board.posts.count, 1)
         herald.follow([try finished("c")])
         clock.advance(3000)
-        XCTAssertEqual(board.posts.map(\.text), ["额度用完了", "做完了：旧回答"])
+        XCTAssertEqual(board.posts.map(\.text), ["请求受限", "做完了：旧回答"])
     }
 
     func testTwoEndsDuringTheGracePeriod() throws {
@@ -163,7 +163,7 @@ import XCTest
         clock.advance(500)
         herald.follow([try finished("c", outcome: "limit")])
         clock.advance(3000)
-        XCTAssertEqual(board.posts.map(\.text), ["出错了", "额度用完了"])
+        XCTAssertEqual(board.posts.map(\.text), ["出错了", "请求受限"])
     }
 
     func testDifferentMacsCanUseTheSameKeys() throws {
@@ -449,5 +449,140 @@ import XCTest
         XCTAssertEqual(UsageLevel.low(macs.usage), 9)
         a.current.inbox([])
         XCTAssertEqual(UsageLevel.low(macs.usage), 9)
+    }
+
+    func testOneLowGroupOnTheOtherMac() throws {
+        let a = Rig(), b = Rig(), one = try a.online(), two = b.make()
+        try two.pair("100.95.2.4")
+        b.current.welcome()
+        let macs = Macs(MacShelf(folders: { [MacShelf.first, "other"] }, make: { $0 == MacShelf.first ? one : two }))
+        let now = Date().linkMilliseconds
+        let normal = Usage(label: "账号 1", active: true, week: 67, stale: false, kind: "codex")
+        let group = Usage(label: "Antigravity · Claude 和 GPT", active: true, week: 80, fiveHour: 0.4,
+                          stale: false, kind: "agy", fiveHourAt: now + 60_000)
+        let other = Usage(label: "Antigravity · Gemini", active: true, week: 90, stale: false, kind: "agy")
+        a.current.emit(HostMessage(type: "inbox", sessions: [], usage: [normal]))
+        b.current.emit(HostMessage(type: "inbox", sessions: [], usage: [normal, group, other]))
+        let alarm = try XCTUnwrap(UsageLevel.alarm(macs))
+        XCTAssertEqual(alarm.badge, "<1%")
+        XCTAssertTrue(alarm.detail.contains(macs.title(two)))
+        XCTAssertTrue(alarm.detail.contains(group.label))
+        XCTAssertTrue(alarm.detail.contains("5 小时"))
+        XCTAssertTrue(alarm.detail.contains("恢复"))
+        XCTAssertTrue(UsageLevel.launch(.agy, model: "claude-opus-5-5", usage: two.usage).contains("不到 1%"))
+        XCTAssertFalse(UsageLevel.launch(.agy, model: "gemini-4-neon", usage: two.usage).contains("不到 1%"))
+        XCTAssertFalse(UsageLevel.launch(.codex, model: nil, usage: two.usage).contains("不到 1%"))
+        XCTAssertEqual(UsageLevel.launch(.claude, model: nil, usage: two.usage), "")
+        XCTAssertTrue(UsageLevel.claude.contains("/usage"))
+        b.current.emit(HostMessage(type: "inbox", sessions: [], usage: [], stale: true))
+        XCTAssertNil(UsageLevel.alarm(macs))
+    }
+
+    func testLaunchOnlySpeaksForACurrentReading() {
+        let group = Usage(label: "Antigravity · Gemini", active: true, week: 80, stale: false, kind: "agy")
+        let zero = Usage(label: "A", active: true, week: 0, stale: false)
+        for kind in AgentKind.allCases {
+            XCTAssertEqual(UsageLevel.launch(kind, model: nil, usage: []), "")
+        }
+        for kind in [AgentKind.claude, .shell] {
+            XCTAssertEqual(UsageLevel.launch(kind, model: nil, usage: [zero, group]), "")
+        }
+        XCTAssertEqual(UsageLevel.launch(.agy, model: "claude-opus-5-5", usage: [group]), "")
+        let unknown = [Usage(label: "A", active: true, stale: false), Usage(label: "B", active: false, week: 0, stale: false),
+                       Usage(label: "C", active: true, week: 0, stale: true), Usage(label: "D", active: true, week: 0, stale: false, weekAt: 1)]
+        XCTAssertEqual(UsageLevel.launch(.codex, model: nil, usage: unknown + [group]), "")
+        XCTAssertTrue(UsageLevel.launch(.codex, model: nil, usage: [zero, group]).contains("用完了"))
+    }
+
+    func testLimitUsesOnlyAnActiveZeroForThatAssistant() throws {
+        let rig = Rig(), store = try rig.online(), macs = Macs(store)
+        let zero = Usage(label: "A", active: true, week: 0, stale: false, kind: "codex")
+        let group = Usage(label: "Antigravity · Gemini", active: true, week: 80, stale: false, kind: "agy")
+        let spent = Usage(label: "Antigravity · Claude 和 GPT", active: true, week: 50, fiveHour: 0, stale: false, kind: "agy")
+        var card = try finished("a", outcome: "limit")
+        func check(_ kind: AgentKind, _ usage: [Usage], _ words: String, line: UInt = #line) throws {
+            card.agent = kind
+            rig.current.emit(HostMessage(type: "inbox", sessions: [card], usage: usage))
+            let shown = try XCTUnwrap(macs.sessions.first)
+            XCTAssertEqual(macs.card(card.id), shown, line: line)
+            XCTAssertEqual(Words.state(shown), words, line: line)
+            XCTAssertEqual(InboxDigest(macs.sessions).title, words, line: line)
+            XCTAssertTrue(RowText(shown, title: shown.title, unread: false).footer.contains(words), line: line)
+            XCTAssertEqual(Herald.notice(shown, .all)?.text, words, line: line)
+            XCTAssertEqual(store.card(card.id), card, line: line)
+            XCTAssertEqual(try JSONDecoder().decode(SessionCard.self, from: JSONEncoder().encode(shown)), card, line: line)
+        }
+        try check(.codex, [zero], "额度用完了")
+        let shown = try XCTUnwrap(macs.sessions.first)
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = .sortedKeys
+        XCTAssertEqual(try encoder.encode(shown), try encoder.encode(card))
+        try check(.codex, [Usage(label: "B", active: true, fiveHour: 0, stale: false)], "额度用完了")
+        XCTAssertEqual(macs.sessions.first, shown)
+        try check(.codex, [Usage(label: "A", active: true, week: 0.4, stale: false), spent], "请求受限")
+        try check(.codex, [], "请求受限")
+        try check(.codex, [Usage(label: "A", active: true, week: 0, stale: true)], "请求受限")
+        try check(.codex, [Usage(label: "A", active: false, week: 0, stale: false)], "请求受限")
+        try check(.claude, [zero, spent], "请求受限")
+        card.state = .idle
+        try check(.agy, [zero, group], "请求受限")
+        try check(.agy, [group, spent], "请求受限")
+        card.engine = SessionEngine(model: "unknown")
+        try check(.agy, [group, spent], "请求受限")
+        card.engine = SessionEngine(model: "gemini-4-neon", next: EngineChoice(model: "claude-opus-5-5"))
+        try check(.agy, [group, spent], "请求受限")
+        try check(.agy, [spent], "请求受限")
+        var gemini = group
+        gemini.week = 0
+        try check(.agy, [gemini], "额度用完了")
+        card.engine = SessionEngine(model: "gpt-5")
+        try check(.agy, [gemini], "请求受限")
+        try check(.agy, [group, spent], "额度用完了")
+        card.engine = SessionEngine(model: "claude-opus-5-5")
+        try check(.agy, [group, spent], "额度用完了")
+        rig.current.emit(HostMessage(type: "inbox", sessions: [], usage: [], stale: true))
+        XCTAssertEqual(Words.state(try XCTUnwrap(macs.card(card.id))), "请求受限")
+    }
+
+    func testLimitOnOneMacCannotSpendTheOtherMacsQuota() throws {
+        let a = Rig(), b = Rig(), one = try a.online(), two = b.make()
+        try two.pair("100.95.2.4")
+        b.current.welcome()
+        let macs = Macs(MacShelf(folders: { [MacShelf.first, "other"] }, make: { $0 == MacShelf.first ? one : two }))
+        let card = try finished("a", outcome: "limit")
+        let zero = Usage(label: "A", active: true, week: 0, stale: false)
+        b.current.emit(HostMessage(type: "inbox", sessions: [], usage: [zero]))
+        a.current.inbox([card])
+        XCTAssertEqual(macs.sessions.map(Words.state), ["请求受限"])
+        XCTAssertEqual(Words.state(try XCTUnwrap(macs.card(card.id))), "请求受限")
+        a.current.emit(HostMessage(type: "inbox", sessions: [card], usage: [zero]))
+        XCTAssertEqual(macs.sessions.map(Words.state), ["额度用完了"])
+        XCTAssertEqual(Words.state(try XCTUnwrap(macs.card(card.id))), "额度用完了")
+    }
+
+    func testQuotaResetDoesNotRewriteAnAnnouncedLimit() throws {
+        let rig = Rig(), macs = Macs(try rig.online()), (board, herald) = notices(rig.clock)
+        let card = try finished("b", outcome: "limit")
+        let zero = Usage(label: "A", active: true, week: 20, fiveHour: 0, stale: false, fiveHourAt: rig.clock.now.linkMilliseconds + 4000)
+        herald.leave([try finished("a")])
+        rig.current.emit(HostMessage(type: "inbox", sessions: [card], usage: [zero]))
+        herald.follow(macs.sessions)
+        rig.clock.advance(3000)
+        XCTAssertEqual(board.posts.map(\.text), ["额度用完了"])
+        rig.clock.advance(1000)
+        XCTAssertEqual(macs.sessions.map(Words.state), ["请求受限"])
+        herald.follow(macs.sessions)
+        rig.clock.advance(3000)
+        XCTAssertEqual(board.posts.map(\.text), ["额度用完了"])
+    }
+
+    func testRefusalIsNotEvidenceOfZero() throws {
+        XCTAssertEqual(Words.state(try finished("short", outcome: "limit")), "请求受限")
+        XCTAssertEqual(UsageLevel.left(0), "用完了")
+        XCTAssertEqual(UsageLevel.left(0.4), "还剩不到 1%")
+        XCTAssertEqual(UsageLevel.left(nil), "还不知道")
+        let low = Usage(label: "Codex", active: true, week: 0.4, stale: false, weekAt: 100)
+        XCTAssertFalse(UsageLevel.verdict(low, now: 99)?.contains("用完了") == true)
+        XCTAssertNil(UsageLevel.verdict(low, now: 100))
     }
 }

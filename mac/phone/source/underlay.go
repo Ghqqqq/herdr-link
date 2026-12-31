@@ -66,6 +66,7 @@ type policySwitch struct {
 	saveFailed    bool
 	start         func() func()
 	stop, restore func()
+	proxyChanged  func()
 }
 
 func (n *policySwitch) close() {
@@ -104,6 +105,9 @@ type attempt struct {
 type underlay struct {
 	mu          sync.Mutex
 	lookup      func(*url.URL) (*url.URL, error)
+	monProxy    *url.URL
+	cancelRead  context.CancelFunc
+	wakeProxy   func()
 	mon         *netmon.Monitor
 	direct      netns.Dialer
 	last        map[string]attempt
@@ -122,16 +126,79 @@ func controlProxy(lookup func(*url.URL) (*url.URL, error)) *url.URL {
 	return proxy
 }
 
-// The menu's environment is a launch-time snapshot. Also notice a local
-// proxy being turned on, off or moved to another port while we are running.
-func (p *underlay) reload(ctx context.Context, check checks) bool {
-	https, httpProxy, err := check.proxies(ctx)
-	if err != nil {
-		return false
+// The mixed watcher owns its trials and relay scans. In system mode
+// only read settings, off the command loop and outside the dial lock.
+func (p *underlay) proxyChanged(ctx context.Context, check checks) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.wakeProxy != nil {
+		p.wakeProxy()
+		return
 	}
-	return p.configure(https, httpProxy)
+	if p.cancelRead != nil {
+		p.cancelRead()
+	}
+	read, cancel := context.WithCancel(ctx)
+	p.cancelRead = cancel
+	go func() {
+		defer cancel()
+		var retry proxyReadRetry
+		defer retry.reset()
+		for !retry.read(read, p, check) {
+			select {
+			case <-read.Done():
+				return
+			case <-retry.next:
+			}
+		}
+	}()
 }
 
+// A wake may be the last notification even if settings aren't ready yet.
+type proxyReadRetry struct {
+	timer    *time.Timer
+	next     <-chan time.Time
+	failures int
+}
+
+func (r *proxyReadRetry) reset() {
+	if r.timer != nil {
+		r.timer.Stop()
+	}
+	*r = proxyReadRetry{}
+}
+
+func (r *proxyReadRetry) read(ctx context.Context, p *underlay, check checks) bool {
+	if ctx.Err() != nil {
+		return false
+	}
+	if p.reload(ctx, check) {
+		r.reset()
+		return true
+	}
+	if ctx.Err() == nil {
+		delays := [...]time.Duration{1, 3, 10, 30, 60}
+		r.timer = time.NewTimer(delays[min(r.failures, len(delays)-1)] * time.Second)
+		r.next = r.timer.C
+		r.failures++
+	}
+	return false
+}
+
+func (p *underlay) reload(ctx context.Context, check checks) bool {
+	https, httpProxy, err := check.proxies(ctx)
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if err != nil || ctx.Err() != nil {
+		return false
+	}
+	if p.configure(https, httpProxy) {
+		clear(p.last)
+	}
+	return true
+}
+
+// Caller holds p.mu.
 func (p *underlay) configure(https, httpProxy *url.URL) bool {
 	cfg := httpproxy.Config{NoProxy: httpproxy.FromEnvironment().NoProxy}
 	if https != nil {
@@ -140,11 +207,13 @@ func (p *underlay) configure(https, httpProxy *url.URL) bool {
 	if httpProxy != nil {
 		cfg.HTTPProxy = httpProxy.String()
 	}
-	p.mu.Lock()
-	defer p.mu.Unlock()
 	old := controlProxy(p.lookup)
 	p.lookup = cfg.ProxyFunc()
-	return old == nil && https != nil || old != nil && (https == nil || old.Host != https.Host)
+	next := controlProxy(p.lookup)
+	if p.system {
+		p.viaProxy = next != nil
+	}
+	return old == nil && next != nil || old != nil && (next == nil || old.Host != next.Host)
 }
 
 func (p *underlay) paths() (via, udp string) {
@@ -167,11 +236,15 @@ func (p *underlay) proxy(u *url.URL) (*url.URL, error) {
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	proxy, err := p.lookup(u)
 	control := "https://"+u.Hostname() == ipn.DefaultControlURL
+	// netmon treats a change to this synthetic lookup as a major link
+	// change, closing working streams and rebinding UDP.
+	if control && u.Path == "/" && u.String() == netmon.LoginEndpointForProxyDetermination {
+		return p.monProxy, nil
+	}
+	proxy, err := p.lookup(u)
 	isControl := control && (u.Path == "/key" || u.Path == "/ts2021")
 	isRelay := !control && u.Path == "/" && u.Scheme == "https"
-	// netmon's control "/" lookup must not itself trigger a path change.
 	if p.system || !isControl && !isRelay {
 		return proxy, err
 	}
@@ -357,7 +430,7 @@ func (p *underlay) refresh(parent context.Context, check checks, networkChange b
 	mon, bound, prefer := p.mon, p.bound, p.preferProxy
 	p.mu.Unlock()
 	var wg sync.WaitGroup
-	if networkChange || !bound {
+	if check.udp != nil && (networkChange || !bound) {
 		wg.Go(func() { bound = check.udp(ctx, mon) })
 	}
 	checked := proxy != nil && (networkChange || !prefer)
@@ -379,7 +452,8 @@ func (p *underlay) refresh(parent context.Context, check checks, networkChange b
 
 func setupUnderlay(ctx context.Context, s *tsnet.Server, check checks, choice string) *underlay {
 	p := &underlay{lookup: httpproxy.FromEnvironment().ProxyFunc(), last: make(map[string]attempt), system: true}
-	p.viaProxy = controlProxy(p.lookup) != nil
+	p.monProxy = controlProxy(p.lookup)
+	p.viaProxy = p.monProxy != nil
 	netns.SetEnabled(false)
 	if tshttpproxy.SetProxyFunc(p.proxy) != nil {
 		return p
@@ -440,6 +514,7 @@ func (p *underlay) manage(ctx context.Context, s *tsnet.Server, check checks, ch
 		// policy for the next launch and remain on system routing.
 		n.start = func() func() { return nil }
 		n.restore = func() {}
+		n.proxyChanged = func() {}
 		return n
 	}
 	mon, ms := s.Sys().NetMon.Get(), s.Sys().MagicSock.Get()
@@ -448,7 +523,12 @@ func (p *underlay) manage(ctx context.Context, s *tsnet.Server, check checks, ch
 			home.update(ctx, s, p)
 		})
 	}
-	n.restore = func() { p.restoreSystem(ms) }
+	n.proxyChanged = func() { p.proxyChanged(ctx, check) }
+	n.restore = func() {
+		p.restoreSystem(ms)
+		// The departing watcher may have been interrupted mid-read.
+		n.proxyChanged()
+	}
 	if choice == mixedPolicy {
 		n.stop = n.start()
 	}
@@ -457,30 +537,39 @@ func (p *underlay) manage(ctx context.Context, s *tsnet.Server, check checks, ch
 
 func (p *underlay) watch(ctx context.Context, mon *netmon.Monitor, ms policySockets, check checks, updateHome func(context.Context, *homeChoice)) func() {
 	netns.SetEnabled(true)
+	ctx, stop := context.WithCancel(ctx)
+	trial, abort := context.WithCancel(ctx)
+	changed := make(chan struct{}, 1)
+	link := false
+	// Under p.mu, a proxy hint must never downgrade a pending link change.
+	signal := func(rebind bool) {
+		abort()
+		link = link || rebind
+		select {
+		case changed <- struct{}{}:
+		default:
+		}
+	}
 	p.mu.Lock()
+	if p.cancelRead != nil {
+		p.cancelRead()
+		p.cancelRead = nil
+	}
+	p.wakeProxy = func() { signal(false) }
 	p.mon = mon
 	p.direct = netns.NewDialer(logger.Discard, mon)
 	activating := p.system
-	p.mu.Unlock()
-	ctx, stop := context.WithCancel(ctx)
-	// Cancel stale work immediately rather than queuing several long
-	// scans behind a link transition. Only this goroutine applies results.
-	changed := make(chan struct{}, 1)
 	if activating {
 		// A live opt-in needs the same checks as a saved opt-in at launch.
 		// Keep serving system dials until the cancellable trial completes.
-		changed <- struct{}{}
+		signal(true)
 	}
-	trial, abort := context.WithCancel(ctx)
+	p.mu.Unlock()
 	unregister := mon.RegisterChangeCallback(func(d *netmon.ChangeDelta) {
 		if d.RebindLikelyRequired {
 			p.mu.Lock()
-			abort()
-			defer p.mu.Unlock()
-			select {
-			case changed <- struct{}{}:
-			default:
-			}
+			signal(true)
+			p.mu.Unlock()
 		}
 	})
 	done := make(chan struct{})
@@ -492,8 +581,11 @@ func (p *underlay) watch(ctx context.Context, mon *netmon.Monitor, ms policySock
 		port := ms.LocalPort()
 		since := time.Now()
 		var home homeChoice
+		var readRetry proxyReadRetry
+		defer readRetry.reset()
+		networkChange := false
 		for {
-			networkChange := false
+			readProxy := false
 			select {
 			case <-ctx.Done():
 				return
@@ -501,15 +593,31 @@ func (p *underlay) watch(ctx context.Context, mon *netmon.Monitor, ms policySock
 				p.mu.Lock()
 				abort()
 				trial, abort = context.WithCancel(ctx)
+				networkChange, link = networkChange || link, false
 				p.mu.Unlock()
-				networkChange = true
+				readRetry.reset()
+				readProxy = true
+			case <-readRetry.next:
+				readProxy = true
 			case <-tick.C:
+			}
+			if trial.Err() != nil {
+				continue
+			}
+			if readProxy {
+				ok := readRetry.read(trial, p, check)
+				if !networkChange {
+					if ok {
+						p.refresh(trial, checks{tcp: check.tcp}, true)
+					}
+					// A settings retry must not block or restart UDP checks.
+					continue
+				}
 			}
 			now := time.Now()
 			bound := p.bound
 			if networkChange || !now.Before(retry) {
-				proxyChanged := p.reload(trial, check)
-				bound = p.refresh(trial, check, networkChange || proxyChanged || !boundUDP(mon))
+				bound = p.refresh(trial, check, networkChange || !boundUDP(mon))
 				if trial.Err() != nil {
 					continue // superseded by a newer network
 				}
@@ -531,6 +639,7 @@ func (p *underlay) watch(ctx context.Context, mon *netmon.Monitor, ms policySock
 			if networkChange {
 				since = time.Now()
 				home.next = time.Time{}
+				networkChange = false
 			}
 			activating = false
 			updateHome(trial, &home)
@@ -540,6 +649,9 @@ func (p *underlay) watch(ctx context.Context, mon *netmon.Monitor, ms policySock
 		stop()
 		unregister()
 		<-done
+		p.mu.Lock()
+		p.wakeProxy = nil
+		p.mu.Unlock()
 		abort()
 	})
 }

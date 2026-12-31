@@ -17,7 +17,7 @@ from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from install_mac import APP, KEEP, STEPS, Installer, digest, legacy_template, merge, state_hash, swap
 from package import BUNDLE, DESK_FILES, DESK_VERSION, HERE, manifest
-from probe import Failure, scratch
+from probe import Failure, scratch, temporary
 
 CLI = HERE / "install-mac.zsh"
 MARK = "Herdr · 首页"
@@ -142,11 +142,17 @@ class Double:
         put(self.net / "tailscaled.state", "PRIVATE-CONTENT")
         put(self.root / "config.toml", CONFIG)
         put(self.root / "desk/desk.py", "old code")
+        put(self.root / "desk-state/replies-7", "0")
         put(self.root / "desk/VERSION", "Herdr Dusk 2.4.1 · Afterglow")
         for n in KEEP:
             put(self.root / "desk" / n, "preserve " + n)
         app(self.home / "Applications" / APP, "2.3")
         app(self.out / APP, "3.0")
+        contents = self.out / APP / "Contents"
+        info = plistlib.loads((contents / "Info.plist").read_bytes())
+        info.update(HerdrHostVersion="3.0", CFBundleShortVersionString="3.6.0", CFBundleVersion="21")
+        put(contents / "Info.plist", plistlib.dumps(info))
+        put(contents / "Resources/build.json", json.dumps(dict(version="3.6.0", number=21, source="0123456789ab", tested=True)))
         panel(self.out, "new panel")
         for name in DESK_FILES:
             put(self.out / "desk" / name)
@@ -158,6 +164,8 @@ class Double:
         put(self.out / "desk/bridge/desk_launch.py")
         put(self.out / "desk/assets/scene.json", "{}")
         put(self.out / "desk/.zshenv", "replacement")
+        put(self.out / "desk/AccountBridge", "new helper", 0o700)
+        put(self.out / "desk/LICENSE-SwitcherCore.txt", "new license")
         put(self.out / "config.toml", (HERE.parent / "mac/desktop/config.toml").read_bytes())
         put(self.out / "ready.json", json.dumps(manifest(self.out)))
         self.before = self.tree()
@@ -211,8 +219,8 @@ class Double:
             raise AssertionError(method)
         return {}
 
-    def run(self, *args, crash=""):
-        return subprocess.run([CLI, *args], capture_output=True, text=True, timeout=15,
+    def run(self, *args, crash="", answer=""):
+        return subprocess.run([CLI, *args], input=answer, capture_output=True, text=True, timeout=15,
                               env=dict(HOME=str(self.home), HERDR_TEST_ROOT=str(self.top),
                                        HERDR_TEST_KILL=crash, PATH="/usr/bin:/bin"))
 
@@ -227,11 +235,12 @@ def fake(missing=False, *, fresh=False):
         f.home.rename(f.top / "unused")
         f.root.mkdir(parents=True)
         f.panes.pop("old", None)
+        put(f.root / "desk-state/replies-7", "0")
         put(f.top / "running", "0")
         put(f.top / "3.0", json.dumps(dict(version="3.0", enabled=False, state="NeedsLogin",
                                            webReady=False, attached=False, herdrAvailable=True)))
         f.before = f.tree()
-    with socketserver.UnixStreamServer(str(f.root / "herdr.sock"), Handler) as server:
+    with temporary(f.top), socketserver.UnixStreamServer(str(f.root / "herdr.sock"), Handler) as server:
         server.double = f
         t = threading.Thread(target=server.serve_forever, args=(0.025,), daemon=True)
         t.start()
@@ -243,6 +252,61 @@ def fake(missing=False, *, fresh=False):
 
 
 class Install(unittest.TestCase):
+    def test_legacy_replies_require_consent_before_apply_and_rollback(self):
+        with fake() as f:
+            flag = f.root / "desk-state/replies-7"
+            flag.rename(f.top / "unused-flag")
+            for args in (("--apply",), ("--rollback",)):
+                if args[0] == "--rollback":
+                    args += (f.backup(),)
+                before, panes = f.tree(), set(f.panes)
+                for answer in ("", "n\n"):
+                    result = f.run(*args, answer=answer)
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn("没发出的回复", result.stdout)
+                    self.assertEqual((f.tree(), set(f.panes)), (before, panes))
+                self.ok(f.run(*args, answer="y\n"))
+
+    def test_unsent_reply_stops_apply_and_rollback_before_the_swap(self):
+        with fake() as f:
+            flag = f.root / "desk-state/replies-7"
+            for args in (("--apply",), ("--rollback",)):
+                if args[0] == "--rollback":
+                    args += (f.backup(),)
+                flag.write_bytes(b"1")
+                before, panes = f.tree(), set(f.panes)
+                result = f.run(*args)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("没发出的回复", result.stderr)
+                self.assertEqual((f.tree(), set(f.panes)), (before, panes))
+                flag.write_bytes(b"0")
+                self.ok(f.run(*args, answer=""))
+
+    def test_reply_appearing_during_swap_protects_original_pane(self):
+        with fake() as f:
+            reply = f.reply
+            closing = False
+            def change(method, **params):
+                nonlocal closing
+                if method == "tab.create":
+                    put(f.root / "desk-state/replies-9", "0")
+                if method == "pane.process_info" and params["pane_id"] == "old" and "h1" in f.panes:
+                    closing = True
+                if method == "session.snapshot" and closing:
+                    put(f.root / "desk-state/replies-7", "1")
+                    closing = False
+                value = reply(method, **params)
+                if method == "pane.process_info" and params["pane_id"] == "h1":
+                    info = value["process_info"]
+                    info["shell_pid"] = info["foreground_process_group_id"] = info["foreground_processes"][0]["pid"] = 9
+                return value
+            f.reply = change
+            result = f.run("--apply")
+            self.assertNotEqual(result.returncode, 0)
+            self.assertNotIn(("pane.close", "old"), f.events)
+            self.assertEqual(set(f.panes), {"keep", "old"})
+            self.assertTrue((f.backup() / "restored").exists())
+
     def ok(self, result):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
@@ -1065,3 +1129,7 @@ class Install(unittest.TestCase):
             self.ok(f.run("--rollback", f.backup()))
             self.assertEqual(state_hash(f.net), before)
             self.assertEqual((f.home / "Applications" / APP / "id").read_text(), "2.3")
+
+
+if __name__ == "__main__":
+    unittest.main()

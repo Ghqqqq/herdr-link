@@ -368,6 +368,20 @@ def session_ref(p):
     return None
 
 
+def changed_agent(p):
+    # Herdr also knows programs that Link has never supported. Only a
+    # reference to one of our assistants contradicts an unrecognized name.
+    ref = p.get("agent_session")
+    if not p.get("unsupported") or p.get("launch_pending") or not isinstance(ref, dict):
+        return False
+    for name in (ref.get("agent"), ref.get("source")):
+        if isinstance(name, str):
+            key = name.lower().removeprefix("herdr:")
+            if ALIASES.get(key, key) in ("claude", "codex", "agy"):
+                return True
+    return False
+
+
 def state(p):
     if p["launch_pending"]:
         return "working"
@@ -517,9 +531,9 @@ def _codex_flags(path, device, inode, modified, size):
                             env=dict(PATH=os.defpath + ":/opt/homebrew/bin", HOME=str(HOME)))
     if getattr(result, "returncode", 0) != 0:
         return frozenset()
-    text = result.stdout.decode("utf-8", "replace")
+    text = parser_text(result.stdout.decode("utf-8", "replace"))
     return frozenset(flag for flag in ("--no-daemon", "--remote", "--listen")
-                     if re.search(rf"^[ \t]+(?:-[a-zA-Z0-9],[ \t]+)?{re.escape(flag)}(?=$|[ \t=,])", text, re.M))
+                     if re.search(rf"^[ \t]*(?:-[a-zA-Z0-9],[ \t]*)?{re.escape(flag)}(?=$|[ \t=,]|\[=)", text, re.M))
 
 
 def codex_switches():
@@ -812,6 +826,7 @@ def forget_frame(tid):
     # Looking up a retired id in the LRU could evict a live submission.
     if (quiet := _observations.get(tid)) is not None:
         quiet.pop("last", None)
+        quiet.pop("probe_after", None)
         quiet["retired"] = True
 
 
@@ -833,32 +848,56 @@ def awaiting_clear(p, key, group, draft):
             and arbiter.digest(draft) in sent["texts"])
 
 
-def inspect_dialog(p, *, record=None, background=False, command=False):
+def _content_revision(p):
+    # Herdr 0.9.5's pane revision is metadata. Its read-only copy motion
+    # computes a position without moving anything and returns the terminal's
+    # content sequence. An odd sequence means a paint is still in progress.
+    try:
+        result = api("pane.copy_motion", pane_id=p["pane_id"], cursor=dict(row=0, col=0),
+                     motion="line_end", timeout=.02)
+        revision = result.get("content_revision")
+        if (result.get("type") == "pane_copy_motion" and result.get("pane_id") == p["pane_id"]
+                and type(revision) is int and revision > 0 and not revision % 2):
+            return revision
+    except (ApiError, OSError):
+        pass
+
+
+def inspect_dialog(p, *, record=None, background=False, command=False, working=None):
     if record is None:
         with arbiter.record(p["terminal_id"], background=background) as locked:
-            return _inspect_dialog(p, locked, refresh=False, command=command, passive=background)
+            return _inspect_dialog(p, locked, refresh=False, command=command, passive=background, working=working)
     # The caller holding the observation lock through sendall is making the
     # final check. Never rely on cached bytes for that decision.
     return _inspect_dialog(p, record, refresh=not background, command=command)
 
 
-def _inspect_dialog(p, record, refresh, command, passive=False):
+def _inspect_dialog(p, record, refresh, command, passive=False, working=None):
     require(not record.backend_waiting(), "prompt_pending")
     key = recipient(p)
     cache = None
     quiet = _quiet_frame(p["terminal_id"])
     quiet.pop("retired", None)
     previous = quiet.pop("last", None)
-    frame = None
+    frame = revision = None
     try:
         sample = frame_key = None
-        if (passive and not command and p.get("agent_status") in ("idle", "done")
+        if (passive and not command and (p.get("agent_status") in ("idle", "done") or working and not quiet.get("sent"))
                 and not p.get("launch_pending") and not record.data.get("base")
                 and not record.data.keys() & {"startup", "consumed", "legacy", "damaged", "held", "opened"}):
-            frame_key = key, p["agent_status"], record.data.get("appearance")
+            frame_key = key, p["agent_status"], record.data.get("appearance"), working
             sample = {}
             if previous and previous[0] == frame_key:
                 sample.update(previous=previous[1], view=previous[2])
+                # Only probe after two identical empty editors. Take the
+                # sequence *before* the reference read, never after it.
+                if working and previous[2] and previous[3] and time.monotonic() >= quiet.get("probe_after", 0):
+                    revision = _content_revision(p)
+                    if revision is not None and revision == previous[4]:
+                        quiet["last"] = previous
+                        return None, False, record.stamp(), previous[2]
+                    if revision is None or previous[4] is not None:
+                        quiet["probe_after"] = time.monotonic() + (60 if revision is None else 5)
         view = screen(p, bottom=True, sample=sample) if sample is not None else screen(p, bottom=True)
         require(not view.scrolled, "bottom")
         if sample is not None:
@@ -941,9 +980,12 @@ def _inspect_dialog(p, record, refresh, command, passive=False):
         # Only keep a small converted view with a proven empty editor.
         # A draft gets just the digest, as before.
         reuse = sample.get("view") if unchanged else None
-        if not unchanged and len(view.ansi) + len(view.panel) <= 65536 and prompts.draft(p["kind"], view) == "":
+        # During output, wait for two matching frames before examining
+        # the editor for reuse. Most frames will never recur.
+        if (reuse is None and (unchanged if working else not unchanged)
+                and len(view.ansi) + len(view.panel) <= 65536 and prompts.draft(p["kind"], view) == ""):
             reuse = view
-        quiet["last"] = (key, p["agent_status"], stamp[0]), frame, reuse
+        quiet["last"] = (key, p["agent_status"], stamp[0], working), frame, reuse, unchanged, revision
         if quiet.get("retired"):
             quiet.pop("last", None)
     return parsed, pending or (stamp[2] and p["kind"] != "shell"), stamp, view

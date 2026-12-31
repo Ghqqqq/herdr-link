@@ -20,6 +20,7 @@ import WebKit
     @ObservationIgnored private var spare: WKWebView?
     @ObservationIgnored private var isAway = false
     @ObservationIgnored private var usesMac = false
+    @ObservationIgnored private var watchesPorts = false
     @ObservationIgnored private var visit = 0
     @ObservationIgnored private var portList = 0
     @ObservationIgnored private var closing: Task<Void, Never>?
@@ -58,6 +59,7 @@ import WebKit
 
     /// `session`: where the link was. Its news decide whether a kept page is still right.
     func open(_ link: PageLink, from session: SessionID? = nil) {
+        let link = PageLink(link.address, session: link.session ?? session)
         visit += 1
         tapped = .now
         closing?.cancel()
@@ -77,17 +79,16 @@ import WebKit
             }
             page.end()
         }
-        let page = WebPage(link, origin: link.session ?? session, web: takeWeb(), pages: self)
+        let page = WebPage(link, origin: link.session, web: takeWeb(), pages: self)
         current = page
         page.start()
     }
 
-    /// It is on the screen at once, where it was left. When the session went on
-    /// since it was loaded, the page may have changed, so it is loaded again behind that.
+    /// When the session went on, refresh behind the kept page if it has no edits.
     private func comeBack(_ page: WebPage) {
         let turn = visit
         let doors = page.doors, isOld = !doors.isEmpty && page.news != news(of: page)
-        if !doors.isEmpty { beginMac() }
+        if !doors.isEmpty { beginMac(watching: page.needsWebPorts) }
         Task {
             for (port, goal) in doors {
                 // It may have left for another one, or for another Mac, before its ports were open.
@@ -104,7 +105,7 @@ import WebKit
     private func returned(_ page: WebPage, isOld: Bool = false) {
         // A close or a pause can interrupt the first tap before the port opens.
         let interrupted = page.isLoading && page.web.url == nil && !page.web.isLoading
-        if page.problem == nil, isOld || interrupted { page.reload() } else { page.returned() }
+        if page.problem == nil, interrupted { page.reload() } else { page.returned(refresh: isOld) }
     }
 
     /// The newest thing that the session has said.
@@ -235,7 +236,8 @@ import WebKit
         if store.isDemo { page?.fail(.demo); return false }
         // The way back tries it again.
         if isAway { page?.fail(.offline); return false }
-        beginMac()
+        beginMac(watching: page?.needsWebPorts ?? true)
+        if !watchesPorts { tunnel.warm(1) }
         store.openWeb()
         // Connecting takes a moment. After that the page says what is missing.
         for _ in 0..<60 {
@@ -296,23 +298,40 @@ import WebKit
         return nil
     }
 
-    private func beginMac() {
+    /// Keep the live document's ports until WebKit commits its replacement.
+    func visitingFile(_ url: URL, on page: WebPage) {
+        let ports = page.documentNeedsWebPorts || MacFile.needsWebPorts(url.pathExtension)
+        guard shows(page), watchesPorts != ports else { return }
+        beginMac(watching: ports)
+    }
+
+    private func beginMac(watching ports: Bool = true) {
         guard isOpen, !isAway else { return }
-        if !usesMac {
+        let starting = !usesMac
+        if starting {
             usesMac = true
             lease = store.webLease
             tunnel.use(lease.map(Self.tunnelLease))
-            tunnel.hold()
-            store.watchWeb(true)
+        }
+        if starting || ports != watchesPorts {
+            watchesPorts = ports
+            if ports {
+                tunnel.hold()
+            } else {
+                tunnel.fileOnly()
+                if !starting { tunnel.follow([], keeping: []) {} }
+            }
+            if ports || !starting { store.watchWeb(ports) }
             getReady()
         }
-        tunnel.warm()
+        if ports { tunnel.warm() }
     }
 
     private func endMac() {
         guard usesMac else { return }
         connectionsEnded()
         usesMac = false
+        watchesPorts = false
         store.watchWeb(false)
         tunnel.close()
         lease = nil
@@ -338,10 +357,11 @@ import WebKit
         getReady()
     }
 
-    /// One connection to the Mac while a page is open, and before the tap when a
+    /// One connection to the Mac while a web app is open, and before the tap when a
     /// link to the Mac is on the screen and nothing moves any more.
     private func getReady() {
         resting?.cancel()
+        if usesMac && !watchesPorts { isReady = false; return }
         let isSeen = front.map { links[$0]?.isEmpty == false } ?? false
         // The conversation leaves the screen before the page has asked for anything.
         let isOpening = isOpen && current.map { if case .web = $0.link.address { return false } else { return true } } ?? false
@@ -390,16 +410,16 @@ import WebKit
             lease = store.webLease
             tunnel.use(lease.map(Self.tunnelLease))
             if lease != nil {
-                tunnel.warm()
+                if watchesPorts { tunnel.warm() }
                 current?.leaseArrived()
             }
             getReady()
         }
-        guard store.knowsWebPorts else { return }
+        guard watchesPorts, store.knowsWebPorts else { return }
         let ports = Set(store.webPorts.compactMap(LocalTunnel.local))
         let needed = Set(current?.doors.map { $0.0 } ?? [])
         tunnel.follow(ports, keeping: needed) { [weak self, visit, portList] in
-            guard let self, self.visit == visit, self.portList == portList, self.usesMac, self.isOpen, !self.isAway else { return }
+            guard let self, self.visit == visit, self.portList == portList, self.watchesPorts, self.isOpen, !self.isAway else { return }
             tunnel.release()
             current?.portsChanged(ports)
         }
@@ -413,13 +433,13 @@ import WebKit
             isAway = true
             connectionsEnded()
             tunnel.pause()
-            if usesMac { store.watchWeb(false) }
+            if watchesPorts { store.watchWeb(false) }
             getReady()
         case .active:
             guard isAway else { return }
             isAway = false
             tunnel.resume()
-            if usesMac { store.watchWeb(true) }
+            if watchesPorts { store.watchWeb(true) }
             macChanged()
             getReady()
             if isOpen, let current { returned(current) }

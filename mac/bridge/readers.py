@@ -13,6 +13,7 @@ import re
 import sqlite3
 import stat
 import threading
+import time
 
 import feed
 import engine
@@ -129,66 +130,10 @@ def preview(item):
     return re.sub(r"^(\*\*|__|`)(.+)\1$", r"\2", line)[:160]
 
 
-_LIMIT = re.compile(r"usage[ _-]?limit|rate[ _-]?limit|quota[ _-]?(?:exceeded|exhausted)|"
-                    r"resource_exhausted|hit your (?:.*? )?limit|too many requests|\b429\b", re.I)
-
-
-def failure(error, depth=0):
-    """Only inspect an error reported by the service, never ordinary message or tool text."""
-    if isinstance(error, dict) and depth < 5:
-        for key in ("codexErrorInfo", "codex_error_info", "code", "type", "status", "error", "message", "content"):
-            value = error.get(key)
-            if isinstance(value, dict):
-                if any(_LIMIT.search(k[:128]) for k in value) or failure(value, depth+1) == "limit":
-                    return "limit"
-            elif key == "content" and isinstance(value, list):
-                if any(failure(b.get("text")) == "limit" for b in value[:8] if isinstance(b, dict)):
-                    return "limit"
-            elif value == 429 or isinstance(value, str) and _LIMIT.search(value[:2048]):
-                return "limit"
-    elif isinstance(error, str) and _LIMIT.search(error[:2048]):
-        return "limit"
-    return "failed"
-
-
-def record_error(handle, item):
-    """The public notice deliberately contains no provider error text."""
-    try:
-        if hasattr(handle, "_db"):
-            from feed._proto import Message
-            idx = int(item["id"].split(":")[0])
-            row = handle._db.execute("select step_payload from steps where idx=? and step_type=17 "
-                                     "and length(step_payload)<=65536", (idx,)).fetchone()
-            if row and handle._version_now() == handle._version:
-                error = Message(row[0]).child(24)
-                if failure(error.text(1)) == "limit":
-                    return "limit"
-                return failure(error.child(3).text(3))
-        elif hasattr(handle, "_log"):
-            log = handle._log
-            ident = item["id"].rsplit(":", 1)
-            for offset, raw in log.matching(log.end, b'rror', max(0, log.end-256*1024)):
-                try:
-                    row = json.loads(raw)
-                except (ValueError, RecursionError):
-                    continue
-                if not isinstance(row, dict):
-                    continue
-                if handle._claude:
-                    if (row.get("sessionId", log.sid) == log.sid and not row.get("isSidechain")
-                            and (row.get("uuid") or str(offset)) == ident[0]
-                            and (row.get("isApiErrorMessage") or row.get("subtype") in ("api_error", "error"))):
-                        return failure(row)
-                elif row.get("type") == "event_msg" and isinstance(row.get("payload"), dict):
-                    payload = row["payload"]
-                    data = payload.get("item") or payload
-                    if (isinstance(data, dict) and data.get("type") in (
-                            "error", "turn_error", "task_error", "Error", "ErrorMessage")
-                            and ident[-1] == (data.get("id") or f"r{len(handle._logs)-1}-{offset}")):
-                        return failure(data)
-    except (OSError, ValueError, TypeError, RecursionError, sqlite3.Error, feed.FeedUnavailable):
-        pass
-    return "failed"
+def failure(error):
+    # Not with the module: the bridge also starts where the readers of records are replaced.
+    from feed._shared import failure_reason
+    return "limit" if failure_reason(error) == "limit" else "failed"
 
 
 def background_calls(handle, batch):
@@ -286,6 +231,7 @@ class Reader:
         self.empty_gen = None
         self.first_user = None
         self.due = 0
+        self.scan_after = 0
         self.urls = []
         self.recent = None
         self.sizes = {}
@@ -410,7 +356,6 @@ class Reader:
                 self.background = background_calls(self.handle, batch)
             turn, last, kind, _ = card.get("_record", (None, None, None, False))
             progress = card.get("_progress")
-            error = None
             for item in batch.items:
                 if item["kind"] == "user" and first == "":
                     text = herdr.display(item.get("text", "")).strip()
@@ -435,14 +380,13 @@ class Reader:
                     if turn != previous or kind == "user" or not turn and kind == "notice":
                         card.pop("preview", None)
                     card.pop("outcome", None)
-                    error = None
                     if kind == "assistant":
                         card["preview"] = preview(item)
                     elif kind == "notice":
                         if item["notice"] == "interrupted":
                             card["outcome"] = "stopped"
                         else:
-                            error = item
+                            card["outcome"] = "limit" if item.get("reason") == "limit" else "failed"
                 if item.get("text") or item.get("sub"):
                     found = links(herdr.plain(item.get("text") or item.get("sub"))[-4096:])
                     if found:
@@ -457,8 +401,6 @@ class Reader:
                 elif "state" in item:
                     self.active.pop(ident, None)
                     self.background.discard(ident)
-            if error:
-                card["outcome"] = record_error(self.handle, error)
             timeline = getattr(self.handle, "_timeline", None)
             if timeline and timeline.turn:
                 if timeline.turn != turn:
@@ -482,6 +424,8 @@ class Reader:
 
     def batch(self, p, request):
         fresh = not self.handle
+        if fresh or request:
+            self.scan_after = 0
         if fresh:
             self.attach(p)
             if self.recent and request and "gen" not in request:
@@ -509,7 +453,18 @@ class Reader:
                     self.detach()
                     self.attach(p)
             return self.handle.snapshot(request["limit"]), True
+        paced = p["kind"] == "agy" and getattr(self.handle, "has_history", False)
+        if paced:
+            # Every commit can rewrite an old step. Pace full checks instead
+            # of skipping the prefix. Leave room for the 250 ms poll tick.
+            start = time.monotonic()
+            if start < self.scan_after:
+                return None, False
         batch = self.handle.poll()
+        if paced:
+            cost = time.monotonic() - start
+            if cost >= .005:
+                self.scan_after = start + min(.75, 40 * cost)
         return batch, bool(batch and batch.reset)
 
     def detach(self):

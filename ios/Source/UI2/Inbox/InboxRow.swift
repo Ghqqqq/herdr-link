@@ -45,7 +45,9 @@ struct InboxRow: View, Equatable {
                     if stopping || closing {
                         Text(closing ? "正在关闭" : "正在停止").role(.live).foregroundStyle(Tone.dim)
                     } else if text.line != nil || text.isDraft {
-                        Text("\(draftMark(text))\(text.line ?? "")").role(.live).foregroundStyle(Tone.dim).lines(1)
+                        if let preview = text.preview { Text(preview).role(.live).foregroundStyle(Tone.dim).lines(1) }
+                        Text("\(draftMark(text))\(text.line ?? "")").role(.live).foregroundStyle(Tone.dim)
+                            .lines(isLive && (card.crew?.failed ?? 0) > 0 ? 2 : 1)
                     }
                     if let mac = card.mac {
                         HStack(alignment: .firstTextBaseline, spacing: Space.s) {
@@ -90,7 +92,7 @@ struct InboxRow: View, Equatable {
     }
 
     private func value(_ text: RowText) -> String {
-        [closing ? "正在关闭" : stopping ? "正在停止" : nil, text.isDraft ? "草稿" : nil, text.files > 0 ? "\(text.files) 个文件" : nil, text.line, Words.whole(card), stamp ?? text.time].compactMap { $0 }.joined(separator: "，")
+        [closing ? "正在关闭" : stopping ? "正在停止" : nil, text.preview, text.isDraft ? "草稿" : nil, text.files > 0 ? "\(text.files) 个文件" : nil, text.line, Words.whole(card), stamp ?? text.time].compactMap { $0 }.joined(separator: "，")
     }
 
     private func time(_ stamp: String?) -> some View {
@@ -131,12 +133,13 @@ struct RenamePanel: View {
     let done: () -> Void
     @Environment(AppModel.self) private var app
     @State private var name = ""
+    @State private var recipient: DraftRecipient?
     @FocusState private var focused: Bool
 
     private var trimmed: String { name.trimmingCharacters(in: .whitespacesAndNewlines) }
     private var isSilent: Bool { app.store.of(card.id).isSilent }
     /// The name that it has already may be longer.
-    private var issue: String? { trimmed == app.actions.title(card) ? nil : Self.issue(trimmed) }
+    private var issue: String? { trimmed == recipient?.title ? nil : Self.issue(trimmed) }
 
     /// The Mac takes 64 characters and counts the parts of an emoji one by one. Pure, tested.
     nonisolated static func issue(_ name: String) -> String? {
@@ -170,12 +173,18 @@ struct RenamePanel: View {
                 .disabled(!app.canAct(card.id) || trimmed.isEmpty || issue != nil)
                 .accessibilityIdentifier("renameSave")
         }
-        .onAppear { name = app.actions.title(card); focused = true }
+        .onAppear {
+            if recipient == nil {
+                name = app.actions.title(card)
+                recipient = DraftRecipient(agent: card.agent, key: card.key, title: name)
+            }
+            focused = true
+        }
     }
 
     private func save() {
-        guard app.canAct(card.id), !trimmed.isEmpty, issue == nil else { return }
-        if trimmed != app.actions.title(card) { app.actions.rename(card.id, to: trimmed, from: .inbox) }
+        guard let recipient, app.canAct(card.id), !trimmed.isEmpty, issue == nil else { return }
+        if trimmed != recipient.title { app.actions.rename(card.id, to: trimmed, from: .inbox, recipient: recipient) }
         done()
     }
 }

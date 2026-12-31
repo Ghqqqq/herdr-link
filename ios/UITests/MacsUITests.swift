@@ -51,6 +51,21 @@ final class MacsUITests: WalkCase {
         return isTrue()
     }
 
+    func testClaudeLimitOnTheSecondMacShowsWhereToLook() throws {
+        try two()
+        row("Travel notes").tap()
+        wait("draft")
+        hosts[1].usage = [["label": "Travel account", "active": true, "week": 50, "stale": false]]
+        hosts[1].record(a, [TalkHost.item("n", "notice", ["notice": "error", "reason": "limit"])])
+        let button = app.buttons["查看额度"]
+        XCTAssertTrue(button.appears(within: 5))
+        button.tap()
+        let help = labelled("输入 /usage 查看"), account = labelled("Travel account")
+        XCTAssertTrue(help.appears(within: 4))
+        XCTAssertTrue(account.exists)
+        XCTAssertLessThan(help.frame.maxY, account.frame.minY)
+    }
+
     /// The same id on both: what is written goes to the Mac of the session that is open.
     func testEachMessageGoesToItsMac() throws {
         try two()

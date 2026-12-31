@@ -318,16 +318,17 @@ def note(kind, status, code, stage, *, agent, link, waited, view=None, facts=Non
 # Only shipped names can appear here. Check again when reading the report.
 _HEALTH = frozenset(("probe module listener handshake state commands help prepare shell host socket grant "
                      "upgrade initialize mismatch generate schema title columns rpc requests lock trajectory "
-                     "stream poll database records sessions events screen").split())
+                     "stream poll database records sessions events screen picker").split())
 _ABILITIES = frozenset("send ask model queue history sessions events screen".split())
 _FIELDS = frozenset((
     "version v status waitingFor command.list model effort --remote --listen --no-daemon --version "
+    "session turn engine requests queued echoes "
     "snapshot panes agents pane_id terminal_id agent_status agent type format source text read result event "
     "session.snapshot pane.read events.subscribe threads id name cwd archived thread_source first_user_message title "
     "user_version steps step_type step_payload requestedInteraction trajectorySummaries trajectoryId stepCount "
     "GetAllCascadeTrajectories GetCascadeTrajectory StreamAgentStateUpdates mainTrajectoryUpdate stepsUpdate "
     "userAgent initialize initialized thread/loaded/list thread/read thread/resume thread/unsubscribe "
-    "thread/turns/list thread/queue/list thread/queue/add thread/settings/update turn/start turn/steer turn/interrupt "
+    "thread/turns/list thread/queue/list thread/queue/add thread/queue/delete thread/settings/update turn/start turn/steer turn/interrupt "
     "thread/status/changed thread/name/updated thread/queue/changed thread/closed thread/reverted thread/deleted "
     "thread/archived thread/started turn/started turn/completed item/started item/completed item/fileChange/patchUpdated "
     "serverRequest/resolved item/commandExecution/requestApproval item/fileChange/requestApproval "

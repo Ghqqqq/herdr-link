@@ -28,6 +28,84 @@ class TerminalTests(unittest.TestCase):
             self.assertEqual([p["text"] for _, p, _ in server.effects],
                              ["\n", "\r", "\x1b[1;2D", "\x1b[1;2C", "\x1b[1;2A", "\x1b[1;3B", "\x1b[1;5D", "\x1b[1;6C"])
 
+    def test_program_return_checks_the_same_foreground_at_write(self):
+        with fixture(panes={TID: pane(TID, None)}, foreground={TID: "less"},
+                     hold_launch="pane.send_text") as (phone, server):
+            phone.send("term.open", id=TID, cols=48, rows=30)
+            frame = phone.get("term.frame")
+            self.assertTrue(frame.get("program"))
+            self.assertIn("term.program", phone.features)
+            phone.send("term.text", id=TID, n=1, text="/pattern")
+            self.assertTrue(server.entered.wait(2))
+            phone.send("term.key", id=TID, n=2, key="enter", program=frame["program"])
+            phone.ping()
+            server.groups[TID] = 334
+            server.allow.set()
+            phone.get("term.echo", lambda m: m["n"] == 2 and m.get("dropped"))
+            self.assertEqual([p["text"] for _, p, _ in server.effects], ["/pattern"])
+
+    def test_program_return_and_shell_fallback(self):
+        with fixture(panes={TID: pane(TID, None)}, foreground={TID: "vim"}) as (phone, server):
+            phone.send("term.open", id=TID, cols=48, rows=30)
+            token = phone.get("term.frame").get("program")
+            self.assertTrue(token)
+            phone.send("term.key", id=TID, n=1, key="enter", program=token)
+            self.assertFalse(phone.get("term.echo").get("dropped"))
+            server.foreground[TID] = "less"  # same group, another program
+            phone.send("term.key", id=TID, n=2, key="enter", program=token)
+            self.assertTrue(phone.get("term.echo").get("dropped"))
+            for view, name in enumerate((None, "ssh", "git"), 2):
+                server.foreground[TID] = name
+                phone.send("term.open", id=TID, cols=48, rows=30, view=view)
+                self.assertNotIn("program", phone.get("term.frame"))
+            phone.send("term.key", id=TID, view=view, n=1, key="enter")
+            self.assertFalse(phone.get("term.echo").get("dropped"))
+            self.assertEqual([p["text"] for _, p, _ in server.effects], ["\r", "\r"])
+
+    def test_pager_child_of_man_or_git_must_still_be_present(self):
+        for parent in ("man", "git"):
+            with self.subTest(parent=parent), fixture(panes={TID: pane(TID, None)}, foreground={TID: parent}) as (phone, server):
+                original = server.reply
+
+                def with_pager(method, params):
+                    reply = original(method, params)
+                    if method == "pane.process_info":
+                        reply["process_info"]["foreground_processes"].append(dict(pid=335, name="less"))
+                    return reply
+
+                server.reply = with_pager
+                phone.send("term.open", id=TID, cols=48, rows=30)
+                token = phone.get("term.frame")["program"]
+                phone.send("term.key", id=TID, n=1, key="enter", program=token)
+                self.assertFalse(phone.get("term.echo").get("dropped"))
+                server.reply = original
+                phone.send("term.key", id=TID, n=2, key="enter", program=token)
+                self.assertTrue(phone.get("term.echo").get("dropped"))
+                self.assertEqual([p["text"] for _, p, _ in server.effects], ["\r"])
+
+    def test_lost_batch_reply_leaves_every_member_unanswered(self):
+        with fixture(hold_launch="pane.send_text") as (phone, server):
+            self.open(phone)
+            original = server.reply
+
+            def lose_reply(method, params):
+                reply = original(method, params)
+                return None if method == "pane.send_text" and params["text"] == "end\r" else reply
+
+            server.reply = lose_reply
+            phone.send("term.text", id=TID, n=1, text="start")
+            self.assertTrue(server.entered.wait(2))
+            phone.send("term.text", id=TID, n=2, text="end")
+            phone.send("term.key", id=TID, n=3, key="enter")
+            phone.send("term.scroll", id=TID, direction="up", lines=1)
+            phone.send("term.key", id=TID, n=4, key="tab")
+            phone.ping()
+            server.allow.set()
+            self.assertEqual(phone.get("term.closed")["code"], "input_failed")
+            echoes = [(m["n"], bool(m.get("dropped"))) for _, m in phone.received if m["type"] == "term.echo"]
+            self.assertEqual(echoes, [(1, False), (4, True)])
+            self.assertEqual([p["text"] for _, p, _ in server.effects], ["start", "end\r"])
+
     def test_addressed_newline(self):
         for agent, text in (("claude", "\n"), ("agy", "\n\n")):
             with self.subTest(agent=agent), fixture(panes={TID: pane(TID, agent)}) as (phone, server):

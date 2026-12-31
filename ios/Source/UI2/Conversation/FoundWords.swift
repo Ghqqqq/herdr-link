@@ -42,7 +42,7 @@ enum FoundWords {
                     if found == nil, code.isCut, first(words, in: code.source) != nil { found = code.whole }
                 case .table(let table):
                     if table.header.contains(where: has) || table.rows.contains(where: { $0.contains(where: has) }) { return true }
-                    if found == nil, let source = table.source, first(words, in: source) != nil { found = table.whole }
+                    if found == nil, first(words, in: table.full.text) != nil { found = table.whole }
                 case .rule: break
                 }
                 return false
@@ -84,7 +84,7 @@ extension CodeText {
 }
 
 extension TableText {
-    var whole: Reading { Reading(title: "表格", kind: .table(source ?? Self.plain([header] + rows))) }
+    var whole: Reading { Reading(title: "表格", kind: .table(self)) }
 }
 
 private struct WordsMark: ViewModifier {

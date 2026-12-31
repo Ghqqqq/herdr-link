@@ -4,9 +4,20 @@ import Foundation
 /// the signs of Markdown and nothing else. When a single letter is missing, or
 /// in doubt, the card shows the text as it was written. Pure, tested.
 enum PlanPage {
+    private static let verdicts = PrivateCache<(source: String, exact: Bool)>("plan-verdicts", limit: 32)
+
+    static func cached(_ source: String) -> Bool? {
+        guard let hit = verdicts[source], hit.source.utf8.elementsEqual(source.utf8) else { return nil }
+        return hit.exact
+    }
+
     static func isExact(_ source: String) -> Bool {
-        let page = MarkdownPages.page(source, exact: true)
-        return !page.isCut && lines(words(page.blocks)) == lines(bare(source))
+        let epoch = Purge.epoch
+        if let hit = cached(source) { return hit }
+        let page = MarkdownPages.page(source, since: epoch, exact: true)
+        let exact = !page.isCut && lines(words(page.blocks)) == lines(bare(source))
+        verdicts.keep((source, exact), for: source, since: epoch)
+        return exact
     }
 
     /// Without blanks, but line by line: a break can end a command.
@@ -29,6 +40,16 @@ enum PlanPage {
         }.joined(separator: "\n")
     }
 
+    private static let language = #/[A-Za-z0-9+#._-]{0,24}/#
+    private static let listSign = #/(?:[-*+]|\d{1,9}[.)])\s+/#
+    private static let quote = #/>(?: ?[^\s>].*)?/#
+    private static let divider = #/\s*\|?\s*:?-+:?\s*(\|\s*:?-+:?\s*)*\|?\s*/#
+    private static let rule = #/([-*_=])[ ]*(\1[ ]*){2,}/#
+    private static let heading = #/\#{1,6}\s+/#
+    private static let tailSign = #/\s+\#+$/#
+    private static let itemSign = #/([-*+]|(\d{1,9})[.)])\s+(\[[ xX]\]\s+)?/#
+    private static let bold = #/(^|[\s\p{Script=Han}：，。；、（(])\*\*([\p{L}\p{N}\x{E000}“「（(](?:[^*\/\\$=|;&<>"']*[^\s*\/\\$=|;&<>"'])?)\*\*(?=$|[\s\p{Script=Han}：，。；、）]|[):,.;!?！？](?:$|[\s\p{Script=Han}]))/#
+
     /// The source without the signs that were certainly meant as Markdown. It
     /// takes away too little rather than too much: what stays makes a difference.
     static func bare(_ source: String) -> String {
@@ -48,7 +69,7 @@ enum PlanPage {
                 let width = body.prefix { $0 == mark }.count, info = body.dropFirst(width).trimmingCharacters(in: .whitespaces)
                 if width >= 3, mark == "~" || !info.contains("`") {
                     fence = (mark, width)
-                    if info.wholeMatch(of: #/[A-Za-z0-9+#._-]{0,24}/#) == nil { result.append(info) }
+                    if info.wholeMatch(of: language) == nil { result.append(info) }
                     continue
                 }
             }
@@ -57,9 +78,9 @@ enum PlanPage {
             let indent = width(of: line)
             if !body.isEmpty { while let last = lists.last, indent < last { lists.removeLast() } }
             let isCode = indent >= (lists.last ?? 0) + 4 || index > 0 && lines[index - 1].hasSuffix("\\")
-            if !isCode, let sign = body.prefixMatch(of: #/(?:[-*+]|\d{1,9}[.)])\s+/#) { lists.append(indent + sign.output.count) }
+            if !isCode, let sign = body.prefixMatch(of: listSign) { lists.append(indent + sign.output.count) }
             // Only the simplest quotes. In others the signs belong to what is quoted.
-            let isOdd = body.first == ">" && body.wholeMatch(of: #/>(?: ?[^\s>].*)?/#) == nil
+            let isOdd = body.first == ">" && body.wholeMatch(of: quote) == nil
             if isCode || isOdd { result.append(body); continue }
             if isTable, !body.contains("|") { isTable = false }
             let isHeader = !isTable && body.contains("|") && index + 1 < lines.count && isDivider(lines[index + 1])
@@ -76,17 +97,17 @@ enum PlanPage {
     }
 
     private static func isDivider(_ line: String) -> Bool {
-        line.contains("|") && line.contains("-") && line.wholeMatch(of: #/\s*\|?\s*:?-+:?\s*(\|\s*:?-+:?\s*)*\|?\s*/#) != nil
+        line.contains("|") && line.contains("-") && line.wholeMatch(of: divider) != nil
     }
 
     private static func plain(_ line: String) -> String {
         var line = Substring(line)
         while line.first == ">" { line = line.dropFirst().drop { $0 == " " } }
-        if line.wholeMatch(of: #/([-*_=])[ ]*(\1[ ]*){2,}/#) != nil { return "" }
-        if let head = line.prefixMatch(of: #/\#{1,6}\s+/#) {
+        if line.wholeMatch(of: rule) != nil { return "" }
+        if let head = line.prefixMatch(of: heading) {
             line = line[head.range.upperBound...]
-            if let tail = line.firstMatch(of: #/\s+\#+$/#) { line = line[..<tail.range.lowerBound] }
-        } else if let item = line.prefixMatch(of: #/([-*+]|(\d{1,9})[.)])\s+(\[[ xX]\]\s+)?/#) {
+            if let tail = line.firstMatch(of: tailSign) { line = line[..<tail.range.lowerBound] }
+        } else if let item = line.prefixMatch(of: itemSign) {
             return (item.output.2.map { String(Int($0) ?? 0) } ?? "") + " " + inline(String(line[item.range.upperBound...]), isItem: true)
         }
         return inline(String(line))
@@ -95,6 +116,7 @@ enum PlanPage {
     /// Bold words and code. Signs inside of code stay. A single star is never
     /// taken for Markdown, because it can be a file pattern: “*.db*”.
     private static func inline(_ text: String, isItem: Bool = false) -> String {
+        if !text.unicodeScalars.contains("`"), !text.unicodeScalars.contains("*"), !text.unicodeScalars.contains("\u{E000}") { return text }
         var result = "", codes: [String] = [], rest = Substring(text)
         while let open = rest.firstIndex(of: "`") {
             let after = rest[open...].drop { $0 == "`" }, mark = rest[open..<after.startIndex]
@@ -105,7 +127,6 @@ enum PlanPage {
         }
         // Words between words. A lone “**prod**” in a line can be a file pattern. A
         // phrase, a word with a colon and the beginning of a list item can not.
-        let bold = #/(^|[\s\p{Script=Han}：，。；、（(])\*\*([\p{L}\p{N}\x{E000}“「（(](?:[^*\/\\$=|;&<>"']*[^\s*\/\\$=|;&<>"'])?)\*\*(?=$|[\s\p{Script=Han}：，。；、）]|[):,.;!?！？](?:$|[\s\p{Script=Han}]))/#
         let source = result + rest
         let plain = source.replacing(bold) { match in
             let words = match.output.2

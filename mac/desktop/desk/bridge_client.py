@@ -33,6 +33,7 @@ class Ticket:
 
     def _unsent(self):
         self.message = "操作已过期或连接中断，未发送。"
+        self.code = "unsent"
         self.state = "rejected"
 
     def _unknown(self):
@@ -75,6 +76,7 @@ class BridgeClient:
     _whole = _all = False       # wanted, and open: the conversation itself and not only its workers
     _talk = None
     _page = None
+    _features = frozenset()
 
     def __init__(self, bridge: Path | None = None, state: Path | None = None):
         self._env = os.environ.copy()
@@ -87,7 +89,8 @@ class BridgeClient:
         self.sessions: list[dict] = []
         self.usage: list[dict] = []
         self._view = (None, [], None)
-        self._latest = (0, [], [], self._view, None)
+        self.features = frozenset()
+        self._latest = (0, [], [], self._view, None, self.features)
         self._notified = False
         self._conn = 0
         self._wanted = None
@@ -117,7 +120,7 @@ class BridgeClient:
         # The supervisor coalesces updates until this point. A concurrent
         # publication after the reset sends another wakeup.
         self._notified = False
-        self._conn, self.sessions, self.usage, self._view, self._talk = self._latest
+        self._conn, self.sessions, self.usage, self._view, self._talk, self.features = self._latest
         self.online = bool(self._conn)
         return True
 
@@ -169,8 +172,8 @@ class BridgeClient:
             return Ticket("rejected", "操作无效，请检查内容后重试。")
         return self._action("launch", kind=kind, ref=ref, text=text, access=access)
 
-    def rename(self, tid, title) -> Ticket:
-        return self._action("rename", id=tid, title=title)
+    def rename(self, tid, title, *, agent=None, key=None) -> Ticket:
+        return self._action("rename", id=tid, title=title, agent=agent, key=key)
 
     def close(self):
         if not self._closed:
@@ -195,7 +198,7 @@ class BridgeClient:
             talk = dict(id=self._watch, gen=self._gen, items=self._items, turn=self._turn, lines=self._lines,
                         more=self._more, none=self._missing and self._reason)
         self._latest = (conn if self._live else 0, self._sessions, self._usage,
-                        (self._watch, self._items, self._crew), talk)
+                        (self._watch, self._items, self._crew), talk, self._features)
         self._notify()
 
     def _reset(self, tid=None):
@@ -269,7 +272,7 @@ class BridgeClient:
             ticket.state = "done" if status == "delivered" else status
             del self._pending[key]
         elif kind == "welcome":
-            pass
+            self._features = frozenset(msg.get("features") or ())
         elif not self._watch or msg.get("id") != self._watch:
             return
         elif kind == "crew":
@@ -432,6 +435,7 @@ class BridgeClient:
 
     def _disconnect(self):
         self._live = False
+        self._features = frozenset()
         self._sessions = _without_prompts(self._sessions)
         self._reset()
         for key, entry in self._pending.items():

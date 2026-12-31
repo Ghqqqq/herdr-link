@@ -1,15 +1,14 @@
 import Darwin
 import Foundation
 
-/// What the phone itself knows about its way to the Mac. Tells “Tailscale is
-/// off here” from “the Mac does not answer”, which nobody can guess otherwise.
+/// Local interface addresses suggest what to check. They cannot prove connectivity.
 /// Reads the addresses of the phone, sends nothing.
 enum PhoneNetwork: Equatable {
     /// Neither Wi-Fi nor mobile data.
     case offline
     /// Online, but Tailscale has no address on this phone.
     case noTailscale
-    /// Tailscale is on. Its address on this phone.
+    /// A tunnel has an address in the expected range.
     case ready(String)
 
     struct Address: Equatable {

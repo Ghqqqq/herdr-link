@@ -25,6 +25,8 @@ Lines of JSON, UTF-8, at most 4 KiB from a client.
 
 The socket also accepts the two install actions below. Everything else, `quit` included, is ignored on the socket. Every action goes through the same queue and the same checks as those from stdin. No action has an answer of its own: the next state is the answer. The state holds the names and private addresses of the user's own devices: it goes to this socket and stdout only, never to `status.json` (that file stays as it is), a log or an error text.
 
+Only the menu app's private stdin pipe accepts `{"action":"network.proxyChanged"}`. The app sends this hint when macOS reports a proxy change or wakes from sleep. The host waits for one second of quiet before queuing a single refresh. The hint carries no addresses or settings and never changes the saved policy.
+
 ## One phone with two identities
 
 `chosen` remains the primary StableID selected on the Mac. The phone can also authorise its built-in Tailscale node from the primary connection as described in [protocol §15](protocol-v2.md#15-a-second-identity-of-the-same-phone). The private state adds `second`, either `null` or an object such as `{"id":"nSecond","name":"Example phone","online":true}`. When the saved node is missing from the current eligible peers its name is empty and `online` is false. Show the ID as well as the name for review. To remove that entry, send `{"action":"second.remove","id":"nSecond"}`. A failed save leaves the current grant in place and sets `info`.
@@ -45,7 +47,11 @@ The socket also accepts the two install actions below. Everything else, `quit` i
 
 ### Choosing a policy
 
-**System is the default.** The host uses ordinary macOS routing for UDP, the proxy lookup supplied by the menu app and Tailscale's own home selection. It runs no extra mixed-policy checks in this mode. Both network actions work while the phone is offline. Neither requires restarting the host, signing in again or editing macOS or Clash settings.
+**System is the default.** The host uses ordinary macOS routing for UDP, local proxy settings for TCP and Tailscale's own home selection. It runs no extra mixed-policy checks in this mode. Both network actions work while the phone is offline. Neither requires restarting the host, signing in again or editing macOS or Clash settings.
+
+The menu app supplies the initial HTTP and HTTPS settings. In both policies the host rereads macOS settings in the background on a proxy hint. Only explicitly enabled proxies on `localhost`, `127.0.0.1` or `::1` with a valid port qualify. Disabling a proxy clears that lookup. Exclusions and bootstrap DNS stay direct. The change applies to new dials and leaves working connections and UDP sockets alone.
+
+If a read fails or times out, the host keeps the last good settings and retries after pauses of 1, 3, 10 and 30 seconds, then 60 seconds between attempts. A newer hint cancels the pending retry and starts a fresh read. A successful read or host shutdown stops the retry timer.
 
 The host saves the choice in `iphone-net/network.json` by replacing the whole file atomically with a private file (0600). Only a valid, owner-only `{"policy":"mixed"}` opts in at launch. Missing, damaged, unknown or unsafe files select system. `network.system` stores `{"policy":"system"}`. If a write fails, `info` reports the failure. A new mixed choice requires a successful save. Returning to system takes effect even if the save fails, in which case the previous file may still apply at the next launch.
 
@@ -53,7 +59,7 @@ The last action in the control queue wins. Repeating the current choice leaves t
 
 ### Mixed policy
 
-With a working local proxy and physical UDP the usual combination is `policy=mixed`, `via=proxy`, `udp=bound`. The menu app passes enabled loopback proxies at launch. In mixed mode the host rereads those settings on a live opt-in, major link changes and once a minute.
+With a working local proxy and physical UDP the usual combination is `policy=mixed`, `via=proxy`, `udp=bound`. The host also rereads proxy settings on a live opt-in, a major link change or a return to system routing. A proxy hint cancels stale trials and rechecks TCP immediately after the refresh. The existing one-minute retry uses the latest settings without polling macOS.
 
 On activation, on startup with a saved mixed choice and on major network changes two checks run in parallel with a three-second budget. During a live switch the choice may already say `mixed` while `udp` still says `system`.
 
@@ -131,6 +137,10 @@ If the control socket is unavailable after an installation, use the installer ro
 ## The menu bar item
 
 Icon and tooltip as today. A click opens a menu, not a window: one line with the state in words; 在 Herdr 里打开; 暂停接入 or 继续接入 (only when a phone is chosen); 登录 Tailscale… (only when it is needed, opens the browser); 退出. 在 Herdr 里打开 brings Ghostty to the front and runs `/opt/homebrew/bin/python3 -I ~/.config/herdr/desk/desk.py phone`, which shows the home with this page.
+
+The menu and the home’s 手机 page can read `~/.config/herdr/desk-state/iphone-signature.json`. It contains only `{"expiry":1893456000}`, in Unix seconds, from the last confirmed iPhone installation or rollback on this Mac. A Mac install also picks up an existing dated receipt from the checkout. Ignore missing or unreadable data. Show one quiet line when 48 hours or less remain, including after expiry. Above 24 hours the menu says “iPhone 签名还剩 1 天”. At 24 hours it switches to hours. No notification or polling is needed. From the original checkout, `release/sign-iphone.py --status --json` returns the same field, or `{"expiry":null}` if no receipt is readable.
+
+Only choosing 续签并安装 opens the original checkout’s `release/renew-iphone.command` in Terminal. This runs `--when-near` once. The command prepares the signed build and waits up to an hour for the one paired iPhone over Wi-Fi or USB, unlocked and with the app fully closed. This local workflow adds no host control actions or phone protocol fields.
 
 ## What the page must be able to do
 

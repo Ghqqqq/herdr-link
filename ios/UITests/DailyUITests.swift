@@ -197,6 +197,19 @@ final class DailyUITests: WalkCase {
         XCTAssertTrue(app.keyboards.firstMatch.disappears(within: 3), "The card needs the room")
     }
 
+    func testSkillWithNoHintWaitsInTheEditor() {
+        host.commands = [["name": "/check", "source": "skill", "hint": ""]]
+        open()
+        type("/ch")
+        XCTAssertTrue(command("/check").appears(within: 3))
+        command("/check").tap()
+        until("Room for the task") { self.draft == "/check " }
+        XCTAssertEqual(host.sent, [])
+        item("draft").enter("docs")
+        tap("send")
+        until("Sent with the task") { self.host.sent == ["/check docs"] }
+    }
+
     func testSearchInTheExplanationAndAnArgument() {
         open()
         type("/")
@@ -471,6 +484,19 @@ final class DailyUITests: WalkCase {
     // MARK: 常用语
 
     private static let phrases = ["-phrases", "(\"继续\",\"跑一遍测试\")"]
+
+    func testHoldAPhraseToKeepWriting() {
+        open(Self.phrases[0], Self.phrases[1])
+        wait("phrase-继续").press(forDuration: 1)
+        let insert = app.buttons["放进输入框"]
+        XCTAssertTrue(insert.appears(within: 3))
+        insert.tap()
+        until("The phrase stays editable") { self.draft == "继续" }
+        wait("dismissKeyboard")
+        item("draft").enter(" A")
+        XCTAssertEqual(draft, "继续 A")
+        XCTAssertEqual(host.sent, [])
+    }
 
     func testOneTapSaysTheUsual() {
         open(Self.phrases[0], Self.phrases[1])

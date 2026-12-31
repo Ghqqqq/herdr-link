@@ -60,6 +60,10 @@ final class LinkTimer {
     deinit { monitor?.cancel() }
 }
 
+extension FeedRequest {
+    var opening: PhoneMessage { PhoneMessage(type: "feed.open", id: id, gen: gen, cursor: cursor, limit: limit) }
+}
+
 @MainActor @Observable final class Connection {
     private let clock: LinkClock
     private let path: LinkPath
@@ -129,6 +133,11 @@ final class LinkTimer {
     private var probes: [Int64: Date] = [:]
     private var sequence: Int64 = 0
     private var foregroundProbe: Int64?
+    enum Wait { case connecting, checking, sessions }
+    private(set) var visibleWait: Wait?
+    @ObservationIgnored private var pendingWait: Wait?
+    @ObservationIgnored private var reveal: LinkTimer?
+    var hasFreshInbox: () -> Bool = { false }
     private var route = AppStore.Route(kind: .unknown, rtt: 0)
     /// A message that waits for files still goes out after the phone locks.
     var carries: () -> Bool = { false }
@@ -140,7 +149,7 @@ final class LinkTimer {
     var isConnected: Bool { online }
     var isDialing: Bool { handshake != nil && socket != nil }
     /// The app is on its way to the front. The line is asked already, and nothing else happens yet.
-    private var isComing: Bool { cameAt != nil }
+    var isComing: Bool { cameAt != nil }
     private var cameAt: Date?
     private static let beat: TimeInterval = 10
     /// Behind other apps, where nobody looks at the delay and every word costs power.
@@ -153,6 +162,7 @@ final class LinkTimer {
     var lost: ((Int?) -> Bool)?
     var tunnelRoute: TunnelRoute? { socket?.tunnelRoute }
     var hello: () -> FeedRequest? = { nil }
+    var returningFeed: (() -> FeedRequest?)?
     var changed: ((AppStore.Link) -> Void)?
     var established: (() -> Void)?
     var connected: (() -> Void)?
@@ -201,10 +211,10 @@ final class LinkTimer {
         firstRefusal = nil
         refused = false
         herdrStaleSince = nil
-        route = .init(kind: .unknown, rtt: 0)
         grace = nil
         resetRetry()
         detach()
+        show(nil)
         changed?(.none)
     }
 
@@ -226,6 +236,7 @@ final class LinkTimer {
         switch phase {
         case .background:
             foreground = false
+            show(nil)
             resetRetry()
             clearProbes()
             cameAt = nil
@@ -262,9 +273,29 @@ final class LinkTimer {
     /// Whenever more may go out than a moment ago, everything that waited for it is looked at again:
     /// an answer that came too early, a file that arrived meanwhile, a timer that ran out.
     private func settle() {
+        if online, foreground || isComing {
+            if foregroundProbe != nil { show(.checking) }
+            else { show(hasFreshInbox() || waitingForHerdr ? nil : .sessions) }
+        }
         let before = settled
         settled = level
         if settled > before { connected?() }
+    }
+
+    /// One delay for a continuous wait, even across a lost probe, a dial and welcome.
+    private func show(_ wait: Wait?) {
+        guard pendingWait != wait else { return }
+        pendingWait = wait
+        if wait == nil || visibleWait != nil {
+            reveal = nil
+            if visibleWait != wait { visibleWait = wait }
+        } else if reveal == nil {
+            reveal = clock.after(0.4) { [weak self] in
+                guard let self else { return }
+                self.reveal = nil
+                self.visibleWait = self.pendingWait
+            }
+        }
     }
 
     /// Behind other apps: for as long as the app runs there, or for a moment.
@@ -302,6 +333,7 @@ final class LinkTimer {
     }
 
     private func showConnecting() {
+        if foreground || isComing { show(.connecting) }
         guard !refused, since == nil else { return }
         let start = clock.now
         since = start
@@ -367,6 +399,7 @@ final class LinkTimer {
         case "pong":
             guard let t = event.t, let start = probes[t] else { return }
             let rtt = clock.now.timeIntervalSince(start) * 1000
+            let returning = isComing && foregroundProbe != nil
             if let expected = foregroundProbe {
                 // An old answer says nothing about the line of today.
                 guard t == expected else { probes[t] = nil; return }
@@ -377,9 +410,16 @@ final class LinkTimer {
             probes.removeAll()
             deadline = nil
             if !waitingForHerdr { changed?(.online(route)) }
+            // During the system's short grace the pong can precede .active without granting writes.
+            if returning, !isUnsure, let request = returningFeed?() { socket?.write(request.opening) }
             settle()
         default: received?(event)
         }
+    }
+
+    // Release an existing subscription even during a probe or the grace period before detaching.
+    func closeFeed(_ id: SessionID) {
+        socket?.write(PhoneMessage(type: "feed.close", id: id))
     }
 
     @discardableResult func send(_ command: PhoneMessage, ping: Bool = false) -> Bool {
@@ -439,6 +479,7 @@ final class LinkTimer {
     private func detach() {
         handshake = nil
         clearProbes()
+        route = .init(kind: .unknown, rtt: 0)
         let old = socket
         socket = nil
         online = false
@@ -467,6 +508,7 @@ final class LinkTimer {
             changed?(.refused("这部设备未获授权，请在 Mac 上重新允许连接"))
         }
         if refused {
+            show(nil)
             resetRetry()
             if foreground || isComing { reconnect = clock.after(60) { [weak self] in self?.connect() } }
             return

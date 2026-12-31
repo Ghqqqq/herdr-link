@@ -2,7 +2,7 @@
 from paint import (BG, CARD, SEL, INK, DIM, QUIET, BLUE, MINT, PEACH, LILAC, GOLD,
                    TONES, TINT, HUES, MARKS, width, fit, RULE)
 from runtime import compact, clean, project, word, KEYS, NAMES
-from accounts import Accounts, tag, number, weekly_only, pct, reset_text, windows
+from accounts import Accounts, tag, number, weekly_only, pct, reset_text, resumes, windows
 from frame import access,meter
 from phone_page import PhonePage
 from remote import Remote, DESCR, command, wrap
@@ -118,12 +118,17 @@ def compact_usage(c,d,x,y,w):
     c.key(x,y,"F",fit(hint+d.manager.summary(w-2-width(hint)),w-2),"refresh",tone=PEACH if d.manager.low() else MINT)
 
 def question(c, d, item, w, room):
-    from layout import LEVELS, request
+    from layout import LEVELS, plan_offer, request
     prompt = item["prompt"]
-    if w >= 26 and room > 0 and not d.cramped and prompt and prompt.get("freeText") is True:
+    if w >= 26 and room > 0 and not d.cramped and prompt and (prompt.get("freeText") is True or prompt["kind"] == "plan"):
         block = request(d, item, w, True, LEVELS[-1], " ", write_only=True)
         if len(block.rows) <= room:
-            return block
+            return block if prompt.get("freeText") is True else None
+        if c.w >= 32:
+            c.plan_offer = plan_offer(d, item)
+
+def plan_key(c, step):
+    return [("L 看计划" if step >= 9 else "L 计划" if step >= 7 else "L 看", "plan", INK)] if c.plan_offer else []
 
 def paint_question(c, block, x, y, item):
     from layout import paint_block
@@ -204,7 +209,9 @@ def duo(c,d,cut):
         if not rows and d.manager.refreshing:c.put(rx,r+1,"正在刷新",DIM)
         for i,(account,name,remain) in enumerate(rows[:bottom-r-1]):
             short=account["active"] and d.manager.short(account,name,remain)
-            at=c.right(rx+rw,r+1+i,f"5 小时 {short[0]}%" if short else d.manager.updated(account),PEACH if short else DIM)
+            status=f"5 小时 {short[0]}%" if short else d.manager.updated(account)
+            if short and short[1] and rw>=34:status+=" "+resumes(short[1])
+            at=c.right(rx+rw,r+1+i,status,PEACH if short else DIM)
             at=c.right(at-1,r+1+i,pct(remain) if remain is not None else "—",INK)
             end_at=c.put(rx,r+1+i,name,MINT if account["active"] else DIM,n=at-rx-1)
             meter(c,end_at+1,r+1+i,at-end_at-2,remain)
@@ -212,7 +219,7 @@ def duo(c,d,cut):
     else:
         compact_usage(c,d,rx,r if r<bottom else heading,rw)
     if h>=20:c.put(1,h-2,"─"*(w-2),RULE)
-    for lo,hi,menu in [(1,cut-1,[("U 账号","accounts",MINT),("M 远控","remote",LILAC)]),(cut+2,w-1,[("O 项目","folders",BLUE),*[(", 设置","settings",DIM)]*(w-cut>=26),("? 帮助","help",DIM)])]:
+    for lo,hi,menu in [(1,cut-1,plan_key(c,(cut-2)//3)+[("U 账号","accounts",MINT),("M 远控","remote",LILAC)]),(cut+2,w-1,[("O 项目","folders",BLUE),*[(", 设置","settings",DIM)]*(w-cut>=26),("? 帮助","help",DIM)])]:
         for j,(label,k,tone) in enumerate(menu):
             step=(hi-lo)//len(menu);xx=lo+step*j
             c.bar(xx,h-1,step-1,1,CARD,k)
@@ -220,7 +227,7 @@ def duo(c,d,cut):
 
 
 def home(c,d):
-    from layout import LATER, place_name
+    from layout import LATER, place_name, tail
     w,h=c.w,c.h
     if d.trouble:
         c.put(1,0,fit(d.trouble,w-13),QUIET)
@@ -252,13 +259,16 @@ def home(c,d):
         a=right
     y=1+size
     if d.renaming:
-        text(c,y,"命名 "+fit(d.draft,w-19)+"▏",MINT);end(c,y," ↵ 保存 ","save")
+        text(c,y,"命名 "+tail(d.draft,w-19)+"▏",MINT);end(c,y," ↵ 保存 ","save")
         text(c,y+2,"输入名称后回车 · Esc 取消" if d.rename_target() else "这个会话已经关闭 · Esc 结束",DIM)
         end(c,h-1," Esc 取消 ","esc")
         return
     if d.filtering() or d.find:
-        done=" Tab 停在这里 " if d.find and d.query and w>=46 else ""
-        text(c,y,fit("搜索 "+d.query+("▏" if d.find else "") if d.find or d.query else "已筛选",w-14-width(done)),MINT);end(c,y," Esc 全部 ","clear")
+        done=(" Tab 停在这里 " if w>=46 else " Tab 完成 ") if d.find and d.query else ""
+        prefix="搜索 " if w>=40 else "/ "
+        cursor="▏" if d.find else ""
+        query=tail(d.query,w-13-width(done+prefix+cursor))
+        text(c,y,prefix+query+cursor if d.find or d.query else "已筛选",MINT);end(c,y," Esc 全部 ","clear")
         if done:c.button(w-12-width(done),y,done,"found",INK,CARD)
     else:
         at=c.put(1,y,"会话 "+str(len(d.rows)),INK)+2
@@ -302,7 +312,8 @@ def home(c,d):
         paint_question(c,block,1,y+min(count,len(items)-d.first),items[idx])
     elif bottom-y-len(items)>=4 and not d.find and bottom==h-2:
         text(c,h-5,"数字切回 · Ctrl+B 后按回车返回首页" if w>=40 else "Ctrl+B 回车返回首页",QUIET)
-    buttons(c,h-1,[("U 账号","accounts",MINT),("M 远控","remote",LILAC),("O 项目","folders",BLUE),*[(", 设置","settings",DIM)]*(w>=37),("? 帮助","help",DIM)])
+    menu=[("U 账号","accounts",MINT),("M 远控","remote",LILAC),("O 项目","folders",BLUE),*[(", 设置","settings",DIM)]*(w>=37),("? 帮助","help",DIM)]
+    buttons(c,h-1,plan_key(c,(w-2)//(len(menu)+1))+menu)
 def quota(c,page):
     w=c.w;h=c.h
     title(c,"账号与用量")

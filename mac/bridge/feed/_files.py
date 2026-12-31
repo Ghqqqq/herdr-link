@@ -42,19 +42,38 @@ def stream(path):
     return zstd.open(path, "rb") if path.suffix == ".zst" else path.open("rb")
 
 
+def header_record(file, agent):
+    line = file.readline(BLOCK * 16)
+    if not line.endswith(b"\n"):
+        if agent != "claude" or len(line) < BLOCK * 16:
+            return None
+        # A first prompt can contain a 32 MiB picture in base64. Parse
+        # the complete JSON structure without materializing its long strings.
+        from ._large import _scan_json_line
+        start = file.tell() - len(line)
+        scanned = _scan_json_line(file.fileno(), start, 48 * 1024 * 1024, header=line)
+        if not scanned:
+            return None
+        length, _, row, marker, _ = scanned
+        file.seek(start + length)
+        sid = row.get("sessionId")
+        if isinstance(sid, str) and sid.startswith(marker):
+            return None
+        return row
+    try:
+        row = json.loads(line)
+    except (ValueError, RecursionError):
+        return {}
+    return row if isinstance(row, dict) else {}
+
+
 def metadata(path, agent):
     # Claude may begin with bookkeeping records. Codex puts session_meta first.
     with stream(path) as file:
         for _ in range(32):
-            line = file.readline(BLOCK * 16)
-            if not line.endswith(b"\n"):
+            row = header_record(file, agent)
+            if row is None:
                 break
-            try:
-                row = json.loads(line)
-            except (ValueError, RecursionError):
-                continue
-            if not isinstance(row, dict):
-                continue
             if agent == "claude":
                 if row.get("sessionId"):
                     return row["sessionId"], None

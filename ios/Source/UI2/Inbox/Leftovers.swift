@@ -39,8 +39,79 @@ enum LeftoverWords {
 
     /// Where it can go: into the draft of an assistant, never into a terminal. Pure, tested.
     static func targets(_ sessions: [SessionCard], for leftover: Leftover) -> [SessionCard] {
-        sessions.filter { $0.agent != .shell && $0.unsupportedAgent != true && $0.id != leftover.id }
+        targets(sessions, except: leftover.id)
+    }
+
+    static func targets(_ sessions: [SessionCard], except id: SessionID) -> [SessionCard] {
+        sessions.filter { $0.canReceiveDraft && $0.id != id }
             .sorted { ($0.lastAt ?? $0.stateAt) > ($1.lastAt ?? $1.stateAt) }
+    }
+
+    /// An empty editor, or exactly the text the user agreed to append to.
+    @MainActor static func insert(_ text: String, into shown: SessionCard, on store: AppStore, appendingTo draft: String, files: [String] = []) -> Bool {
+        let id = shown.id
+        guard !text.isEmpty, shown.canReceiveDraft, isSame(shown, store.card(id)), store.canAddToDraft(id),
+              store.files(in: id).map(\.id) == files else { return false }
+        let chat = store.conversation(id)
+        guard chat.draft == draft else { return false }
+        chat.draft = draft.isEmpty ? text : draft + "\n" + text
+        return true
+    }
+}
+
+private struct DraftDestinations: View {
+    let targets: [SessionCard]
+    let choose: (SessionCard, String, [String]) -> Void
+    @Environment(AppModel.self) private var app
+
+    var body: some View {
+        ForEach(targets) { card in
+            let mac = app.store.of(card.id)
+            let draft = mac.drafts.contains(card.id) ? mac.conversation(card.id).draft : ""
+            let files = mac.files(in: card.id).map(\.id)
+            if draft.isEmpty && files.isEmpty {
+                Button { choose(card, "", []) } label: { label(card) }
+            } else {
+                Menu {
+                    Button(files.isEmpty ? "追加到已有草稿" : "放进已有附件的草稿", systemImage: "text.append") { choose(card, draft, files) }
+                } label: { label(card) }
+            }
+        }
+    }
+
+    @ViewBuilder private func label(_ card: SessionCard) -> some View {
+        Text(app.actions.title(card))
+        Text(Words.whole(card))
+    }
+}
+
+struct OtherSession: View {
+    let text: String
+    let from: SessionID
+    let hasFiles: Bool
+    @Environment(AppModel.self) private var app
+
+    var body: some View {
+        Menu {
+            let targets = LeftoverWords.targets(app.store.sessions, except: from)
+            if targets.isEmpty { Text("没有其他会话") }
+            DraftDestinations(targets: targets) { card, draft, files in
+                let store = app.store.of(card.id)
+                guard LeftoverWords.insert(text, into: card, on: store, appendingTo: draft, files: files) else {
+                    let changed = !LeftoverWords.isSame(card, store.card(card.id))
+                    app.toaster.show(changed ? "会话刚刚变了，没有放进去" : "请先处理那边的草稿或附件", in: .session)
+                    return
+                }
+                app.router.open(card.id)
+                app.router.wantsKeyboard = card.id
+                if hasFiles { app.toaster.show("只放入了文字，附件要重新选", in: .session) }
+            }
+        } label: {
+            Text("放进另一会话")
+            if hasFiles { Text("附件要重新选") }
+            Image(systemName: "arrow.right.doc")
+        }
+        .accessibilityIdentifier("otherSession")
     }
 }
 
@@ -122,11 +193,13 @@ struct LeftoverPanel: View {
             // What may have arrived is not offered for a second time.
             if !shown.isUncertain, !targets.isEmpty {
                 Menu {
-                    ForEach(targets) { card in
-                        Button { move(shown, to: card) } label: {
-                            Text(app.actions.title(card))
-                            Text(Words.place(card))
+                    DraftDestinations(targets: targets) { card, draft, files in
+                        guard app.store.conversation(card.id).draft == draft, app.store.files(in: card.id).map(\.id) == files,
+                              app.store.of(card.id).desk.reading[card.id] == nil else {
+                            problem = "草稿刚刚变了，请再看一眼。"
+                            return
                         }
+                        move(shown, to: card)
                     }
                 } label: { Text("放进别的会话") }
                     .menuStyle(.button).buttonStyle(.pill(.ink)).accessibilityIdentifier("leftoverMove")

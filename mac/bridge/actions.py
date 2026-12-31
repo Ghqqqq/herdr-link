@@ -5,6 +5,7 @@ from contextlib import AsyncExitStack
 import time
 
 import arbiter
+import codex_sessions
 import herdr
 import ledger
 import looks
@@ -33,10 +34,17 @@ async def cancel_waiters(*tasks):
 
 
 class Action(ScreenAction):
+    delayed = False  # Direct screen actions start immediately.
+
     async def execute(self, full=False):
         # The single SQLite thread serializes lookup and reservation. A
         # second request must not sit behind the whole first operation.
         self.driver = self.inbox.sessions.reserve(self)
+        # Includes old outbox entries arriving on a new connection. Use the
+        # same age at which an ordinary send gets its waiting notice.
+        self.delayed = self.kind == "send" and (
+            not self.received_online or self.data["madeAt"] < getattr(self.inbox.sessions, "online_at", 0)
+            or now() - self.data["madeAt"] >= 1500)
         # Before the first wait: it was written for what the window shows now.
         self.meant = self.kept = getattr(self.live(), "conversation", None) if self.data.get("when") else None
         self.began = time.monotonic()
@@ -165,13 +173,12 @@ class Action(ScreenAction):
             await self.take_turn(activity)
         if self.kind == "send":
             return await self.send_when_ready(activity)
-        if self.kind != "launch":
-            await activity.enter_async_context(arbiter.active(self.worker, self.tid))
+        if self.kind == "launch":
+            # A folder check must not hold the reference shared by all @focused launches.
+            return await self.launch(activity)
+        await activity.enter_async_context(arbiter.active(self.worker, self.tid))
         async with arbiter.hold(self.worker, self.tid):
             self.connected()
-            if self.kind == "launch":
-                await self.launch(activity)
-                return
             p = await self.worker.io(herdr.resolve, self.tid)
             self.connected()
             if self.kind == "stop" and self.requested_turn:
@@ -203,6 +210,7 @@ class Action(ScreenAction):
             if self.kind == "send":
                 self.check_time()
                 if self.data.get("when"):
+                    self.delayed = True
                     self.slot = turn
                     if held:
                         await self.tell_waiting(result(self.nonce, "pending", "waiting")["message"])
@@ -264,6 +272,24 @@ class Action(ScreenAction):
     def live(self):
         session = self.inbox.sessions.panes.get(self.tid)
         return session.driver if session else SCREEN
+
+    def check_window(self, initial, current, view):
+        """At each locked screen write. The same process can have resumed another conversation."""
+        if not self.delayed and (self.serial == self.worker.serial or now() - self.data["madeAt"] < 1500):
+            return
+        if not current["agent_session"] or current["kind"] not in ("codex", "agy"):
+            return
+        ref = herdr.session_ref(current)
+        if not ref or ref["kind"] != "id":
+            return
+        # Another conversation stops it. That nothing can be proved does not: most sessions are what they were.
+        if current["kind"] == "agy":
+            link = self.inbox.sessions.providers.get("agy")
+            pid = self.input_process and self.input_process[0]
+            seen = link._look(self.tid, pid, True) if link and type(pid) is int and pid > 1 else None
+            require(seen in (None, ref["value"]), "changed")
+        else:
+            require(codex_sessions.shows(current, ref["value"], view) is not False, "changed")
 
     def check_meant(self, p):
         """Hours can pass before a held message goes, and after /clear or /resume at the
@@ -334,6 +360,7 @@ class Action(ScreenAction):
                     return await self.send_when_ready(ready, self.initial)
             except WaitTurn:
                 require(self.untouched(), "busy")
+                self.delayed = True
                 await self.release_send()
                 if self.meant != self.kept:
                     self.meant = self.kept = await self.worker.persist("mean", self.nonce, self.meant)

@@ -25,6 +25,7 @@ struct PhoneMessage: Encodable, Equatable {
     /// Of a picture.
     var size: PictureSize?
     var worker: String?
+    var logRev: String?
     var nonce: String?
     var nonces: [String]?
     var text: String?
@@ -41,6 +42,8 @@ struct PhoneMessage: Encodable, Equatable {
     var folderKey: String?
     /// One of `folders`, instead of the three above.
     var folder: String?
+    /// Of a new folder.
+    var name: String?
     /// Old conversations: which ones to list, and the one that a launch goes on with.
     var query: String?
     var after: String?
@@ -85,6 +88,8 @@ struct PhoneMessage: Encodable, Equatable {
     var items: [Snag]?
     /// Asks for a body in pages. `after` names the next one.
     var page: Bool?
+    /// Enter is only for this foreground program.
+    var program: String?
 
     func encoded() -> String? {
         guard let data = try? file.map({ try JSONEncoder().encode($0) }) ?? JSONEncoder().encode(self), data.count <= 100 * 1024 else { return nil }
@@ -105,6 +110,7 @@ struct FilePut: Encodable, Equatable {
 // base64, so a frame callback never has to validate or decode a frame string.
 struct HostMessage: Decodable {
     var type: String
+    var build: MacBuild?
     var serverAt: Int64?
     var t: Int64?
     var sessions: [SessionCard]?
@@ -120,6 +126,9 @@ struct HostMessage: Decodable {
     /// Old conversations. They arrive under `items`, which is something else elsewhere.
     var chats: [PastChat]?
     var folders: [RecentFolder]?
+    var walk: FolderPage?
+    /// The one that was made.
+    var folder: FolderSpot?
     var after: String?
     var models: [EngineModel]?
     /// Of a session: in the answer to a question, and to a change.
@@ -162,6 +171,8 @@ struct HostMessage: Decodable {
     var run: CrewRun?
     var workers: [Worker]?
     var worker: String?
+    var logRev: String?
+    var unchanged: Bool?
     var log: [WorkerDetail.Entry]?
     var report: WorkerDetail.Report?
     var view: Int?
@@ -171,6 +182,7 @@ struct HostMessage: Decodable {
     var commands: [Command]?
     var screen: [String]?
     var draft: String?
+    var draftReadOnly: Bool?
     var canClose: Bool?
     // The wallpaper of the Mac. Without `jpeg` it is still the one with this stamp.
     var stamp: String?
@@ -186,6 +198,7 @@ struct HostMessage: Decodable {
     var from: BodyPage.Start?
     var tail: String?
     var cut: Bool?
+    var program: String?
 
     static func decode(_ text: String) -> Self? {
         guard text.utf8.count <= 2 * 1024 * 1024 else { return nil }
@@ -193,6 +206,7 @@ struct HostMessage: Decodable {
         var message = try? JSONDecoder().decode(Self.self, from: data)
         if message == nil || message?.type == "history" || message?.type == "look" { message = PastChat.page(data) ?? MacLook.answer(data) ?? message }
         if message == nil || message?.type == "folders" { message = RecentFolder.page(data) ?? message }
+        if message == nil || message?.type == "folders.list" { message = FolderPage.message(data) ?? message }
         if message?.type == "web.file.error" || message?.type == "feed.picture" { message?.fileReason = (try? JSONDecoder().decode(FileReason.self, from: data))?.reason }
         if message == nil || message?.type == "commands" { message = CommandsReply.message(data) ?? message }
         return message

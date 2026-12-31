@@ -179,7 +179,7 @@ final class SettingsUITests: WalkCase {
         settle()
         capture("settings-start-\(look)")
         tap("startBack")
-        says("start-claude", "Pebble 1 · medium，每次询问")
+        says("start-claude", "Pebble 1 · medium，按需询问")
         XCTAssertEqual(host.changes, ["claude.model=pebble", "claude.effort=medium", "claude.access=ask"])
         // The panel of a new task follows it.
         tap("panelDone")
@@ -187,7 +187,7 @@ final class SettingsUITests: WalkCase {
         tap("newTask")
         tap("agent-claude")
         says("engine", "Pebble 1 · medium")
-        says("access", "每次询问")
+        says("access", "按需询问")
     }
 
     func testEveryWayIsStillThere() {

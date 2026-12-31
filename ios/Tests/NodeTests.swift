@@ -65,7 +65,7 @@ private final class TestNode: NodeDriver {
         r.mac.inbox([r.rig.card()])
         try show(store, "0-off", ["开始设置"])
         r.phone.connectionWay = .builtIn
-        try show(store, "1-starting", ["登录 Tailscale", "用回 Tailscale App"], not: ["登录"])
+        try show(store, "1-starting", ["用回 Tailscale App"], not: ["登录"], step: "登录 Tailscale")
         r.driver.respond("signedOut")
         try show(store, "2-login", ["登录"], not: ["请 Mac 允许"])
         store.node.signIn()
@@ -86,7 +86,7 @@ private final class TestNode: NodeDriver {
     }
 
     /// The labels of all keys of the page, and a picture of it.
-    private func show(_ store: AppStore, _ name: String, _ keys: [String], not others: [String] = []) throws {
+    private func show(_ store: AppStore, _ name: String, _ keys: [String], not others: [String] = [], step: String? = nil) throws {
         let page = UIHostingController(rootView: NodeSignIn(store: store).padding(20).frame(width: 402).background(Tone.surface).environment(\.colorScheme, .dark))
         let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
         let window = UIWindow(windowScene: scene)
@@ -98,13 +98,16 @@ private final class TestNode: NodeDriver {
         window.layoutIfNeeded()
         RunLoop.main.run(until: Date().addingTimeInterval(0.3))
         var found: [String] = []
+        var labels: [String] = []
         func walk(_ element: NSObject) {
             if element.accessibilityTraits.contains(.button), let label = element.accessibilityLabel { found.append(label) }
+            if element.accessibilityTraits.contains(.staticText), let label = element.accessibilityLabel { labels.append(label) }
             for child in element.accessibilityElements as? [NSObject] ?? [] { walk(child) }
             if let view = element as? UIView { view.subviews.forEach(walk) }
         }
         walk(page.view)
         if !found.isEmpty {         // Without an assistive technology SwiftUI may build no elements.
+            if let step { XCTAssertTrue(labels.contains(step), "\(name): \(step) is not in \(labels)") }
             for key in keys { XCTAssertTrue(found.contains(key), "\(name): \(key) is not in \(found)") }
             for key in others { XCTAssertFalse(found.contains(key), "\(name): \(key)") }
         }
@@ -287,6 +290,28 @@ private final class TestNode: NodeDriver {
         XCTAssertFalse(r.ways.contains(.external))
     }
 
+    func testRefusalGuideTriesThePrimaryWhenTailscaleReturns() throws {
+        let r = NodeRig()
+        r.oldPath = false
+        let store = try r.make(known: true), app = AppModel(store: store, options: LaunchOptions([]))
+        r.driver.respond("running", id: r.id)
+        r.mac.closed?(403)
+        r.rig.clock.advance(1500)
+        r.mac.closed?(403)
+        guard case .refused = store.link else { return XCTFail("Expected two refusals") }
+        r.oldPath = true
+        r.rig.clock.advance(4000)
+        app.reconnect(store)
+        r.mac.closed?(403)
+        r.rig.clock.advance(4000)
+        app.reconnect(store)
+        XCTAssertEqual(r.ways.last, .external)
+        r.mac.emit(HostMessage(type: "welcome", features: ["node.allow"]))
+        XCTAssertEqual(store.usingWay, .external)
+        XCTAssertTrue(store.offersApproval)
+        XCTAssertNil(r.rig.disk.record?.embeddedID)
+    }
+
     func testTransientStatusFailureRecoversOnStablePathWithoutExternalVPN() throws {
         let r = NodeRig()
         r.oldPath = false
@@ -422,6 +447,30 @@ private final class TestNode: NodeDriver {
         XCTAssertEqual(b.usingWay, .builtIn)
         XCTAssertNil(a.node.owner)
         XCTAssertEqual(first.driver.actions.filter { $0 == .stop }.count, 1)
+    }
+
+    func testOpeningAnotherMacAfterSignInAsksForPermissionWithoutAnotherLogin() throws {
+        let r = NodeRig(), hub = NodeHub(r.driver)
+        let first = NodeOwner(clock: r.rig.clock, driver: hub.seat())
+        let store = try r.make(seat: hub.seat())
+        r.mac.emit(HostMessage(type: "welcome", features: ["node.allow"]))
+        first.start(grant: nil)
+        r.phone.connectionWay = .builtIn
+        r.driver.respond("signedOut")
+        r.driver.respond("signedOut")
+        first.signIn()
+        r.rig.clock.advance(2500)
+        XCTAssertTrue(store.node.sleeping)
+        r.driver.respond("running", id: r.id)
+        XCTAssertEqual(first.state, .permission)
+        try show(store, "after-login", [], not: ["登录"])
+        XCTAssertEqual(r.driver.actions.last, .start)
+        guard !r.driver.replies.isEmpty else { return XCTFail("Expected a shared login check") }
+        r.driver.respond("running", id: r.id)
+        XCTAssertEqual(r.driver.actions.filter { $0 == .login }.count, 1)
+        XCTAssertTrue(store.offersApproval)
+        XCTAssertTrue(r.mac.sent("node.allow").isEmpty)
+        try show(store, "needs-approval", ["请 Mac 允许"], not: ["登录"])
     }
 
     func testSleepingNodeRechecksPermissionAndStaysDuringLoginAndConsent() throws {

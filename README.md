@@ -13,6 +13,16 @@ there is no server in between.
 
 <a href="#on-the-phone">On the phone</a> &nbsp;·&nbsp; <a href="#on-the-mac">On the Mac</a> &nbsp;·&nbsp; <a href="#the-family">The family</a> &nbsp;·&nbsp; <a href="#how-it-fits-together">How it fits together</a> &nbsp;·&nbsp; <a href="#try-it">Try it</a> &nbsp;·&nbsp; <a href="README.zh-CN.md">中文</a>
 
+### Start here
+
+The interface is in Chinese. A free Apple signature usually needs renewing every seven days.
+New tasks default to 完全放行 (full access, including disabling the Codex sandbox). Choose 每次询问 to use the Mac’s approval settings.
+
+- **Offline demo** · [Run the simulator](#try-it), tap 先看演示 and open a conversation. No Mac connection is needed.
+- **First Mac** · Run `release/check_mac.zsh` from the repository root, then [build and install](#try-it). In Herdr press Ctrl+B, then Enter for Home. Open 手机 and allow your phone.
+- **Second Mac** · Repeat the check and setup there with the same Tailscale account. On the phone choose 设置 → 添加一台 Mac, paste that Mac’s address, tap 添加, give it a name and tap 好.
+- **Update** · Keep using the phone during the Mac build. [Pause only the Mac being installed](#try-it). On the original signing Mac, [wait for the iPhone over Wi-Fi](release/README.md#iphone) with `release/sign-iphone.py --when-near`.
+
 ## On the phone
 
 <table>
@@ -164,6 +174,7 @@ open ios/HerdrLink.xcodeproj
 
 Run HerdrLink on the simulator and tap “先看演示”.
 
+For a read-only list of missing tools and setup commands, run `release/check_mac.zsh`.
 On an Apple silicon Mac with macOS 14 or later, open Xcode once and select its
 command line tools. Use Herdr 0.9.5 and Python 3.14 or later in
 `/opt/homebrew/bin` (`brew install python`). Extract the Go 1.27.5 darwin-arm64
@@ -171,15 +182,24 @@ archive into `.toolchain/` so `.toolchain/go/bin/go version` works.
 Ghostty 1.2 or later is optional.
 
 Open a Herdr workspace with a zsh login shell. Sign in to the assistants you use.
-For an update, leave the menu app running and disconnect the phone first.
-From the repository root in a separate Terminal window, run
+For an update, leave the menu app running and the phone connected.
+Build from the repository root in a separate Terminal window.
 
 ```sh
-release/build-mac.zsh && release/install-mac.zsh --apply
+release/build-mac.zsh
 ```
 
 The build runs the Mac tests. On another Mac, `--quick` skips them.
-Use `release/install-mac.zsh --check` to preview an install after building.
+After the build, if access is enabled, choose 暂停接入 (Pause Access) in the
+menu bar **only on this Mac**. Other Macs stay connected. 忘记这台 Mac (Forget)
+deletes this Mac’s drafts and unsent messages on the phone.
+Use `release/install-mac.zsh --check` for a preview, then install.
+
+```sh
+release/install-mac.zsh --apply
+```
+
+Choose 继续接入 (Resume Access) only if you paused it for this update.
 Sessions keep running through an update. Open them again to use what is new.
 Keep the [backup for rollback](release/README.md).
 

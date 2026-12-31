@@ -111,7 +111,7 @@ _DOTS = re.compile(r"[⠁⠂⠄⠈⠐⠠⡀⢀]")
 _CODEX_GHOST = "Ask Codex to do anything"
 
 
-def _ground(row):
+def _ground(row, *, uniform=False):
     """The one background of all cells of a row, or None. And its text."""
     grounds, now, at = set(), None, 0
     text = _SGR.sub("", row).removesuffix("\r")
@@ -133,6 +133,8 @@ def _ground(row):
                 del codes[:size]
             elif c.isdigit() and (40 <= int(c) <= 47 or 100 <= int(c) <= 107):
                 now = c
+    if uniform:
+        _require(len(grounds) == 1)  # mixed paint isn't a default background
     return (grounds.pop() if len(grounds) == 1 else None), text
 
 
@@ -229,6 +231,7 @@ class Parsed:
     window: tuple = ()  # First row, last row and total, when the list says.
     plan_choices: tuple = ()  # Only the verified Codex implementation popup.
     plan_current: object = None
+    agy_question: tuple = ()  # Complete questions and labels before clipping, redaction or checkbox decoration.
 
 
 def _same_action(first, now):
@@ -265,7 +268,7 @@ def _same_rows(first, now, shift):
     if first.window or now.window:
         if not first.window or not now.window or first.window[2] != now.window[2]:
             return False
-        if "←/→ Page" in first.menu_action:
+        if "←/→ page" in first.menu_action:
             return not shift and first.window == now.window and first.menu_rows == now.menu_rows
         if first.window[0] + shift != now.window[0]:
             return False
@@ -2066,8 +2069,8 @@ _AGY_FILE_KEYS = _NAV + r"f full diff"
 _AGY_QUESTION = r"Question (\d+/\d+)(?::(?: (.+))?)?"
 _MODEL = (r"(?:(?:Gemini [\w. -]+|Claude (?:Opus|Sonnet) \d+\.\d+) · (?:none|low|medium|high|xhigh|max)"
           r"|Orchestrator(?: \((?:Neon|Carbon)\))?)")
-_AGY_BADGE = r"⚑ [1-9]\d* needs you · alt\+\[ agents"
-_AGY_STATUS = re.compile(r"esc to cancel(?: +(?:(?:(?:auto|accept-edits|plan) · )?" + _MODEL +
+_AGY_BADGE = r"⚑ [1-9]\d* needs you · (?i:alt\+\[ agents)"
+_AGY_STATUS = re.compile(r"(?i:esc to cancel)(?: +(?:(?:(?:auto|accept-edits|plan) · )?" + _MODEL +
                          r"(?: · " + _AGY_BADGE + r")?|" + _AGY_BADGE + r"))?")
 _ARTIFACT_KEYS = (r"keyboard: ↑/↓ navigate y/n approve/reject shift\+a approve all "
                   r"p preview ctrl\+g open in editor esc done")
@@ -2121,7 +2124,7 @@ def _agy_panel(lines, heading):
 
 def _agy_preview(body, create, *, numbered):
     _require(len(body) >= 2)
-    shortcut = body[-1].strip() == "shift+tab to auto-approve file edits"
+    shortcut = body[-1].strip().lower() == "shift+tab to auto-approve file edits"
     # In accept-edits mode the hint is not there, although a path outside of the
     # workspace still asks.
     _require(not (numbered and shortcut and create))
@@ -2257,9 +2260,12 @@ def _agy_question(prefix, lines, width, *, clipped=False):
             text.extend(_agy_paste(replace(state, focus=str(len(menu.rows)+1))))
         advance = ("Submit All" if last else "Submit") if multi else ""
         detail = title if _cells(title) > 160 else "Submit All" if last else ""
-        return _finish("agy", "choice", title, step=step, detail=detail, menu=menu,
-                       state=state, keys=keys, roles=["neutral"] * len(menu.rows), text=text,
-                       advance=advance, context=(questions, editor.label), question=True, partial=partial)
+        parsed = _finish("agy", "choice", title, step=step, detail=detail, menu=menu,
+                         state=state, keys=keys, roles=["neutral"] * len(menu.rows), text=text,
+                         advance=advance, context=(questions, editor.label), question=True, partial=partial)
+        if not parsed.preview and not draft and state.mode != "write-in" and menu.rows[0].hint:
+            parsed.agy_question = (tuple(questions), index, multi, tuple(row.label for row in menu.rows))
+        return parsed
     _require(not re.fullmatch(multi_keys, footer) and not (total > 1 and re.fullmatch(select, footer))
              and footer != editing and not re.fullmatch(write_in, footer))
     def compact_title(head):
@@ -2413,6 +2419,16 @@ def _trust_path(rows, margin, width):
     return path
 
 
+def _codex_trust_focus(heading, selected, other):
+    # When Codex knows the terminal background, the whole selected row
+    # changes ground instead of going into reverse video. Colours vary by theme.
+    panel, _ = _ground(heading, uniform=True)
+    ground, text = _ground(selected, uniform=True)
+    _require(_ground(other, uniform=True)[0] == panel and not any(reverse for _, reverse, _ in _ink(other)))
+    reverse = {on for _, on, _ in _ink(selected)[:len(text.rstrip())]}
+    _require(reverse == {True} or (reverse == {False} and panel and ground and ground != panel))
+
+
 def _trust(agent, lines, screen):
     # Start from a styled heading, not a substring in the last few lines.
     # A plain copy printed by cat can have identical words and indentation.
@@ -2479,9 +2495,9 @@ def _trust(agent, lines, screen):
         _require(_wrapped(rows(notice), "Antigravity CLI requires permission to read, edit, and execute files here."))
         # The model arrives after the question, then the mode. Neither
         # changes the question's identity or the keys it accepts.
-        _require(len(footer) in (1, 2) and lines[footer[0]] == "  ↑/↓ Navigate · enter Confirm")
+        _require(len(footer) in (1, 2) and lines[footer[0]].lower() == "  ↑/↓ navigate · enter confirm")
         if len(footer) == 2:
-            _require(re.fullmatch(r"(?:auto · )?" + _MODEL, lines[footer[1]].strip()))
+            _require(re.fullmatch(r"(?:(?:auto|plan) · )?" + _MODEL, lines[footer[1]].strip()))
         marker, gutter = ">", ""
         labels = ["Yes, I trust this folder", "No, exit"]
         warning = "Antigravity 可以读取、修改和执行这里的文件。"
@@ -2490,7 +2506,10 @@ def _trust(agent, lines, screen):
     focus = 0 if lines[controls[0]].startswith(gutter + marker) else 1
     _require(rows(controls) == [gutter + (marker if i == focus else " ") + " " + label
                                 for i, label in enumerate(labels)])
-    _require(("\x1b[7m" if agent == "codex" else "\x1b[38;") in ansi[controls[focus]])
+    if agent == "codex":
+        _codex_trust_focus(ansi[start], ansi[controls[focus]], ansi[controls[1-focus]])
+    else:
+        _require("\x1b[38;" in ansi[controls[focus]])
     trust = FolderTrust(scope, inside, home)
     roles = ["reject", "accept"] if agent == "claude" else ["accept", "reject"]
     choices = {"accept": "信任并继续", "reject": "返回" if agent == "codex" else "退出"}
@@ -2673,7 +2692,7 @@ class _Picker:
         actions = {"esc": [Step(keys=["esc"])]}
         if self.window:
             prompt["range"] = f"{first}-{last} / {total}"
-        if self.window and (resume or "←/→ Page" in self.action):
+        if self.window and (resume or "←/→ page" in self.action):
             # Both Antigravity tabs accept the horizontal page keys.
             back, ahead = ("pageup", "pagedown") if self.agent == "claude" else ("left", "right")
             for direction, exists, key in (("prev", first > 1, back), ("next", last < total, ahead)):
@@ -2958,7 +2977,7 @@ def _claude_picker(lines, ansi):
 
 def _agy_resume(body, footer, ansi):
     _require(len(body) >= 6 and body[1:3] == ["", "  Conversations"] and
-             "enter Select  " in footer and "tab Switch Tab  esc Go back / Clear search" in footer)
+             "enter select  " in footer and "tab switch tab  esc go back / clear search" in footer)
     menu = _Picker("agy", body[2], footer)
     menu.context = body[:4]
     if "\x1b[4m" in ansi:
@@ -3000,23 +3019,42 @@ def _agy_resume(body, footer, ansi):
     return menu.finish(resume=True)
 
 
-def _agy_picker(lines, ansi):
-    _require(len(lines) > 5 and _AGY_COMPOSER.fullmatch(lines[-1].strip()))
+def _agy_page(lines, *, framed=False):
+    # 1.6.7 lowercases the key hints. Fold only those, including the
+    # wrapped Esc binding on /resume, never titles, options or the model.
+    _require(len(lines) >= 3 and _AGY_COMPOSER.fullmatch(lines[-1].strip()))
     panel = _trim(lines[:-1])
     _require(panel)
-    if len(panel) > 1 and panel[-2].startswith("Keyboard: ") and panel[-1].startswith("  esc "):
+    if len(panel) > 1 and panel[-2].lower().startswith("keyboard: ") and panel[-1].lower().startswith("  esc "):
         panel = panel[:-2] + [panel[-2] + panel[-1]]
-    footer = panel[-1]
-    _picker_footer(r"Keyboard: ↑/↓ Navigate  (?:←/→ (?:Effort|Page)  )?"
-                   r"(?:ctrl\+f Grouped View  )?" + _PICK_RETURN +
-                   r"  (?:(?:f2 Rename  f4 Delete  )?tab Switch Tab  )?" +
-                   _PICK_ESCAPE + r"(?: / Clear search)?", footer)
-    top = next((i for i in range(len(panel)-3, -1, -1) if _RULE.fullmatch(panel[i]) and
-                panel[i+1] == ">" and panel[i+2] == panel[i]), None)
-    _require(top is not None)
-    body = _trim(panel[top+3:-1])
+    start = next((i+1 for i in range(len(panel)-1, 1, -1) if _RULE.fullmatch(panel[i]) and
+                  panel[i-1] == ">" and panel[i-2] == panel[i]), 0)
+    if not start:
+        _require(not framed and (panel[0].strip() == "Antigravity CLI Changelog" or
+                                 panel[0].strip().startswith("Diff (git)  ")))
+    body = _trim(panel[start:-1])
     _require(body)
-    if body[0].endswith("(tab to cycle)") and body[2:3] == ["  Conversations"]:
+    return body, panel[-1].lower()
+
+
+def missed_agy_picker(screen):
+    """Only diagnostic evidence. Most pages never offer selectable rows."""
+    try:
+        body, footer = _agy_page(_lines(screen, dialog=True), framed=True)
+    except _Unsafe:
+        return False
+    return ("↑/↓ navigate" in footer and "esc " in footer and
+            (body[0].strip() in ("Switch Model", "Permission Config Editor", "MCP Servers", "Color Scheme")
+             or body[2:3] == ["  Conversations"]))
+
+
+def _agy_picker(lines, ansi):
+    body, footer = _agy_page(lines, framed=True)
+    _picker_footer(r"keyboard: ↑/↓ navigate  (?:←/→ (?:effort|page)  )?"
+                   r"(?:ctrl\+f grouped view  )?" + _PICK_RETURN +
+                   r"  (?:(?:f2 rename  f4 delete  )?tab switch tab  )?" +
+                   _PICK_ESCAPE + r"(?: / clear search)?", footer)
+    if body[0].lower().endswith("(tab to cycle)") and body[2:3] == ["  Conversations"]:
         return _agy_resume(body, footer, ansi)
     # A boxed, static preview is the one safe second column. It has
     # an unbroken left and right border and no selectable controls.
@@ -3040,8 +3078,9 @@ def _agy_picker(lines, ansi):
         end += 1
     head, tail = _trim(body[:start]), _trim(body[end+1:])
     _require(head)
-    if head[0].endswith("(tab to cycle)"):
-        _require("tab Switch Tab" in footer and len(head) == 4 and
+    tabbed = head[0].lower().endswith("(tab to cycle)")
+    if tabbed:
+        _require("tab switch tab" in footer and len(head) == 4 and
                  head[-1].startswith("  Type to search ") and "..." in head[-1])
         title = head[2]
     else:
@@ -3049,16 +3088,16 @@ def _agy_picker(lines, ansi):
         _require(len(head) == 1 or
                  (len(head) == 3 and not head[1] and re.fullmatch(r"Select .+:", head[2])) or
                  (len(head) == 4 and head[2].strip() == "Search:" and _RULE.fullmatch(head[3].strip())) or
-                 (len(head) == 3 and "enter Actions" in footer and head[2].endswith(")")))
+                 (len(head) == 3 and "enter actions" in footer and head[2].endswith(")")))
     menu = _Picker("agy", title, footer)
     menu.context = head
-    if head[0].endswith("(tab to cycle)") and "\x1b[4m" in ansi:
+    if tabbed and "\x1b[4m" in ansi:
         menu.tab = _picker_tab(ansi, head[0], "4")
     if tail and menu.marker(tail[-1]):
         tail.pop()
     if tail:
-        _require((len(tail) == 3 and "←/→ Effort" in footer and "◂" in tail[0] and "▸" in tail[0])
-                 or (len(tail) == 1 and tail[0].startswith("  ") and "enter Save" in footer))
+        _require((len(tail) == 3 and "←/→ effort" in footer and "◂" in tail[0] and "▸" in tail[0])
+                 or (len(tail) == 1 and tail[0].startswith("  ") and "enter save" in footer))
         menu.note = tail[-1].strip()
         if len(tail) == 3:
             # Horizontal effort changes must be visible to the final key guard.
@@ -3104,13 +3143,8 @@ def model_panel(agent, screen):
             _require(not any(_RULE.fullmatch(row) for row in body))
             _require(footer == "esc to cancel" or footer.endswith(" · esc to cancel"))
         elif agent == "agy":
-            _require(_AGY_COMPOSER.fullmatch(footer))
-            top = max(i for i in range(2, len(lines)) if _RULE.fullmatch(lines[i])
-                      and lines[i-1] == ">" and lines[i-2] == lines[i])
-            panel = _trim(lines[top+1:-1])
-            _require(len(panel) >= 2)
-            body, footer = panel[:-1], panel[-1]
-            _require(footer.startswith("Keyboard: ") and footer.endswith("  esc Go Back"))
+            body, footer = _agy_page(lines, framed=True)
+            _require(footer.startswith("keyboard: ") and footer.endswith("  esc go back"))
         elif agent == "codex":
             _require(footer == "esc back" or footer.endswith(" · esc back"))
             top = max(i for i, row in enumerate(lines) if row.startswith("  ")
@@ -3201,11 +3235,15 @@ def page(agent, screen):
                    re.fullmatch(r"Rewind(?: conversation)?|Add a new rule(?:…|\.\.\.)?", rows[i+1], re.I)
                    for i, s in enumerate(rows[:-1]))
     if agent == "agy":
-        return bool(len(rows) >= 2 and _AGY_COMPOSER.fullmatch(rows[-1]) and
-                    (re.search(r"^(?:Keyboard: (?:↑/↓ Navigate|←/→ Effort)|↑/↓ Scroll|"
-                               r"↑/↓ Navigate|←/→ switch view).+esc ", rows[-2])
-                     or rows[-2] == "↑/↓ Navigate · enter Select"
-                     or rows[-2].startswith("Keyboard: ↑/↓ Navigate  ←/→ Page  enter View output ")))
+        try:
+            _, footer = _agy_page([s.rstrip() for s in lines])
+        except _Unsafe:
+            return False
+        footer = footer.strip()
+        return bool(re.search(r"^(?:keyboard: (?:↑/↓ navigate|←/→ effort)|↑/↓ scroll|"
+                              r"↑/↓ navigate|←/→ switch view).+esc ", footer)
+                    or footer == "↑/↓ navigate · enter select"
+                    or footer.startswith("keyboard: ↑/↓ navigate  ←/→ page  enter view output "))
     # A neutral-looking but unrecognized "enter select" can be a request.
     # Only a navigation footer proves this is a page without safe buttons.
     return agent == "codex" and (_TRANSCRIPT.fullmatch(rows[-1]) is not None or
@@ -3218,6 +3256,47 @@ def browsing(agent, screen):
     """Somebody at the Mac walks through the older conversation. Nothing asks."""
     rows = screen.text.rstrip().splitlines()
     return agent == "codex" and bool(rows) and _BROWSING.fullmatch(rows[-1].strip()) is not None
+
+
+def _command_controls(agent, screen, rows):
+    """Additional captured layouts that only a submitted command can own."""
+    footer = rows[-1].strip()
+    if agent == "claude":
+        start = max(i for i, row in enumerate(rows) if re.fullmatch("▔{10,}", row))
+        body = _trim(rows[start+1:-1])
+        _require(body)
+        title = body[0].strip()
+        _require(_SETTINGS.fullmatch(title) and re.fullmatch(r"Estimated cost: +\$[\d.]+ +↓", footer)
+                 or title == "Changelog" and "  ⌕ type to search" in body and re.fullmatch(r"↓ \d+ more", footer)
+                 or title.startswith("Artifacts  All ") and footer.startswith("c to copy url · d to delete · ")
+                 and footer.endswith(" · esc to close"))
+        return body, footer
+    _require(agent == "codex")
+    if screen.panel:
+        panel = _STYLE.sub("", screen.panel).strip()
+        _require(screen.codex_side and re.fullmatch(r"Diff +× +\+  › *\n +[⠁-⣿] Opening…", panel))
+        main = replace(screen, codex_side=False, panel="")
+        _require(draft(agent, main) == "" and not looks_open(agent, main))
+        return ["Diff"], "×"
+    if rows[0].strip().startswith("Command Center  by Project "):
+        _require(all("│" in row for row in rows) and footer.startswith("? help · esc back · ↑/↓ move "))
+        return [row.partition("│")[0] for row in rows[:-1]], footer.partition("│")[0]
+    if rows[0].strip() == "Mentions":
+        _require(len(rows) > 6 and rows[-6].strip() == "enter/tab insert · esc close · ↑/↓ select · ←/→ filter"
+                 and _RULE.fullmatch(rows[-5]) and rows[-4] == "› @" and rows[-3] == rows[-5])
+        return rows[:-6] + rows[-2:], rows[-6]
+    if re.fullmatch(r"Warnings · \d+ of \d+ · Startup", rows[0].strip()):
+        _require(footer == "k keep & next · esc dismiss & close · ⌃o copy · ←/→ warning")
+        return rows[:-1], footer
+    title = {"space toggle · enter save · esc cancel": "Experimental features",
+             "enter details · esc close": "Hooks", "t trust all · enter review · esc close": "Hooks",
+             "enter select · esc back": "Apps"}.get(footer)
+    _require(title)
+    start = max(i for i, row in enumerate(rows[:-1]) if row.strip() == title)
+    intro = {"Experimental features": "Checked features are configured on.", "Hooks": "Lifecycle hooks from config",
+             "Apps": "Loading installed and available apps"}
+    _require(start + 2 < len(rows) and rows[start+1].strip().startswith(intro[title]))
+    return rows[start:-1], "esc close" if title == "Hooks" else footer
 
 
 def _command_page(agent, screen, rows):
@@ -3235,6 +3314,8 @@ def _command_page(agent, screen, rows):
         start = max((i for i in range(2, len(rows)) if _RULE.fullmatch(rows[i])
                      and rows[i-1] == ">" and rows[i-2] == rows[i]), default=-1)
         rows = rows[start+1:]
+    changelog = (agent == "agy" and len(rows) >= 3 and rows[0].strip() == "Antigravity CLI Changelog"
+                 and rows[-2].strip().lower() == "↑/↓ navigate · esc cancel" and _AGY_COMPOSER.fullmatch(rows[-1].strip()))
     # The same heading can stay above a new question. Keep the body and
     # controls, but let a clock, spinner or progress meter repaint.
     body = []
@@ -3242,9 +3323,11 @@ def _command_page(agent, screen, rows):
         line = row.strip(" │┃║")
         if not line or re.fullmatch(r"[─━╌┄┈═▔-]{6,}", line):
             continue
+        # 1.6.7 describes a binding in prose. Keep it in the page identity.
+        keys = line.replace("custom Enter submit bindings,", "") if changelog else line
         if re.search(r"^(?:[›❯>] +)?(?:\d+[.)] +|[›❯>] +)(?:yes|no|allow|deny|approve|reject|accept|decline)\b|"
                      r"\b(?:enter|return) +(?:to +)?(?:confirm|submit|approve|delete|allow|deny|accept|reject)\b|"
-                     r"\b(?:yes */ *no|y */ *n)\b", line, re.I):
+                     r"\b(?:yes */ *no|y */ *n)\b", keys, re.I):
             return None
         line = re.sub(r"\bLoading(?:…|\.\.\.)", "", line, flags=re.I)
         if stable := " ".join(_METER.sub("", line).split()):
@@ -3261,29 +3344,27 @@ def navigation(agent, parsed, screen, *, command=False):
     if not screen:
         return None
     try:
-        _require(command or page(agent, screen))
+        known = page(agent, screen)
+        _require(known or command)
         rows = _lines(screen, dialog=True)
         if (agent == "codex" and _SESSION_PICKER.search(" ".join(rows[-3:]))
                 and "tab focus sort/filter" not in " ".join(rows[-3:])):
             return None
         if agent == "claude":
             rows = _claude_layout(screen, rows)
-        if command:
-            return _command_page(agent, screen, rows)
-        if agent == "claude":
+        if not known or command and screen.panel:
+            body, footer = _command_controls(agent, screen, rows)
+        elif agent == "claude":
             start = max(i for i, row in enumerate(rows) if re.fullmatch(r"▔{10,}|─{10,}", row))
             end = -2 if rows[-1].strip() == "cancel" else -1
             body, footer = _trim(rows[start+1:end]), _words(rows[end:])
             if footer == "↓":
                 _require(body and _SETTINGS.fullmatch(body[0].strip()))
         elif agent == "agy":
-            start = max((i for i in range(2, len(rows)) if _RULE.fullmatch(rows[i])
-                         and rows[i-1] == ">" and rows[i-2] == rows[i]), default=-1)
-            *body, footer = _trim(rows[start+1:-1])
-            body = _trim(body)
-            if start < 0:
-                _require(body and (body[0].strip() == "Antigravity CLI Changelog" or
-                                   body[0].strip().startswith("Diff (git)  ")))
+            body, footer = _agy_page(rows)
+            _require(re.search(r"\besc (?:go back|back|cancel|close|dismiss|clear search/exit)$", footer)
+                     or footer.strip() == "↑/↓ navigate · enter select" and body[0].strip() == "Hooks"
+                     or footer.endswith("  x remove task from list") and body[0].strip() == "Tasks")
         elif _TRANSCRIPT.fullmatch(rows[-1].strip()):
             # The editor is still drawn, but the scroll/rewind keys own it.
             # The transcript itself can contain old questions.
@@ -3303,29 +3384,39 @@ def navigation(agent, parsed, screen, *, command=False):
                 footer == "enter to add · esc to cancel"):
             _neutral_heading(title.partition("  ")[0])
         _picker_safe([body[0]])
-        for row in body:
+        for i, row in enumerate(body):
             line = re.sub(r"^(?:[›❯>] +)?(?:\d+[.)] +)?", "", row.strip(" │┃║"))
             _safe_text(line)
             if settings:
                 line = line.removeprefix("Login method:").strip()
                 if line == "What's contributing to your usage?":
                     continue
+            if command and agent == "claude" and title.startswith("Help  General ") and line in (
+                    "New here? Run /powerup to learn the features most people miss.",
+                    "Something else? Use /feedback to report bugs or request features."):
+                continue
+            if command and (title, line) in (("Artifacts", "No artifacts"), ("Hooks", "no hooks yet")):
+                continue
             if agent == "agy":
                 # A paged list may contain arbitrary prose after each
                 # item's name. The View binding has no approval action.
-                if ("enter View " in footer and _PICK_MORE.fullmatch(body[-1].strip())
+                if ("enter view " in footer and _PICK_MORE.fullmatch(body[-1].strip())
                         and re.match(r"^[\w-]+: ", line)):
                     line = line.partition(": ")[0]
                 if title == "Settings" and line.startswith("Billing Plan  "):
                     line = line[len("Billing Plan"):].strip()
+                # At 120 columns the description of auto mode breaks at "auto-".
+                if (title == "Settings" and body[i-1].endswith("'auto': auto-")
+                        and row.startswith("  approve edits and safe commands (enforces terminal sandboxing)")):
+                    line = "auto-" + line
                 if title.startswith("Diff (git)  "):
                     line = line.removeprefix("? [Untracked] ")
                 # Release notes describe old sign-in and permission changes.
-                if (title == "Antigravity CLI Changelog" and footer.strip() == "↑/↓ Navigate · esc Cancel"
+                if (title == "Antigravity CLI Changelog" and footer.strip() == "↑/↓ navigate · esc cancel"
                         and re.match(r"• (?:Added|Improved|Fixed|Changed|Removed) ", line)
                         and not line.endswith(("?", "？"))):
                     continue
-                if title.startswith("Antigravity CLI  ") and re.fullmatch(r"enter +Send message or confirm", line):
+                if title.startswith("Antigravity CLI  ") and re.fullmatch(r"enter +send message or confirm", line.lower()):
                     continue
             if line in ("No tasks currently running", "No background tasks."):
                 continue
@@ -3339,6 +3430,8 @@ def navigation(agent, parsed, screen, *, command=False):
                 r"purchase|credit card|pay now)\b|"
                 r"^(?:yes|no|allow|deny|approve|reject|accept|decline)\b|是否|批准|确认|登录|信任|授予|支付|授权",
                 line, re.I)))
+        if command:
+            return _command_page(agent, screen, rows)
         # Tabs can share both a heading and a footer. The selected tab
         # is styled, while a meter, clock or spinner in the body is not
         # part of the page identity.
@@ -3642,7 +3735,7 @@ def _takes_keys(agent, rows):
                 or (agent == "claude" and (_CLAUDE_OTHER.search(s)
                     or _CLAUDE_MODE.match(s) and re.search(r" · /[\w:-]+$", s.partition("    ")[0])))):
             return True
-        if agent == "agy" and s.startswith("esc to cancel "):
+        if agent == "agy" and s.lower().startswith("esc to cancel "):
             # Normal streaming hint in the left column with status on the right.
             s = s[14:].lstrip()
         if "esc" in s.lower() or "enter" in s.lower() or "ctrl+x" in s.lower():
@@ -3717,15 +3810,16 @@ _CODEX_STATUS = re.compile(
     r"(?: *(?:Plan mode|Default mode)(?: \(⇧tab to cycle\))?(?: · )?)?"
     r"(?: *⚠ \d+(?: warnings?)? · f2(?: to view)?)?", re.I)
 _AGY_COMPOSER = re.compile(
-    r"(?:(?:\? for shortcuts|esc to cancel|Press up to edit queued messages) +)?"
+    r"(?:(?i:\? for shortcuts|esc to cancel|press up to edit queued messages) +)?"
     r"(?:(?:auto|accept-edits|plan) · )?" + _MODEL +
-    r"|Press up to edit queued messages")
+    r"|(?i:press up to edit queued messages)")
 # What goes on behind the conversation stands between the editor and the status.
 _AGY_TASK = re.compile(r"  [^\w\s] (?:\[\d\d:\d\d:\d\d\] |Agent\()\S.*|  [↑↓…] \d+ more")
 _PASTE = re.compile(r"\[Pasted text #[1-9]\d*(?: \+(\d+) lines?| (\d+) chars?)?\]")
 _CONTENT = re.compile(r"\[Pasted Content (\d+) chars?\]")
 _AGY_MEDIA = re.compile(r"▸ 📎 ([1-9][0-9]{0,5}) media attached(?: \(.+\))? +\(\S+ to expand\)")
 _AGY_EXPANDED = re.compile(r"▾ 📎 ([1-9][0-9]{0,5}) media attached(?: \(.+\))? +\(\S+ to collapse\)")
+_AGY_TRAY = re.compile(r"📎|\d+ media attached\b|^\s*\[attachment:", re.I)
 _WORK = {
     # Commands that go on behind it are counted at the end, cut where the window ends.
     "codex": re.compile(r"• (?:Working|Thinking) \([\dhms .]+[•·] esc to interrupt\)"
@@ -3742,13 +3836,13 @@ def _without_news(agent, rows):
     if agent != "agy":
         return rows
     queued = " (alt+m to send immediately)"
-    end = next((i for i in range(len(rows) - 1, -1, -1) if rows[i].strip() == "┃ esc to dismiss"
-                or rows[i].rstrip().endswith(queued)), None)
+    end = next((i for i in range(len(rows) - 1, -1, -1) if rows[i].strip().lower() == "┃ esc to dismiss"
+                or rows[i].rstrip().lower().endswith(queued)), None)
     if end is None or not (end + 2 < len(rows) and _RULE.fullmatch(rows[end+1].strip()) and
                            re.match(r">(?:\s|$)", rows[end+2])):
         return rows
     start = end
-    if rows[end].rstrip().endswith(queued):
+    if rows[end].rstrip().lower().endswith(queued):
         while start and rows[start].startswith(("▸ ", "  ")) and rows[start-1].startswith(("▸ ", "  ")):
             start -= 1
         if rows[start].startswith("▸ "):
@@ -3913,7 +4007,7 @@ def _typed_row(line, raw, agent, *, completing=False):
     if agent == "agy":
         if not end and re.fullmatch(r"(?:Accept-edits mode: file edits auto-approved|"
                                     r"Auto mode: edits & safe commands auto-approved|"
-                                    r"Plan mode: research & plan only) \(shift\+tab to cycle\)", body):
+                                    r"Plan mode: research & plan only) \((?i:shift\+tab to cycle)\)", body):
             return ""
         if completing and body[:end] == "/skills" and body[end:] == " reload":
             return body[:end]
@@ -4003,9 +4097,9 @@ def _completion(agent, field, prefix, footer, width):
                              and not row.lstrip().startswith(("❯", "/", "…")))
         _require(not _dialog_controls(agent, footer))
         return prefix
-    if agent == "agy" and any("tab Complete" in s for s in footer):
+    if agent == "agy" and any("tab complete" in s.lower() for s in footer):
         _require(len(footer) >= 4 and not footer[-3]
-                 and footer[-2].strip() == "↑/↓ Navigate · enter Select · tab Complete")
+                 and footer[-2].strip().lower() == "↑/↓ navigate · enter select · tab complete")
         _status(agent, footer[-1:], width)
         choices = _trim(footer[:-2])
         _require(choices and field.startswith(("/", "@")))
@@ -4129,14 +4223,14 @@ def _read_input(agent, screen, lines, after_paste):
             count = _AGY_EXPANDED.fullmatch(note)
             _require(count and int(count[1]) == top-i)
             media = top-i
-        elif note.startswith(("▸ 📎", "▾ 📎")):
+        elif _AGY_TRAY.search(note):
             count = _AGY_MEDIA.fullmatch(note)
             _require(count)
             media = int(count[1])
     # A plain bottom can retain the blank cell under Claude's cursor.
     # _status below still verifies the complete hint or its clipped prefix.
     status = " · ".join(s.strip() for s in footer)
-    if agent == "agy" and "⚑" in status and "esc to cancel" in status:
+    if agent == "agy" and "⚑" in status and "esc to cancel" in status.lower():
         # The same line survives a clipped approval without a painted editor.
         _require(any("\x1b[" in s for s in raw[top+1:bottom+1]))
     hint = agent == "claude" and re.search(r"(?:^| · )/", status)
@@ -4148,7 +4242,7 @@ def _read_input(agent, screen, lines, after_paste):
     if field and not (hint and field == " ") and not any(
             re.search(r"\x1b\[(?:[1-9]|0;)", s) for s in raw[top:bottom+1]):
         # Antigravity's plain live-bottom draft drops the shortcuts hint.
-        _require(agent == "agy" and not any("? for shortcuts" in row for row in footer)
+        _require(agent == "agy" and not any("? for shortcuts" in row.lower() for row in footer)
                  and any(_AGY_ANCHOR.match(s.strip()) for s in footer))
     # An erased command can leave painted blanks on either side of
     # the cursor. Keep every space if there is any actual text.
@@ -4185,7 +4279,7 @@ def _read_input(agent, screen, lines, after_paste):
             _require(aside or dark or any("\x1b[7m" in s for s in raw[top+1:bottom]))
         if not field and "\x1b[7m" not in raw[top+1]:
             _require(dark or "? for shortcuts" in status or "esc to interrupt" in status or aside or hint)
-    agy_streaming = agent == "agy" and any(s.strip().startswith("esc to cancel") for s in footer)
+    agy_streaming = agent == "agy" and any(s.strip().lower().startswith("esc to cancel") for s in footer)
     if agent == "codex" and screen.codex_side:
         # A proven viewer is closed and rechecked by screen.leave_viewer.
         # A hint in the other column never authorizes a post-paste Enter.
@@ -4210,7 +4304,7 @@ def agy_media(screen, *, override=False):
     except _Unsafe:
         if override and not screen.scrolled:
             for line in screen.text.splitlines():
-                if re.match(r"^\s*(?:[▸▾]\s*)?(?:📎|\d+ media attached\b)", line):
+                if _AGY_TRAY.search(line):
                     count = _AGY_MEDIA.fullmatch(line.strip())
                     return int(count[1]) if count else None
             return 0
@@ -4447,7 +4541,7 @@ def paste_seen(agent, before, after, text):
     # A completion must still be the exact command. An echo elsewhere
     # on screen must never turn a partial command into a selection.
     if text.startswith(("/", "@", "!")) and re.search(
-            r"(?m)^ *(?:\S +)?[/…@]\S+  |^ *[›❯>]\s[/…@]|tab Complete|enter/tab insert", after.text):
+            r"(?m)^ *(?:\S +)?[/…@]\S+  |^ *[›❯>]\s[/…@]|(?i:tab complete)|enter/tab insert", after.text):
         return holds(agent, after, text)
     # An override can use weaker evidence only for an unfamiliar field.
     # Attachments have their own check and do not necessarily insert text.
@@ -4529,7 +4623,7 @@ def _asks_above(agent, rows):
     if agent != "agy":
         return False
     rows = _without_news(agent, rows)
-    end = next((i for i in range(len(rows) - 1, -1, -1) if rows[i].strip().startswith("┃ esc to ")), None)
+    end = next((i for i in range(len(rows) - 1, -1, -1) if rows[i].strip().lower().startswith("┃ esc to ")), None)
     return end is not None and end + 2 < len(rows) and bool(
         _RULE.fullmatch(rows[end+1].strip()) and re.match(r">(?:\s|$)", rows[end+2]))
 
@@ -4587,8 +4681,8 @@ def looks_open(agent: str, screen: Screen, *, cleared=None) -> bool:
         if agent == "agy":
             if s.lower() in _AGY_HEADINGS:
                 return True
-            if s in ("Requesting permission for:", "shift+tab to auto-approve file edits",
-                     "ctrl+g edit/expand command", "f full diff"):
+            if s == "Requesting permission for:" or s.lower() in (
+                    "shift+tab to auto-approve file edits", "ctrl+g edit/expand command", "f full diff"):
                 return True
         if agent == "codex" and _CODEX_TIP.fullmatch(s):
             continue

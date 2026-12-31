@@ -112,8 +112,9 @@ enum FeedWords {
 
     static func failures(_ tools: [FeedItem]) -> String? {
         let refused = tools.filter { $0.state == .cancelled }.count, failed = tools.filter { $0.state == .failed }.count
-        if tools.count == 1 { return failed == 1 ? "失败" : refused == 1 ? "没有运行" : nil }
-        guard failed > 0 else { return refused > 0 ? "\(refused) 个没有运行" : nil }
+        // Refused before it began, or stopped on the way: the record does not tell them apart.
+        if tools.count == 1 { return failed == 1 ? "失败" : refused == 1 ? "没有完成" : nil }
+        guard failed > 0 else { return refused > 0 ? "\(refused) 个没有完成" : nil }
         // How it ended counts, not every try on the way.
         let left = failed - retried(tools).count
         return left > 0 ? "\(left) 个失败" : "重试后都成功"
@@ -299,6 +300,21 @@ enum FeedWords {
     static func turn(_ turn: Turn, _ card: SessionCard?, hasRecord: Bool) -> Turn {
         guard !hasRecord, let card else { return turn }
         return card.turn ?? (card.state == .working && (card.crew?.running ?? 0) == 0 ? .working : .idle)
+    }
+
+    static func live(_ lines: [String], activity: String?) -> [String] {
+        let visible = lines.suffix(3).filter { !$0.allSatisfy(\.isWhitespace) }
+        if !visible.isEmpty { return visible }
+        if let activity, !activity.allSatisfy(\.isWhitespace) { return [activity] }
+        return ["正在处理"]
+    }
+
+    static func failure(_ item: FeedItem) -> String {
+        switch item.reason {
+        case .limit: return "已达到使用限额"
+        case .temporary: return "服务暂时不可用，稍后再试"
+        case nil: return item.text ?? "执行出错"
+        }
     }
 
     /// “3 条新内容” for the way back to the end.

@@ -1,6 +1,6 @@
 """Native Codex workers. Keep display data, never a copy of the conversation."""
 from collections import defaultdict, deque
-from contextlib import ExitStack
+from contextlib import ExitStack, nullcontext
 from dataclasses import dataclass, field
 from functools import lru_cache
 import os
@@ -394,6 +394,8 @@ class _Rollout:
         elif self.log and self.log[-1]["at"] >= current:
             last = self.log[-1]
             info.update(activity=_label(last["kind"], last["text"]), activityAt=last["at"])
+            if last["at"]:
+                info["movedAt"] = last["at"] // 1000
         if self.summary:
             info["summary"] = self.summary[:300]
         if self.tokens is not None:
@@ -407,6 +409,7 @@ class _Index:
         self.sessions = root / "sessions"
         self.cache = _Cache()
         self.watch, self.pending = deque(), set()
+        self.retry = set()
         self.paths, self.children = defaultdict(dict), defaultdict(dict)
 
     def _update(self, files, path):
@@ -445,6 +448,11 @@ class _Index:
         depth = len(folder.relative_to(self.sessions).parts)
         old = self.cache.entries.get(folder, (None, None))[1]
         names = files.read(folder, lambda p: set(os.listdir(files._dir(p))), True)
+        if names is None and files.stamp(folder, True):
+            # Its parent can stay unchanged after a failed first listing.
+            self.retry.add(folder)
+            return
+        self.retry.discard(folder)
         if names is old:
             return
         if old is None and folder != self.sessions:
@@ -452,7 +460,8 @@ class _Index:
         for name in (old or set()) | (names or set()):
             if depth < 3:
                 if name.isdigit() and len(name) == (4 if not depth else 2):
-                    self._visit(files, folder / name)
+                    with files.scoped() as branch:
+                        self._visit(branch, folder / name)
             elif name.startswith("rollout-") and name.endswith(".jsonl"):
                 self._update(files, folder / name)
 
@@ -460,7 +469,7 @@ class _Index:
         # Only new or changed dates need listing. Check active folders on
         # every poll and rotate through archived dates as in the feed.
         today = self.sessions / time.strftime("%Y/%m/%d")
-        check = {self.sessions}
+        check = {self.sessions} | self.retry
         check.update(p for p in (today, today.parent, today.parent.parent) if p in self.cache.entries)
         for folder in {log.file.parent for log in logs.values()}:
             check.update((folder, folder.parent, folder.parent.parent))
@@ -470,12 +479,21 @@ class _Index:
                 self.watch.append(folder)
                 check.add(folder)
         for folder in check:
-            self._visit(files, folder)
+            with files.scoped() as branch:
+                self._visit(branch, folder)
         for path in tuple(self.pending):
-            self._update(files, path)
+            with files.scoped() as branch:
+                self._update(branch, path)
 
 
 _index = lru_cache(maxsize=4)(_Index)
+
+
+def _date(files, path):
+    # Most active workers share one date. Keep that one open for the poll.
+    if not path or not files.dirs or path.parent in files.dirs:
+        return nullcontext(files)
+    return files.scoped()
 
 
 class Native:
@@ -486,14 +504,15 @@ class Native:
         self.root, self.sid, self.display = root, sid, display
         self.index = _index(root)
         self.logs = {}
+        self.unread = False
         self.published = {}
-        self.opened = None
+        self.opened = {}
 
     def _read(self, files, path, sid, detail=False):
         stamp = files.stamp(path)
         if not stamp:
             return
-        old = self.opened if detail else self.logs.get(sid)
+        old = self.opened.get(sid) if detail else self.logs.get(sid)
         same = old and old.file == path and old.stamp == stamp
         if same and not old.more:
             return old
@@ -544,6 +563,7 @@ class Native:
         with ExitStack() as stack:
             files = _Files(self.root, stack, self.index.cache)
             self.index.refresh(files, self.logs)
+            self.unread = bool(self.index.retry)
             queue = deque([(self.sid, None, _Dispatch(), False)])
             while queue:
                 sid, parent, notice, partial = queue.popleft()
@@ -555,7 +575,10 @@ class Native:
                 path = next(iter(paths), None)
                 if parent and path and paths[path] != parent:
                     continue
-                log = self._read(files, path, sid) if path else None
+                with _date(files, path) as branch:
+                    log = self._read(branch, path, sid) if path else None
+                if path and not log:
+                    self.unread = True
                 incomplete = partial or bool(log and log.more)
                 if log:
                     if parent and log.parent != parent:
@@ -596,16 +619,25 @@ class Native:
                 published[sid] = prev
         self.logs = logs
         self.published = published
-        if self.opened and self.opened.sid not in logs:
-            self.opened = None
+        for sid in self.opened.keys() - logs.keys():
+            del self.opened[sid]
         return workers
 
     def expand(self, files, sid):
         log = self.logs.get(sid)
-        if log and files.stamp(log.file) == log.stamp:
-            self.opened = self._read(files, log.file, sid, True)
-            if self.opened and self.opened.stamp == log.stamp:
-                return self.opened
+        if not log:
+            return
+        with _date(files, log.file) as branch:
+            if branch.stamp(log.file) != log.stamp:
+                return
+            opened = self._read(branch, log.file, sid, True)
+        self.opened.pop(sid, None)
+        if opened and opened.stamp == log.stamp:
+            # Live follows several histories. The phone only opens one.
+            self.opened[sid] = opened
+            if len(self.opened) > (16 if self.capture else 1):
+                del self.opened[next(iter(self.opened))]
+            return opened
 
     def detail(self, sid):
         # Revalidate every link in case a parent or child has been replaced.

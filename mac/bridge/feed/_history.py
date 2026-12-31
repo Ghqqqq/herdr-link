@@ -1,5 +1,5 @@
 """Independent reverse projection, pinned to the open feed's committed ends."""
-from collections import deque, OrderedDict
+from collections import deque
 from compression import zstd
 from concurrent.futures import Future
 from contextlib import closing, ExitStack
@@ -18,7 +18,6 @@ import unicodedata
 from ledger import folder as _state_folder
 from . import Feed, Log, Timeline, identity, stream
 from ._files import BLOCK
-from ._timeline import remember
 
 _ENVELOPE = {"type", "uuid", "parentUuid", "logicalParentUuid", "sessionId", "isSidechain", "turnId", "subtype"}
 _NESTED = re.compile(rb'["{}\[\]]')
@@ -540,13 +539,8 @@ def _rows(view, check, bind=None):
         if bind:
             bind(lambda: [log.validate() for log in reader._logs])
         timeline = Timeline(reader, reader._log.end)
-        seen = OrderedDict()
         for row in timeline.backwards(reader):
-            key = row.data["id"]
-            # A growing answer can be recorded more than once under its id.
-            if key not in seen:
-                remember(seen, key, True)
-                yield row.data
+            yield row.data
 
 
 def _displayed(item):

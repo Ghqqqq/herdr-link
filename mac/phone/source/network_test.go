@@ -43,6 +43,13 @@ func TestPhoneRoute(t *testing.T) {
 	}
 }
 
+func TestDirectHintAppliesToBuiltInLink(t *testing.T) {
+	hint := (linkFacts{}).guidance("direct", 7)
+	if !strings.Contains(hint, "直连") || strings.Contains(hint, "Termius") {
+		t.Fatalf("the built-in connection cannot be used for SSH: %s", hint)
+	}
+}
+
 func TestLatencyMath(t *testing.T) {
 	for _, tt := range []struct {
 		input []int

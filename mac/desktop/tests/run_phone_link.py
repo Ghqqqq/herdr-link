@@ -254,6 +254,24 @@ class Client(unittest.TestCase):
         wait(link, lambda: self.launch.called)
         self.assertTrue(self.marker.exists())
 
+    def test_open_identifies_the_close_seen_before_the_clock_went_back(self):
+        self.marker.touch()
+        stamp = self.home / ".config/herdr/desk-state/phone-start"
+        stamp.parent.mkdir()
+        stamp.write_bytes(b"1")  # The automatic start was less than a minute ago.
+        future = time.time() + 3600
+        os.utime(self.marker, (future, future))
+        link = self.client()
+        wait(link, lambda: link.closed)
+        old = self.marker.stat()
+        self.marker.rename(self.net / "earlier")
+        self.marker.touch()
+        link.start_app()
+        wait(link, lambda: self.launch.called)
+        self.assertEqual(self.launch.call_args.args[0][-2:],
+                         ["--requested", f"{old.st_dev}:{old.st_ino}:{old.st_ctime_ns},-"])
+        self.assertTrue(self.marker.exists())
+
     def test_missing_and_test_environment(self):
         self.app.rmdir()
         link = self.client()

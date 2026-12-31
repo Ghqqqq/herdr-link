@@ -52,6 +52,9 @@ class QuestionView:
         self.checked = set()
         codex = request.id.startswith("cx_") and isinstance(request.raw, dict)
         self.asynchronous = codex and request.raw.get("item", {}).get("delivery") == "async"
+        self.batch = secrets.token_urlsafe(16) if len(request.questions) > 1 and not self.asynchronous else None
+        self.hints = ()
+        self.looked = False
         self.user_input = codex and "questions" in request.raw
         self.form = codex and request.kind == "choice" and request.raw.get("mode") == "form"
         require(request.id and request.kind in ("choice", "approval", "plan"))
@@ -100,6 +103,10 @@ class QuestionView:
             row = dict(id=str(i), label=herdr.display(opt.label), role=opt.role)
             if opt.hint:
                 row["hint"] = herdr.display(opt.hint)
+            elif self.hints:
+                row["hint"] = self.hints[i - 1]
+            if self.batch and self.form and opt.id in ("cancel", "decline"):
+                row["endsBatch"] = True
             if q.multi:
                 row["checked"] = str(i) in self.checked
                 row["label"] = ("[x] " if row["checked"] else "[ ] ") + row["label"]
@@ -114,13 +121,23 @@ class QuestionView:
             require(len(options) <= 40)
         prompt = dict(kind=req.kind, title=herdr.display(title), options=options,
                       freeText=q.free_text, assurance="bound", id=secrets.token_urlsafe(16),
-                      fp=arbiter.digest((self.base, index, sorted(self.checked))))
+                      fp=arbiter.digest((self.base, index, sorted(self.checked))),
+                      waitID=arbiter.digest((self.identity, index))[:24])
         if q.multi:
             prompt["multi"] = True
         if req.optional:
             prompt["optional"] = True
+        if self.batch:
+            prompt["batch"] = self.batch
+        if self.hints:
+            prompt["fp"] = arbiter.digest((prompt["fp"], self.hints))
         if detail:
             prompt["detail"] = herdr.display(detail)
+            if action := getattr(q, "action", None):
+                kind, subject = action
+                if (subject.strip() and subject.isprintable() and not herdr._UNSEEN.search(subject)
+                        and subject in prompt["detail"]):
+                    prompt["action"] = dict(kind=kind, subject=subject)
         note = q.note or q.header
         if req.subagent:
             note = ("来自 " + req.subagent + "\n" + note).rstrip()
@@ -131,6 +148,11 @@ class QuestionView:
             prompt["warning"] = herdr.display(q.warning)
         if q.diff:
             prompt["diff"] = herdr.display(q.diff)
+            # Only Antigravity supplies these fragments, without file offsets.
+            preview = {"Overwrite this file?": "overwrite", "Append to this file?": "append",
+                       "Accept this file edit?": "replace"}.get(q.title)
+            if preview and req.kind == "approval":
+                prompt["preview"] = preview
         total = len(req.questions)
         if self.asynchronous:
             # The item keeps its original order as answered questions disappear.
@@ -170,6 +192,8 @@ class QuestionView:
             return answers
         self.answers = answers
         self.checked.clear()
+        self.hints = ()
+        self.looked = False
         self.render()
 
 
@@ -330,6 +354,8 @@ class Driver:
         require(session.has("answer"), "unavailable")  # these may have come back while it waited
         answers = view.accept(op.data)
         if not answers:
+            if current["kind"] == "agy" and not view.looked:
+                op.inbox.request_screen(op.tid)
             op.inbox.changed.set()
             return
         # The shared write lock spans claim, call and confirmation. Leave a
@@ -529,14 +555,16 @@ class Session:
         self.unshown = False  # one that only the screen can show
         self.covered = False  # something unrecognized lies over the editor
         self.running = None
+        self.background_turn = None
         self.unsettled = None
         self.started = 0
         self.queued = ()
         self.echoes = {}
         self.consumed = {}  # answered here, and when
         self.fenced = False
-        self.dropped = set()  # said to have been thrown away unread
+        self.dropped = set()  # last observation; the worker keeps retrying the correction
         self.taken = None  # a question another bridge has answered, since when
+        self.claims = arbiter.Answers()
 
     def matches(self, p):
         old = self.pane
@@ -598,13 +626,13 @@ class Session:
             return
         return self.health.card()
 
-    def record_read(self, row, *, error=None, unknown=0):
+    def record_read(self, row, *, error=None, unknown=0, phases=0):
         if error:
             if getattr(error, "reason", None) == "unsupported":
                 self.health.see("database", "history", False, getattr(error, "fields", ()))
             return
         self.health.see("database", "history", True)
-        self.history.read(row, unknown)
+        self.history.read(row, unknown, phases)
 
     def note_backend(self, status, waited):
         rect = self.pane.get("rect") or {}
@@ -734,13 +762,13 @@ class Session:
             self.drafts = {r.id: self.drafts[r.id] for r in rows if r.id in self.drafts}
             for row in rows:
                 # A visible blocker that must use the screen still comes before a follow-up.
-                if row.optional != rows[0].optional:
+                if row.optional and self.locked:
                     break
                 try:
                     view = self.drafts.get(row.id) or self.previous
                     if not view or view.conversation != backend.conversation or view.request != row:
                         view = QuestionView(backend.conversation, row)
-                        if view.identity not in self.consumed and arbiter.claimed(self.tid, view.identity):
+                        if view.identity not in self.consumed and arbiter.claimed(self.tid, view.identity, self.claims):
                             self.settled(view)
                     self.drafts[row.id] = view
                     break
@@ -757,6 +785,8 @@ class Session:
         # open long after its answer, is left to the screen as without a backend.
         answered = self.consumed.get(view.identity) if view else None
         self.unshown = asked and (view is None or answered is not None and time.monotonic() - answered > 6)
+        if asked and getattr(backend, "unknown_write", False):
+            self.unshown = False  # Keep the input fence. No screen approval for an unknown write.
         pending = asked and not self.unshown
         if owned != self.owns() or pending != self.pending:
             # Drop even a passive read already queued in the executor.
@@ -771,6 +801,12 @@ class Session:
         self.pending = pending
         self.waiting(pending and self.locked)
         active = backend.turn if self.has("turn") or self.has("stop") else None
+        background = ((self.driver.life, active) if active and self.has("turn") and self.owns()
+                      and not self.pending and not self.locked and not self.moving() and not proposal
+                      and backend.state == "working" and not getattr(backend, "terminal_request", False) else None)
+        if self.background_turn and background != self.background_turn:
+            self.inbox.request_screen(self.tid)
+        self.background_turn = background
         end = getattr(backend, "finished", None) if self.has("turn") else None
         if active != self.running:
             if self.running and self.has("turn") and old is not SCREEN and old.backend is backend:
@@ -801,11 +837,19 @@ class Session:
             self.finished = end
         if getattr(backend, "finished", None) and backend.finished[1] == "stopped":
             self.history.stopped(backend.finished[0])
+        previous = self.queued
         self.queued = tuple(backend.queued) if self.has("queue") else ()
+        if self.pane["kind"] == "agy" and self.queued != previous:
+            # A new stream can show the return even after the bridge restarted.
+            seen = {item.nonce for item in previous}
+            for item in self.queued:
+                if item.nonce and NONCE.fullmatch(item.nonce) and item.nonce not in seen:
+                    self.inbox.worker.tell_dropped("drop", item.nonce, True)
+                    self.dropped.discard(item.nonce)
         for nonce in getattr(backend, "dropped", ()):
             if nonce not in self.dropped:
-                self.dropped.add(nonce)
                 self.inbox.worker.tell_dropped("drop", nonce)
+                self.dropped.add(nonce)
         if self.target:
             self.fallback()
         if self.driver is not SCREEN:
@@ -865,11 +909,14 @@ class Session:
         if self.driver is not SCREEN and self.pending and self.previous is view:
             self.bind(self.driver.backend)
 
-    def elsewhere(self):
+    def elsewhere(self, checked=None):
         """The other bridge, of the home or of the phone, answered this and never
         heard whether it took. After a moment it is as open here as there."""
         view = self.view
-        if not view or not arbiter.claimed(self.tid, view.identity):
+        claimed = checked.get(view) if checked else None
+        if view and claimed is None:
+            claimed = arbiter.claimed(self.tid, view.identity, self.claims)
+        if not claimed:
             self.taken = None
         elif not self.taken or self.taken[0] is not view:
             self.taken = view, time.monotonic()
@@ -917,6 +964,7 @@ class Session:
             self.hint_timer = None
         self.backend = None
         self.driver = SCREEN
+        self.background_turn = None
         self.unsettled = None
         self.claim(ending=True)
         self.follow(None)
@@ -1014,6 +1062,8 @@ class Session:
     def present(self, card, state):
         if self.view:
             card["prompt"] = self.view.prompt
+        elif state == "needs_you" and not self.pending and getattr(self.backend, "terminal_request", False):
+            card["blocking"] = self.locked
         elif not self.pending and not getattr(self.backend, "terminal_request", False):
             SCREEN.present(self, card, state)
         if "prompt" in card:
@@ -1050,6 +1100,10 @@ class Session:
                     self.inbox.invalidate(self.tid)
                 return
         self.covered = bool(pending and not parsed)
+        if p["kind"] == "agy" and view and (self.covered or "picker" in self.health.missing):
+            # Screen evidence is local to the report, not a lost backend ability.
+            missed = self.covered and "↑/↓" in view.text and prompts.missed_agy_picker(view)
+            self.health.see("picker", "screen", not missed)
         SCREEN.observe(self, p, parsed, pending, stamp, view)
         if self.via_terminal is not None and (pending or parsed):
             self.fallback()  # a brief question can open and close between cards
@@ -1057,12 +1111,46 @@ class Session:
     async def check(self, p, version):
         if not self.pending:
             return await SCREEN.check(self, p, version)
-        # No parser, live strip, or automatic queue key for a bound request.
+        # No screen actions, live strip, or automatic queue key for a bound request.
         inbox = self.inbox
         if self.tid in inbox.unread:
             del inbox.unread[self.tid]
             if inbox.first_timer and not inbox.unread:
                 inbox.first_inbox()
+        view = self.view
+        if p["kind"] == "agy" and view and view.request.kind == "choice" and not view.looked:
+            # Only borrow explanations before publication. Never move choices
+            # under a finger, or take ticks or controls from the panel.
+            view.looked = True
+            prompt = view.prompt
+
+            def published():
+                return inbox.last and any((card.get("prompt") or {}).get("id") == prompt["id"]
+                                          for card in inbox.last["sessions"])
+
+            if published():
+                return
+            questions = view.request.questions
+            index = len(view.answers)
+            q = questions[index]
+            expected = (tuple(item.title for item in questions), index + 1, q.multi, tuple(o.label for o in q.options))
+
+            def read():
+                with arbiter.record(self.tid, background=True):
+                    screen = herdr.screen(p)
+                parsed = None if screen.scrolled else prompts.parse("agy", screen)
+                if parsed and parsed.agy_question == expected:
+                    return tuple(o["hint"] for o in parsed.prompt["options"] if o["id"] != "continue")
+
+            try:
+                hints = await inbox.worker.io(read)
+            except Exception:
+                return
+            if (hints and len(hints) == len(q.options) and self.view is view and view.prompt is prompt
+                    and inbox.online and version == inbox.versions.get(self.tid) and not published()):
+                view.hints = hints
+                view.render()
+                inbox.changed.set()
 
     def live(self, p, view):
         if not self.pending:
@@ -1114,7 +1202,7 @@ def foreground_agent(p, info):
     return group, matches[0]
 
 
-def prepare(p):
+def prepare(p, claims=None):
     """Off the loop, once per occupant. No process RPC for a missing provider."""
     value = target(p)
     info = herdr.process(p)
@@ -1126,6 +1214,8 @@ def prepare(p):
     if type(started) not in (int, float) or not 0 < started <= time.time():
         started = process_start(pid)
     value = replace(value, pid=pid, group=group, argv=tuple(argv), started_at=started)
+    if claims is not None:
+        claims.prepare(p["terminal_id"])
     return value, arbiter.open_file(p["terminal_id"], ".bound")
 
 
@@ -1150,6 +1240,8 @@ class Sessions:
         return session.reserve(op) if session else SCREEN
 
     def update(self, panes, dirty=None):
+        if not self.inbox.online:
+            self.online_at = now()
         kinds = set()
         for tid, session in list(self.panes.items()):
             p = panes.get(tid)
@@ -1185,6 +1277,7 @@ class Sessions:
                 if carry:
                     replacement = self.for_pane(p)
                     replacement.target, replacement.marker = target(p, session.target), marker
+                    replacement.claims = session.claims
                     replacement.health = session.health
                     replacement.history = health.History(session.health)
                     replacement.history.progress()
@@ -1307,7 +1400,7 @@ class Sessions:
                         if session.pane["kind"] != kind or session.target:
                             continue
                         try:
-                            value, marker = await worker.slow(prepare, session.pane)
+                            value, marker = await worker.slow(prepare, session.pane, session.claims)
                         except Exception:
                             retry = True  # foreground may still be the launching shell
                             continue

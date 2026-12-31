@@ -564,7 +564,43 @@ CALLS = {
 }
 # Generated with codex-cli 0.180.0 and --experimental. See CODEX_SERVER.md.
 SCHEMA_DIGEST = "badc82a27923cc8f415408a25647265253187914615852bb1362d9f5248dbc04"
-METHOD_DIGESTS = {}
+METHOD_DIGESTS = {
+    "applyPatchApproval": "4b60feb8dabda43b146a9376e2d241893c558fe158706f96378a404d11c710c8",
+    "execCommandApproval": "422b5175cba5ffe663de3dc239550eded4ce28a66ab90c32306f8d68c7751c50",
+    "initialize": "e377cb844d52a355fcb42ed2d9319a994b03734d6737ba80262aa5a0a958565b",
+    "initialized": "6096548b14c1c4e8ccc71813aa2ac1ec9fa97347cbc2a4c0edf95ec533259113",
+    "item/commandExecution/requestApproval": "1aab71c88d30ea7890b491ac633e447a3bc6b091c1db9211e89ff74af39d6998",
+    "item/completed": "629b9a5025909fb2ec2c1724bf2f1430d31486400fedae5a59d4fe07217a18a0",
+    "item/fileChange/patchUpdated": "2373399ddce90741728ab284a26d49069c85df0039a74f2d34aa98227eda1fef",
+    "item/fileChange/requestApproval": "07081b63c0f78dce9bbc95e53af58081025e8d74e11a115e13e7aa81fd83dd8f",
+    "item/permissions/requestApproval": "523a413f7b4138f41b85693ce5c8fe63b0b0826bac9a93dbbf523333caaf54a9",
+    "item/started": "76c4de766c8d1c6273fd39d158fc73726366dd89ecfffb37806cf28ccde31d85",
+    "item/tool/requestUserInput": "18a5cefe64e2f3b2f0f80a6549dc8f6f5364dd8c0820237fa8cd02015f47cc2a",
+    "mcpServer/elicitation/request": "4970b11854849dbef4f1028e769ce234a47ff9d6e16260d0795a782587a8dfdf",
+    "serverRequest/resolved": "b2ee1f113f2c7c26ef4c02e6b44e77b8e647b9b4c1bdfd080ca2fa7766249b83",
+    "thread/archived": "f5a5df525b482446ac814fe8cd384b5d0473204590d8fd3eae14027f35a0c72a",
+    "thread/closed": "7f8980785969d6d91cb73b532885f28e1afad8a4c5f0ba90de7973f63da1dbfb",
+    "thread/deleted": "878a8f8c5992ee99a2afde2fb82713c4b83e460899b63b9d1dba023d445603ac",
+    "thread/loaded/list": "128cd5cff7fb7b5a20255e691524e0411a95ca07a02bb6f83dbbb2771489a26a",
+    "thread/name/updated": "c5fca932d35334c58480fae89169cfa67aa7d3164630125608d31f9df969d433",
+    "thread/queue/add": "b824e96558660f90d0a3be288e1a5d6714ae7ea884479816204fe99f4649315d",
+    "thread/queue/changed": "2116306b32a4a4382ddcd7273d69ff7512c0f1cbb84ae639b9c18029e8b7063c",
+    "thread/queue/delete": "64bafff17a83d46af98fda2b023c036785e58dc8baaa1011b6c4691ab947f404",
+    "thread/queue/list": "a81a60410a68fcc424178d1a0e1884e95097092abbca75a74ba5d3fb10c15ce3",
+    "thread/read": "22bbdc45f0acf37fe5e9e97bee470ebf365546a34099062fba62b68841a6e305",
+    "thread/resume": "727d43c1bac544ffd3c984c266c4f7c2da3bb4054f2e1083f94b4903af7a72fd",
+    "thread/reverted": "d874ad76cc38adef239f6d1df08e64111dec479ff0ccf92aeeb093711d625d62",
+    "thread/settings/update": "0b8654322e65a75bbeaf458a187b38b973ff34193a3459c5468f851fbad04f8d",
+    "thread/started": "0f02d301f976ae15ad46db4bda1abc7c96a6128c668ae243ae08b89c081197b0",
+    "thread/status/changed": "9049f044e57993a085f0db656f66ad32bf3f76d3f4a835b410f2543d04c16324",
+    "thread/turns/list": "3422fc76281d10e3fe60ad67d6659a5235763cfa5661c647541d619b9315d7b1",
+    "thread/unsubscribe": "97dc5282f8fcfdde1180796081c60608b33170b9f98860a5524c4b4fbc712102",
+    "turn/completed": "32dcabed81f5d4529c732d957451d9e38b8885a7f4c66c3caf1aaaa0c4b2695b",
+    "turn/interrupt": "a419b0f48511de5a448b804abf6b3a705d88726880b0d53fca9363eb20b4927a",
+    "turn/start": "28e95826cbe18c32a9e851bfee7216f2e63ab84d28936b10ff83b29b297b252b",
+    "turn/started": "49bee890068eb53a5d7d22d2119050191651426b4e25d9768e25f919b5802288",
+    "turn/steer": "e3252beeed6aee838a6aad99826aa134f62d23fb8edacc1ae41ecf1c208d2eda"
+}
 SCHEMA_TIMEOUT = 8
 SCHEMA_RETRY = 60
 _versions = {}
@@ -2006,6 +2042,15 @@ async def _pages(connection, method, **params):
         params["cursor"] = cursor
 
 
+async def _server_compatibility(agent):
+    match = (re.match(r"^[^ /]+/([0-9]+\.[0-9]+\.[0-9]+(?:[-+][a-zA-Z0-9.+-]+)?)(?: |$)", agent)
+             if isinstance(agent, str) else None)
+    version = match[1] if match and len(match[1]) <= 64 else "unknown"
+    supported = (bool(re.fullmatch(r"0\.180\.[0-9]+", version)) or
+                 version != "unknown" and await asyncio.to_thread(_compatible_version, version))
+    return version, supported
+
+
 class CodexServer:
     """One connection, with a fresh set of subscriptions after every interruption."""
 
@@ -2040,16 +2085,12 @@ class CodexServer:
         self._task = None
 
     async def _compatible(self, agent):
-        match = (re.match(r"^[^ /]+/([0-9]+\.[0-9]+\.[0-9]+(?:[-+][a-zA-Z0-9.+-]+)?)(?: |$)", agent)
-                 if isinstance(agent, str) else None)
-        version = match[1] if match and len(match[1]) <= 64 else "unknown"
-        supported = (bool(re.fullmatch(r"0\.180\.[0-9]+", version)) or
-                     version != "unknown" and await asyncio.to_thread(_compatible_version, version))
+        version, supported = await _server_compatibility(agent)
         self._version = version
+        self._conn_issue = None
         if supported:
             self._version_issue = ""
             self._compat_issue = None
-            self._conn_issue = None
         else:
             self._version_issue = "version " + version
             self._compat_issue = (("initialize", ("userAgent",)) if version == "unknown"
@@ -2074,7 +2115,7 @@ class CodexServer:
             if self._conn_issue:
                 stage, names = self._conn_issue
                 t.health.see(stage, "send", False, names, key="connection")
-            elif self._version and not self._compat_issue:
+            elif self._version:
                 t.health.see("connection", "send", True, key="connection")
             if self._scan_issue:
                 stage, names = self._scan_issue
@@ -2619,7 +2660,10 @@ class CodexServer:
                     heartbeat.cancel()
             except Exception as exc:
                 # Optional service. Never log RPC bodies, errors, account or socket paths.
-                if stage == "upgrade":
+                if stage == "connect" and self.alone and isinstance(exc, FileNotFoundError):
+                    self._conn_issue = "socket", ()
+                    self._explain()
+                elif stage == "upgrade":
                     self._conn_issue = "upgrade", ()
                     self._explain()
                 elif stage == "initialize" and not self._compat_issue:
@@ -2652,11 +2696,8 @@ async def grant(address, sid, cwd):
 
             async def known(agent):
                 nonlocal version
-                match = (re.match(r"^[^ /]+/([0-9]+\.[0-9]+\.[0-9]+(?:[-+][a-zA-Z0-9.+-]+)?)(?: |$)", agent)
-                         if isinstance(agent, str) else None)
-                if match and len(match[1]) <= 64:
-                    version = match[1]
-                return True
+                version, supported = await _server_compatibility(agent)
+                return supported
 
             await connection.initialize(known)
             result = await connection.rpc("thread/resume", dict(threadId=sid, cwd=cwd, excludeTurns=True, approvalPolicy="never",

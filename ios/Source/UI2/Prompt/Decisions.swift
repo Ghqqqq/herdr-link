@@ -21,13 +21,16 @@ extension AppStore {
 /// Nothing is queued, nothing is sent twice, and nothing passes without the gate.
 @MainActor @Observable final class Decisions {
     enum Choice: Equatable {
-        case approve, reject, option(String), options([String]), text, settled
+        case approve, reject, rejectWithReason, option(String), options([String]), text, keep, submitAll, settled
 
         /// The part that names what was chosen: “已批准”, “已选「JSON」”.
         var said: String {
             switch self {
             case .approve: return "已批准"
             case .reject: return "已拒绝"
+            case .rejectWithReason: return "拒绝并说明理由"
+            case .keep: return "暂存回答"
+            case .submitAll: return "提交全部回答"
             case .option(let label): return "已选「\(Self.short(label))」"
             case .options(let labels):
                 if labels.isEmpty { return "一项都没选" }
@@ -37,12 +40,21 @@ extension AppStore {
             }
         }
 
-        var sending: String { said + "，正在送达" }
+        var sending: String {
+            switch self {
+            case .keep: return "正在暂存回答"
+            case .submitAll: return "正在提交全部回答"
+            default: return said + "，正在送达"
+            }
+        }
 
         var delivered: String {
             switch self {
             case .approve: return "批准已送达"
             case .reject: return "拒绝已送达"
+            case .rejectWithReason: return "拒绝和理由已送达"
+            case .keep: return "已暂存，尚未提交"
+            case .submitAll: return "全部回答已送达"
             case .option, .options, .text: return "回答已送达"
             case .settled: return said
             }
@@ -53,6 +65,9 @@ extension AppStore {
             switch self {
             case .approve: return "批准"
             case .reject: return "拒绝"
+            case .rejectWithReason: return "送到拒绝和理由"
+            case .keep: return "暂存回答"
+            case .submitAll: return "提交全部回答"
             case .option(let label): return "选上「\(Self.short(label))」"
             case .options: return "提交"
             case .text: return "送到你的回答"
@@ -75,6 +90,20 @@ extension AppStore {
         case uncertain(Choice)
         /// It does not wait any more, and it was not this phone that answered.
         case elsewhere
+
+        /// Shared by the card and the editor while the controls stay in place.
+        var heading: String? {
+            switch self {
+            case .open: return nil
+            case .sending(.keep): return "正在暂存"
+            case .sending: return "正在送达"
+            case .delivered(.keep): return "已暂存"
+            case .delivered(.settled): return "请求已处理"
+            case .delivered: return "已送达"
+            case .uncertain: return "结果待核对"
+            case .elsewhere: return "不用回答了"
+            }
+        }
     }
 
     private struct Entry {
@@ -395,8 +424,14 @@ extension AppStore {
 
     nonisolated static func choice(_ prompt: Prompt, _ answer: Answer) -> Choice {
         func words(_ option: Prompt.Option) -> String { OptionWords.recommended(OptionWords.label(option)).text }
+        if let action = prompt.batchAction {
+            if case .option(let id) = answer, let option = prompt.options.first(where: { $0.id == id && $0.endsBatch == true }) {
+                return .option(words(option))
+            }
+            return action == .next ? .keep : .submitAll
+        }
         switch answer {
-        case .text, .both: return .text
+        case .text, .both: return prompt.kind == .approval ? .rejectWithReason : .text
         case .options(let ids): return .options(prompt.options.filter { ids.contains($0.id) }.map(words))
         case .option(let id):
             let choices = PromptChoices(prompt)
@@ -417,9 +452,9 @@ extension AppStore {
         switch result {
         case .done, .sending:
             // Codex announces resolution to every client without naming the winner.
-            let settled = entry.card.agent == .codex && prompt.assurance == .bound
+            let settled = entry.card.agent == .codex && prompt.assurance == .bound && choice != .keep
             entries[id]?.phase = .delivered(settled ? .settled : choice)
-            trails[id, default: Trail()].answered(prompt, with: Self.words(choice, answer))
+            trails[id, default: Trail()].answered(prompt, with: Self.words(prompt, answer))
             answering[id] = nil
             Haptic.success.play()
             follow(store.sessions)
@@ -446,13 +481,19 @@ extension AppStore {
         }
     }
 
-    private static func words(_ choice: Choice, _ answer: Answer) -> String {
-        switch (choice, answer) {
-        case (.option(let label), _): return Choice.short(label)
-        case (.options(let labels), _): return Choice.short(labels.joined(separator: "、"), 60)
-        case (_, .both(_, let text)), (_, .text(let text)): return Choice.short(text)
-        default: return ""
+    nonisolated static func words(_ prompt: Prompt, _ answer: Answer) -> String {
+        func checked() -> [String] { prompt.options.filter { $0.checked == true }.map(\.id) }
+        let ids: [String]
+        switch answer {
+        case .option(let id):
+            ids = PromptChoices(prompt).submit?.id == id ? checked() : [id]
+        case .options(let selected), .both(let selected, _): ids = selected
+        case .text:
+            // The screen keeps unchanged ticks. Bound answers list theirs explicitly.
+            ids = prompt.assurance == .checked && prompt.multi == true ? checked() : []
         }
+        let labels = prompt.options.filter { ids.contains($0.id) }.map { OptionWords.recommended($0.text).text }
+        return (labels + [answer.words].compactMap { $0 }).joined(separator: "、")
     }
 
     private func release(_ id: SessionID, _ token: UUID) async {

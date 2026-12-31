@@ -393,6 +393,7 @@ class Timeline:
         live = True
         pending, jobs, called = OrderedDict(), OrderedDict(), OrderedDict()
         media, paired, generated = OrderedDict(), OrderedDict(), OrderedDict()
+        seen = OrderedDict()
         paste = None
         starts = self.starts if seed else Starts()
         turn = ""
@@ -489,7 +490,8 @@ class Timeline:
                         remember(generated, key, True)
                 if result or shell or (name and not event.provisional and starts.get(feed, pos, key)):
                     if name:
-                        remember(pending, key, (*pending.get(key, ())[-3:], loc))
+                        # We encounter the newest patches first.
+                        remember(pending, key, (*pending.get(key, ()), loc)[:4])
                         if (part.pictures or part.data.get("tool") == "run"
                                 or (feed._claude and part.result and not part.body
                                     and not part.answers and "kind" not in part.data)):
@@ -521,6 +523,11 @@ class Timeline:
                     remember(paired, row.pictures[0][:2], True)
                 if settlement and (not turn or not settlement[0] or turn == settlement[0]):
                     row.settle(settlement[1])
+                # A growing answer or a completion without a start can be
+                # recorded repeatedly. Count and cache only its newest row.
+                if row.data["id"] in seen:
+                    continue
+                remember(seen, row.data["id"], True)
                 yield row
 
     def restore(self, feed, floor):

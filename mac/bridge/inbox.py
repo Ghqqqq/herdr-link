@@ -385,6 +385,13 @@ class Inbox(ScreenInbox):
             card["activity"] = running
         if self.online:
             session.present(card, shown)
+            if (not stale and not card.get("menu") and (limit := getattr(session.backend, "inline_limit", None))
+                    and getattr(getattr(self.worker, "files", None), "device", None)):
+                if session.has("files") and session.has("send"):
+                    card["inlineLimit"] = limit
+                elif session.has("turn") and session.backend.state == "working":
+                    # A polling server takes files directly again once idle.
+                    card["inlineLimitAfterTurn"] = limit
             if not stale and (warning := session.warning()):
                 card["health"] = warning
             if not stale and (value := session.fallback()):
@@ -495,9 +502,12 @@ class Inbox(ScreenInbox):
     def apply(self, panes, hints):
         self.health.versioned(getattr(panes, "version", None))
         known = ("unknown", "idle", "working", "blocked", "booting", "done", "stopped", "background", "shell")
-        field = next(("agent_status" for p in panes.values()
-                      if p.get("agent_status") not in known and p.get("agent_status") not in (None, "")), None)
+        field = next(("agent_status" for p in panes.values() if not p.get("launch_pending")
+                      and p.get("agent_status") not in known
+                      # Herdr itself says "unknown" while it looks. Nothing at all is another matter.
+                      and not (p["kind"] == "shell" and p.get("agent_status") in (None, ""))), None)
         self.health.see("sessions", "sessions", not field, (field,) if field else ())
+        self.health.see("sessions", "sessions", not any(map(herdr.changed_agent, panes.values())), ("agent",), key="agent")
         for tid, new in panes.items():
             # A page before the first conversation (the trust of a folder or a hook) counts as done
             # once it is answered, after a second of work for the start itself. Nothing has been said
@@ -647,8 +657,11 @@ class Inbox(ScreenInbox):
             self.worker.engines.wake(self.panes, panes)
             self.panes = panes
             self.sessions.update(panes, dirty)
+        checked = getattr(panes, "checked", None)
+        if checked:
+            del panes.checked
         for session in self.sessions.panes.values():
-            session.elsewhere()
+            session.elsewhere(checked)
         self.live.set()
         if fresh:
             if self.stale_timer:
@@ -704,6 +717,15 @@ class Inbox(ScreenInbox):
             self.resync.set()
 
     async def watch(self):
+        def snapshot(previous, waiting):
+            panes = herdr.snapshot(timeout=5, previous=previous)
+            # Only this exact question may use an observation made during
+            # the snapshot. A question arriving meanwhile gets its own look.
+            if waiting:
+                panes.checked = {view: arbiter.claimed(tid, view.identity, claims)
+                                 for tid, view, claims in waiting if tid in panes}
+            return panes
+
         def received(panes, hints, pull):
             self.apply(panes, hints)
             if pull and pull == self.pull:
@@ -752,7 +774,8 @@ class Inbox(ScreenInbox):
                             self.pull_timer.cancel()
                             self.pull_timer = None
                         self.next_pull = self.worker.loop.time() + 1
-                    panes = await self.worker.io(herdr.snapshot, timeout=5, previous=self.panes)
+                    waiting = [(s.tid, s.view, s.claims) for s in self.sessions.panes.values() if s.view]
+                    panes = await self.worker.io(snapshot, self.panes, waiting)
                     if reader and reader.done() or self.worker.serial != serial:
                         break
                     new_ids = {p["pane_id"] for p in panes.values()}

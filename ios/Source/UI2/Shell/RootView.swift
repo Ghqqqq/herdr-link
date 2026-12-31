@@ -78,18 +78,23 @@ struct RootView: View {
     private var workspace: some View {
         // The keyboard is handled inside of the columns.
         GeometryReader { proxy in
-            ShellHost(app: app, screen: Self.screen(proxy), route: app.router.route, scheme: app.scheme).ignoresSafeArea()
+            ShellHost(app: app, screen: screen(proxy), route: app.router.route, scheme: app.scheme).ignoresSafeArea()
         }
         .ignoresSafeArea(.keyboard)
         .onAppear { app.store.snags?.drawingInbox() }
         .onChange(of: phase) { _, phase in if phase == .active { app.store.snags?.drawingInbox() } }
     }
 
-    private static func screen(_ proxy: GeometryProxy) -> Screenful {
+    private func screen(_ proxy: GeometryProxy) -> Screenful {
         let insets = proxy.safeAreaInsets
         let size = CGSize(width: proxy.size.width + insets.leading + insets.trailing,
                           height: proxy.size.height + insets.top + insets.bottom)
-        return Screenful(size: size, insets: insets, division: division(proxy)?.offsetBy(dx: insets.leading, dy: insets.top))
+        var screen = Screenful(size: size, insets: insets, division: Self.division(proxy)?.offsetBy(dx: insets.leading, dy: insets.top))
+        if Arrangement.mode(screen) == .single {
+            let drawer = app.terminals.drawer
+            screen.typingRoom = Drawer.room(keys: KeyBar.typing(extra: drawer.extra), line: drawer.line, hasRail: app.pane(.terminal).rail != nil)
+        }
+        return screen
     }
 
     /// The hinge of an unfolded Duo, when it runs from top to bottom.

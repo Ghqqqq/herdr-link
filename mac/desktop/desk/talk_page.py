@@ -58,6 +58,7 @@ class Note:
         self.key = ""           # the conversation it is written for
         self.sent = None        # on its way or just delivered: ticket, text, key, when it arrived
         self.doubt = None       # the same of one that may have arrived
+        self.kept = []          # earlier attempts waiting for an empty editor
         self.told = ""          # what went wrong
 
     # ---------- the text ----------
@@ -125,23 +126,28 @@ class Note:
 
     # ---------- what became of it ----------
 
-    def back(self, sent, told):
-        """It was not sent, or nobody knows. The text comes back, in front of what was written since."""
-        self.text = sent["text"]+("\n"+self.text if self.text.strip() else "")
-        self.at, self.key, self.told = len(self.text), sent["key"], told
+    def restore(self):
+        if not self.text and self.kept:
+            sent = self.kept.pop(0)
+            self.text, self.at = sent["text"], len(sent["text"])
+            self.key, self.told = sent["key"], sent["told"]
+            self.doubt = sent if sent["uncertain"] else None
 
     def arrived(self, nonces=()):
         """One that nobody knew about has been seen in the conversation, or its result came late."""
+        def known(sent):
+            return sent["ticket"].state == "done" or sent["ticket"].nonce in nonces
+        count = len(self.kept)
+        if count:
+            self.kept = [s for s in self.kept if not (s["uncertain"] and known(s))]
         doubt = self.doubt
-        if not doubt or doubt["ticket"].state != "done" and doubt["ticket"].nonce not in nonces:
-            return False
+        if not doubt or not known(doubt):
+            return count != len(self.kept)
         self.doubt = None
-        if self.text == doubt["text"] or self.text.startswith(doubt["text"]+"\n"):
-            self.text = self.text[len(doubt["text"])+1:]
-            if not self.text.strip():
-                self.text = ""
-            self.at = len(self.text)
+        if self.text == doubt["text"]:
+            self.text, self.at = "", 0
         self.told = "刚才那条其实送到了" if self.text.strip() else ""
+        self.restore()
         return True
 
 
@@ -165,9 +171,15 @@ class Talks:
         note = self.notes.get(tid)
         return one_line(note.text[:200]) if note else ""
 
+    def unsent(self):
+        return bool(self.d.write_draft or self.d.write_drafts or
+                    any(n.text or n.kept or n.doubt or n.sent and not n.sent["done"] for n in self.notes.values()) or
+                    any(step.get("text") or step.get("answer") for steps in self.d.forms.values() for step in steps.values()))
+
     @staticmethod
     def result(card):
-        return card.get("key"), card.get("end") or card.get("lastItem") or card.get("stateAt")
+        # A completion can precede the transcript. Reading its old tail cannot cover a later append.
+        return card.get("key"), card.get("end"), card.get("lastItem") or card.get("stateAt")
 
     def settle(self):
         """Follow the messages that are on their way. True when something changed."""
@@ -186,22 +198,21 @@ class Talks:
                 continue
             changed, note.sent = True, None
             ticket = sent["ticket"]
-            if state == "unknown":
-                note.doubt = sent
-                note.back(sent, UNSURE)
-            else:
-                note.back(sent, WHY.get(ticket.code) or ticket.message or "没有发送，再试一次")
+            sent["uncertain"] = state == "unknown"
+            sent["told"] = UNSURE if sent["uncertain"] else WHY.get(ticket.code) or ticket.message or "没有发送，再试一次"
+            note.kept.append(sent)
+            note.restore()
             page = self.d.subpage
             if not (isinstance(page, TalkPage) and page.tid == tid):
-                self.report(tid, note, sent)
+                self.report(tid, sent)
         return changed
 
-    def report(self, tid, note, sent):
+    def report(self, tid, sent):
         """Nobody looks at the page any more. Then the home says it."""
         d = self.d
         row = next((p for p in d.rows if p.get("terminal_id") == tid), None)
         d.told_of += 1
-        d.outcomes.append(dict(n=d.told_of, text=note.told.split("。")[0]+"。文字还在，按空格接着写", pane=sent["pane"], tid=tid,
+        d.outcomes.append(dict(n=d.told_of, text=sent["told"].split("。")[0]+"。文字还在，按空格接着写", pane=sent["pane"], tid=tid,
                                who=row["who"] if row else None, id="reply", title=sent["title"]))
 
 
@@ -274,8 +285,6 @@ class TalkPage:
             if self.note.sent and self.note.sent["ticket"].nonce in nonces:
                 self.note.sent = None
             self.note.arrived(nonces)
-        if row and row["unread"] and self.items and self.d.visible():
-            self.d.talks.read[self.tid] = self.d.talks.result(row["card"])
         return row
 
     def moved(self):
@@ -383,8 +392,10 @@ class TalkPage:
             return self.typed(k)
         else:
             return False
-        if note.text and not note.text.strip():
-            note.text, note.at = "", 0
+        if text and not note.text.strip():
+            note.text, note.at, note.told, note.doubt = "", 0, "", None
+            note.restore()
+            return None
         return None if (note.text, note.at) != (text, at) else False
 
     def typed(self, text):
@@ -421,6 +432,7 @@ class TalkPage:
         ticket = d.client.send(self.tid, row["kind"], self.key, text)
         note.sent = dict(ticket=ticket, text=text, key=self.key, done=0, pane=self.pid, title=row["title"])
         note.text, note.at, note.told, note.doubt, note.key = "", 0, "", None, self.key
+        note.restore()
         self.place, d.msg = None, ""
         d.settle()
 
@@ -471,11 +483,17 @@ class TalkPage:
         def steps():
             if not run:
                 return
-            ident, files = "steps:"+run[0]["id"], set()
+            ident, files, unfinished = "steps:"+run[0]["id"], set(), 0
             for item in run:
                 self.step_of[item["id"]] = ident
-                files.update(f.get("path") for f in item.get("files") or ())
+                if item["kind"] == "edit":
+                    if item.get("state") in (None, "ok"):
+                        files.update(f["path"] for f in item.get("files") or () if f.get("path"))
+                    else:
+                        unfinished += 1
             text = f"· {len(run)} 步"+(f"，改了 {len(files)} 个文件" if files else "")
+            if unfinished:
+                text += f"，{unfinished} 次修改未完成"
             out.append((ident, [Row([(fit(text, w), QUIET, False)])]))
             run.clear()
 
@@ -589,8 +607,12 @@ class TalkPage:
         above = max(0, min(cy, len(rows)-most, max(0, cy-most+1)))
         shown = rows[above:above+most]
         y = bottom-len(shown)+1
-        line = y-1 if bottom-top >= 5 else None
-        if line is not None:
+        line = y-1 if bottom-top >= 5 or note.kept else None
+        if note.kept:
+            kept = note.kept[0]
+            lead = "上一条不确定有没有发出，先看一眼终端：" if kept["uncertain"] else "上一条没发出："
+            c.put(x, line, fit(lead+one_line(kept["text"][:200]), w), QUIET)
+        elif line is not None:
             c.put(x, line, "─"*w, RULE)
         self.field(c, row, x, y, w, shown, (cx, cy-above), above, len(rows))
         self.warned = False
@@ -604,6 +626,8 @@ class TalkPage:
         self.room, self.text_at = max(1, base-top), (x, top)
         base += c.h >= 28
         behind = self.text(c, x, top, w, entries)
+        if row and row["unread"] and row["live"] and self.d.visible() and self.answer_in_view(row["card"]):
+            c.read_result = self.tid, self.d.talks.result(row["card"])
         asked = self.asked(first)
         if self.head and asked is not None:
             at, ay, aw = self.head
@@ -615,6 +639,21 @@ class TalkPage:
         if behind:
             at = c.right(x+w, base+len(now)-1, behind, ACCENT if "新" in behind else QUIET)
             c.hit(at, base+len(now)-1, x+w-at, 1, "bottom")
+
+    def answer_in_view(self, card):
+        if not card or not self.items or not self.talk or self.talk["none"] or self.talk["turn"] == "working":
+            return False
+        tail = self.items[-1]["id"]
+        # The bridge withdraws the previous answer's preview while the new end awaits its record.
+        if card.get("end") and not (card.get("lastItem") and card.get("preview")):
+            return False
+        if card.get("lastItem", tail) != tail:
+            return False
+        answer = next((i["id"] for i in reversed(self.items) if i["id"] not in self.step_of), None)
+        if answer not in self.wrapped or answer not in self.starts:
+            return False
+        offset = self.top-self.starts[answer]
+        return any(line.pieces for line in self.wrapped[answer][1][max(0, offset):max(0, offset+self.room)])
 
     def asked(self, first):
         """What the person had said before the text at the top. Of the turn that is in view, not only of the last one."""
@@ -731,7 +770,7 @@ class TalkPage:
             items = [("↵", "打开会话", "ctrl-o"), ("空格", "往下", "pagedown"), ("Tab", "下一个", "tab")]
         if small:
             from mobile import buttons
-            if self.note.told and len(items) > 3:
+            if (self.note.told or self.note.kept) and len(items) > 3:
                 items[2] = items[3]     # the way to see what is the matter there
             return buttons(c, y, [(key+" "+text, act, INK if not i else DIM) for i, (key, text, act) in enumerate(items[:3])])
         for key, text, act in items:

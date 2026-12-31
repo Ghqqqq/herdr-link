@@ -259,8 +259,7 @@ func (c *controlClient) write(ctx context.Context, heartbeat time.Duration) {
 	}
 }
 
-// Both inputs feed the same command queue. Only the private parent pipe
-// may use quit (session shutdown or an installer update, no marker).
+// Only the private parent pipe may use quit or signal a proxy change.
 func (s *controlServer) readControls(ctx context.Context, r io.Reader) {
 	in := bufio.NewReaderSize(r, maxControlLine+1)
 	for {
@@ -291,12 +290,32 @@ func (s *controlServer) readControls(ctx context.Context, r io.Reader) {
 
 // Parent EOF also stops the host. Only an explicit quit should keep the home from reopening it.
 func readParent(ctx context.Context, r io.Reader, commands chan<- control) bool {
+	var proxy *time.Timer
+	defer func() {
+		if proxy != nil {
+			proxy.Stop()
+		}
+	}()
 	in := bufio.NewScanner(r)
 	for in.Scan() {
 		var v control
 		if json.Unmarshal(in.Bytes(), &v) == nil {
-			if v.Action == "quit" {
+			switch v.Action {
+			case "quit":
 				return true
+			case "network.proxyChanged":
+				// A single settings change can publish several snapshots.
+				if proxy == nil {
+					proxy = time.AfterFunc(time.Second, func() {
+						select {
+						case commands <- control{Action: "network.proxyChanged"}:
+						case <-ctx.Done():
+						}
+					})
+				} else {
+					proxy.Reset(time.Second)
+				}
+				continue
 			}
 			select {
 			case commands <- v:
@@ -311,6 +330,7 @@ func readParent(ctx context.Context, r io.Reader, commands chan<- control) bool 
 type controlActions struct {
 	login, check, logout func()
 	network              func(string)
+	proxyChanged         func()
 	install              func(control)
 }
 
@@ -338,6 +358,8 @@ func (h *hub) dispatch(c control, state string, actions controlActions) int {
 		actions.network(systemPolicy)
 	case "network.mixed":
 		actions.network(mixedPolicy)
+	case "network.proxyChanged":
+		actions.proxyChanged()
 	case "install.open", "install.close":
 		actions.install(c)
 	case "logout":

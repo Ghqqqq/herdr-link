@@ -151,11 +151,33 @@ class Page(unittest.TestCase):
         self.assertEqual(sum(hit[4].startswith("pick:w") for hit in page.hits), 9)
         self.assertIn("70 个做完的", text(page))
 
+    def test_hiding_results_counts_every_unfinished_one(self):
+        crew = [one("a"), one("b", "done"), one("c", "failed"), one("d", "stopped")]
+        view = View()
+        for w in (60, 90):
+            page = compose(snap(*crew), [], view, w, 30, NOW)
+            self.assertIn("c 隐藏已结束的（含 2 个没做完）", text(page))
+            self.assertTrue(page.offers("clear"))
+            self.check(page)
+        view.cleared = {live_page.result(crew[2])}
+        self.assertIn("c 隐藏已结束的（含 1 个没做完）", text(compose(snap(*crew), [], view, 90, 30, NOW)))
+        view.cleared.add(live_page.result(crew[3]))
+        self.assertIn("c 隐藏已结束的 ", text(compose(snap(*crew), [], view, 90, 30, NOW)))
+        many = snap(*(one(str(i), "stopped") for i in range(12)))
+        page = compose(many, [], View(), live_page.LEAST, 30, NOW)
+        self.assertIn("c 隐藏已结束的（含 12 个没做完）", text(page))
+        self.assertTrue(page.offers("quit"))
+        self.check(page)
+
+    def test_stopped_is_not_done_in_the_overflow_count(self):
+        crew = [one("a")]+[one(str(i), "done") for i in range(5)]+[one("z", "stopped")]
+        self.assertIn("还有 2 个结果，1 个没做完", text(compose(snap(*crew), [], View(), 76, 40, NOW)))
+
     def test_everything_cleared(self):
         view = View()
         view.cleared = {"a", "r"}
         page = compose(snap(one("a", "done"), rooms=[dict(id="r", state="closed", goal="Ob", posts=1)]), [], view, 60, 30, NOW)
-        self.assertIn("清掉了", text(page))
+        self.assertIn("已结束的都隐藏了", text(page))
         self.assertIn("quit", [hit[4] for hit in page.hits])
 
     def test_command_results_and_claims(self):

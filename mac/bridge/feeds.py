@@ -628,7 +628,8 @@ class Feeds:
             previous_urls = reader.urls
             items = self.project(tid, reader, *data)
             if session := self.session(tid, reader):
-                session.record_read(reader.card, unknown=getattr(reader.handle, "unknown_steps", 0))
+                session.record_read(reader.card, unknown=getattr(reader.handle, "unknown_steps", 0),
+                                    phases=getattr(reader.handle, "skipped_phases", 0))
             batch, snapshot = data[:2]
             if batch is None:
                 # A provider can report a new turn or exact echo before the

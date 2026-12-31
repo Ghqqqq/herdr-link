@@ -1694,6 +1694,7 @@ class Server(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.fake.replies[-1]["result"], dict(action="accept", content=dict(name="春", ripe=False, tree="pear")))
 
     async def test_optional_input_waiting_flag_and_expiry(self):
+        from sessions import QuestionView
         d = await self.join()
         self.fake.emit(event("turn/started", turn=TURN))
         req = await self.prompt(d, request(cx.INPUT, isBlocking=False, questions=[dict(id="tree", question="Tree?")]))
@@ -1701,6 +1702,7 @@ class Server(unittest.IsolatedAsyncioTestCase):
             d.event("thread/status/changed", event("thread/status/changed", status=dict(ACTIVE, activeFlags=list(values))))
         flags("waitingOnUserInput")
         self.assertTrue(req.optional)
+        self.assertTrue(QuestionView(SID, req).prompt["optional"])
         self.assertTrue({"answer", "requests", "send"} <= d.can)
         await d.send("next", (), "phone304")
         flags("waitingOnUserInput", "waitingOnApproval")
@@ -1994,12 +1996,16 @@ class Server(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(self.fake.replies)
 
     async def test_grouped_multiselect_and_free_text(self):
+        from sessions import QuestionView
         d = await self.join()
         options = [dict(label="Apple", description="red"), dict(label="Pear", description="green")]
         msg = request(cx.INPUT, questions=[dict(id="fruit", question="Which?", header="Fruit", options=options,
                                                 multiSelect=True, isOther=True),
                                            dict(id="how", question="How many?", options=None)])
         req = await self.prompt(d, msg)
+        shown = QuestionView(SID, req).prompt
+        self.assertNotIn("optional", shown)
+        self.assertTrue(shown.get("batch"))
         self.assertTrue(req.questions[0].multi)
         self.assertEqual(req.questions[0].options[0].hint, "red")
         first = Answer("fruit", ("2", "1"), "Lime")

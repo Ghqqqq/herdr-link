@@ -210,6 +210,21 @@ extension PhoneRecord {
 struct NoticeInbox {
     static let local = Self(folder: URL.applicationSupportDirectory.appending(path: "NoticeResponses"))
     let folder: URL
+    // Pruning can rename a ticket in either direction. Intake must see the whole move or none of it.
+    private let disk = DispatchQueue(label: "NoticeResponses", qos: .userInitiated)
+
+    func onDisk<Value>(_ work: @escaping @Sendable (Self) -> Value, then apply: @escaping @MainActor (Value) -> Void) {
+        disk.async {
+            let result = work(self)
+            DispatchQueue.main.async { apply(result) }
+        }
+    }
+
+    func onDisk<Value>(_ work: @escaping @Sendable (Self) -> Value) async -> Value {
+        await withCheckedContinuation { continuation in
+            disk.async { continuation.resume(returning: work(self)) }
+        }
+    }
 
     private func ticketFile(_ nonce: String) -> URL { file(nonce).appendingPathExtension("ticket") }
 
@@ -363,21 +378,25 @@ struct NoticeInbox {
     }
 
     func recover() {
-        let names = inbox.responseNames()?.filter { nonce in
-            guard runs[nonce] == nil else { return false }
-            if inbox.expired(nonce, now: clock.now) { inbox.remove(nonce); return false }
-            return true
-        }
-        guard names?.isEmpty != true else { return }
-        let restoring = withObservationTracking { macs.isRestoring } onChange: { [weak self] in
-            Task { @MainActor in self?.recover() }
-        }
-        guard !restoring, let names else { return }
-        // Do not wake a forgotten Mac. The protected text can only enter its own journal.
-        for response in inbox.remaining(in: names) {
-            guard let mac = macs.all.first(where: { $0.noticeOwner == response.ticket.mac }) else { continue }
-            let failed = (try? inbox.consume(response.nonce)) == nil && mac.noticeOutcome(response) == nil
-            begin(response, recovering: true, failed: failed ? .storage : nil, done: {})
+        let busy = Set(runs.keys), now = clock.now
+        inbox.onDisk { inbox -> [NoticeResponse]? in
+            guard let names = inbox.responseNames() else { return nil }
+            return inbox.remaining(in: names.filter { nonce in
+                guard !busy.contains(nonce) else { return false }
+                if inbox.expired(nonce, now: now) { inbox.remove(nonce); return false }
+                return true
+            })
+        } then: { [weak self] responses in
+            guard let self, responses?.isEmpty != true else { return }
+            let restoring = withObservationTracking { self.macs.isRestoring } onChange: { [weak self] in
+                Task { @MainActor in self?.recover() }
+            }
+            guard !restoring, let responses else { return }
+            // A live action may have arrived while the directory was being read.
+            for response in responses where self.runs[response.nonce] == nil {
+                guard self.macs.all.contains(where: { $0.noticeOwner == response.ticket.mac }) else { continue }
+                self.intake(response, recovering: true, done: {})
+            }
         }
     }
 
@@ -385,25 +404,41 @@ struct NoticeInbox {
         guard UUID(uuidString: response.nonce) != nil else { return done() }
         if let run = runs[response.nonce] { run.completions.append(done); return }
         if macs.all.first(where: { $0.noticeOwner == response.ticket.mac })?.noticeOutcome(response) != nil { return done() }
-        do { guard try inbox.take(response) else { return done() } }
-        catch {
-            // If storage is full the existing per-Mac journal may still accept a replacement.
-            return begin(response, recovering: false, failed: .storage, done: done)
-        }
-        begin(response, recovering: false, done: done)
+        intake(response, recovering: false, done: done)
     }
 
-    private func begin(_ response: NoticeResponse, recovering: Bool, failed: NoticeOutcome? = nil, done: @escaping () -> Void) {
+    private func intake(_ response: NoticeResponse, recovering: Bool, done: @escaping () -> Void) {
+        // Reserve the nonce before leaving the main actor, including during a cold launch.
         let run = Run(response, start: clock.now, recovering: recovering, done: done)
         runs[response.nonce] = run
-        run.linkLimit = clock.after(20) { [weak self, weak run] in
+        inbox.onDisk { inbox -> Bool? in
+            do {
+                if recovering { try inbox.consume(response.nonce); return true }
+                return try inbox.take(response)
+            } catch { return nil }
+        } then: { [self] taken in
+            if taken == false {
+                finish(run)
+                // A duplicate can have crossed recovery of an interrupted intake.
+                recover()
+                return
+            }
+            // If storage is full the existing per-Mac journal may still accept a replacement.
+            let recorded = macs.all.first { $0.noticeOwner == response.ticket.mac }?.noticeOutcome(response)
+            begin(run, failed: taken == nil && recorded == nil ? .storage : nil)
+        }
+    }
+
+    private func begin(_ run: Run, failed: NoticeOutcome?) {
+        let response = run.response, elapsed = clock.now.timeIntervalSince(run.start)
+        run.linkLimit = clock.after(max(0, 20 - elapsed)) { [weak self, weak run] in
             guard let self, let run, !run.reporting, !run.submitted else { return }
             let mac = self.macs.all.first { !$0.isRestoring && $0.noticeOwner == response.ticket.mac }
             run.mac = mac
             if mac?.noticeOutcome(response) == .waiting { return }
             self.report(run, mac?.keepNotice(response, outcome: .offline) ?? .offline)
         }
-        run.limit = clock.after(25) { [weak self, weak run] in
+        run.limit = clock.after(max(0, 25 - elapsed)) { [weak self, weak run] in
             if let run { self?.expire(run) }
         }
         if backgroundTasks {
@@ -479,14 +514,17 @@ struct NoticeInbox {
         let completed = { [weak self] in
             guard let self else { return }
             let settled = run.mac?.noticeOutcome(run.response).map { $0 != .waiting } == true
-            if !settled || !self.inbox.remove(run.response.nonce) {
-                var response = run.response
-                if settled || (run.submitted && outcome != .storage) { response.handed = true; response.words = nil }
-                response.reported = true
-                try? self.inbox.save(response)
+            let handed = settled || (run.submitted && outcome != .storage)
+            self.inbox.onDisk { [response = run.response] inbox in
+                if settled && inbox.remove(response.nonce) { return }
+                var marker = response
+                if handed { marker.handed = true; marker.words = nil }
+                marker.reported = true
+                try? inbox.save(marker)
+            } then: {
+                self.finish(run)
+                if run.mac == nil { self.recover() }
             }
-            self.finish(run)
-            if run.mac == nil { self.recover() }
         }
         if run.response.reported == true { completed() }
         else { herald.report(run.response, outcome, done: completed) }

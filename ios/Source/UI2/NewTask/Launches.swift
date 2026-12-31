@@ -82,7 +82,8 @@ import SwiftUI
     func mean(_ folder: Folder?) {
         let mac = mac, old = mac.taskPlan
         guard !isBlank(mac) else { if old != nil { mac.taskPlan = nil }; return }
-        let plan = TaskPlan(kind: agent, place: folder?.place ?? old?.place, engine: agent == .shell ? nil : engine(for: agent))
+        guard agent != .shell else { return }
+        let plan = TaskPlan(kind: agent, place: folder?.place ?? old?.place, engine: engine(for: agent))
         if plan != old { mac.taskPlan = plan }
     }
 
@@ -142,7 +143,9 @@ import SwiftUI
     /// First it lies there, then it goes here. A crash in between leaves two, never none.
     /// The folder belongs to the other Mac, so what it was meant for does not go along.
     private func send(_ task: TaskDraft, from old: AppStore, to next: AppStore) -> Bool {
-        guard next.changeTasks({ $0.takeUpTask(TaskDraft(id: task.id, text: task.text)) }) else { return false }
+        guard next.changeTasks({
+            if $0.task != task { $0.takeUpTask(TaskDraft(id: task.id, text: task.text)) }
+        }) else { return false }
         old.changeTasks { $0.dropTask(task.id, saying: task.text) }
         if handed?.draft == task.id { handed?.mac = next.scope }
         return true
@@ -156,6 +159,8 @@ import SwiftUI
         let home: String, aside: TaskDraft.ID?
     }
     @ObservationIgnored private var handed: Handed?
+    /// Where somebody was the last time while walking through the folders of a Mac.
+    @ObservationIgnored var walked: [String: String] = [:]
 
     /// Somebody else is to go on with this session. The text stands in the panel, and nothing starts by itself.
     func handOn(_ text: String, from card: SessionCard) -> AppStore? {
@@ -186,7 +191,11 @@ import SwiftUI
         target = next.scope
         guard old !== next else { return }
         choosesFor = nil
-        guard let task = old.task, isBlank(next) || next.task?.id == task.id else { return takeUp() }
+        guard let task = old.task else { return takeUp() }
+        if let waiting = next.task, waiting != task {
+            if waiting.id == task.id { next.changeTasks { $0.taskID = UUID().uuidString } }
+            return takeUp()
+        }
         _ = send(task, from: old, to: next)
     }
 
@@ -205,10 +214,12 @@ import SwiftUI
         lists.values.forEach { $0.forget() }
         lists = [:]
         handed = nil
+        walked = [:]
     }
 
     /// The Mac is forgotten: not even the name of its folder is left.
     func leave(_ mac: AppStore) {
+        walked[mac.scope] = nil
         defaults.removeObject(forKey: placeKey(mac))
         // The next one may take its place, and has nothing to do with what was chosen there.
         defaults.removeObject(forKey: engines(of: mac).key)
@@ -251,7 +262,7 @@ import SwiftUI
     }
     nonisolated static let accessKey = "launchAccess"
 
-    nonisolated static func name(_ access: LaunchAccess) -> String { access == .full ? "完全放行" : "每次询问" }
+    nonisolated static func name(_ access: LaunchAccess) -> String { access == .full ? "完全放行" : "按需询问" }
 
     /// What the choice means, both facts of it. Pure, tested.
     nonisolated static func meaning(_ access: LaunchAccess, for kind: AgentKind) -> String {
@@ -464,7 +475,8 @@ import SwiftUI
             guard pairing == mac.pairing, era == app.era else { return }
             if pending.notSent {
                 let asks = mac.sessions.first { $0.id == id }?.prompt?.options.isEmpty == false
-                app.toaster.show(asks ? "先回答它的问题，你的话留在输入框里" : "助手还没准备好，文字留在输入框里。到终端看看它在等什么",
+                // They are in the editor, or beside it when somebody writes there already.
+                app.toaster.show(asks ? "第一句还没发出，先回答它的问题" : "第一句还没发出，助手没准备好。到终端看看它在等什么",
                                  in: app.router.route.session == id ? .session : .inbox)
                 return
             }
@@ -773,7 +785,7 @@ struct LaunchRow: View {
                 Text(launch.title ?? (launch.text.isEmpty ? Words.agent(launch.kind) : RowText.flat(launch.text))).role(.name).foregroundStyle(Tone.ink).lines(1)
                 Text(launch.checking ? "正在向 \(launch.mac ?? "Mac") 核对" : "正在 \(launch.mac ?? "Mac") 上\(launch.title == nil ? "新建" : "打开")").role(.live).foregroundStyle(Tone.dim)
                 if !launch.folder.isEmpty {
-                    Text("\(Words.agent(launch.kind)) 在 \(launch.folder)").role(.note).foregroundStyle(Tone.quiet).lines(1)
+                    Text("\(Words.agent(launch.kind)) \(Words.at(launch.folder))").role(.note).foregroundStyle(Tone.quiet).lines(1)
                 }
             }
             Spacer(minLength: 0)
@@ -805,7 +817,11 @@ struct LaunchProblemCard: View {
             }
             if !problem.text.isEmpty { Text(problem.text).role(.said).foregroundStyle(Tone.ink).lines(4) }
             HStack(spacing: Space.s) {
-                Button("知道了") { Motion.move.run { app.launches.dismiss(problem) } }.buttonStyle(.pill(.raised)).accessibilityIdentifier("launchDismiss")
+                // These words stand nowhere else. Putting the card away keeps them for the next task.
+                Button(problem.text.isEmpty ? "知道了" : "存成草稿") {
+                    Motion.move.run { if problem.text.isEmpty { app.launches.dismiss(problem) } else { app.launches.take(problem) } }
+                }
+                .buttonStyle(.pill(.raised)).accessibilityIdentifier("launchDismiss")
                 if !problem.text.isEmpty {
                     Button("改一改再发") { if let mac = Motion.move.run({ app.launches.take(problem) }) { putBack(mac) } }.buttonStyle(.pill(.ink)).accessibilityIdentifier("launchPutBack")
                 } else if problem.title != nil {

@@ -145,8 +145,11 @@ struct PageScreen: View {
             Text(problem.text).role(.said).foregroundStyle(Tone.ink).multilineTextAlignment(.center)
                 .fixedSize(horizontal: false, vertical: true)
                 .accessibilityIdentifier("pageProblem")
-            Button(Self.words(problem.remedy, isFile: page.isFile)) { apply(problem.remedy) }
-                .buttonStyle(.pill(.ink)).fixedSize().accessibilityIdentifier("pageRemedy")
+            let returns = page.isBelowProblem && problem.remedy == .retry
+            Button(returns ? "返回原网页" : Self.words(problem.remedy, isFile: page.isFile)) {
+                if returns { page.goBack() } else { apply(problem.remedy) }
+            }
+            .buttonStyle(.pill(.ink)).fixedSize().accessibilityIdentifier("pageRemedy")
         }
         .frame(maxWidth: 320).padding(Space.xxl)
         .frame(maxWidth: .infinity, maxHeight: .infinity).background(Tone.ground)
@@ -226,6 +229,9 @@ struct PageScreen: View {
                 guard !Task.isCancelled, app.router.pages.shows(page) else { return }
                 page.clearNote()
                 export = PageExport(copy: copy, save: save) { if export?.id == copy.url { export = nil } }
+            } catch PageCopy.Issue.changed {
+                // The page explains the change when its replacement arrives.
+                return
             } catch PageCopy.Issue.truncated {
                 if !Task.isCancelled { page.say("只取到了部分内容，完整文件请在 Mac 上打开。") }
             } catch {
@@ -266,7 +272,7 @@ struct PageScreen: View {
                     .background(Tone.surface, in: RoundedRectangle.soft(Radius.option))
                     .overlay { RoundedRectangle.soft(Radius.option).strokeBorder(Tone.edge, lineWidth: 0.5) }
                     .shadow(color: .black.opacity(0.18), radius: 14, y: 4)
-                    .transition(.opacity).accessibilityIdentifier("pageNote")
+                    .transition(.opacity).allowsHitTesting(false).accessibilityIdentifier("pageNote")
             }
             Group {
                 if isEditing { AddressField(page: page, height: barHeight, done: endEditing) } else { buttons }
@@ -506,7 +512,7 @@ private struct WebHolder: UIViewRepresentable {
 /// The name belongs to the file. A private folder makes two equal names safe.
 /// Releasing the last owner (including the system sheet) discards the copy.
 final class PageCopy: Sendable {
-    enum Issue: Error, Equatable { case incomplete, truncated }
+    enum Issue: Error, Equatable { case incomplete, truncated, changed }
 
     static let folder: URL = {
         let folder = URL.temporaryDirectory.appending(path: "HerdrLink-exports", directoryHint: .isDirectory)
@@ -556,7 +562,7 @@ final class PageCopy: Sendable {
 
     /// Fetch the mounted file to disk, without WebKit's cache, PDF ranges or a
     /// text conversion. The Mac always gives a length, including for empty text.
-    static func fetch(_ url: URL, name: String) async throws -> PageCopy {
+    static func fetch(_ url: URL, name: String, version: String? = nil) async throws -> PageCopy {
         guard url.scheme == "http", url.host == "localhost", url.port != nil else { throw Issue.incomplete }
         let config = SecureChannel.configuration()
         config.timeoutIntervalForRequest = 30
@@ -568,7 +574,9 @@ final class PageCopy: Sendable {
         request.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
         let (temp, response) = try await session.download(for: request, delegate: NoRedirect())
         defer { try? FileManager.default.removeItem(at: temp) }
-        guard response is HTTPURLResponse else { throw Issue.incomplete }
+        guard let http = response as? HTTPURLResponse else { throw Issue.incomplete }
+        if http.statusCode == 200, let version, let latest = http.value(forHTTPHeaderField: "X-Herdr-File-Version"),
+           version != latest { throw Issue.changed }
         let length = try length(response, allowEncoded: false)
         guard length >= 0 else { throw Issue.incomplete }
         try Task.checkCancellation()

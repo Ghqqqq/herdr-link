@@ -125,6 +125,29 @@ final class InboxUITests: XCTestCase {
         wait("taskDraft")
     }
 
+    func testNextResultStaysUnderTheThumbUntilBothAreRead() {
+        launch("--rehearse", "crowd")
+        let button = wait("nextResult")
+        XCTAssertTrue(button.stands())
+        XCTAssertEqual(button.label, "下一个新结果")
+        label("nextResult", contains: "2 个未读")
+        let place = button.frame
+        let task = wait("newTask").frame
+        XCTAssertGreaterThanOrEqual(place.height, 44)
+        XCTAssertGreaterThan(place.midY, app.frame.midY)
+        for id in ["session-crowd_11", "session-crowd_12"] {
+            button.tapAtRest()
+            let row = wait(id)
+            XCTAssertTrue(row.stands())
+            XCTAssertEqual(button.frame, place)
+            row.press(forDuration: 0.9)
+            app.buttons["标为已读"].firstMatch.tapAtRest()
+            if id == "session-crowd_11" { label("nextResult", contains: "1 个未读") }
+        }
+        gone("nextResult")
+        XCTAssertEqual(wait("newTask").frame, task)
+    }
+
     func testMarkAsRead() {
         launch("--rehearse", "crowd")
         find("session-crowd_11")
@@ -156,6 +179,19 @@ final class InboxUITests: XCTestCase {
     }
 
     // MARK: New task
+
+    func testTaskQuotaStaysQuietWithoutMovingTheChoices() {
+        launch("--demo", "--latency", "100")
+        tap("newTask")
+        tap("agent-claude")
+        gone("taskUsage")
+        let gap = wait("access").frame.minY - item("agent-claude").frame.maxY
+        tap("agent-codex")
+        label("taskUsage", contains: "48%")
+        XCTAssertEqual(item("access").frame.minY - item("agent-claude").frame.maxY, gap, accuracy: 1)
+        tap("agent-shell")
+        gone("taskUsage")
+    }
 
     /// The place that a finger touches, whatever accessibility says about it.
     func testTheLastRowTakesTheFinger() {
@@ -320,13 +356,13 @@ final class InboxUITests: XCTestCase {
         item("session-crowd_10").press(forDuration: 0.9)
         app.buttons["在这里开新任务"].firstMatch.tapAtRest()
         label("folder", contains: "api")
-        label("folder", contains: "在同一个目录")
+        label("folder", contains: "同目录 · ")
         tap("folder")
         capture("folder-menu")
         app.buttons["api"].firstMatch.tapAtRest()
         capture("folder-submenu")
-        app.buttons.matching(NSPredicate(format: "label BEGINSWITH '和「Codex」'")).firstMatch.tapAtRest()
-        label("folder", contains: "和「Codex」")
+        app.buttons.matching(NSPredicate(format: "label BEGINSWITH '同目录 · Codex'")).firstMatch.tapAtRest()
+        label("folder", contains: "同目录 · Codex")
     }
 
     /// The folder of the session has changed on the Mac while the task was on its way.

@@ -16,6 +16,11 @@ struct LinkStory: Equatable {
 
     var isTrouble: Bool { kind != .demo && kind != .good && kind != .connecting }
 
+    private static let phonePage = "在 Mac 菜单栏的 Herdr Link 里选「在 Herdr 里打开」，进入「手机」"
+    private static let allow = "选中这台 iPhone，按 Enter，核对后按 Y 允许"
+    private static let resume = "如果已暂停，选「继续接入」"
+    static let setup = phonePage + "。" + allow + "。按 C 复制 100 开头的地址，填到这里。"
+
     init(_ kind: Kind, _ title: String, _ text: String, _ steps: [String] = []) {
         self.kind = kind
         self.title = title
@@ -32,26 +37,26 @@ struct LinkStory: Equatable {
         case .none, .connecting:
             self.init(.connecting, isFirst ? "正在连接你的 Mac" : "正在连接 Mac", "一般几秒就好。")
         case .refused:
-            self.init(.notAllowed, "等 Mac 允许", "Mac 还没有允许这台手机。允许后，这里会自己连上。",
-                      ["在 Mac 的菜单栏打开 Herdr Link", "选中这台手机，点「授权这台 iPhone」"])
+            self.init(.notAllowed, "等 Mac 允许", "允许后，这里会自己再试。",
+                      [Self.phonePage, Self.resume, Self.allow])
         case .waiting where waitingReason != nil:
             self.init(.herdrSilent, "Mac 连上了，Herdr 没有回应", "Herdr 恢复后，这里会自己跟上。",
                       ["在 Mac 上看看 Herdr 是不是开着", "关掉了就重新打开它"])
         case .waiting where isDemo:
             self.init(.unreachable, "演示的连接断开了", "几秒后会自己恢复。")
         case .waiting:
+            let checks = ["唤醒 Mac，确认它已联网。用这台手机的个人热点也可以", Self.phonePage, Self.resume, "还没允许过？" + Self.allow]
+                + (isFirst ? ["按 C 复制 Mac 的地址，和这里核对"] : [])
             switch phone {
             case .offline:
                 self.init(.phoneOffline, "手机没有联网", "连上无线局域网或蜂窝网络后，这里会自己恢复。")
             case .noTailscale where embedded:
-                self.init(.unreachable, "内置连接还没连上 Mac", "请检查内置设备的登录和授权，确认 Mac 在线。")
+                self.init(.unreachable, "内置连接还没连上 Mac", "请检查内置连接的登录和授权。这里会自己再试。", checks)
             case .noTailscale:
-                self.init(.tailscaleOff, "Tailscale 没有连接", "手机上的 Tailscale 还没有打开，要经过它才能找到 Mac。",
+                self.init(.tailscaleOff, "Tailscale 没有连接", "手机上还没看到 Tailscale 的连接。",
                           ["打开 Tailscale，把开关打开", "用和 Mac 一样的账号登录", "回到这里，会自己连上"])
             case .ready:
-                self.init(.unreachable, "找不到 Mac", "手机这边没有问题。这里会一直自己再试。",
-                          ["Mac 可能睡着了，唤醒它", "看 Mac 的菜单栏里有没有 Herdr Link", "Mac 要联网，并登录同一个 Tailscale 账号"]
-                              + (isFirst ? ["核对地址有没有填错"] : []))
+                self.init(.unreachable, "找不到 Mac", "请确认手机和 Mac 已登录同一个 Tailscale 账号。这里会自己再试。", checks)
             }
         }
     }
@@ -99,9 +104,19 @@ struct LinkGuide<Content: View>: View {
     @State private var phone = PhoneNetwork.now
     @State private var shown: LinkStory?
 
+    private var current: LinkStory {
+        var story = LinkStory(link: mac.link, waitingReason: mac.waitingReason, phone: phone, isDemo: mac.isDemo, isFirst: isFirst, embedded: mac.attemptingWay == .builtIn)
+        guard !story.isTrouble, !mac.isDemo else { return story }
+        if story.kind == .connecting { story.title = isFirst ? "连接你的 Mac" : "连接 Mac" }
+        if let progress = LinkNotice.progress(app.store, current: mac) {
+            if mac.linkWait == .checking { story.title = "检查连接" }
+            story.text = progress.text
+        }
+        return story
+    }
+
     var body: some View {
-        let store = mac
-        let story = LinkStory(link: store.link, waitingReason: store.waitingReason, phone: phone, isDemo: store.isDemo, isFirst: isFirst, embedded: store.attemptingWay == .builtIn)
+        let store = mac, story = current
         content(LinkStory.next(shown, story))
             .onChange(of: story, initial: true) { _, new in shown = LinkStory.next(shown, new) }
             .task(id: app.isBehind) {
@@ -119,6 +134,17 @@ struct LinkGuide<Content: View>: View {
                     if round.isMultiple(of: 4), case .refused = store.link { app.reconnect(store) }
                 }
             }
+    }
+}
+
+struct RetryLink: View {
+    let mac: AppStore
+    @Environment(AppModel.self) private var app
+
+    var body: some View {
+        let dialing = mac.isDialing
+        Button(dialing && mac.linkWait == .connecting ? "正在尝试连接" : "现在再试一次") { app.reconnect(mac) }
+            .buttonStyle(.pill(.ink)).disabled(dialing).accessibilityIdentifier("retryLink")
     }
 }
 

@@ -49,10 +49,78 @@ import XCTest
         XCTAssertEqual([0, 0.5, 3, 20, 24 * 3, 24 * 20, 24 * 400].map(ago), ["刚刚", "30 分钟前", "3 小时前", "昨天", "3 天前", "12月7日", "2025年11月22日"])
     }
 
+    func testLastWeekAcrossMidnightAndClockChanges() throws {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = try XCTUnwrap(TimeZone(identifier: "America/New_York"))
+        calendar.firstWeekday = 1
+        for (month, day, hours) in [(3, 9, 167), (11, 2, 169)] {
+            let monday = try XCTUnwrap(calendar.date(from: DateComponents(year: 2026, month: month, day: day)))
+            let range = try XCTUnwrap(History.lastWeek(now: monday, calendar: calendar))
+            XCTAssertEqual(range.upperBound, monday.linkMilliseconds)
+            XCTAssertEqual(range.upperBound - range.lowerBound, Int64(hours) * 3_600_000)
+            XCTAssertEqual(History.lastWeek(now: monday.addingTimeInterval(-0.001), calendar: calendar)?.upperBound, range.lowerBound)
+        }
+    }
+
+    func testWeekUsesTheSameBoundsOnEveryPage() async throws {
+        for modern in [true, false] {
+            let (rig, app) = try rig()
+            if modern { rig.current.emit(HostMessage(type: "welcome", features: ["history", "history.recall"])) }
+            app.history.show(in: .inbox)
+            await turn()
+            await answer(rig, [chat(0), chat(1), chat(2), chat(3)])
+            app.history.week = 999_998..<1_000_000
+            XCTAssertEqual(app.history.chats.map(\.ref), ["h_1", "h_2"])
+            await turn(260)
+            await answer(rig, [chat(0), chat(1)], after: "again")
+            XCTAssertEqual(app.history.chats.count, 2)
+            await answer(rig, [chat(2), chat(3)], after: "older")
+            XCTAssertEqual(app.history.chats.map(\.ref), ["h_1", "h_2"])
+            XCTAssertEqual(app.history.phase, .ready)
+            XCTAssertEqual(rig.current.sent("history.list").suffix(2).map(\.before), modern ? ["1000000", "1000000"] : [nil, nil])
+            app.history.week = nil
+            XCTAssertEqual(app.history.chats.count, 4)
+        }
+    }
+
+    func testOpeningExcerptAndEqualFolders() throws {
+        let page = try XCTUnwrap(HostMessage.decode("""
+        {"type":"history","items":[{"ref":"a","agent":"codex","title":"Same","at":2,"folder":"api","path":"~/East/api","last":"Later","match":{"field":"first","text":"Opening"}},
+        {"ref":"b","agent":"codex","title":"Same","at":1,"folder":"api","path":"~/West/api","last":"Later"}]}
+        """))
+        let rows = try XCTUnwrap(page.chats)
+        XCTAssertEqual(rows.map(\.place), ["East/api", "West/api"])
+        XCTAssertEqual(rows.map(\.preview), ["开头 · Opening", "Later"])
+        XCTAssertEqual(rows.first?.last, "Later")
+    }
+
+    func testLostCursorKeepsLongListUntilCaughtUp() async throws {
+        let (rig, app) = try rig()
+        app.history.show(in: .inbox)
+        await turn()
+        await answer(rig, (0..<40).map { chat($0) }, after: "p2")
+        app.history.more()
+        await turn()
+        await answer(rig, (40..<80).map { chat($0) }, after: "p3")
+        app.history.more()
+        await turn()
+        rig.current.emit(HostMessage(type: "error", nonce: rig.current.sent("history.list").last?.nonce, code: "gone"))
+        await turn()
+        await answer(rig, (0..<40).map { chat($0) }, after: "fresh")
+        XCTAssertEqual(app.history.chats.count, 80)
+        XCTAssertEqual(rig.current.sent("history.list").last?.after, "fresh")
+        await answer(rig, [chat(40)])
+        XCTAssertEqual(app.history.chats.count, 41)
+    }
+
     func testEveryRefusalHasAWayOn() {
         let one = chat(1)
         XCTAssertEqual(History.Refusal(one, code: "folder_gone", reason: "x").way, .new)
-        XCTAssertEqual(History.Refusal(one, code: "gone", reason: "x").way, .new)
+        XCTAssertEqual(History.Refusal(one, code: "gone", reason: "x").way, .list, "Another number, not another conversation")
+        for code in ["denied", "waiting"] {
+            XCTAssertEqual(History.Refusal(one, code: code, reason: "x").way, .again)
+            XCTAssertTrue(History.Refusal(one, code: code, reason: "x").reason.contains("允许"), code)
+        }
         XCTAssertEqual(History.Refusal(one, code: "busy", reason: "忙").reason, "忙")
         XCTAssertEqual(History.Refusal(one, code: "busy", reason: "忙").way, .again)
         XCTAssertEqual(History.Refusal(one, code: nil, reason: nil).way, .sessions, "Nobody knows whether it has started")
@@ -63,6 +131,31 @@ import XCTest
         XCTAssertTrue(app.store.hasHistory)
         rig.current.emit(HostMessage(type: "welcome", features: ["feed"]))
         XCTAssertFalse(app.store.hasHistory)
+    }
+
+    func testRenameKeepsTheRecipientShownWhenEditingBegan() throws {
+        let (rig, app) = try rig()
+        var shown = rig.card()
+        shown.agent = .claude
+        shown.key = "first"
+        rig.current.inbox([shown])
+        let recipient = DraftRecipient(shown)
+        app.actions.rename(shown.id, to: "Window", from: .inbox, recipient: recipient)
+        let legacy = try XCTUnwrap(rig.current.sent("rename").last)
+        XCTAssertNil(legacy.agent)
+        XCTAssertNil(legacy.key)
+
+        rig.current.emit(HostMessage(type: "welcome", features: ["history", "history.recall"]))
+        var other = shown
+        other.key = "second"
+        other.title = "Other"
+        rig.current.inbox([other])
+        app.actions.rename(shown.id, to: "Orchard", from: .inbox, recipient: recipient)
+        let request = try XCTUnwrap(rig.current.sent("rename").last)
+        XCTAssertEqual(request.title, "Orchard")
+        XCTAssertEqual(request.agent, .claude)
+        XCTAssertEqual(request.key, "first")
+        XCTAssertEqual(app.actions.title(other), "Other")
     }
 
     func testTheKeptPageStaysUntilTheNewOneIsAsLong() async throws {
@@ -255,7 +348,7 @@ import XCTest
         await turn()
         await answer(rig, [chat(1, "Harbor", ref: "h_new")])
         XCTAssertEqual(rig.current.sent("launch").count, 2)
-        XCTAssertEqual(app.history.refusal?.way, .new)
+        XCTAssertEqual(app.history.refusal?.way, .list)
         XCTAssertNil(app.history.opening)
     }
 

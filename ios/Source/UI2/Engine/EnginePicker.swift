@@ -196,7 +196,7 @@ struct AccessRow: View {
             Haptic.tick.play()
         }
         .accessibilityLabel("启动方式，\(name)")
-        .accessibilityHint(access == .full ? "改成每次询问" : "改成完全放行")
+        .accessibilityHint("改成\(Launches.name(access == .full ? .ask : .full))")
         .accessibilityIdentifier("access")
     }
 }

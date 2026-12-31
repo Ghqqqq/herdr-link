@@ -152,11 +152,7 @@ struct MessageEditor: UIViewRepresentable {
 
     func sizeThatFits(_ proposal: ProposedViewSize, uiView view: EditorView, context: Context) -> CGSize? {
         guard let width = proposal.width, width > 0, width.isFinite else { return nil }
-        let line = view.font?.lineHeight ?? 20
-        let inset = view.textContainerInset.top + view.textContainerInset.bottom
-        if let height { return CGSize(width: width, height: height) }
-        let wanted = view.sizeThatFits(CGSize(width: width, height: .greatestFiniteMagnitude)).height
-        return CGSize(width: width, height: min(max(wanted, line + inset), line * CGFloat(maxLines) + inset).rounded(.up))
+        return CGSize(width: width, height: height ?? view.height(for: width, maxLines: maxLines))
     }
 
     static func dismantleUIView(_ view: EditorView, coordinator: Coordinator) {
@@ -172,6 +168,26 @@ struct MessageEditor: UIViewRepresentable {
         var laidOut: ((Bool) -> Void)?
         var arrived: (() -> Void)?
 
+        private struct Measure: Equatable {
+            let width: CGFloat, lines: Int, font: UIFont?, inset: UIEdgeInsets, padding: CGFloat
+        }
+        private var measured: (Measure, CGFloat)?
+
+        @objc private func edited(_ note: Notification) { measured = nil }
+
+        func height(for width: CGFloat, maxLines: Int) -> CGFloat {
+            let key = Measure(width: width, lines: maxLines, font: font, inset: textContainerInset, padding: textContainer.lineFragmentPadding)
+            if let measured, measured.0 == key { return measured.1 }
+            let line = font?.lineHeight ?? 20, inset = textContainerInset.top + textContainerInset.bottom
+            let limit = line * CGFloat(maxLines) + inset
+            // A few hard breaks already fill the editor. No need to lay out the rest of a paste.
+            let full = textStorage.length > 512 && textStorage.string.utf8.prefix(4096).lazy.filter { $0 == 10 }.prefix(maxLines).count == maxLines
+            let wanted = full ? limit : sizeThatFits(CGSize(width: width, height: .greatestFiniteMagnitude)).height
+            let height = min(max(wanted, line + inset), limit).rounded(.up)
+            measured = (key, height)
+            return height
+        }
+
         override func didMoveToWindow() {
             super.didMoveToWindow()
             guard window != nil, let arrived else { return }
@@ -181,9 +197,11 @@ struct MessageEditor: UIViewRepresentable {
 
         init() {
             super.init(frame: .zero, textContainer: nil)
+            // Includes programmatic edits, undo and changes to marked text.
+            NotificationCenter.default.addObserver(self, selector: #selector(edited(_:)), name: NSTextStorage.didProcessEditingNotification, object: textStorage)
             placeholder.font = .preferredFont(forTextStyle: .body)
             placeholder.adjustsFontForContentSizeCategory = true
-            placeholder.textColor = Tone.Role.quiet.uiColor
+            placeholder.textColor = Tone.Role.hint.uiColor
             placeholder.isAccessibilityElement = false
             placeholder.isUserInteractionEnabled = false
             addSubview(placeholder)
@@ -223,14 +241,14 @@ struct MessageEditor: UIViewRepresentable {
             }
         }
 
-        // A text view offers this for words only.
+        // UIKit validates the menu as the keyboard opens. Only the paste itself may ask another device.
         override func canPerformAction(_ action: Selector, withSender sender: Any?) -> Bool {
-            if action == #selector(paste(_:)), onPicture != nil, Clipboard.hasPicture { return true }
+            if action == #selector(paste(_:)) { return isEditable }
             return super.canPerformAction(action, withSender: sender)
         }
 
         override func paste(_ sender: Any?) {
-            if let onPicture, Clipboard.hasPicture { return onPicture() }
+            if let onPicture, UIPasteboard.general.hasImages { return onPicture() }
             guard let text = UIPasteboard.general.string else { super.paste(sender); return }
             let clean = PastedText.clean(text)
             if clean == text { super.paste(sender) } else { insertText(clean) }

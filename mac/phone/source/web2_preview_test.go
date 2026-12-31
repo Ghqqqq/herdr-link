@@ -71,6 +71,53 @@ func TestWeb2PageChangedDuringTransfer(t *testing.T) {
 	}
 }
 
+func TestWeb2FileVersionAcrossReads(t *testing.T) {
+	dir := t.TempDir()
+	path := webWrite(t, dir, "report.md", "first")
+	file, reason := resolveWebFile(dir, "./report.md", true, nil)
+	if file == nil {
+		t.Fatal(reason)
+	}
+	defer file.root.Close()
+	version := func(part bool) string {
+		t.Helper()
+		req := httptest.NewRequest("GET", "/report.md", nil)
+		if part {
+			req.Header.Set("Range", "bytes=1-2")
+		}
+		rec := httptest.NewRecorder()
+		file.ServeHTTP(rec, req)
+		v := rec.Header().Get("X-Herdr-File-Version")
+		if v == "" || part && rec.Code != 206 || !part && rec.Code != 200 {
+			t.Fatalf("missing version or unexpected status (%d)", rec.Code)
+		}
+		return v
+	}
+	first := version(false)
+	if version(true) != first || version(false) != first {
+		t.Fatal("unchanged file got a new version")
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	next := webWrite(t, dir, "next.md", "later")
+	if err := os.Chtimes(next, info.ModTime(), info.ModTime()); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(next, path); err != nil {
+		t.Fatal(err)
+	}
+	second := version(false)
+	if second == first {
+		t.Fatal("same-size replacement kept the version")
+	}
+	webWrite(t, dir, "report.md", "third")
+	if version(false) == second {
+		t.Fatal("in-place edit kept the version")
+	}
+}
+
 func TestWeb2PlainTextIsBoundedAndOnlyOneFile(t *testing.T) {
 	dir := t.TempDir()
 	webWrite(t, dir, "other.html", "other")

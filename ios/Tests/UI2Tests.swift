@@ -163,6 +163,23 @@ final class UI2Tests: XCTestCase {
         }
     }
 
+    /// Glass over a dark sky, as sampled from the reply bar and the search of old conversations.
+    func testHintsInFloatingFieldsCanBeRead() {
+        for glass in [UInt32(0x30323F), 0x373948] {
+            XCTAssertGreaterThanOrEqual(Contrast.ratio(Tone.Role.hint.value(dark: true, more: false), glass), 4.5)
+        }
+        XCTAssertGreaterThanOrEqual(Contrast.ratio(Tone.Role.hint.value(dark: false, more: false), 0xF4F4F9), 4.5)
+        XCTAssertGreaterThan(Contrast.ratio(Tone.Role.ink.value(dark: true, more: false), Tone.Role.hint.value(dark: true, more: false)), 1.5, "A hint is not a text")
+    }
+
+    func testOnlyTheIdleTitleStandsAlone() {
+        func card(_ state: SessionCard.State) -> SessionCard { SessionCard(id: "a", agent: .claude, title: "t", folder: "f", state: state, stateAt: 0, feed: .ready) }
+        XCTAssertTrue(InboxDigest([card(.idle)]).isIdle)
+        XCTAssertFalse(InboxDigest([card(.working)]).isIdle)
+        XCTAssertFalse(InboxDigest([card(.needsYou)]).isIdle)
+        XCTAssertFalse(InboxDigest([]).isIdle)
+    }
+
     // MARK: Layout
 
     private let phone = Screenful(size: CGSize(width: 402, height: 874), insets: EdgeInsets(top: 62, leading: 0, bottom: 34, trailing: 0))
@@ -342,6 +359,58 @@ final class UI2Tests: XCTestCase {
         XCTAssertNotNil(rules(idle, .idle, "a\tb").issue)
     }
 
+    func testPermissionWordsAreARefusalAndPlanWordsAreFeedback() {
+        for agent in [AgentKind.claude, .agy] {
+            var p = prompt(.approval, [option("1", .accept), option("2", .reject)], free: true)
+            p.assurance = .bound
+            let ask = card("a", .needsYou, agent: agent, prompt: p)
+            let rules = ComposerRules(card: ask, turn: .idle, draft: "OK", online: true, marked: false)
+            XCTAssertEqual(p.writeAction, "拒绝并说明理由")
+            XCTAssertEqual(rules.placeholder, p.writeAction)
+            XCTAssertEqual(rules.answerLabel, p.writeAction)
+            XCTAssertTrue(rules.answerNote?.contains("拒绝") == true)
+            XCTAssertEqual(rules.send, .answer)
+            XCTAssertEqual(Decisions.choice(p, .text("OK")).delivered, "拒绝和理由已送达")
+            p.kind = .plan
+            let plan = card("a", .needsYou, agent: agent, prompt: p)
+            let feedback = ComposerRules(card: plan, turn: .idle, draft: "OK", online: true, marked: false)
+            XCTAssertEqual(feedback.placeholder, "说说怎么改")
+            XCTAssertNil(feedback.answerNote)
+            XCTAssertEqual(Decisions.choice(p, .text("OK")), .text)
+        }
+    }
+
+    func testDecisionHeadingAndEditorStopAskingTogether() {
+        for choice in [Decisions.Choice.approve, .reject, .rejectWithReason] {
+            for (phase, words) in [(Decisions.Phase.sending(choice), "正在送达"), (.delivered(choice), "已送达")] {
+                XCTAssertEqual(phase.heading, words)
+                for free in [true, false] {
+                    let shown = card("a", .needsYou, prompt: prompt(.approval, free: free))
+                    let rules = ComposerRules(card: shown, turn: .idle, draft: "OK", online: true, marked: false,
+                                              accepts: false, decision: phase.heading)
+                    XCTAssertEqual(rules.placeholder, words)
+                    XCTAssertNil(rules.send)
+                    XCTAssertNil(rules.answerNote)
+                }
+            }
+        }
+        XCTAssertNil(Decisions.Phase.open(nil).heading)
+        XCTAssertEqual(Decisions.Phase.delivered(.settled).heading, "请求已处理")
+    }
+
+    func testOnlyAnOptionalCodexQuestionWorksMeanwhile() {
+        var question = prompt(.choice, free: true)
+        question.assurance = .bound
+        for flag in [nil, false, true] {
+            question.optional = flag
+            var shown = card("a", .needsYou, agent: .codex, prompt: question)
+            shown.turn = .working
+            XCTAssertEqual(Words.state(shown), flag == true ? "问你，可稍后答" : "问你")
+            XCTAssertEqual(shown.worksMeanwhile, flag == true)
+            XCTAssertEqual(ComposerRules(card: shown, turn: .working, draft: "OK", online: true, marked: false).showsStop, flag == true)
+        }
+    }
+
     // MARK: Conversation
 
     private func item(_ id: String, _ kind: FeedItem.Kind, tool: FeedItem.Tool? = nil, event: FeedItem.WorkerEvent.Event? = nil, nonce: String? = nil) -> FeedItem {
@@ -461,6 +530,18 @@ final class UI2Tests: XCTestCase {
         let folders = Launches.folders([card("a", .idle, last: 1), card("b", .idle, last: 3, folder: "lumen"), card("c", .idle, last: 2)])
         XCTAssertEqual(folders.map(\.name), ["lumen", "atlas", "默认目录"])
         XCTAssertEqual(folders.map(\.like), ["b", "c", nil])
+    }
+
+    @MainActor func testSameFolderNameKeepsTheDistinguishingEnd() {
+        let prefix = String(repeating: "项目", count: 24)
+        let sessions = [card("a", .idle, folder: "api"), card("b", .idle, folder: "api")]
+        let choices = Launches.unclear(Launches.Folder(sessions[0]), sessions)
+        XCTAssertEqual(choices.count, 2)
+        for session in choices {
+            let caption = NewTaskPanel.beside(prefix + session.id)
+            XCTAssertEqual(caption, "同目录 · " + prefix + session.id)
+            XCTAssertEqual(NewTaskPanel.caption(Launches.Folder(session), mac: prefix + "Mac", detail: caption), prefix + "Mac · api")
+        }
     }
 
     #if DEBUG

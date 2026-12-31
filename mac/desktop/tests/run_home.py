@@ -2053,8 +2053,17 @@ class Access(Case):
         world = self.world(quiet(), 120, 40)
         world.desk.folders(runtime.BASE)
         world.settle().key("p")
-        self.assertIn("每次询问", world.text())
+        self.assertIn("按需询问", world.text())
         self.assertEqual(world.desk.view, "dirs")
+
+    def test_ask_follows_the_mac_settings(self):
+        world = self.world(quiet()).key("p")
+        self.assertIn("按需询问", world.text())
+        self.assertIn("按 Mac 上的设置，需要时来问你", world.text())
+        self.assertIn("按需询问", world.key("?").text())
+        world.key("esc", ",").click("row:claude.access")
+        self.assertIn("按需询问", world.text())
+        self.assertIn("按 Mac 上的设置，需要时来问你", world.text())
 
     def test_new_sessions_get_it(self):
         world = self.world(quiet())

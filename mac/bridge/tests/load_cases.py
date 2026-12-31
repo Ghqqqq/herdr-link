@@ -1162,9 +1162,9 @@ def failed_keys():
             phone.ping()
             if lost:
                 server.allow.set()  # no reply, or leave the RPC to time out
-            echoes = [phone.get("term.echo", timeout=4) for _ in range(3)]
-            assert [e["n"] for e in echoes if e.get("dropped")] == [1, 2, 3]
-            assert phone.get("term.closed")["code"] == "input_failed"
+            assert phone.get("term.closed", timeout=4)["code"] == "input_failed"
+            echoes = [e for _, e in phone.received if e["type"] == "term.echo"]
+            assert [(e["n"], e.get("dropped")) for e in echoes] == [(2, True), (3, True)], echoes
             server.allow.set()
             phone.send("term.key", id=TID, n=4, key="enter")
             phone.ping()

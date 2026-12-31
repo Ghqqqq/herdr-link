@@ -19,7 +19,7 @@ extension Pending {
 @MainActor @Observable final class Actions {
     private(set) var stopping: Set<SessionID> = []
     /// New names that the Mac has not confirmed yet.
-    private(set) var names: [SessionID: String] = [:]
+    private(set) var names: [SessionID: DraftRecipient] = [:]
     /// On their way out. They stay in the list until the Mac has taken them away.
     private(set) var closing: Set<SessionID> = []
     /// Their Claude leaves, and the same conversation goes on in a new window.
@@ -92,6 +92,8 @@ extension Pending {
     func canInterrupt(_ card: SessionCard?, with chat: Conversation) -> Bool {
         guard let card, store.of(card.id).accepts, card.state != .needsYou, card.turn != .idle, !stopping.contains(card.id), chat.draftTarget == .same,
               FeedWords.turn(chat.turn, card, hasRecord: chat.unavailable == nil) == .working,
+              !chat.isPreparing, !chat.hasRefusedFile, store.of(card.id).desk.reading[card.id] == nil,
+              FileRules.issue(store.files(in: card.id), text: chat.draft, limit: card.nextMessageLimit) == nil,
               !chat.draft.allSatisfy(\.isWhitespace), !History.isAsked(chat.draft), InputRule.issue(chat.draft, submit: true) == nil else { return false }
         return CommandSearch.called(chat.draft, in: store.commands(in: card.id) ?? [])?.careful != true
     }
@@ -104,7 +106,7 @@ extension Pending {
               !stopping.contains(card.id), !chat.isPreparing, chat.draftTarget == .same,
               FeedWords.turn(chat.turn, card, hasRecord: chat.unavailable == nil) == .working || card.worksMeanwhile,
               !chat.draft.allSatisfy(\.isWhitespace) || !files.isEmpty || mac.desk.reading[card.id]?.isEmpty == false,
-              InputRule.issue(chat.draft, submit: true) == nil || chat.draft.isEmpty, FileRules.issue(files) == nil,
+              InputRule.issue(chat.draft, submit: true) == nil || chat.draft.isEmpty, FileRules.issue(files, text: chat.draft, limit: card.nextMessageLimit) == nil,
               !AppStore.startsOver(chat.draft), !History.isAsked(chat.draft) else { return false }
         return CommandSearch.called(chat.draft, in: store.commands(in: card.id) ?? [])?.careful != true
     }
@@ -113,7 +115,7 @@ extension Pending {
     func interrupt(_ seen: SessionCard, with chat: Conversation) -> Bool {
         let id = seen.id
         store.snags?.button(["interrupt", id].hashValue)
-        guard !stopping.contains(id), let nonce = chat.sendAfterStop() else { return false }
+        guard !stopping.contains(id), store.of(id).desk.reading[id] == nil, let nonce = chat.sendAfterStop() else { return false }
         Haptic.send.play()
         stopping.insert(id)
         let mac = store.of(id), pairing = mac.pairing
@@ -339,16 +341,18 @@ extension Pending {
         closing.contains(id) ? "正在关闭" : reopening.contains(id) ? "正在重新打开" : nil
     }
 
-    func rename(_ id: SessionID, to title: String, from column: Column) {
+    func rename(_ id: SessionID, to title: String, from column: Column, recipient: DraftRecipient? = nil) {
         let name = title.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !name.isEmpty else { return }
-        names[id] = name
         let mac = store.of(id), pairing = mac.pairing
-        let pending = mac.rename(id, to: name)
+        var owner = recipient ?? DraftRecipient(mac.card(id))
+        owner.title = name
+        names[id] = owner
+        let pending = mac.rename(id, to: name, recipient: owner)
         Task {
             let result = await pending.outcome()
             guard pairing == mac.pairing else { return }
-            names[id] = nil
+            if names[id] == owner { names[id] = nil }
             if case .rejected(let reason) = result { toaster.show(reason, symbol: "exclamationmark.triangle", in: column) }
             if result == .unknown { toaster.show("不确定名称有没有改好", symbol: "exclamationmark.triangle", in: column) }
         }
@@ -357,6 +361,7 @@ extension Pending {
     /// The Mac falls back to “agy” or “codex”. Everywhere in the app that is the
     /// full name of the assistant.
     func title(_ card: SessionCard) -> String {
-        names[card.id] ?? (RowText.saysNothing(card.title, card.agent) ? Words.agent(card.agent) : card.title)
+        if let owner = names[card.id], owner.agent == card.agent, owner.key == card.key, let name = owner.title { return name }
+        return RowText.saysNothing(card.title, card.agent) ? Words.agent(card.agent) : card.title
     }
 }

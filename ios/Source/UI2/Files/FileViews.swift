@@ -19,8 +19,8 @@ extension Attachment {
 /// itself never changes its place in the tree, so neither caret nor Pinyin is lost.
 struct FileShelf: ViewModifier {
     let id: SessionID
-    /// A request is open. What is chosen goes with the message after it.
-    let waits: Bool
+    /// What sending will do with the chosen files.
+    let message: String?
     @Binding var height: CGFloat
     @Environment(AppModel.self) private var app
     @State private var shown: Attachment?
@@ -40,7 +40,8 @@ struct FileShelf: ViewModifier {
                         }
                         .buttonStyle(.fade).padding(.vertical, -10).accessibilityLabel("知道了").accessibilityIdentifier("fileNoteClose")
                     }
-                } else if let problem { words(problem, bad: true) } else if waits, !files.isEmpty { words("先处理上面的请求，文件会留着") }
+                } else if let problem { words(problem, bad: true) }
+                if let message, !files.isEmpty { words(message) }
                 if !files.isEmpty || !reading.isEmpty { tiles(files, reading) }
             }
             .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { height = $0 }

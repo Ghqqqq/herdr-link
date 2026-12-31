@@ -61,12 +61,14 @@ final class PictureUITests: WalkCase {
                TalkHost.item("x", "assistant", ["text": "Done."])])
         XCTAssertTrue(isShown("picture-t3/1"))
         XCTAssertTrue(item("picture-t3/1").isHittable)
+        XCTAssertEqual(item("picture-t3/1").label, "第 9 张图片，共 9 张，第 3 步")
         capture("picture-row")
         for _ in 0..<6 {
             if item("picture-t1/0").exists && item("picture-t1/0").isHittable { break }
             item("pictureStrip").swipeRight()
         }
         XCTAssertTrue(isShown("picture-t1/0"))
+        XCTAssertEqual(item("picture-t1/0").label, "第 1 张图片，共 9 张，第 1 步")
         item("picture-t1/1").tap()
         wait("closePicture", 4)
         XCTAssertTrue(app.staticTexts["2 / 9"].appears(within: 3) || labelled("第 2 张，共 9 张").exists)
@@ -104,6 +106,11 @@ final class PictureUITests: WalkCase {
                TalkHost.item("y", "assistant", ["text": "Compare [before](/a/before.png) and [after](/a/after.png)."])])
         XCTAssertTrue(isShown("picture-x/~/Desktop/report/fig1.png"))
         XCTAssertTrue(isShown("picture-y//a/after.png"))
+        for (index, label) in ["before", "after"].enumerated() {
+            let tile = item("picture-y//a/\(label).png")
+            XCTAssertEqual(tile.label, "第 \(index + 1) 张图片，共 2 张，\(label)")
+            XCTAssertLessThanOrEqual(tile.frame.maxX, app.frame.maxX)
+        }
         XCTAssertFalse(item("picture-x/logo-missing.png").exists && item("picture-x/logo-missing.png").isHittable, "A word is no picture")
         capture("picture-named")
         item("picture-y//a/before.png").tap()

@@ -202,6 +202,21 @@ final class TerminalPromptTests: XCTestCase {
         XCTAssertFalse(line("$ x", above: nil, knows: false).isCertain, "Nobody knows what stands above")
     }
 
+    func testReturnReviewsOnlyTheAcceptedCommand() {
+        for style in ["2", "38;5;8", "90"] {
+            for tail in [" --dry-run", " --dry-run --verbose"] {
+                let screen = grid("$ git push\u{1B}[\(style)m\(tail)\u{1B}[0m\u{1B}[1;11H")
+                let command = TerminalPrompt.line(screen, above: nil, knowsAbove: true)
+                XCTAssertEqual(command.text, "$ git push")
+                XCTAssertTrue(command.isCertain)
+                XCTAssertFalse(TerminalPrompt.isAtEnd(screen))
+            }
+        }
+        XCTAssertEqual(line("$ git push --dry-run\u{1B}[1;11H").text, "$ git push --dry-run")
+        XCTAssertEqual(line("$ git push\u{1B}[2m --dry-run\u{1B}[0m").text, "$ git push --dry-run")
+        XCTAssertEqual(line("$ git push\u{1B}[2m --dry-run\u{1B}[0m x\u{1B}[1;11H").text, "$ git push --dry-run x")
+    }
+
     /// Second review, 2: the wrap falls onto a blank, and only the end was shown.
     func testLinesThatWrap() {
         XCTAssertEqual(line("$ echo abcdefghijklmnopqrstuvwxyz").text, "$ echo abcdefghijklmnopqrstuvwxyz")
@@ -413,6 +428,40 @@ private extension TerminalSession.CommandLine {
     private var keys: [String] { rig.current.writes.compactMap { $0.type == "term.text" ? $0.text : $0.type == "term.key" ? "<\($0.key ?? "")>" : nil } }
     private var shown: String { session.canvas.shown.text.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines) }
     private func pause(_ seconds: Double) async { try? await Task.sleep(for: .seconds(seconds)) }
+
+    func testUnansweredBatchIsUncertainAsSoonAsTheViewCloses() throws {
+        XCTAssertTrue(session.press(.enter))
+        XCTAssertTrue(session.type("next"))
+        try passed(2, dropped: true)
+        try event("closed", ",\"code\":\"input_failed\"")
+        XCTAssertTrue(session.link.unconfirmed)
+        XCTAssertTrue(session.hasLostKeys)
+        XCTAssertTrue(session.isLost)
+        session.open()
+        try start("$ ")
+        XCTAssertEqual(keys, ["<enter>", "next"])
+        XCTAssertTrue(session.hasLostKeys)
+    }
+
+    func testSuggestionDoesNotHoldBackASingleReturn() throws {
+        try show("$ git push\u{1B}[2m --dry-run\u{1B}[0m\u{1B}[1;11H")
+        var first = FirstRun(session.commandLine, now: Date() - 1)
+        XCTAssertEqual(first.line.text, "$ git push")
+        XCTAssertTrue(first.canRun())
+        XCTAssertFalse(first.isKnown(), "A paste still needs the end of the line")
+        try show("$ git push --dry-run")
+        first.look(at: session.commandLine)
+        XCTAssertFalse(first.canRun(), "Accepting the suggestion changes the command")
+    }
+
+    func testLateSingleLinePasteCanStillBeReviewed() throws {
+        let paste = try XCTUnwrap(TerminalPaste("argument"))
+        let draft = try XCTUnwrap(session.paste(paste, for: session.target, review: true))
+        XCTAssertEqual(draft.text, paste.text)
+        XCTAssertEqual(draft.steps, [.text("argument")])
+        XCTAssertFalse(draft.runs)
+        XCTAssertTrue(keys.isEmpty)
+    }
 
     // MARK: 4
 

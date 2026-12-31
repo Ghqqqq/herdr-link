@@ -98,6 +98,27 @@ final class ReadUITests: WalkCase {
 
     // MARK: How it ended
 
+    func testWorkerReportsHaveSeparateTargets() {
+        let reports = (1...3).map { n in
+            TalkHost.item("w\(n)", "worker", ["label": "Worker \(n)", "state": "ok", "text": "Report \(n)",
+                                               "worker": ["id": "worker\(n)", "name": "Worker \(n)", "event": "finished"]])
+        }
+        start(reports + [Self.said("r", "完成了。")])
+        let group = app.buttons.matching(NSPredicate(format: "label CONTAINS %@", "3 个 worker 交回了结果")).firstMatch
+        XCTAssertTrue(group.appears(within: 3))
+        group.tap()
+        XCTAssertTrue(labelled("Report 3").appears(within: 3))
+        settle()
+        var bottom = group.frame.maxY
+        for number in 1...3 {
+            let button = app.buttons.matching(NSPredicate(format: "label CONTAINS %@", "Report \(number)")).firstMatch
+            XCTAssertTrue(button.isHittable)
+            XCTAssertGreaterThanOrEqual(button.frame.height, 43.5)
+            XCTAssertGreaterThanOrEqual(button.frame.minY, bottom - 0.5)
+            bottom = button.frame.maxY
+        }
+    }
+
     /// Sixty mixed steps are one line. Opened, it has what went wrong, the last steps and a key for the others.
     func testALongTurnInOneLine() {
         // Otherwise the page before can come at any moment, with one more step.
@@ -402,6 +423,74 @@ final class ReadUITests: WalkCase {
 
     // MARK: Pages
 
+    func testLimitBeforeASuccessOpensUsage() {
+        host.usage = [["label": "Build account", "active": true, "week": 0, "stale": false]]
+        start([TalkHost.item("n", "notice", ["notice": "error", "reason": "limit", "text": "执行出错，请在终端里查看"]),
+               Self.asked("u", "再试一次。"), Self.said("r", "完成了。")])
+        XCTAssertTrue(labelled("已达到使用限额").appears(within: 3))
+        app.buttons["查看额度"].tap()
+        XCTAssertTrue(labelled("Build account").appears(within: 3))
+        XCTAssertTrue(labelled("输入 /usage 查看").exists)
+    }
+
+    func testClaudeWithoutUsageReadingsStillHasDirections() {
+        start([TalkHost.item("n", "notice", ["notice": "error", "reason": "limit"])])
+        let button = app.buttons["查看额度"]
+        XCTAssertTrue(button.appears(within: 3))
+        button.tap()
+        XCTAssertTrue(labelled("输入 /usage 查看").appears(within: 3))
+    }
+
+    func testLiveProgressUsesThreeFixedLines() {
+        start([Self.asked("u", "构建一下。")], state: "working")
+        host.change(a, ["activity": "正在构建", "turn": "working"])
+        host.push(a, [], turn: "working")
+        let line = wait("liveRow")
+        XCTAssertTrue(eventually(3) { line.label.contains("正在构建") })
+        let compact = line.frame.height
+        host.live(a, ["first line", "continued", "last line"])
+        XCTAssertTrue(eventually(3) { line.label.contains("last line") && !line.label.contains("first line") })
+        line.tap()
+        XCTAssertTrue(eventually(3) { line.label.contains("first line") && line.label.contains("continued") })
+        settle()
+        let expanded = line.frame.height
+        XCTAssertGreaterThan(expanded, compact)
+        for i in 0..<10 { host.live(a, ["compiling \(i)"]) }
+        XCTAssertTrue(eventually(3) { line.label.contains("compiling 9") })
+        XCTAssertEqual(line.frame.height, expanded, accuracy: 1)
+        host.live(a, [])
+        XCTAssertTrue(eventually(3) { line.label.contains("正在构建") })
+        XCTAssertEqual(line.frame.height, expanded, accuracy: 1)
+        line.tap()
+        XCTAssertTrue(eventually(3) { abs(line.frame.height - compact) < 1 })
+    }
+
+    func testOpenAnEntireTableWithAnAddressAndPath() {
+        let path = "/tmp/build/fixture/Modules/Search/VeryLongFileName.swift", url = "https://example.org/guide"
+        let rows = (1...120).map { "| row \($0) | \($0 == 120 ? "[参考](\(url))" : "`\(path)`") |" }
+        start([Self.said("r", "| 名称 | 位置 |\n|---|---|\n" + rows.joined(separator: "\n"))])
+        XCTAssertFalse(app.staticTexts["row 9"].exists)
+        app.buttons["看全部 120 行"].firstMatch.tap()
+        let text = wait("readerText")
+        let changed = item("readerWrap").label == "换行"
+        if changed { item("readerWrap").tapAtRest() }
+        defer { if changed { item("readerWrap").tapAtRest() } }
+        XCTAssertTrue(eventually(3) { (text.value as? String)?.contains("名称：row 120\n位置：参考") == true })
+        let value = text.value as? String ?? ""
+        XCTAssertTrue(value.contains(path) && value.contains(url))
+        XCTAssertFalse(value.contains("\u{2060}"))
+    }
+
+    func testAClippedOutputOnlyCopiesTheOpening() {
+        host.body("b", "Compiling module 1", isPart: true)
+        start([Self.run("b", "swift build"), Self.said("r", "收到。")])
+        tap("activity-group-b")
+        tap("output-b")
+        XCTAssertEqual(wait("readerText").value as? String, "Compiling module 1")
+        XCTAssertTrue(app.buttons["复制收到的部分"].exists)
+        XCTAssertFalse(app.buttons["全部复制"].exists)
+    }
+
     private static let log: String = (1...2_400).map { n in
         n % 40 == 0 ? "Compiling module \(n / 40) of 60" : "[\(n)/2400] swiftc -module-name Atlas -O Sources/Atlas/Part\(n).swift"
     }.joined(separator: "\n") + "\nerror: cannot find 'ttl' in scope\nBuild failed, 1 error"
@@ -425,6 +514,7 @@ final class ReadUITests: WalkCase {
         XCTAssertTrue(item("pagesPlace").matches(NSPredicate(format: "label BEGINSWITH '第 2 页'"), within: 4), item("pagesPlace").label)
         item("pagesEnd").tap()
         XCTAssertTrue(eventually(3) { (item("readerText").value as? String)?.contains("Build failed, 1 error") == true })
+        XCTAssertTrue(app.buttons["复制结尾"].exists)
         settle()
         capture("read-pages-end")
         item("pagesEnd").tap()
@@ -458,6 +548,9 @@ final class ReadUITests: WalkCase {
         capture("read-pages-diff-outer-dark")
         for _ in 0..<6 where item("pagesNext").isEnabled { item("pagesNext").tap(); settle(0.6) }
         XCTAssertTrue(labelled("还有 1 个文件").exists || labelled("SynonymTests.swift").exists)
+        tap("diffMode")
+        XCTAssertTrue((wait("readerText").value as? String)?.contains("+let count = 2000") == true)
+        XCTAssertTrue(app.buttons["复制这一页"].exists)
     }
 
     /// With very large text every key can still be seen and touched.

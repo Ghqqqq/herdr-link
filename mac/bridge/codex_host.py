@@ -35,6 +35,7 @@ RESTART = 3
 STOP = 4
 SWEEP_RETRY = 1
 CLIENT_POLL = 1
+_NO_SOCKET = 72  # The helper started the server but it never answered.
 _sysctl = getattr(ctypes.CDLL(None), "sysctl", None)
 
 
@@ -122,9 +123,8 @@ async def start(cwd, pane_id, herdr_socket, full_access):
                 stage, names = "socket", ()
                 if await asyncio.to_thread(_answers, path):
                     return PREFIX + str(path)
-            _note(pane_id, stage, names)
     except (OSError, ValueError, KeyError, TimeoutError):
-        _note(pane_id, stage, names)
+        pass
     finally:
         if process and process.returncode is None:
             # Once the shell has exec'd the launcher, it can stop and reap the
@@ -140,6 +140,9 @@ async def start(cwd, pane_id, herdr_socket, full_access):
                 with suppress(ProcessLookupError):
                     os.killpg(process.pid, signal.SIGKILL)  # a login shell that waits for someone
                 await process.wait()
+    if process and process.returncode == _NO_SOCKET:
+        stage, names = "socket", ("--listen",)
+    _note(pane_id, stage, names)
     return None
 
 
@@ -301,7 +304,7 @@ def main(path, cwd, *config):
     if not codex:
         return 1
     supervisor = None
-    stopping = interruptible = False
+    stopping = interruptible = waiting = False
 
     def stop(*_):
         nonlocal stopping
@@ -312,7 +315,7 @@ def main(path, cwd, *config):
             with suppress(ProcessLookupError):
                 os.kill(supervisor, signal.SIGTERM)
         elif interruptible:
-            raise SystemExit(1)
+            raise SystemExit(_NO_SOCKET if waiting else 1)
 
     signals = (signal.SIGTERM, signal.SIGINT, signal.SIGHUP)
     for sign in signals:
@@ -330,8 +333,8 @@ def main(path, cwd, *config):
         signal.pthread_sigmask(signal.SIG_BLOCK, signals)
         if answered and not stopping:
             return 0
-        os.waitpid(supervisor, 0)
-        return 1
+        _, status = os.waitpid(supervisor, 0)
+        return _NO_SOCKET if os.waitstatus_to_exitcode(status) == _NO_SOCKET else 1
     # The bridge has its answer with the exit of the parent. This one stays.
     os.close(done)
     os.setsid()
@@ -352,15 +355,17 @@ def main(path, cwd, *config):
         interruptible = True
         if stopping:
             return 1
+        waiting = True
         end = time.monotonic() + READY
         while not _exited(server.pid):
             if _answers(path):
                 break
             if time.monotonic() > end:
-                return 1
+                return _NO_SOCKET
             time.sleep(.03)
         else:
             return 1
+        waiting = False
         os.write(ready, b"1")
         os.close(ready)
         end = time.monotonic() + CLIENT

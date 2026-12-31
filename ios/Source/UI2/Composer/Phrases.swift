@@ -20,11 +20,20 @@ enum Phrases {
     static func summary(_ texts: [String]) -> String {
         texts.isEmpty ? "没有" : texts.count == 1 ? texts[0] : "\(texts.count) 句"
     }
+
+    @MainActor static func insert(_ text: String, in chat: Conversation, for shown: SessionCard?, on store: AppStore) -> Bool {
+        guard let shown, let card = store.card(chat.id), LeftoverWords.isSame(shown, card), fit(card, isWriting: true),
+              chat.draft.isEmpty, !chat.isComposing, !chat.isPreparing, store.draftTarget(in: chat.id) == .same,
+              store.draftRequest(in: chat.id) == nil else { return false }
+        chat.draft = text
+        return true
+    }
 }
 
 /// One tap says it. Stands above the empty editor, over a place that the conversation leaves free.
 struct PhraseRow: View {
     let say: (String) -> Void
+    let insert: (String) -> Void
     let edit: () -> Void
     @Environment(AppModel.self) private var app
 
@@ -33,7 +42,10 @@ struct PhraseRow: View {
             HStack(spacing: Space.s) {
                 ForEach(app.phone.phrases, id: \.self) { text in
                     Button { say(text) } label: { Text(text).lineLimit(1).frame(maxWidth: 220).fixedSize().modifier(Chip()) }
-                        .contextMenu { Button("编辑常用语", systemImage: "pencil", action: edit) }
+                        .contextMenu {
+                            Button("放进输入框", systemImage: "text.cursor") { insert(text) }
+                            Button("编辑常用语", systemImage: "pencil", action: edit)
+                        }
                         .accessibilityHint("马上发送").accessibilityIdentifier("phrase-\(text)")
                 }
                 // A word, not a sign: “＋” right below brings photos, and a small pencil looks like the key for “/”.

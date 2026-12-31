@@ -715,10 +715,11 @@ func runHost() int {
 		controls.quitting.Store(readParent(ctx, os.Stdin, commands))
 	}()
 	actions := controlActions{
-		login:   func() { _ = lc.StartLoginInteractive(ctx) },
-		check:   func() { h.checkPhone(ctx, lc, server) },
-		logout:  func() { _ = lc.Logout(ctx) },
-		network: network.change,
+		login:        func() { _ = lc.StartLoginInteractive(ctx) },
+		check:        func() { h.checkPhone(ctx, lc, server) },
+		logout:       func() { _ = lc.Logout(ctx) },
+		network:      network.change,
+		proxyChanged: network.proxyChanged,
 	}
 	ota := installNetwork{
 		cert: lc.CertPair, listen: server.ListenTLS,

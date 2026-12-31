@@ -4,11 +4,12 @@ from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
 import os
 from pathlib import Path
+import secrets
 import time
 
 import herdr
 from readers import roots, source
-from wire import error
+from wire import Reject, error, require
 
 try:
     from crew import Crew
@@ -51,10 +52,12 @@ class Reader:
         self.counts = None
         self.message = dict(run=None, workers=[])
         self.checked = -2
+        self.ready = self.attempt = None
         self.checked_for = self.sent_to = None
         self.page = None
         self.busy = time.monotonic()  # when somebody was last at work here
         self.catching_up = False
+        self.roster = self.opened = None
 
     # Construct, poll, inspect and close on the same dedicated thread. Copy
     # results before giving them to the event loop in case Crew reuses them.
@@ -70,16 +73,30 @@ class Reader:
         card = {k: counts.get(k, 0) for k in ("running", "waiting", "done", "failed")}
         message = None
         if data is not None:
+            self.roster = data
             message = deepcopy(dict(run=data.get("run"), workers=data["workers"][:60]))
         return message, card if any(card.values()) else None
 
-    def detail(self, worker_id):
+    def detail(self, worker_id, log_rev=None):
+        # Revalidate the source even on a hit. An adoption or a detail-only
+        # correction need not have changed anything in the roster.
         data = self.handle.detail(worker_id)
+        roster = self.roster or {}
+        row = next((w for w in roster.get("workers", ()) if w["id"] == worker_id), {})
+        key = (worker_id, (roster.get("run") or {}).get("startedAt"),
+               row.get("startedAt"), row.get("round"), row.get("roundAt"))
+        if self.opened and self.opened[0] == key and self.opened[1] == data:
+            if log_rev == self.opened[2]:
+                return dict(logRev=log_rev, unchanged=True)
+            return dict(self.opened[1], logRev=self.opened[2])
         log = [dict(at=x["at"], kind=x["kind"], text=x["text"][:600],
-                    **({"round": x["round"]} if "round" in x else {})) for x in data["log"][-120:]]
-        return dict(log=log, report=deepcopy(data.get("report")))
+                    **{k: x[k] for k in ("round", "resolution") if k in x}) for x in data["log"][-120:]]
+        window = dict(log=log, report=deepcopy(data.get("report")))
+        self.opened = key, window, secrets.token_hex(12)
+        return dict(window, logRev=self.opened[2])
 
     def close(self):
+        self.roster = self.opened = None
         if self.handle is not None:
             try:
                 self.handle.close()
@@ -104,6 +121,43 @@ class Crews:
         if reader and reader.sid == session_id(p):
             return reader.counts
 
+    def checked(self, p):
+        if sid := session_id(p):
+            reader = self.cache.get(p["terminal_id"])
+            # The final guard runs on the writing thread. Read the counts
+            # and their successful poll as one snapshot.
+            ready = reader and reader.sid == sid and reader.ready
+            require(ready and ready[0] == self.worker.serial, "busy")
+            require(not ready[1] or not activity(ready[1]), "at_work")
+            return reader
+
+    async def before_close(self, p):
+        # A quiet card can be ten seconds old. Recheck on the crew thread,
+        # without holding up input behind a slow scan or detail request.
+        # Right after the connection there is none yet. It comes within a moment, so wait for it.
+        until = time.monotonic() + 1.5
+        while True:
+            try:
+                reader = self.checked(p)
+                break
+            except Reject as exc:
+                if str(exc) != "busy" or time.monotonic() >= until:
+                    raise
+            self.refresh.set()
+            await asyncio.sleep(.05)
+        if reader is None:
+            return
+        tid = p["terminal_id"]
+        inventory = None
+        if reader.sid[0] == "claude" and hasattr(Crew, "Inventory"):
+            inventory = Crew.Inventory({r.sid[1] for r in self.cache.values() if r.sid[0] == "claude"})
+        try:
+            await asyncio.wait_for(asyncio.shield(self.poll(tid, reader, None, inventory, closing=True)), 1)
+        except TimeoutError:
+            raise Reject("busy")
+        require(self.checked(p) is reader, "busy")
+        return reader
+
     def owner(self, tid):
         # The feed enqueues its initial snapshot/delta before setting opened.
         feeds = self.worker.feeds
@@ -126,16 +180,19 @@ class Crews:
         quiet = now - reader.busy > 6
         return (2 if quiet else .5) if owner else .5 if reader.catching_up else 10 if quiet else 2
 
-    async def poll(self, tid, reader, owner, inventory=None):
+    async def poll(self, tid, reader, owner, inventory=None, *, closing=False):
         serial = self.worker.serial
         started = time.monotonic()
+        attempt = reader.attempt = object()
 
         def read():
             # A slow detail can leave this poll queued through a disconnect.
             if self.worker.serial == serial and (not owner or self.worker.feeds.active is owner):
                 return reader.read(inventory)
 
-        reader.checked_for = owner
+        # A close check must not send an extra roster or postpone its next update.
+        if not closing:
+            reader.checked_for = owner
         page = self.worker.feeds.page_version
         if owner and reader.page != page:
             reader.page, reader.sent_to = page, None
@@ -161,11 +218,21 @@ class Crews:
             # A broken optional reader cannot take down feeds or the worker.
             counts = None
             await self.run(reader.close)
+            if reader.attempt is not attempt:
+                return
+            reader.ready = None
             reader.sent_to = None
             reader.message = dict(run=None, workers=[])
+        else:
+            # The last complete reading counts until the next is there, so a look in between refuses nothing.
+            if reader.attempt is attempt:
+                reader.ready = None if reader.catching_up else (serial, counts)
         # Counted from the start, but a read that takes longer than its period
         # must not follow itself without a pause.
-        reader.checked = max(started, time.monotonic() - .3)
+        if not closing:
+            reader.checked = max(started, time.monotonic() - .3)
+        elif reader.catching_up:
+            self.refresh.set()
         if counts != reader.counts:
             reader.counts = counts
             self.worker.inbox.changed.set()
@@ -247,7 +314,7 @@ class Crews:
             except TimeoutError:
                 pass
 
-    async def detail(self, active, worker_id, nonce):
+    async def detail(self, active, worker_id, nonce, log_rev=None):
         tid = active["id"]
         reader = self.cache.get(tid)
         if self.worker.feeds.active is not active:
@@ -257,7 +324,7 @@ class Crews:
             self.worker.send(error("gone", nonce), owner=active)
             return
         try:
-            data = await self.run(reader.detail, worker_id)
+            data = await self.run(reader.detail, worker_id, log_rev)
             reply = dict(type="crew.detail", id=tid, worker=worker_id, nonce=nonce, **data)
         except Exception:
             reply = error("unavailable", nonce)

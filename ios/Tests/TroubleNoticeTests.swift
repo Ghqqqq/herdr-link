@@ -10,6 +10,13 @@ import XCTest
     func ask() async {}
     func isDenied() async -> Bool { false }
     func post(_ notice: Notice) { posts.append(notice); shown[notice.requestID] = notice }
+    var delayed: (() -> Void)?
+    func replace(_ notice: Notice, matching event: NoticeEvent, ifCurrent: @escaping () -> Bool) {
+        delayed = { [weak self] in
+            guard ifCurrent(), self?.shown[notice.id]?.event == event else { return }
+            self?.post(notice)
+        }
+    }
     func remove(_ ids: [SessionID]) { for id in ids { shown[id] = nil } }
     func restore(_ receive: @escaping ([SessionID: NoticeEvent]) -> Void) { receive(restored) }
     /// What was heard.
@@ -36,6 +43,261 @@ import XCTest
         let clock = ManualClock(), board = Board(), herald = Herald(board: board, clock: clock)
         if let choice { herald.choice = { choice } }
         return (clock, board, herald)
+    }
+
+    func testMainTurnTroubleWhileWorkersContinue() throws {
+        for outcome in [SessionCard.Outcome.failed, .limit] {
+            let (clock, board, herald) = herald()
+            var reply = card(.working, end: "first", outcome: outcome)
+            reply.crew = CrewCounts(running: 1, waiting: 1, done: 0, failed: 0)
+            func decoded() throws -> SessionCard { try JSONDecoder().decode(SessionCard.self, from: JSONEncoder().encode(reply)) }
+            XCTAssertNil(try decoded().outcome)
+            herald.leave([try decoded()])
+            reply.turn = .idle
+            reply.end = nil
+            XCTAssertNil(try decoded().outcome)
+            reply.end = "next"
+            var result = try decoded()
+            result.quotaSpent = true
+            XCTAssertEqual(result.outcome, outcome)
+            XCTAssertEqual(result.state, .working)
+            let words = (outcome == .limit ? "额度用完了" : "没做完") + "，1 个 worker 在跑，1 个在等主会话"
+            XCTAssertEqual(RowText(result, title: result.title, unread: false).line, words)
+            herald.follow([result])
+            clock.advance(3_000)
+            XCTAssertEqual(board.posts.map(\.text), [words])
+            result.stateAt += 100
+            result.crew?.running = 0
+            herald.follow([result])
+            clock.advance(9_000)
+            result.state = .done
+            result.crew = nil
+            herald.follow([result])
+            clock.advance(3_000)
+            XCTAssertEqual(board.sounds, [result.id])
+            XCTAssertEqual(board.posts.count, 1)
+            XCTAssertNil(Herald.notice(result, .waiting))
+        }
+    }
+
+    private func screenQuestion(_ id: String, fp: String, wait: String) throws -> SessionCard {
+        let json = """
+        {"id":"term_a","agent":"claude","title":"测试","folder":"Atlas","key":"k","state":"needs_you","stateAt":1000,"feed":"ready",
+         "prompt":{"id":"\(id)","fp":"\(fp)","waitID":"\(wait)","kind":"choice","title":"请选择","assurance":"checked","freeText":false,
+                   "options":[{"id":"1","label":"甲","role":"neutral"},{"id":"2","label":"乙","role":"neutral"}]}}
+        """
+        return try JSONDecoder().decode(SessionCard.self, from: Data(json.utf8))
+    }
+
+    func testHighlightMovesWithoutStartingAnotherWait() throws {
+        let rig = Rig(), store = try rig.online(), board = Board(), herald = Herald(board: board, clock: rig.clock)
+        let first = try screenQuestion("a", fp: "first", wait: "w")
+        rig.current.inbox([first])
+        herald.leave([])
+        herald.follow(store.sessions)
+        rig.clock.advance(12_000)
+        let moved = try screenQuestion("b", fp: "second", wait: "w")
+        rig.current.inbox([moved])
+        XCTAssertEqual(store.card(first.id)?.began, first.stateAt)
+        herald.follow(store.sessions)
+        let delayed = board.delayed
+        rig.current.emit(HostMessage(type: "inbox", sessions: [], usage: [], stale: true))
+        let after = try screenQuestion("again", fp: "third", wait: "w")
+        rig.current.inbox([after])
+        XCTAssertEqual(store.card(first.id)?.began, first.stateAt)
+        herald.follow(store.sessions)
+        delayed?()
+        board.delayed?()
+        rig.clock.advance(3_000)
+        XCTAssertEqual(board.sounds, [first.id])
+        XCTAssertEqual(board.shown[first.id]?.target?.prompt, "again")
+        XCTAssertEqual(board.shown[first.id]?.target?.fp, "third")
+        rig.clock.advance(9_000)
+        let next = try screenQuestion("c", fp: "third", wait: "another")
+        rig.current.inbox([next])
+        XCTAssertGreaterThan(try XCTUnwrap(store.card(first.id)?.began), first.stateAt)
+        herald.follow(store.sessions)
+        rig.clock.advance(3_000)
+        XCTAssertEqual(board.sounds.count, 2)
+    }
+
+    func testReconnectRefreshesOnlyTheStillDeliveredTicket() throws {
+        for situation in ["live", "swiped", "changed", "forgotten", "answered", "read", "stale"] {
+            let (clock, board, herald) = herald(), mac = UUID()
+            let first = card(.needsYou, asks: "a")
+            herald.owner = { _ in mac }
+            herald.leave([])
+            herald.follow([first])
+            clock.advance(12_000)
+            let original = try XCTUnwrap(board.shown[first.id])
+            var again = first
+            again.prompt?.id = "b"
+            herald.follow([again]) { _ in false }
+            XCTAssertNil(board.delayed)
+            herald.follow([again])
+            let replace = try XCTUnwrap(board.delayed)
+            switch situation {
+            case "swiped": board.shown[first.id] = nil
+            case "changed": herald.follow([card(.needsYou, asks: "c")])
+            case "forgotten": herald.forgotten = { _, _ in true }
+            case "answered": herald.answered = { _ in true }
+            case "read": herald.read(again.id, seeing: again)
+            case "stale": herald.follow([again]) { _ in false }
+            default: break
+            }
+            replace()
+            if situation == "live" {
+                let refreshed = try XCTUnwrap(board.shown[first.id])
+                XCTAssertEqual(board.posts.map(\.voice), [.sound, .quiet])
+                XCTAssertEqual(refreshed.target?.prompt, "b")
+                XCTAssertEqual(refreshed.mac, mac)
+                XCTAssertEqual(refreshed.buttons, original.buttons)
+                XCTAssertFalse(refreshed.buttons.isEmpty)
+                XCTAssertNotEqual(refreshed.target, original.target)
+                herald.follow([again])
+                clock.advance(3_000)
+                XCTAssertEqual(board.posts.count, 2)
+            } else {
+                XCTAssertEqual(board.posts.count, 1, situation)
+                if situation == "read" { XCTAssertNil(board.shown[first.id]) }
+            }
+        }
+    }
+
+    func testTerminalQuestionsKeepTheirOwnUrgency() throws {
+        func terminal(_ blocking: Bool) throws -> SessionCard {
+            let json = """
+            {"id":"term_a","agent":"codex","title":"测试","folder":"Atlas","key":"k-term_a","state":"needs_you",
+             "stateAt":1000,"turn":"working","feed":"ready","blocking":\(blocking)}
+            """
+            return try JSONDecoder().decode(SessionCard.self, from: Data(json.utf8))
+        }
+        let (clock, board, herald) = herald(), aside = card(.needsYou, asks: "p", optional: true)
+        let secret = try terminal(false), blocker = try terminal(true)
+        XCTAssertTrue(secret.worksMeanwhile)
+        XCTAssertEqual(InboxDigest([secret]).title, "1 个进行中")
+        XCTAssertEqual(Herald.notice(secret, .waiting)?.voice, .quiet)
+        XCTAssertTrue(Herald.notice(secret, .trouble)?.text.contains("可稍后答") == true)
+        XCTAssertEqual(InboxDigest([blocker]).title, "1 件事等你")
+        for previous in [secret, aside] {
+            herald.leave([])
+            herald.follow([previous])
+            clock.advance(3_000)
+            herald.follow([blocker])
+            clock.advance(3_000)
+            XCTAssertEqual(board.posts.suffix(2).map(\.voice), [.quiet, .sound])
+            XCTAssertTrue(board.shown[blocker.id]?.text.contains("终端") == true)
+            XCTAssertTrue(board.shown[blocker.id]?.buttons.isEmpty == true)
+            herald.follow([aside])
+            clock.advance(3_000)
+            XCTAssertEqual(board.shown[blocker.id]?.target?.prompt, "p")
+            herald.follow([])
+            herald.comeBack()
+        }
+    }
+
+    func testLateQuestionUpdatesOnlyItsDeliveredPlaceholderOnce() throws {
+        for state in ["delivered", "dismissed", "resolved", "read", "other", "noButtons"] {
+            let (clock, board, herald) = herald()
+            let blank = card(.needsYou), full = card(.needsYou, asks: "p")
+            herald.canOffer = { _ in state != "noButtons" }
+            herald.leave([card(.working)])
+            herald.follow([blank])
+            clock.advance(3_000)
+            XCTAssertEqual(board.posts.map(\.text), ["在等你"])
+            herald.follow([full]) { _ in false }
+            XCTAssertNil(board.delayed)
+            herald.follow([full])
+            let replace = try XCTUnwrap(board.delayed)
+            switch state {
+            case "dismissed": board.shown[blank.id] = nil
+            case "resolved": herald.follow([card(.working)])
+            case "read": herald.read(blank.id)
+            case "other": board.shown[blank.id]?.event?.at = 2000
+            default: break
+            }
+            replace()
+            board.delayed = nil
+            if state == "resolved" || state == "read" { XCTAssertNil(board.shown[blank.id]) }
+            else {
+                herald.follow([full])
+                clock.advance(3_000)
+                XCTAssertNil(board.delayed)
+                if state == "dismissed" { XCTAssertNil(board.shown[blank.id]) }
+            }
+            XCTAssertEqual(board.sounds, [blank.id])
+            if state == "delivered" || state == "noButtons" {
+                let notice = try XCTUnwrap(board.shown[blank.id])
+                XCTAssertEqual(board.posts.map(\.voice), [.sound, .quiet])
+                XCTAssertTrue(notice.text.contains("先做哪一件？"))
+                XCTAssertEqual(notice.buttons.count, state == "noButtons" ? 0 : 2)
+                XCTAssertEqual(notice.event?.fp, full.prompt?.fp)
+                XCTAssertEqual(notice.target, state == "noButtons" ? nil : Herald.notice(full, .all)?.target)
+            } else { XCTAssertEqual(board.posts.count, 1, state) }
+        }
+    }
+
+    func testReviewNoticeNamesThePlanOrFileAndItsPlace() throws {
+        var review = card(.needsYou, asks: "p")
+        review.mac = "B"
+        review.prompt?.kind = .plan
+        review.prompt?.title = "Implement this plan?"
+        review.prompt?.detail = "## 重试规则\n第二步"
+        let plan = try XCTUnwrap(Herald.notice(review, .all))
+        XCTAssertTrue(plan.text.contains("计划"))
+        XCTAssertTrue(plan.text.contains("重试规则"))
+        XCTAssertEqual(plan.place, "Codex 在 Atlas，B")
+        XCTAssertTrue(plan.buttons.isEmpty)
+        review.prompt?.kind = .approval
+        review.prompt?.title = "Accept this file edit?"
+        review.prompt?.detail = nil
+        review.prompt?.diff = "--- a/docs/help.md\n+++ b/docs/help.md\n@@ -1 +1 @@\n-a\n+b"
+        let edit = try XCTUnwrap(Herald.notice(review, .all))
+        XCTAssertTrue(edit.text.contains("docs/help.md"))
+        XCTAssertEqual(edit.place, plan.place)
+        XCTAssertTrue(edit.buttons.isEmpty)
+        XCTAssertEqual(SystemBoard.kind("wait", end: false, buttons: []).hiddenPreviewsBodyPlaceholder, "有会话在等你")
+    }
+
+    func testReplacementRequiresTheExactDeliveredWait() throws {
+        let event = NoticeEvent(isEnd: false, mac: UUID(), agent: .codex, key: "k", at: 1000)
+        let content = UNMutableNotificationContent()
+        content.userInfo = ["session": "a", "event": try PropertyListEncoder().encode(event)]
+        content.categoryIdentifier = "wait"
+        content.body = "在等你"
+        func matches(_ old: NoticeEvent) -> Bool {
+            let request = UNNotificationRequest(identifier: "a", content: content, trigger: nil)
+            return SystemBoard.placeholder(request, for: "a", matching: old)
+        }
+        XCTAssertTrue(matches(event))
+        var changed = event
+        changed.at = 1001
+        XCTAssertFalse(matches(changed))
+        changed = event
+        changed.mac = UUID()
+        XCTAssertFalse(matches(changed))
+        content.body = "别的问题"
+        XCTAssertFalse(matches(event))
+        content.body = "在等你"
+        content.categoryIdentifier = "end"
+        XCTAssertFalse(matches(event))
+    }
+
+    func testReplacementRecognizesTheExactDeliveredTicket() throws {
+        let question = card(.needsYou, asks: "p")
+        let target = try XCTUnwrap(Herald.notice(question, .all)?.target)
+        let ticket = NoticeTicket(mac: UUID(), target: target)
+        let content = UNMutableNotificationContent()
+        content.categoryIdentifier = "notice." + ticket.nonce
+        content.userInfo = ["session": question.id, "ticket": try PropertyListEncoder().encode(ticket)]
+        func request() -> UNNotificationRequest { UNNotificationRequest(identifier: question.id, content: content, trigger: nil) }
+        let old = try XCTUnwrap(SystemBoard.event(request()))
+        XCTAssertTrue(SystemBoard.placeholder(request(), for: question.id, matching: old))
+        var other = old
+        other.prompt = "another"
+        XCTAssertFalse(SystemBoard.placeholder(request(), for: question.id, matching: other))
+        content.categoryIdentifier = "notice.another"
+        XCTAssertFalse(SystemBoard.placeholder(request(), for: question.id, matching: old))
     }
 
     func testWhatRingsAndWhatOnlyStandsInTheList() {

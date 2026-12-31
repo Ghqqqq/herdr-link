@@ -105,22 +105,29 @@ class Rooms:
             def names(p):
                 return sorted(x for x in os.listdir(files._dir(p)) if re.fullmatch(r"rt-[a-z0-9-]{1,125}", x))
             rooms = {}
-            for ident in files.read(base, names, True) or ():
-                folder = base / ident
-                def read(p):
-                    return _metadata(files.json(p, 4 * _MB), folder.name, self.host, self.sid)
-                room = files.read(folder / "room.json", read)
-                if not room:
-                    continue
-                if ident not in self.logs:
-                    self.logs[ident] = _Posts()
-                log = self.logs[ident]
+            ids = files.read(base, names, True) or ()
+            if ids:
                 try:
-                    log.read(files, folder / "events.jsonl")
+                    files._dir(base)  # also share the parent on a cached listing
                 except OSError:
-                    continue
-                rooms[ident] = room | fields(posts=log.count if log.count or log.stamp else None,
-                                             decision=log.decision)
+                    return {}
+            for ident in ids:
+                folder = base / ident
+                with files.scoped() as branch:
+                    def read(p):
+                        return _metadata(branch.json(p, 4 * _MB), folder.name, self.host, self.sid)
+                    room = branch.read(folder / "room.json", read)
+                    if not room:
+                        continue
+                    if ident not in self.logs:
+                        self.logs[ident] = _Posts()
+                    log = self.logs[ident]
+                    try:
+                        log.read(branch, folder / "events.jsonl")
+                    except OSError:
+                        continue
+                    rooms[ident] = room | fields(posts=log.count if log.count or log.stamp else None,
+                                                 decision=log.decision)
             for ident in self.logs.keys() - rooms.keys():
                 del self.logs[ident]
             for path in self.cache.entries.keys() - files.used:

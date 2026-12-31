@@ -14,6 +14,7 @@ from pathlib import Path
 import re
 import select
 import socket
+import stat
 import subprocess
 import sys
 import threading
@@ -21,6 +22,7 @@ import time
 import unicodedata as ud
 
 import conversations
+from hands import Late, read_folder
 
 ROOT = Path(__file__).resolve().parent
 BASE = Path.home()
@@ -462,7 +464,15 @@ def launch(ref,kind,force=False,place=None,access="full",**engine):
             opts=dict(workspace_id=ref["workspace_id"],focus=True,cwd=project(ref))
             if kind:opts["label"]=NAMES[kind]
         else:
-            if not os.path.isdir(place):raise DeskError("folder_gone")
+            try:
+                info=read_folder(Path(place),os.stat,place).result(.5)
+            except (FileNotFoundError,NotADirectoryError):
+                raise DeskError("folder_gone")
+            except PermissionError:
+                raise DeskError("denied")
+            except (Late,OSError):
+                raise DeskError("waiting")
+            if not stat.S_ISDIR(info.st_mode):raise DeskError("folder_gone")
             opts=dict(cwd=str(place),label=clean(Path(place).name)[:40] or "/",focus=True)
         if kind:
             pid=_start_assistant(kind,access,opts,engine)

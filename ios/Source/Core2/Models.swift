@@ -3,6 +3,25 @@ import Observation
 
 typealias SessionID = String
 
+/// Only for the words in Settings. A Mac that has not yet answered has no value.
+struct MacBuild: Codable, Equatable {
+    var version: String
+    var number: Int
+    var source: String
+    static let legacy = MacBuild(version: "", number: 0, source: "")
+}
+
+extension KeyedDecodingContainer {
+    // A bad optional stamp must never cost the rest of a welcome or a saved inbox.
+    func decodeIfPresent(_ type: MacBuild.Type, forKey key: Key) -> MacBuild? {
+        guard contains(key), let build = try? decode(type, forKey: key), build.number > 0,
+              build.version.utf8.count <= 32,
+              build.version.wholeMatch(of: #/[0-9]+\.[0-9]+\.[0-9]+/#) != nil,
+              build.source.wholeMatch(of: #/[a-f0-9]{12}/#) != nil else { return nil }
+        return build
+    }
+}
+
 enum DraftTarget: Equatable {
     case same, newConversation, otherAgent(AgentKind), shell
 }
@@ -197,13 +216,26 @@ struct SessionCard: Codable, Equatable, Identifiable {
     /// Which Mac it runs on, when there are several. Only for reading, see `Macs.sessions`.
     var mac: String?
     var fallback: Fallback?
+    /// Encoded bytes for a message whose files travel inside the request.
+    var inlineLimit: Int?
+    /// A polling server may take files directly only after the current turn.
+    var inlineLimitAfterTurn: Int?
     var outcome: Outcome?
     var end: String?
     var background: Int?
+    var blocking: Bool?
     var health: Health?
     /// For elapsed time and ordering only. Stop always names the Mac's original stateAt.
     var localStart: Int64?
     var began: Int64 { localStart ?? stateAt }
+
+    /// Only for the words of a limit on the current list. Never cache the reading.
+    var quotaSpent = false
+
+    private enum CodingKeys: String, CodingKey {
+        case id, agent, title, folder, path, folderKey, state, stateAt, activity, preview, lastItem, lastAt, feed, key, was
+        case prompt, crew, turn, unsupportedAgent, menu, screen, page, engine, mac, fallback, inlineLimit, inlineLimitAfterTurn, outcome, end, background, blocking, health, localStart
+    }
 
     func readKey(_ key: String?) -> String {
         key.map { "conversation \(agent.rawValue) \($0)" } ?? id
@@ -224,7 +256,8 @@ struct SessionCard: Codable, Equatable, Identifiable {
     /// Only the Antigravity screen accepts an empty selection without any words.
     var takesEveryTick: Bool { agent == .agy && prompt?.assurance != .bound }
 
-    var hasOptionalQuestion: Bool { state == .needsYou && prompt?.optional == true }
+    var hasOptionalQuestion: Bool { state == .needsYou && (blocking == false || blocking == nil && prompt?.optional == true) }
+    var mainTrouble: Bool { state == .working && turn == .idle && end != nil && (outcome == .failed || outcome == .limit) }
     /// It asks, and it does not wait for the answer.
     var worksMeanwhile: Bool { hasOptionalQuestion && turn == .working }
 
@@ -269,7 +302,7 @@ extension SessionCard {
         state = try c.decode(State.self, forKey: .state)
         stateAt = try c.timestamp(.stateAt)
         localStart = try? c.timestamp(.localStart)
-        if state == .done || state == .idle { outcome = try? c.decode(Outcome.self, forKey: .outcome) }
+        if state == .needsYou { blocking = try? c.decode(Bool.self, forKey: .blocking) }
         if let value = try? c.decode(String.self, forKey: .end), (1...256).contains(value.utf8.count) { end = value }
         if let count = try? c.decode(Int.self, forKey: .background), (1...1_000_000).contains(count) { background = count }
         activity = try? c.decode(String.self, forKey: .activity)
@@ -281,11 +314,16 @@ extension SessionCard {
         else {
             feed = try c.decode(Feed.self, forKey: .feed)
             fallback = try? c.decode(Fallback.self, forKey: .fallback)
+            if let limit = try? c.decode(Int.self, forKey: .inlineLimit), limit > 0 { inlineLimit = limit }
+            if let limit = try? c.decode(Int.self, forKey: .inlineLimitAfterTurn), limit > 0 { inlineLimitAfterTurn = limit }
             health = try? c.decode(Health.self, forKey: .health)
             turn = try? c.decode(Turn.self, forKey: .turn)
             if key != nil, let value = try? c.decode(String.self, forKey: .was), !value.isEmpty, value != key {
                 was = value
             }
+        }
+        if state == .done || state == .idle || state == .working && turn == .idle && end != nil {
+            outcome = try? c.decode(Outcome.self, forKey: .outcome)
         }
         engine = try? c.decode(SessionEngine.self, forKey: .engine)
         if (try? c.decode(Bool.self, forKey: .menu)) == true { menu = true }
@@ -363,6 +401,7 @@ struct Prompt: Codable, Equatable, Identifiable {
         var hint: String?
         var role: Role
         var checked: Bool?
+        var endsBatch: Bool?
         /// Only in a list: what the screen says about the row, and whether it is in force now.
         var note: String?
         var current: Bool?
@@ -384,7 +423,9 @@ struct Prompt: Codable, Equatable, Identifiable {
     var note: String?
     var warning: String?
     var diff: String?
+    var preview: String?
     var step: String?
+    var batch: String?
     var options: [Option]
     var freeText: Bool
     var assurance: Assurance
@@ -398,9 +439,12 @@ struct Prompt: Codable, Equatable, Identifiable {
     /// stands, “11-20 / 1658”. Each way is an answer like a row.
     var flip: [String]?
     var range: String?
+    var waitID: String?
+    var waitKey: String { waitID.map { "wait." + $0 } ?? fp }
 
     /// A new connection can replace the id, and a tick changes the fingerprint.
     func sameWait(as previous: Prompt) -> Bool {
+        if let waitID, let old = previous.waitID { return waitID == old }
         if fp == previous.fp { return true }
         guard multi == true, previous.multi == true, kind == previous.kind, step == previous.step,
               title == previous.title, detail == previous.detail else { return false }
@@ -412,6 +456,7 @@ struct Prompt: Codable, Equatable, Identifiable {
 /// Something the assistant does when its name is sent, such as “/compact”.
 struct Command: Codable, Equatable, Identifiable {
     var name: String
+    var source = "builtin"
     /// Its arguments. Empty when it takes none.
     var hint = ""
     var about = ""
@@ -424,8 +469,13 @@ struct Command: Codable, Equatable, Identifiable {
 
 extension Command {
     init(from decoder: Decoder) throws {
+        try self.init(from: decoder, defaultSource: "builtin")
+    }
+
+    fileprivate init(from decoder: Decoder, defaultSource: String) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         name = try c.decode(String.self, forKey: .name)
+        source = (try? c.decode(String.self, forKey: .source)) ?? defaultSource
         hint = (try? c.decode(String.self, forKey: .hint)) ?? ""
         about = (try? c.decode(String.self, forKey: .about)) ?? ""
         asks = (try? c.decode(Bool.self, forKey: .asks)) ?? false
@@ -437,6 +487,18 @@ struct CommandList: Codable, Equatable {
     var agent: AgentKind
     var rev: String
     var items: [Command]
+}
+
+extension CommandList {
+    /// Older caches discarded the origin even when the Mac supplied it.
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        agent = try c.decode(AgentKind.self, forKey: .agent)
+        rev = try c.decode(String.self, forKey: .rev)
+        var rows = try c.nestedUnkeyedContainer(forKey: .items)
+        items = []
+        while !rows.isAtEnd { items.append(try Command(from: rows.superDecoder(), defaultSource: "unknown")) }
+    }
 }
 
 /// Text in the editor on the Mac, and what happens to it when a message is sent.
@@ -496,6 +558,8 @@ struct FeedItem: Codable, Equatable, Identifiable {
         static let fallback = Self.error
     }
 
+    enum Reason: String, Codable { case limit, temporary }
+
     struct File: Codable, Equatable {
         enum Operation: String, WireValue {
             case create, update, delete, move
@@ -547,6 +611,7 @@ struct FeedItem: Codable, Equatable, Identifiable {
     var files: [File]?
     var questions: [Question]?
     var notice: Notice?
+    var reason: Reason?
     var more: Bool?
     var nonce: String?
     var worker: WorkerEvent?
@@ -604,7 +669,7 @@ struct FeedItem: Codable, Equatable, Identifiable {
 
     // Delivery is exclusively managed by the phone, never decoded from the Mac.
     enum CodingKeys: String, CodingKey {
-        case id, kind, at, turn, state, text, clipped, label, sub, command, tool, files, questions, notice, more, nonce, worker, pictures
+        case id, kind, at, turn, state, text, clipped, label, sub, command, tool, files, questions, notice, reason, more, nonce, worker, pictures
     }
 }
 
@@ -635,6 +700,7 @@ extension FeedItem {
         files = try? c.decode([File].self, forKey: .files)
         questions = try? c.decode([Question].self, forKey: .questions)
         notice = try? c.decode(Notice.self, forKey: .notice)
+        if kind == .notice, notice == .error { reason = try? c.decode(Reason.self, forKey: .reason) }
         more = try? c.decode(Bool.self, forKey: .more)
         nonce = try? c.decode(String.self, forKey: .nonce)
         worker = try? c.decode(WorkerEvent.self, forKey: .worker)
@@ -680,6 +746,12 @@ struct Worker: Codable, Equatable, Identifiable {
         static let fallback = Self.unknown
     }
 
+    struct Asking: Codable, Equatable {
+        var at: Int64?
+        var expiresAt: Int64?
+        var options: [String]?
+    }
+
     var id: String
     var name: String
     var backend: Backend
@@ -694,13 +766,16 @@ struct Worker: Codable, Equatable, Identifiable {
     var round: Int
     var activity: String?
     var activityAt: Int64?
+    var movedAt: Int64? // seconds on the Mac, including on disk
     var question: String?
+    var asking: Asking?
     var summary: String?
     var verdict: Verdict?
     var tools: Int?
     var tokens: Int?
 
     var isSettled: Bool { state == .done || state == .failed || state == .stopped }
+    var movement: Int64? { movedAt.map { $0 * 1000 } }
 }
 
 struct CrewRun: Codable, Equatable {
@@ -769,6 +844,7 @@ struct WorkerDetail: Codable, Equatable {
         var kind: Kind
         var text: String
         var round: Int?
+        var resolution: String?
     }
 
     struct Report: Codable, Equatable {
@@ -785,6 +861,7 @@ struct WorkerDetail: Codable, Equatable {
 
     var log: [Entry]
     var report: Report?
+    var logRev: String?
 }
 
 extension Worker {
@@ -804,7 +881,11 @@ extension Worker {
         round = try c.counter(.round)
         activity = try? c.decode(String.self, forKey: .activity)
         activityAt = try? c.timestamp(.activityAt)
+        if let seconds = try? c.decode(Int64.self, forKey: .movedAt), (0...253_402_300_799).contains(seconds) {
+            movedAt = seconds
+        }
         question = try? c.decode(String.self, forKey: .question)
+        asking = try? c.decode(Asking.self, forKey: .asking)
         summary = try? c.decode(String.self, forKey: .summary)
         verdict = try? c.decode(Verdict.self, forKey: .verdict)
         tools = try? c.counter(.tools)
@@ -830,6 +911,7 @@ extension WorkerDetail.Entry {
         kind = try c.decode(Kind.self, forKey: .kind)
         text = try c.decode(String.self, forKey: .text)
         round = try? c.counter(.round)
+        resolution = try? c.decode(String.self, forKey: .resolution)
     }
 }
 

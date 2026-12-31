@@ -6,13 +6,85 @@ enum UsageLevel {
 
     static func percent(_ value: Double?) -> Int? {
         guard let value, value.isFinite, (0...100).contains(value) else { return nil }
-        return Int(value.rounded())
+        return value > 0 ? max(1, Int(value.rounded())) : 0
+    }
+
+    static func left(_ value: Double?) -> String {
+        guard let value, let rounded = percent(value) else { return "还不知道" }
+        if value == 0 { return "用完了" }
+        return value < 1 ? "还剩不到 1%" : "还剩 \(rounded)%"
+    }
+
+    private struct Reading {
+        var name: String, window: String, value: Double, reset: Int64?
+
+        var detail: String {
+            [name, window + left(value), back(reset, left: value)].compactMap { $0 }.joined(separator: "，")
+        }
+    }
+
+    private static func lowest(_ usage: [Usage], now: Int64) -> Reading? {
+        var result: Reading?
+        for (name, _, account) in rows(usage) where account.active && !account.stale {
+            let current = account.current(at: now)
+            for (window, amount, at) in [("一周", current.week, current.weekAt), ("5 小时", current.fiveHour, current.fiveHourAt)] {
+                guard let amount, percent(amount) != nil, amount < (result?.value ?? .infinity) else { continue }
+                result = Reading(name: name, window: window, value: amount, reset: at)
+            }
+        }
+        return result
+    }
+
+    @MainActor static func alarm(_ macs: Macs) -> (badge: String, detail: String)? {
+        let now = Date().linkMilliseconds
+        var least: Reading?
+        for mac in macs.all where mac.hasFreshInbox {
+            guard var row = lowest(mac.usage, now: now), row.value < (least?.value ?? tight) else { continue }
+            if macs.several { row.name = macs.title(mac) + " · " + row.name }
+            least = row
+        }
+        guard let least, let rounded = percent(least.value) else { return nil }
+        return (least.value > 0 && least.value < 1 ? "<1%" : "\(rounded)%", least.detail)
+    }
+
+    static let claude = "这里看不到 Claude Code 的额度，在对话里输入 /usage 查看"
+
+    private static func group(_ model: String?) -> String? {
+        guard let model else { return nil }
+        if model.hasPrefix("gemini-") { return "Antigravity · Gemini" }
+        if model.hasPrefix("claude-") || model.hasPrefix("gpt-") { return "Antigravity · Claude 和 GPT" }
+        return nil
+    }
+
+    private static func matches(_ row: Usage, _ kind: AgentKind, group: String?) -> Bool {
+        switch kind {
+        case .codex: return row.kind == nil || row.kind == "codex"
+        case .agy: return row.kind == "agy" && (group == nil || row.label == group)
+        case .claude, .shell: return false
+        }
+    }
+
+    static func spent(_ kind: AgentKind, model: String?, usage: [Usage], now: Int64) -> Bool {
+        let group = group(model)
+        guard kind != .agy || group != nil else { return false }
+        return usage.contains { row in
+            guard row.active, !row.stale, matches(row, kind, group: group) else { return false }
+            let current = row.current(at: now)
+            return current.week == 0 || current.fiveHour == 0
+        }
+    }
+
+    static func launch(_ kind: AgentKind, model: String?, usage: [Usage]) -> String {
+        guard kind == .codex || kind == .agy else { return "" }
+        let group = group(model)
+        let relevant = usage.filter { matches($0, kind, group: group) }
+        return lowest(relevant, now: Date().linkMilliseconds)?.detail ?? ""
     }
 
     /// The lowest value of the accounts in use, once it is getting tight.
     static func low(_ usage: [Usage], now: Int64 = Date().linkMilliseconds) -> Int? {
-        usage.filter { $0.active && !$0.stale }.map { $0.current(at: now) }
-            .flatMap { [$0.week, $0.fiveHour] }.compactMap(percent).filter { Double($0) < tight }.min()
+        guard let row = lowest(usage, now: now), row.value < tight else { return nil }
+        return percent(row.value)
     }
 
     /// What the numbers mean for the next task, in one sentence.
@@ -23,6 +95,8 @@ enum UsageLevel {
         guard hours != nil || week != nil else { return nil }
         if week == 0 { return "一周的限额用完了，要等它恢复" }
         if hours == 0 { return "5 小时的限额用完了，过几小时会恢复" }
+        if let value = account.week, week != nil, value < 1 { return "一周的限额还剩不到 1%" }
+        if let value = account.fiveHour, hours != nil, value < 1 { return "5 小时的限额还剩不到 1%" }
         if let week, Double(week) < tight { return "一周的限额快用完了，大任务先等等" }
         if let hours, Double(hours) < tight { return "5 小时的限额快用完了，过几小时会恢复" }
         return nil
@@ -77,14 +151,35 @@ struct UsagePanel: View {
 
     private var content: some View {
         VStack(alignment: .leading, spacing: Space.xl) {
+            if let alarm = UsageLevel.alarm(app.store) {
+                Text(alarm.detail).role(.liveStrong).foregroundStyle(Tone.bad).fixedSize(horizontal: false, vertical: true)
+                    .accessibilityIdentifier("usageLow")
+            }
             ForEach(app.store.all, id: \.scope) { mac in
                 if app.store.several { MacTag(name: app.store.title(mac)) }
                 MacUsage(mac: mac)
             }
-            Text("两个限额分开计算，哪个先用完，助手就停到它恢复。").role(.note).foregroundStyle(Tone.quiet).fixedSize(horizontal: false, vertical: true)
+            Text(UsageLevel.claude).role(.note).foregroundStyle(Tone.quiet).fixedSize(horizontal: false, vertical: true)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(.bottom, Space.s)
+    }
+}
+
+/// The inbox shows all Macs together. From a conversation only its own accounts belong here.
+struct SessionUsage: View {
+    let mac: AppStore
+    let agent: AgentKind?
+    @Environment(AppModel.self) private var app
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: Space.xl) {
+            if app.store.several { MacTag(name: app.store.title(mac)) }
+            if agent == .claude {
+                Text(UsageLevel.claude).role(.live).foregroundStyle(Tone.ink).fixedSize(horizontal: false, vertical: true)
+            }
+            if agent != .claude || !mac.usage.isEmpty { MacUsage(mac: mac) }
+        }
     }
 }
 
@@ -183,7 +278,7 @@ private struct UsageBar: View {
     }
 
     private var left: some View {
-        Text(percent.map { $0 == 0 ? "用完了" : "还剩 \($0)%" } ?? "还不知道").role(.live).monospacedDigit().foregroundStyle(tight ? Tone.bad : Tone.ink)
+        Text(UsageLevel.left(value)).role(.live).monospacedDigit().foregroundStyle(tight ? Tone.bad : Tone.ink)
     }
 
     private var bar: some View {

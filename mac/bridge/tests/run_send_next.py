@@ -667,7 +667,7 @@ class Claude(unittest.IsolatedAsyncioTestCase):
         await settle()
         equal('wait while submitting', h.results('early'), ['wait_turn'])
         await h.turn('first')
-        h.submits[0].ok({})
+        h.submits[0].ok({text: h.submits[0].text})
         await settle()
         await h.send('b')
         await h.send('c', {when: 'next', id: 'deferred', nonce: 'defer_01'})
@@ -675,11 +675,11 @@ class Claude(unittest.IsolatedAsyncioTestCase):
         equal('submitted', h.submits.length, 2)
         equal('wait during turn', h.results('deferred'), ['wait_turn'])
         equal('receipts', h.packets.filter(p => p.type === 'result' && !p.code).map(p => p.into), ['new', 'turn'])
-        h.submits[1].ok({})
+        h.submits[1].ok({text: h.submits[1].text})
         await h.done('first')
         await h.is('idle')
         await h.send('c', {when: 'next', id: 'deferred2', nonce: 'defer_01'})
-        h.submits[2].ok({})
+        h.submits[2].ok({text: h.submits[2].text})
         await settle()
         equal('deferred accepted once idle', h.submits.length, 3)
         equal('deferred into', h.packets.find(p => p.type === 'result' && p.id === 'deferred2').into, 'new')
@@ -1282,6 +1282,104 @@ class Holds(unittest.IsolatedAsyncioTestCase):
             self.assertEqual((record["status"], record["code"]), ("rejected", "dropped"))
             self.assertNotIn("late", record)
 
+    async def test_a_queue_return_corrects_the_drop_and_survives_reconnect(self):
+        self.p = sessions.pane(kind="agy")
+        bridge, provider = await self.open("stream", "agy")
+        backend = provider.backends[sessions.TID]
+        op = self.op("send", worker=bridge)
+        book = bridge.ledger
+        self.assertIsNone(book.reserve(op.data))
+        book.complete(wire.result(op.nonce, "delivered", "turn", op.tid, kind="send"), "turn", op.data)
+        backend.dropped = (op.nonce,)
+        provider.changed(op.tid)
+        self.assertEqual(book.lookup(op.nonce)["code"], "dropped")
+        backend.dropped = ()
+        provider.changed(op.tid)
+        self.assertEqual(book.lookup(op.nonce)["code"], "dropped", "Silence is not a return")
+        backend.queued = (sessions.Queued("entry", "water", op.nonce),)
+        provider.changed(op.tid)
+        provider.changed(op.tid)
+        restored = book.reserve(op.data)
+        self.assertEqual((restored["status"], restored["code"]), ("unknown", "restored"))
+        self.assertNotIn("late", restored)
+        self.assertEqual(bridge.lost[-1], dict(restored, late=True))
+        self.assertEqual(book.dropped(), [bridge.lost[-1]])
+        self.assertEqual(book.outcomes([op.nonce]), [restored])
+        backend.queued, backend.dropped = (), (op.nonce,)
+        provider.changed(op.tid)
+        self.assertEqual(book.lookup(op.nonce)["code"], "dropped")
+
+    async def test_a_drop_is_retried_without_another_observation(self):
+        from worker import Worker
+        op = self.op("send")
+        self.assertEqual((await op.execute())["status"], "delivered")
+        self.w.pending = set()
+        self.w.tell_dropped = Worker.tell_dropped.__get__(self.w)
+        persist = self.w.persist
+        attempts = []
+
+        async def flaky(method, *args):
+            attempts.append(method)
+            if len(attempts) == 1:
+                raise OSError()
+            return await persist(method, *args)
+
+        self.w.persist = flaky
+        self.b.dropped = (op.nonce,)
+        self.change()
+        self.change()
+        await asyncio.wait_for(asyncio.gather(*self.w.pending), 4)
+        self.assertEqual(self.w.ledger.lookup(op.nonce)["code"], "dropped")
+        self.assertEqual(self.w.messages, self.w.ledger.dropped())
+        self.assertEqual(attempts, ["drop", "drop"])
+
+    async def test_drop_before_a_buffered_delivery_is_flushed(self):
+        op = self.op("send")
+        book = self.w.ledger
+        with patch.object(book, "finish", side_effect=OSError):
+            self.assertEqual((await op.execute())["status"], "delivered")
+            self.assertIn(op.nonce, book.unflushed)
+            late = book.drop(op.nonce)
+            self.assertEqual(book.dropped(), [late], "Reconnect before the next flush")
+        book.maintain()
+        self.assertNotIn(op.nonce, book.unflushed)
+        self.assertEqual(book.lookup(op.nonce)["code"], "dropped")
+        self.assertEqual(book.dropped(), [late])
+        self.assertNotIn(op.nonce, book.early)
+
+    async def test_a_return_during_a_failed_save_cannot_be_overtaken_by_the_retry(self):
+        from worker import Worker
+        op = self.op("send")
+        self.assertEqual((await op.execute())["status"], "delivered")
+        self.w.pending = set()
+        persist = self.w.persist
+        failed = asyncio.Event()
+
+        async def flaky(method, *args):
+            if not failed.is_set():
+                failed.set()
+                raise OSError()
+            return await persist(method, *args)
+
+        self.w.persist = flaky
+        Worker.tell_dropped(self.w, "drop", op.nonce)
+        await asyncio.wait_for(failed.wait(), 3)
+        Worker.tell_dropped(self.w, "drop", op.nonce, True)
+        await asyncio.wait_for(asyncio.gather(*self.w.pending), 4)
+        self.assertEqual(self.w.ledger.lookup(op.nonce)["code"], "restored")
+        self.assertEqual(self.w.messages[-1]["status"], "unknown")
+
+    async def test_a_buffered_result_that_is_not_a_send_cannot_be_corrected(self):
+        op = self.op("stop")
+        book = self.w.ledger
+        self.assertIsNone(book.reserve(op.data))
+        reply = wire.result(op.nonce, "delivered", tid=op.tid)
+        with patch.object(book, "finish", side_effect=OSError):
+            book.complete(reply, "", op.data)
+            self.assertIsNone(book.drop(op.nonce))
+        book.maintain()
+        self.assertEqual(book.lookup(op.nonce), reply)
+
     async def test_mid_turn_question_stays_held_until_end(self):
         self.b.can = self.b.can - {"queue"}
         self.turn("spring")
@@ -1343,6 +1441,26 @@ class Holds(unittest.IsolatedAsyncioTestCase):
         op = self.op("send", when="next")
         record = await op.execute()
         self.assertEqual((record["status"], record["code"]), ("rejected", "prompt_pending"))
+
+    async def test_only_an_untouched_pause_expires_from_the_original_send_time(self):
+        made = stamp() - 30_000
+        paused = self.op("send", when="next", madeAt=made)
+        issued = self.op("send", when="next", madeAt=made)
+        for op in (paused, issued):
+            self.assertIsNone(self.w.ledger.reserve(op.data))
+        self.assertTrue(self.w.ledger.dispatch(issued.nonce))
+        self.w.ledger.close()
+        with patch.dict(os.environ, HERDR_LINK_STATE=str(self.root / "phone")):
+            book = ledger_mod.Ledger()
+        self.addCleanup(book.close)
+        with patch("ledger.now", return_value=made + 43_200_000):
+            self.assertEqual(book.outcomes([paused.nonce])[0]["code"], "waiting")
+        with patch("ledger.now", return_value=made + 43_200_001):
+            no, maybe = book.outcomes([paused.nonce, issued.nonce])
+            self.assertEqual((no["status"], no["code"]), ("rejected", "expired"))
+            self.assertEqual(maybe["status"], "unknown")
+        self.assertEqual(book.reserve(paused.data), no, "A later clock change cannot reopen it")
+        self.assertEqual(book.reserve(issued.data), maybe)
 
     async def test_shutdown_and_restart_paused_semantics(self):
         # Shutdown during pre-write guard (untouched) returns row to 'held' -> 'paused' on restart.
@@ -1434,6 +1552,90 @@ class Holds(unittest.IsolatedAsyncioTestCase):
 
 class TerminalNextRaces(ClockedSend):
     """Deterministic terminal-route races around held -> written and send.cancel."""
+
+    async def test_delayed_codex_keys_follow_the_live_title_not_a_stale_id(self):
+        from run_codex_sessions import store
+        import codex_sessions
+        root = self.state / "rollouts"
+        self.enterContext(patch.dict(os.environ, HERDR_LINK_CODEX_ROOTS=str(root)))
+        first, second = "Orchard | grove", "Tool shed | grove"
+        self.p["terminal_title"] = first
+        with patch.object(codex_sessions, "_lookup", wraps=codex_sessions._lookup) as lookup:
+            self.assertEqual((await self.execute(self.op()))["status"], "delivered")
+            self.assertEqual(lookup.call_count, 1)  # the existing namesake veto only
+        store(root, TID, "Orchard")
+        store(root, "other", "Tool shed")
+        for stage in ("offline", "held", "unknown", "missing", "no title", "after paste", "same", "namesake"):
+            with self.subTest(stage=stage):
+                self.window()
+                self.p["terminal_title"] = first
+                if stage == "held":
+                    self.p["agent_status"] = "working"
+                    job = asyncio.create_task(self.execute(self.op(when="next")))
+                    await asyncio.sleep(.05)
+                    self.p.update(terminal_title=second, agent_status="idle")
+                    self.w.inbox.resync.set()
+                    record = await job
+                else:
+                    if stage in ("offline", "unknown"):
+                        self.p["terminal_title"] = second if stage == "offline" else "New title | grove"
+                    if stage == "missing":
+                        self.p["terminal_title"] = ""
+                    if stage == "no title":
+                        self.p.pop("terminal_title")
+                        session = self.w.inbox.sessions.panes[TID]
+                        session.target = replace(sessions.target(self.p), argv=("codex", "--no-daemon"))
+                    if stage == "after paste":
+                        self.on_key = lambda _: self.p.update(terminal_title=second)
+                    if stage == "namesake":
+                        store(root, "parked", name=None, title="Orchard")
+                    record = await self.execute(self.op(madeAt=wire.now() - 60_000))
+                # Only the title of another conversation stops it. One that is new, missing or shared proves nothing.
+                if stage in ("same", "unknown", "missing", "no title", "namesake"):
+                    self.assertEqual((record["status"], self.keys), ("delivered", ["mine", ["enter"]]))
+                elif stage == "after paste":
+                    self.assertEqual((record["status"], self.keys), ("unknown", ["mine"]))
+                else:
+                    self.assertEqual((record["status"], record["code"], self.keys), ("rejected", "changed", []))
+
+    async def test_delayed_agy_keys_stop_only_for_another_live_lock(self):
+        link = agy_link.AgyLink(lambda _: None, directory=self.state)
+        self.w.inbox.sessions.providers["agy"] = link
+        info = dict(foreground_process_group_id=77, foreground_processes=[dict(pid=78, name="agy", started_at=99)])
+        self.enterContext(patch.object(herdr, "foreground", self.foreground))
+        self.enterContext(patch.object(herdr, "process", return_value=info))
+        locks = self.enterContext(patch.object(agy_link, "_held", return_value={}))
+        self.window("agy")
+        self.assertEqual((await self.execute(self.op()))["status"], "delivered")
+        self.paint = lambda tid: editor("agy", "mine" if self.ms < 300 else self.drafts.get(tid, ""))
+        self.assertEqual((await self.execute(self.op("again")))["status"], "delivered")
+        locks.assert_not_called()
+        for stage in ("lost", "switched", "two", "held", "after paste", "same"):
+            with self.subTest(stage=stage):
+                self.window("agy")
+                locks.return_value = {TID: 3}
+                link._look(TID, 78, True)
+                if stage == "held":
+                    self.p["agent_status"] = "working"
+                    job = asyncio.create_task(self.execute(self.op(when="next")))
+                    await asyncio.sleep(.05)
+                    locks.return_value = {"other": 5}
+                    self.p["agent_status"] = "idle"
+                    self.w.inbox.resync.set()
+                    record = await job
+                else:
+                    if stage == "after paste":
+                        self.on_key = lambda _: setattr(locks, "return_value", {"other": 5})
+                    locks.return_value = {"lost": {}, "switched": {"other": 5},
+                                          "two": {TID: 3, "other": 5}}.get(stage, {TID: 3})
+                    record = await self.execute(self.op(madeAt=wire.now() - 60_000))
+                # A lock that is not there, or two between two conversations, prove nothing.
+                if stage in ("same", "lost", "two"):
+                    self.assertEqual((record["status"], self.keys), ("delivered", ["mine", ["enter"]]))
+                elif stage == "after paste":
+                    self.assertEqual((record["status"], self.keys), ("unknown", ["mine"]))
+                else:
+                    self.assertEqual((record["status"], record["code"], self.keys), ("rejected", "changed", []))
 
     async def test_ordinary_and_clear_pass_two_held(self):
         self.p["agent_status"] = "working"

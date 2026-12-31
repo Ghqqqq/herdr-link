@@ -62,6 +62,77 @@ final class InboxTests: XCTestCase {
 
     // MARK: Rows
 
+    func testResultJumpOnlyForMoreThanEightRowsOfWork() {
+        let rows = (0..<9).map { card("r\($0)", $0 == 1 ? .working : .done) }
+        func shows(_ count: Int, waiting: Int = 0) -> Bool {
+            let asks = (0..<waiting).map { card("q\($0)", .needsYou) }
+            return InboxDigest(asks + rows.prefix(count), unread: ["r0"]).showsResultJump
+        }
+        XCTAssertFalse(shows(3))
+        XCTAssertFalse(shows(8))
+        XCTAssertTrue(shows(9))
+        XCTAssertFalse(shows(4, waiting: 2))
+        XCTAssertTrue(shows(5, waiting: 2))
+        XCTAssertFalse(InboxDigest(rows, unread: ["r1"]).showsResultJump)
+        XCTAssertFalse(InboxDigest(rows).showsResultJump)
+    }
+
+    func testNextResultFollowsTheFifteenRowsAcrossTwoMacs() {
+        let cards: [SessionCard] = (1...15).map { n in
+            let state: SessionCard.State = n < 4 ? .needsYou : n < 8 ? .working : .done
+            var session = card("s\(n)", state, at: Int64(n), last: Int64(16 - n), preview: "结果 \(n)")
+            session.mac = n.isMultiple(of: 2) ? "A" : "B"
+            return session
+        }
+        let stuck = ["s11": Stuck(first: "n", failed: 1)]
+        let unread: Set<String> = ["s2", "s4", "s14", "s15"]
+        var digest = InboxDigest(Array(cards.reversed()), unread: unread, stuck: stuck)
+        XCTAssertEqual(digest.waiting.map(\.id), ["s1", "s2", "s3"])
+        XCTAssertEqual(digest.recent.first?.id, "s11")
+        XCTAssertEqual(digest.results, ["s14", "s15"])
+        XCTAssertEqual(digest.nextResult(after: nil), "s14")
+        XCTAssertEqual(digest.nextResult(after: "s14"), "s15")
+        XCTAssertEqual(digest.nextResult(after: "s15"), "s14")
+        let row = RowText(cards[13], title: "s14", unread: true, draft: "继续", files: 1)
+        XCTAssertEqual(row.preview, "结果 14")
+        XCTAssertEqual(row.line, "继续")
+        XCTAssertTrue(row.isDraft)
+        XCTAssertEqual(row.files, 1)
+        let failed = RowText(cards[10], title: "s11", unread: true, draft: "留着", stuck: stuck["s11"])
+        XCTAssertEqual(failed.preview, "结果 11")
+        XCTAssertEqual(failed.alert, "有消息没发出去")
+        digest = InboxDigest(cards, unread: ["s10", "s15"], stuck: stuck)
+        XCTAssertEqual(digest.nextResult(after: "s14"), "s15")
+        digest = InboxDigest(cards, unread: ["s2", "s4"], stuck: stuck)
+        XCTAssertTrue(digest.results.isEmpty)
+        XCTAssertNil(digest.nextResult(after: "s15"))
+    }
+
+    func testFailedWorkersComeFirstEvenWithALongDraft() {
+        var working = card("a", .working)
+        working.crew = CrewCounts(running: 14, waiting: 11, done: 20, failed: 12)
+        let row = RowText(working, title: "a", unread: false, draft: String(repeating: "等一等", count: 30))
+        XCTAssertEqual(row.line, "12 个没做完，14 个在跑，11 个等主会话")
+        XCTAssertTrue(row.footer.contains("有草稿"))
+    }
+
+    @MainActor func testSendingTheOnlyFileClearsTheInboxCount() {
+        let rig = Rig(), card = rig.card()
+        let file = Attachment(id: "f", name: "file.txt", kind: "text/plain", size: 1, at: rig.clock.now.linkMilliseconds)
+        var record = PhoneRecord(address: rig.address)
+        record.attach([file], to: card.id, for: DraftRecipient(card))
+        rig.disk.record = record
+        let store = rig.make(), chat = store.conversation(card.id)
+        rig.current.emit(HostMessage(type: "welcome", features: ["web", "files"]))
+        rig.current.inbox([card])
+        chat.open()
+        store.brought(file.id, as: "f_" + String(repeating: "a", count: 32))
+        XCTAssertEqual(store.draftFiles[card.id], 1)
+        XCTAssertTrue(chat.draft.isEmpty)
+        XCTAssertTrue(chat.send(.submit))
+        XCTAssertNil(store.draftFiles[card.id])
+    }
+
     func testRowUsesWhatIsKnown() {
         let now = morning.linkMilliseconds
         let bare = RowText(card("a", .done, agent: .agy, title: "agy", last: now, preview: "**Done.** Nothing left."), title: "agy", unread: false, now: morning)
@@ -103,6 +174,8 @@ final class InboxTests: XCTestCase {
     }
 
     func testFlatLines() {
+        XCTAssertEqual(RowText.flat("\r\n \t\u{2028}\u{3000}\n  - **标题**  \r\n" + String(repeating: "余文\n", count: 3000)), "标题")
+        XCTAssertEqual(RowText.flat("\r\n \t\n**\nnext"), "")
         XCTAssertEqual(RowText.flat("\n\n## Summary\ntext"), "Summary")
         XCTAssertEqual(RowText.flat("- `a` and **b**"), "a and b")
         XCTAssertEqual(RowText.flat("#42 is fixed"), "#42 is fixed")
@@ -155,6 +228,14 @@ final class InboxTests: XCTestCase {
         XCTAssertFalse(Launches.isThere(chosen, cards), "A went to another folder of the same name")
         // The last task was in a: b is not a replacement for it.
         XCTAssertEqual(Launches.start(Launches.folders(cards), sessions: cards, here: nil, last: folder("api", "A", path: "~/work/b/api")).like, "B")
+    }
+
+    func testTheHomeFolderIsAWord() {
+        var card = SessionCard(id: "a", agent: .claude, title: "t", folder: "~", state: .idle, stateAt: 0, feed: .ready)
+        XCTAssertEqual(Words.place(card), "Claude Code 在主目录")
+        XCTAssertEqual(RowText(card, title: "t", unread: false).footer, "空闲，Claude Code 在主目录")
+        card.folder = "atlas"
+        XCTAssertEqual(Words.place(card), "Claude Code 在 atlas")
     }
 
     func testEqualNamesAreToldApart() {

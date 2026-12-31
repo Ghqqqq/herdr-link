@@ -83,7 +83,7 @@ class TestNative(unittest.TestCase):
         self.assertEqual(self.workers()["lark"], dict(
             id="lark", name="lark", task="Codex 子 agent", backend="codex", model="gpt-test", effort="high",
             state="running", startedAt=T+10, roundAt=T+12, round=1,
-            activity="Checking trees.", activityAt=T+14))
+            activity="Checking trees.", activityAt=T+14, movedAt=T//1000))
         append(child, message(15, "Three trees."), event(16, "task_complete", turn_id="first"))
         append(parent, activity(17, "lark", "completed"), activity(18, "lark", "interacted"))
         self.assertEqual(self.workers()["lark"]["state"], "done")

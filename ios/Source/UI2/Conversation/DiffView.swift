@@ -11,6 +11,7 @@ struct DiffView: View {
     var isPart = false
     /// This is the first page of a longer one.
     var isLong = false
+    var select: (() -> Void)?
     /// Opens everything. Without it the diff grows in place.
     var open: (() -> Void)?
     @State private var width: CGFloat = 0
@@ -42,9 +43,23 @@ struct DiffView: View {
         }
         .background(Tone.surface, in: RoundedRectangle.soft(Radius.code))
         .clipShape(RoundedRectangle.soft(Radius.code))
+        .contextMenu {
+            if let select { Button("选择文字", systemImage: "text.cursor", action: select) }
+        }
         .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { width = $0 }
         .accessibilityElement(children: .contain)
         .accessibilityLabel(isLong ? "很长的改动" : "改动，新增 \(diff.added) 行，删除 \(diff.deleted) 行")
+    }
+}
+
+struct DiffMode: View {
+    @Binding var raw: Bool
+
+    var body: some View {
+        Button { raw.toggle() } label: {
+            Text(raw ? "行号" : "原文").role(.liveStrong).foregroundStyle(Tone.ink).frame(minWidth: Size.touch, minHeight: Size.touch)
+        }
+        .buttonStyle(.fade).accessibilityLabel(raw ? "显示行号" : "选择文字").accessibilityIdentifier("diffMode")
     }
 }
 

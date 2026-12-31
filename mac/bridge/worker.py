@@ -16,6 +16,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import arbiter
 from files import Files
+from folders import Folders
 from actions import Action
 from engines import Change, Engines
 from crews import Crews
@@ -48,6 +49,12 @@ def invalid(_):
 
 
 class WindowFeeds(Feeds):
+    def open(self, message):
+        super().open(message)
+        session = self.worker.inbox.sessions.panes.get(message["id"])
+        if session and session.background_turn:
+            self.worker.inbox.request_screen(session.tid)
+
     def bump(self, tid):
         # A closed terminal may return with the very same id. An old
         # peek must never match the first version of its replacement.
@@ -79,6 +86,7 @@ class Worker:
         self.storage = ThreadPoolExecutor(1, "ledger")
         self.ledger = self.loop.run_in_executor(self.storage, Ledger)
         self.files = Files(self)
+        self.folders = Folders(self)
         self.trouble = trouble.Phone()
         self.feeds = WindowFeeds(self)
         self.pictures = Pictures()
@@ -202,6 +210,8 @@ class Worker:
         self.queued += len(raw) + 1
         self.flow()
         self.output.set()
+        if kind in ("inbox", "history") and getattr(self, "folders", None):
+            self.folders.announce(message["sessions" if kind == "inbox" else "items"])
         return True
 
     async def bulk_send(self, message, owner=None, version=None):
@@ -310,13 +320,15 @@ class Worker:
             features = ["feed", "prompt", "live", "term", "preview"]
             features.extend(("send.next", "send.recall", "launch.folders", "close.clean"))
             features.extend(("history", "reopen", "commands", "send2", "menu", "engine", "feed.picture", "usage.refresh", "inbox.refresh"))
-            features.extend(("feed.find", "feed.detail.pages", "health"))
+            features.extend(("feed.find", "feed.detail.pages", "health", "history.recall"))
+            features.append("folders.browse")
+            features.append("term.program")
             if self.look:
                 features.extend(("look", "look.picture"))
             if self.files.device:
                 features.extend(("files", "trouble.put"))
             if self.crews.available:
-                features.append("crew")
+                features.extend(("crew", "crew.detail.rev"))
             self.send(dict(type="welcome", epoch=self.epoch, features=features, serverAt=now()))
             self.inbox.connect()
             self.tell_dropped("dropped")
@@ -326,11 +338,17 @@ class Worker:
 
     def tell_dropped(self, method, *args):
         async def run():
-            serial = self.serial
-            try:
-                records = await self.persist(method, *args)
-            except Exception:
-                return
+            # A failed drop must never overtake the return of the same entry.
+            async with self.lock("correction", args[0] if args else None):
+                while True:
+                    serial = self.serial
+                    try:
+                        records = await self.persist(method, *args)
+                        break
+                    except Exception:
+                        await asyncio.sleep(1)
+                        if not args and self.serial != serial:
+                            return
             for record in records if isinstance(records, list) else [records]:
                 if record and self.serial == serial:
                     self.send(record)
@@ -361,6 +379,7 @@ class Worker:
             return
         try:
             records = await self.persist("outcomes", keys)
+            await self.folders.restore(records)
         except Exception:
             records = [error("busy", key) for key in keys]
         if serial == self.serial:
@@ -462,6 +481,13 @@ class Worker:
             ident, known = token(message.get("id")), message.get("stamp")
             require(known is None or isinstance(known, str) and known.isalnum() and len(known) <= 64)
             return self.spawn(serial, self.get_picture(key, ident, known), key)
+        if kind == "folders.make":
+            data = action(message)
+            return self.spawn(serial, self.folders.make(data, serial, len(self.pending) >= 256), data["nonce"])
+        if kind == "folders.list":
+            key = nonce(message.get("nonce"))
+            require(len(self.pending) < 256, "busy")
+            return self.spawn(serial, self.folders.listing(message, key), key)
         if kind in ("history.list", "folders", "commands.list", "engine.list", "look.get", "usage.refresh"):
             key = nonce(message.get("nonce"))
             require(len(self.pending) < 256, "busy")
@@ -505,7 +531,8 @@ class Worker:
             active = self.feeds.active
             require(active and active["id"] == tid, "gone")
             require(len(self.pending) < 256, "busy")
-            self.spawn(serial, self.produce(self.crews.detail, active, worker_id, key), key)
+            log_rev = token(message["logRev"], 64) if "logRev" in message else None
+            self.spawn(serial, self.produce(self.crews.detail, active, worker_id, key, log_rev), key)
         elif kind in FEED:
             request = feed_request(message)
             if kind == "feed.open":

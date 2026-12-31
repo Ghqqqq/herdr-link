@@ -38,13 +38,21 @@ struct SentFiles: Codable, Equatable {
     var rowAt: Int64?
 }
 
+extension SessionCard {
+    /// Closing an open page and writing into the terminal both use paths.
+    var messageLimit: Int? { fallback == nil && !isPage ? inlineLimit : nil }
+    var nextMessageLimit: Int? { isPage ? nil : inlineLimitAfterTurn ?? messageLimit }
+}
+
 /// What one message can take, in words for the user. Pure, tested.
 enum FileRules {
     static let most = 10, each = 25 << 20, together = 200 << 20
     static let days: Int64 = 14 * 86_400_000
+    static let empty = "空文件发不了"
 
     /// nil: it fits beside the others.
     static func refusal(_ name: String, _ size: Int, beside files: [Attachment]) -> String? {
+        if size == 0 { return empty }
         if files.count >= most { return "一条消息最多带 \(most) 个文件" }
         if size > each { return "\(name) 有 \(words(size))，一个文件最多 25 MB" }
         if files.reduce(size, { $0 + $1.size }) > together { return "加上 \(name) 就超过 200 MB 了，请分两次发" }
@@ -52,10 +60,21 @@ enum FileRules {
     }
 
     /// Files that came back from a message can be too many together with new ones.
-    static func issue(_ files: [Attachment]) -> String? {
+    static func issue(_ files: [Attachment], text: String = "", limit: Int? = nil) -> String? {
         if files.count > most { return "一条消息最多带 \(most) 个文件，请先去掉 \(files.count - most) 个" }
         if files.reduce(0, { $0 + $1.size }) > together { return "这些文件超过 200 MB 了，请去掉几个" }
-        return nil
+        return inlineIssue(files, text: text, limit: limit)
+    }
+
+    static func inlineIssue(_ files: [Attachment], text: String, limit: Int?) -> String? {
+        if files.contains(where: { $0.size == 0 }) { return empty }
+        guard let limit, !files.isEmpty else { return nil }
+        // Leave room for the ids and delivery strategy, and each MIME header.
+        // Each file is padded separately. JSON escapes quotes, backslashes and line feeds.
+        let bytes = files.reduce(1024) { $0 + 256 + 4 * (($1.size + 2) / 3) }
+        if bytes + 2 * text.utf8.count <= limit { return nil }
+        let caption = text.utf8.reduce(0) { $0 + ($1 == 34 || $1 == 92 || $1 == 10 ? 2 : 1) }
+        return bytes + caption > limit ? "这条消息太大了，请分两次发" : nil
     }
 
     /// Never less than it is, so that nobody reads “25 MB, at most 25 MB”.

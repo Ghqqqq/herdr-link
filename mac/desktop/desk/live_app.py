@@ -274,6 +274,8 @@ class App:
         if one is not None:
             self.view.steered = True
             self.view.goal = False
+            if self.view.past and any(w["id"] == one for w in live_page.listed(self.snapshot, self.view)[0]):
+                self.view.past = False
             if one != self.view.chosen:
                 self.view.chosen = one
                 self.view.follow()
@@ -311,8 +313,9 @@ class App:
                 self.view.back = 10**6      # it is read from its beginning
         elif act == "clear":
             self.view.cleared |= {live_page.result(one) for one in live_page.listed(self.snapshot, self.view)[1]}
-        elif act == "past":
-            self.view.past = not self.view.past
+        elif act == "past" and self.view.next_past is not None:
+            self.view.past = True
+            self.choose(self.view.next_past)
         elif act == "all":
             if self.view.open:
                 self.view.open.clear()

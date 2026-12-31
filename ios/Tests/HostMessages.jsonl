@@ -1,0 +1,61 @@
+{"type":"welcome","epoch":"epoch1","features":["feed","prompt","live","term","preview","send.next","send.recall","launch.folders","close.clean","history","reopen","commands","send2","menu","engine","feed.picture","usage.refresh","inbox.refresh","feed.find","feed.detail.pages","health","history.recall","folders.browse","term.program","look","look.picture","files","trouble.put","crew","crew.detail.rev","web","node.allow"],"serverAt":1767225600000,"build":{"version":"1.2.3","number":7,"source":"012345abcdef"}}
+{"type":"feed.peek","id":"term_a","nonce":"peek_list","items":[{"kind":"user","text":"orchard","id":"u1:0","at":1767225600001},{"kind":"tool","tool":"run","label":"运行 date","sub":"date","state":"ok","id":"ckey:0","more":true}],"gen":"gen0","cursor":"cursor1","turn":"working","hasMore":true}
+{"type":"feed.snapshot","id":"term_a","gen":"gen0","cursor":"cursor1","items":[{"kind":"user","text":"orchard","id":"u1:0","at":1767225600001},{"kind":"tool","tool":"run","label":"运行 date","sub":"date","state":"ok","id":"ckey:0","more":true}],"turn":"working","hasMore":true}
+{"id":"term_a","gen":"gen0","nonce":"request1","type":"feed.page","cursor":"cursor2","items":[{"kind":"assistant","text":"0","id":"a0:0"}],"hasMore":false}
+{"type":"feed.found","id":"term_a","gen":"gen0","nonce":"request1","hits":[{"item":"u1:0","role":"user","text":"orchard","marks":[[0,7]],"at":1767225600001}]}
+{"type":"feed.around","id":"term_a","nonce":"request1","gen":"gen0","item":"u1:0","items":[{"kind":"assistant","text":"0","id":"a0:0"},{"kind":"user","text":"orchard","id":"u1:0","at":1767225600001},{"kind":"tool","tool":"run","label":"运行 date","sub":"date","state":"ok","id":"ckey:0","more":true}]}
+{"id":"term_a","gen":"gen0","nonce":"request1","type":"feed.detail","item":"ckey:0","diff":false,"body":"first line\nsecond line\n","truncated":false}
+{"id":"term_a","gen":"gen0","nonce":"request1","type":"feed.detail","item":"ckey:0","body":"first line\n","diff":false,"truncated":false,"from":{"line":1},"next":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","tail":"first line\nsecond line\n"}
+{"id":"term_a","gen":"gen0","nonce":"request1","type":"feed.detail","item":"ckey:0","body":"second line\n","diff":false,"truncated":false,"from":{"line":2}}
+{"type":"feed.delta","id":"term_a","gen":"gen0","cursor":"cursor3","items":[{"kind":"assistant","text":"2","id":"a2:0"}],"turn":"working"}
+{"type":"live","id":"term_a","lines":["Reading"],"at":1767225600100}
+{"type":"feed.picture","id":"term_a","nonce":"image_ok","jpeg":"aW1hZ2U=","w":1,"h":1}
+{"type":"feed.picture","id":"term_a","nonce":"image_gone","reason":"missing"}
+{"type":"crew","id":"term_a","run":{"goal":"Check trees","startedAt":1767225600000,"criteria":1},"workers":[{"name":"Bud","backend":"codex","task":"","state":"waiting","startedAt":1767225600000,"roundAt":1767225600000,"speed":"normal","question":"Which?","asking":{"at":1767225600001,"expiresAt":1767225660000,"options":["Oak","Ash"]},"movedAt":1767225600,"id":"job-bud","round":1},{"name":"Leaf","backend":"codex","task":"","state":"done","startedAt":1767225600000,"roundAt":1767225600000,"speed":"normal","endedAt":1767225600002,"id":"job-leaf","round":1,"summary":"Checked"}]}
+{"type":"crew.detail","id":"term_a","worker":"job-leaf","nonce":"full_log","log":[{"at":1767225600001,"kind":"message","text":"Reading"},{"at":1767225600002,"kind":"report","text":"Checked","round":1}],"report":{"summary":"Checked","files":[],"checks":0,"failedChecks":0},"logRev":"bbbbbbbbbbbbbbbbbbbbbbbb"}
+{"type":"crew.detail","id":"term_a","worker":"job-leaf","nonce":"same_log","logRev":"bbbbbbbbbbbbbbbbbbbbbbbb","unchanged":true}
+{"type":"feed.none","id":"term_a","reason":"ambiguous"}
+{"type":"live","id":"term_a","lines":[],"at":1767225600100}
+{"type":"inbox","sessions":[{"id":"term_a","agent":"codex","key":"ed7ab6dfc3934483aed3bc3238cd02d0fbd8767c93c38ce8eaf5f491bd110000","state":"working","stateAt":1767225600000,"feed":"ready","activity":"Reading","engine":{"model":"sun","label":"Sun","effort":"low"},"folder":"orchard","path":"~/orchard","title":"Codex","turn":"working","was":"earlier","crew":{"running":1,"waiting":1,"done":2,"failed":1},"inlineLimit":64000,"health":{"version":"1.0","lost":["ask"]}},{"id":"term_b","agent":"codex","key":"27838277d5b389e67b08c3e6341eca50965c91e4ec8dd1ca5330a30db7e62155","state":"needs_you","stateAt":1767225600000,"feed":"none","folder":"grove","path":"~/grove","title":"Codex","turn":"idle","prompt":{"id":"question1","fp":"choice1","kind":"choice","title":"Which tree?","options":[{"id":"one","label":"Oak","role":"neutral"}],"freeText":true,"assurance":"checked"}},{"id":"term_c","agent":"codex","key":"83f821989e23e775ee274177d10c2755f4ce7373c00abcb8fb8a9a3717027da7","state":"done","stateAt":1767225600000,"feed":"ready","preview":"Paused","lastItem":"a3","lastAt":1767225600000,"outcome":"stopped","background":1,"folder":"garden","path":"…xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx/garden","title":"Codex","folderKey":"2620e7659940db9c91fef119e97e636b98d51b9c54d6f5fb96bf1b5953c2f1bb","turn":"idle","end":"af88a7b87e0835e9f3b93e65","menu":true,"screen":["Settings"],"page":"page1","fallback":"terminal"}],"usage":[{"label":"Codex","kind":"codex","active":true,"week":37.9,"fiveHour":60,"stale":false,"at":1767225600000,"weekAt":1767830400000,"fiveHourAt":1767243600000}],"route":"direct","rtt":38,"health":{"herdr":"events"},"rev":1,"nonce":"fresh_box"}
+{"type":"usage","nonce":"usage_now","usage":[{"label":"Codex","kind":"codex","active":true,"week":37.9,"fiveHour":60,"stale":false,"at":1767225600000,"weekAt":1767830400000,"fiveHourAt":1767243600000}]}
+{"type":"engine","nonce":"engine_now","rev":"354d3ea1b6e6fc0bd35004cf24ffb9a23f35d449d012f852b3351da70a46e8d2","models":[{"model":"sun","label":"Sun","efforts":["low"]}],"current":{"model":"sun","label":"Sun","effort":"low"},"id":"term_a"}
+{"type":"commands","nonce":"commands_now","id":"term_a","rev":"ceddddd7c2ed8f039148cdd6","items":[{"name":"/compact","about":"把前面的对话压缩成摘要","hint":"","source":"builtin","asks":false,"careful":true}]}
+{"type":"history","nonce":"read_list","items":[{"ref":"h_000000000000000000000001","agent":"codex","at":1767225600000,"open":"term_a","title":"Trees","last":"Oak","folder":"orchard","path":"~/orchard","openKey":"ed7ab6dfc3934483aed3bc3238cd02d0fbd8767c93c38ce8eaf5f491bd110000","turns":1}],"after":null}
+{"type":"folders","nonce":"read_list","items":[{"ref":"f_000000000000000000000002","name":"orchard","path":"~/orchard","at":1767225600000,"open":true}]}
+{"type":"folders.list","nonce":"walk_places","items":[{"ref":"f_000000000000000000000003","path":"~","name":"~","place":"home"}]}
+{"type":"folders.list","nonce":"walk_into","items":[{"ref":"f_000000000000000000000004","path":"~/orchard/apples","name":"apples","repo":true}],"here":{"ref":"f_000000000000000000000002","path":"~/orchard","name":"orchard"},"up":{"ref":"f_000000000000000000000003","path":"~","name":"~"}}
+{"type":"result","nonce":"walk_gone","status":"rejected","code":"folder_gone","message":"原来的文件夹已不存在，无法接着聊。"}
+{"type":"result","nonce":"walk_make","status":"delivered","code":"","message":"","folder":{"ref":"f_000000000000000000000005","path":"~/orchard/pears","name":"pears"}}
+{"type":"look","nonce":"get_look","items":[{"key":"wallpaper","label":"wallpaper","value":"one","choices":[{"id":"one","label":"One"}]},{"key":"strength","label":"strength","value":"one","choices":[{"id":"one","label":"One"}]},{"key":"sky","label":"sky","value":"one","choices":[{"id":"one","label":"One"}]},{"key":"icon","label":"icon","value":"one","choices":[{"id":"one","label":"One"}]}],"defaults":{"claude":{},"codex":{},"agy":{}}}
+{"type":"look.picture","nonce":"get_wall","id":"lake.jpg","stamp":"stamp1","jpeg":"aW1hZ2U="}
+{"type":"result","nonce":"act_answer","status":"delivered","code":"","message":"","id":"term_a"}
+{"type":"result","nonce":"act_close","status":"delivered","code":"","message":"","id":"term_a"}
+{"type":"result","nonce":"act_engine_set","status":"queued","code":"","message":"这一轮结束后生效。","engine":{"model":"sun","label":"Sun","effort":"low"},"id":"term_a"}
+{"type":"result","nonce":"act_launch","status":"delivered","code":"","message":"","id":"term_a","key":"garden"}
+{"type":"result","nonce":"act_look_set","status":"delivered","code":"","message":"","look":{"items":[{"key":"wallpaper","label":"wallpaper","value":"one","choices":[{"id":"one","label":"One"}]},{"key":"strength","label":"strength","value":"one","choices":[{"id":"one","label":"One"}]},{"key":"sky","label":"sky","value":"one","choices":[{"id":"one","label":"One"}]},{"key":"icon","label":"icon","value":"one","choices":[{"id":"one","label":"One"}]}],"defaults":{"claude":{},"codex":{},"agy":{}}},"reload":true}
+{"type":"result","nonce":"act_rename","status":"delivered","code":"","message":"","id":"term_a"}
+{"type":"result","nonce":"act_send","status":"delivered","code":"","message":"","into":"turn","id":"term_a"}
+{"type":"result","nonce":"act_send_cancel","status":"delivered","code":"","message":""}
+{"type":"result","nonce":"act_stop","status":"delivered","code":"","message":"","id":"term_a"}
+{"type":"result","nonce":"send_wait","status":"pending","code":"waiting","message":"正在等这一轮结束。","id":"term_a"}
+{"type":"result","nonce":"send_busy","status":"rejected","code":"prompt_pending","message":"有待处理的请求，请先查看。","screen":["Choose"],"canClose":true,"id":"term_a"}
+{"type":"result","nonce":"send_lost","status":"unknown","code":"draft","message":"未能核对粘贴的文字，没有按回车。请在终端中查看输入框。","draft":"Draft","id":"term_a"}
+{"type":"error","nonce":"read_busy","code":"busy","message":"会话正忙，请稍后查看。"}
+{"type":"result","nonce":"note_ack","status":"delivered"}
+{"type":"term.ready","id":"term_a","view":1,"features":["term.keys"]}
+{"type":"term.frame","id":"term_a","view":1,"cols":48,"rows":30,"full":true,"bytes":"SGk="}
+{"type":"term.echo","id":"term_a","view":1,"n":1,"echo":false,"dropped":true}
+{"type":"term.history","view":1,"id":"term_a","lines":["Earlier"],"hasMore":true}
+{"type":"links","id":"term_a","urls":[]}
+{"type":"term.closed","id":"term_a","view":1,"code":"closed"}
+{"type":"node.allowed","nonce":"node_allow","stableID":"nSecond"}
+{"type":"node.error","nonce":"node_error","stableID":"nThird","code":"notVisible"}
+{"type":"file.ready","nonce":"file_send","token":"f_ffffffffffffffffffffffffffffffff"}
+{"type":"file.done","token":"f_ffffffffffffffffffffffffffffffff"}
+{"type":"file.error","nonce":"file_large","code":"too_large"}
+{"type":"web.ready","nonce":"web_open","ticket":"dddddddddddddddddddddddddddddddddddddddddddddddd","port":8090,"hosts":["example.test"]}
+{"type":"web.error","nonce":"web_fail","message":"无法在私网建立连接，请检查 Mac 连接"}
+{"type":"web.ports","ports":[8080]}
+{"type":"web.file.ready","nonce":"open_file","token":"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee","path":"/page.html","name":"page.html"}
+{"type":"web.file.error","nonce":"gone_file","reason":"missing"}
+{"type":"pong","t":1767225600000}

@@ -63,13 +63,15 @@ import SwiftUI
         wallpaper = Wallpaper(store: store, phone: store.phone)
         tuning = SessionEngines(store: store, toaster: toaster)
         terminals = TerminalRack(store: store)
-        router.terminalLeft = { [terminals] in terminals.rest($0) }
         let herald = given ?? Herald()
         self.herald = herald
+        router.terminal = (terminals, pane(.terminal), pane(.session))
         herald.choice = { [phone = store.phone] in phone.notices }
         herald.startedAt = store.front.clock.now.linkMilliseconds
         herald.clockOffset = { [weak store] in store?.of($0).clockOffset ?? 0 }
         herald.opened = { [weak self] in self?.show($0) }
+        // A notice may still be waiting for its Mac when the user chooses a session.
+        router.didChoose = { [weak self] in self?.called = nil }
         herald.isInFront = { [weak self] in self?.isInFront == true }
         herald.showReason = { [weak self] words in
             guard let self else { return }
@@ -159,7 +161,12 @@ import SwiftUI
     /// Everything on the phone was read. A notice that has started the app leads somewhere else than back,
     /// also when its session is not in the list yet.
     func restored(_ point: ReturnPoint?, now: Date = Date()) {
-        guard let (id, at) = called, now.timeIntervalSince(at) < Self.patience else { return router.restore(point, now: now) }
+        guard let (id, at) = called, now.timeIntervalSince(at) < Self.patience else {
+            router.restore(point, now: now)
+            // The first column may already have appeared while another Mac was loading.
+            if router.route.session == nil { router.adapt(to: pane(.inbox).mode) }
+            return
+        }
         for mac in store.all {
             guard let old = mac.focus, old != id else { continue }
             mac.conversation(old).close()
@@ -174,11 +181,11 @@ import SwiftUI
         guard let card = store.sessions.first(where: { $0.id == id }) else { return }
         called = nil
         herald.read(id)
-        // A question stands at the end anyway. A message that did not arrive may have left it.
-        if card.state != .needsYou, let stuck = store.stuck[id] { router.wantsMessage = stuck.first }
+        router.wantsMessage = card.state == .needsYou ? nil : store.stuck[id]?.first
         // The question stands in the conversation, below a page and behind a terminal.
         let isThere = router.route.session == id && router.route.page == nil && (card.agent == .shell || !router.route.showsTerminal)
         if isThere { router.engage() } else { router.open(id) }
+        if card.state == .needsYou, card.agent != .shell { router.wantsPrompt = id }
     }
 
     @ObservationIgnored private var heard: [SessionID: SessionCard] = [:]
@@ -205,6 +212,7 @@ import SwiftUI
         } onChange: { [weak self] in
             Task { @MainActor in self?.watch() }
         }
+        router.finishFilling()
     }
 
     /// Asked once, when there is something that could be worth a notice.
@@ -292,7 +300,10 @@ import SwiftUI
     /// Where the user was when the app went into the background.
     @ObservationIgnored private var left: ReturnPoint?
     /// From the moment in which it left until it stands in front again.
-    private(set) var isBehind = false
+    private(set) var isBehind = false {
+        // Resume the canvas before the router checks what is visible on return.
+        didSet { terminals.isBehind = isBehind }
+    }
     @ObservationIgnored private var isInFront = false
 
     func sceneChanged(_ phase: ScenePhase, now: Date = Date()) {

@@ -1,41 +1,64 @@
 """Codex rollout projection. Compacted history and reasoning never enter the feed."""
+from collections import OrderedDict
 from datetime import datetime
 import json
+import os
 import re
+import stat
+from threading import Lock
 
+from ._files import identity, valid_id
 from ._pictures import collect
 from ._shared import (Event, Part, answers, array, change, file_label, human, notice, obj, prefix_only, questions, state,
                       string, timestamp, tool)
 
 
-def _index_rows(index, thread):
-    # Skip whole blocks of unrelated threads without splitting or parsing them.
-    needle = re.compile(re.escape(b'"' + thread.encode() + b'"'))
-    while block := index.read(256 * 1024):
-        if not block.endswith(b"\n"):
-            block += index.readline()
-        if needle.search(block):
-            for line in block.split(b"\n")[:-1]:
-                if needle.search(line):
-                    row = _object(line)
-                    if row.get("id") == thread:
-                        yield row
+_indexes = OrderedDict()
+_index_lock = Lock()
 
 
-def index_title(path, thread, display):
-    newest = float("-inf")
-    title = None
-    with path.open("rb") as index:
-        for row in _index_rows(index, thread):
-            updated = row.get("updated_at")
-            try:
-                when = (datetime.fromisoformat(updated).timestamp()
-                        if isinstance(updated, str) else float(updated))
-            except (TypeError, ValueError, OSError, OverflowError):
-                when = 0
-            if when >= newest:
-                newest, title = when, display.title(row.get("thread_name"))
-    return title
+def _index_stamp(info):
+    return identity(info), info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+
+def index_titles(path, display):
+    # History and every feed read on separate threads. Publish one complete
+    # generation per root, never a partially read rename.
+    with _index_lock:
+        info = path.lstat()
+        if not stat.S_ISREG(info.st_mode):
+            raise OSError("not a session index")
+        stamp = _index_stamp(info)
+        cached = _indexes.get(path)
+        if cached and cached[0] == stamp:
+            _indexes.move_to_end(path)
+            return cached[1]
+        newest, titles = {}, {}
+        previous = None
+        with open(path, "rb", opener=lambda p, f: os.open(p, f | os.O_NOFOLLOW)) as index:
+            for line in index:
+                if line == previous or not line.endswith(b"\n"):
+                    continue
+                previous = line
+                row = _object(line)
+                sid, updated = row.get("id"), row.get("updated_at")
+                if not valid_id(sid):
+                    continue
+                try:
+                    when = (datetime.fromisoformat(updated).timestamp()
+                            if isinstance(updated, str) else float(updated))
+                except (TypeError, ValueError, OSError, OverflowError):
+                    when = 0
+                if sid not in newest or when >= newest[sid]:
+                    newest[sid] = when
+                    titles[sid] = display.title(row.get("thread_name"))
+            if _index_stamp(os.fstat(index.fileno())) != stamp:
+                raise OSError("session index changed")
+        _indexes[path] = stamp, titles
+        _indexes.move_to_end(path)
+        if len(_indexes) > 8:
+            _indexes.popitem(last=False)
+        return titles
 
 
 def _object(value):
@@ -132,7 +155,7 @@ def _item(item, display, detail, started):
     if kind == "ContextCompaction":
         return Part(notice("compacted"))
     if kind in ("Error", "ErrorMessage"):
-        return Part(notice("error"))
+        return Part(notice("error", item))
     code = item.get("exit_code")
     if kind == "FileChange":
         part = _files(item, display, detail)
@@ -206,6 +229,53 @@ def _fallback(payload, display, detail):
     return None
 
 
+class Phases:
+    """Only new answers, once per turn even when both message forms are written."""
+    def __init__(self, start):
+        self.start = start
+        self.turn = self.missed = None
+        self.count = 0
+
+    def observe(self, row, offset, event):
+        self.start = offset + 1
+        payload = obj(row.get("payload"))
+        if row["type"] == "event_msg":
+            if payload.get("type") == "task_started":
+                self.turn = string(payload.get("turn_id")) or offset
+            elif payload.get("type") == "task_complete":
+                self.turn = None
+            if payload.get("type") != "item_completed":
+                return
+            item = obj(payload.get("item"))
+            if item.get("type") != "AgentMessage":
+                return
+        elif row["type"] == "response_item" and payload.get("type") == "message" and payload.get("role") == "assistant":
+            item = payload
+        else:
+            return
+        phase = item.get("phase")
+        turn = string(payload.get("turn_id")) or self.turn or offset
+        if phase in (None, "final_answer"):
+            if event and event.parts:
+                self.count = 0
+        elif phase != "commentary" and turn != self.missed and (item.get("content") or item.get("text")):
+            self.missed = turn
+            self.count += 1
+
+
+def unknown_step(row):
+    payload = obj(row.get("payload"))
+    if row["type"] == "event_msg" and payload.get("type") in ("item_started", "item_completed"):
+        kind = obj(payload.get("item")).get("type")
+        return isinstance(kind, str) and kind not in ("Reasoning", "AgentMessage", "UserMessage", "ImageGeneration",
+                                                      "FileChange", "SubAgentActivity")
+    if row["type"] == "response_item":
+        return (payload.get("role") == "assistant" and "content" in payload
+                and payload.get("type") not in (None, "message", "agent_message", "reasoning"))
+    return (row["type"] not in ("event_msg", "session_meta", "history_base")
+            and any(k in payload for k in ("message", "item", "content", "text")))
+
+
 def decode(row, pos, display, sid, detail=False, *, workers=None):
     kind = row.get("type")
     if kind not in ("turn_context", "event_msg", "response_item"):
@@ -237,7 +307,7 @@ def decode(row, pos, display, sid, detail=False, *, workers=None):
         part = Part(notice("interrupted"))
     elif subtype in ("error", "turn_error", "task_error"):
         event.state = "idle"
-        part = Part(notice("error"))
+        part = Part(notice("error", payload))
     elif subtype in ("item_started", "item_completed"):
         item = obj(payload.get("item"))
         started = subtype == "item_started"

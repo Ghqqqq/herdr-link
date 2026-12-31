@@ -16,7 +16,7 @@ import XCTest
         let store = try rig.online()
         pages = WebPages(store: store)
         rig.current.emit(HostMessage(type: "welcome", features: ["web"]))
-        rig.current.emit(HostMessage(type: "web.ready", nonce: rig.current.sent("web.open").last?.nonce, port: Int(lab.tunnelPort), ticket: lab.ticket))
+        rig.current.emit(HostMessage(type: "web.ready", nonce: rig.current.sent("web.open").last?.nonce, port: Int(lab.tunnelPort), ticket: lab.ticket, hosts: ["preview.local"]))
     }
 
     override func tearDown() async throws {
@@ -26,9 +26,9 @@ import XCTest
         LocalTunnel.fixtureOffset = 0
     }
 
-    private func wait(_ ready: () -> Bool) async throws {
+    private func wait(line: UInt = #line, _ ready: () -> Bool) async throws {
         for _ in 0..<300 where !ready() { try await Task.sleep(for: .milliseconds(20)) }
-        XCTAssertTrue(ready())
+        XCTAssertTrue(ready(), "title=\(pages.current?.title ?? "-"), note=\(pages.current?.note ?? "-"), loading=\(pages.current?.isLoading == true), served=\(pages.tunnel.served)", line: line)
     }
 
     func testRetryAndCopyKeepTheEditedFile() async throws {
@@ -62,11 +62,11 @@ import XCTest
         XCTAssertEqual(page.problem?.remedy, .retry)
     }
 
-    private func dashboard(_ script: String) async throws -> (PageLink, HerdrLink.WebPage) {
+    private func dashboard(_ script: String, from session: SessionID? = nil) async throws -> (PageLink, HerdrLink.WebPage) {
         let port = UInt16.random(in: 30_000...34_000)
         try lab.serve(port + 10_000) { _ in .html("<body>ready<script>\(script)</script></body>") }
         let link = PageLink(.local(try XCTUnwrap(URL(string: "http://localhost:\(port)/"))), session: nil)
-        pages.open(link)
+        pages.open(link, from: session)
         let page = try XCTUnwrap(pages.current)
         try await wait { !self.rig.current.sent("web.watch").isEmpty }
         rig.current.emit(HostMessage(type: "web.ports", ports: [Int(port) + 10_000]))
@@ -88,6 +88,219 @@ import XCTest
         XCTAssertEqual(lab.targets.count, before)
         page.reload()
         try await wait { self.lab.targets.count > before }
+    }
+
+    func testLocalServerReturnsWithoutReplacingTheForm() async throws {
+        let (_, page) = try await dashboard("""
+        document.body.insertAdjacentHTML('beforeend', '<form><input></form>');
+        window.connect = () => {
+          const socket = new WebSocket("ws://" + location.host + "/live");
+          socket.onopen = () => document.title = "connected";
+          socket.onclose = () => document.title = "closed";
+          window.socket = socket;
+        };
+        connect();
+        """)
+        try await wait { page.title == "connected" }
+        let local = try XCTUnwrap(page.url?.port)
+        let port = local + 10_000
+        _ = try await page.web.evaluateJavaScript("""
+        const field = document.querySelector('input');
+        field.value = '还没提交';
+        field.dispatchEvent(new Event('input', {bubbles:true}));
+        """)
+        lab.close(UInt16(port))
+        lab.cut()
+        rig.current.emit(HostMessage(type: "web.ports", ports: []))
+        try await wait { page.title == "closed" && page.note?.contains("刷新") == true }
+        page.say("已拷贝网址")
+        page.clearNote()
+        XCTAssertTrue(page.note?.contains("刷新") == true)
+        try lab.serve(UInt16(port)) { _ in .html("replacement") }
+        rig.current.emit(HostMessage(type: "web.ports", ports: [port]))
+        XCTAssertNotNil(page.note, "The listener is back but the socket has not reconnected")
+        _ = try await page.web.evaluateJavaScript("connect()")
+        try await wait { page.title == "connected" && page.note == nil }
+        pages.scene(.background)
+        pages.scene(.active)
+        // The old socket can close before both loopback listeners have reopened.
+        try await wait { page.title == "closed" && page.note != nil && self.pages.tunnel.isListening(UInt16(local)) }
+        rig.current.emit(HostMessage(type: "web.ports", ports: [port]))
+        _ = try await page.web.evaluateJavaScript("connect()")
+        try await wait { page.title == "connected" && page.note == nil }
+        _ = try await page.web.evaluateJavaScript("socket.close()")
+        try await wait { page.title == "closed" && page.note != nil }
+        try await Task.sleep(for: .milliseconds(4100))
+        XCTAssertNotNil(page.note)
+        let value = try await page.web.evaluateJavaScript("document.querySelector('input').value")
+        XCTAssertEqual(value as? String, "还没提交")
+        page.reload()
+        try await wait { !page.isLoading && page.note == nil }
+        let updated = try await page.web.evaluateJavaScript("document.body.textContent")
+        XCTAssertEqual(updated as? String, "replacement")
+    }
+
+    func testChangedSessionLeavesRefreshOfAnEditedFormToTheUser() async throws {
+        let (link, page) = try await dashboard("""
+        document.body.insertAdjacentHTML('beforeend', '<form><textarea></textarea></form>');
+        """, from: rig.id)
+        _ = try await page.web.evaluateJavaScript("document.querySelector('textarea').value = '未提交'")
+        pages.close()
+        try await wait { self.pages.current == nil }
+        var card = rig.card()
+        card.lastItem = "new"
+        rig.current.inbox([card])
+        let before = lab.targets.count
+        pages.open(link, from: rig.id)
+        rig.current.emit(HostMessage(type: "web.ports", ports: [try XCTUnwrap(page.url?.port) + 10_000]))
+        try await wait { page.note?.contains("更新") == true }
+        let value = try await page.web.evaluateJavaScript("document.querySelector('textarea').value")
+        XCTAssertEqual(value as? String, "未提交")
+        XCTAssertEqual(lab.targets.count, before)
+        page.reload()
+        try await wait { self.lab.targets.count > before }
+    }
+
+    func testLocalPagesKeepTheConversationThatOpenedThem() async throws {
+        let other = "term_b"
+        rig.current.inbox([rig.card(), rig.card(other)])
+        let (link, first) = try await dashboard("", from: rig.id)
+        pages.close()
+        pages.open(link, from: other)
+        let second = try XCTUnwrap(pages.current)
+        XCTAssertFalse(first === second)
+        XCTAssertEqual(second.origin, other)
+        XCTAssertEqual(first.web.configuration.websiteDataStore.identifier, second.web.configuration.websiteDataStore.identifier)
+        try await wait { second.hasPainted && !second.isLoading }
+        pages.close()
+        try await wait { self.pages.current == nil }
+        pages.open(link, from: rig.id)
+        XCTAssertTrue(pages.current === first)
+        pages.open(link, from: other)
+        XCTAssertTrue(pages.current === second)
+        let token = lab.share { _ in .text("report") }
+        rig.current.onWrite = { [weak self] request in
+            guard request.type == "web.file" else { return }
+            let answer = HostMessage(type: "web.file.ready", nonce: request.nonce, token: token, path: "/README.md", name: "README.md")
+            Task { @MainActor in self?.rig.current.emit(answer) }
+        }
+        second.open(try XCTUnwrap(PageAddress.typed("./README.md")))
+        try await wait { !second.isLoading }
+        XCTAssertEqual(rig.current.sent("web.file").last?.id, other)
+    }
+
+    func testFormPostedToAnotherNameOfTheMac() async throws {
+        let port = UInt16.random(in: 30_000...34_000)
+        var received: [WebLab.Request] = []
+        try lab.serve(port + 10_000) { request in
+            if request.path == "/" {
+                return .html(#"<form method="post" action="http://preview.local:\#(port)/save?book=2"><input name="note"></form>"#)
+            }
+            received.append(request)
+            return .html("<title>received</title>")
+        }
+        let url = try XCTUnwrap(URL(string: "http://localhost:\(port)/"))
+        pages.open(PageLink(.local(url), session: nil))
+        let page = try XCTUnwrap(pages.current)
+        try await wait { page.hasPainted && !page.isLoading }
+        _ = try await page.web.evaluateJavaScript("document.querySelector('input').value = 'two words'; document.forms[0].submit()")
+        try await wait { page.title == "received" || page.note != nil }
+        let requests = lab.queue.sync { received }
+        if requests.isEmpty {
+            XCTAssertEqual(page.note, "这个表单没有发出去，请改用 localhost 的地址打开这一页")
+            XCTAssertEqual(page.url, url)
+            let value = try await page.web.evaluateJavaScript("document.querySelector('input').value")
+            XCTAssertEqual(value as? String, "two words")
+        } else {
+            XCTAssertEqual(requests.map(\.method), ["POST"])
+            XCTAssertEqual(requests.first?.path, "/save?book=2")
+            XCTAssertEqual(requests.first?.body, Data("note=two+words".utf8))
+            XCTAssertEqual(requests.first?.headers["content-type"], "application/x-www-form-urlencoded")
+        }
+    }
+
+    func testBackUncoversTheFormAfterAPostToItsOwnAddressFails() async throws {
+        let (_, page) = try await dashboard("""
+        document.body.insertAdjacentHTML('beforeend', '<form method="post"><input name="note"></form>');
+        """)
+        let url = try XCTUnwrap(page.url)
+        let port = try XCTUnwrap(url.port) + 10_000
+        _ = try await page.web.evaluateJavaScript("document.querySelector('input').value = '还没提交'")
+        lab.close(UInt16(port))
+        lab.cut()
+        rig.current.emit(HostMessage(type: "web.ports", ports: []))
+        _ = try await page.web.evaluateJavaScript("document.forms[0].submit()")
+        try await wait { page.problem != nil }
+        XCTAssertEqual(page.web.url, url)
+        XCTAssertFalse(page.web.canGoBack)
+        XCTAssertTrue(page.canGoBack)
+        try lab.serve(UInt16(port)) { _ in .html("replacement") }
+        let before = lab.targets.count
+        rig.current.emit(HostMessage(type: "web.ports", ports: [port]))
+        let retained = try await page.web.evaluateJavaScript("document.querySelector('input').value")
+        XCTAssertEqual(retained as? String, "还没提交")
+        XCTAssertTrue(page.canGoBack)
+        page.goBack()
+        XCTAssertNil(page.problem)
+        XCTAssertFalse(page.canGoBack)
+        try await wait { page.note?.contains("正在等") != true }
+        let value = try await page.web.evaluateJavaScript("document.querySelector('input').value")
+        XCTAssertEqual(value as? String, "还没提交")
+        XCTAssertEqual(lab.targets.count, before)
+    }
+
+    func testMissingFileKeepsTheAppsIdleAPIPort() async throws {
+        try await checkIdlePort(stop: false)
+    }
+
+    func testStoppingAFileLookupKeepsTheAppsIdleAPIPort() async throws {
+        try await checkIdlePort(stop: true)
+    }
+
+    private func checkIdlePort(stop: Bool) async throws {
+        let api = UInt16.random(in: 35_000...39_000)
+        try lab.serve(api + 10_000) { _ in .text("ready", "text/plain", ["Access-Control-Allow-Origin": "*"]) }
+        let (_, page) = try await dashboard("document.title = 'app'", from: rig.id)
+        let port = try XCTUnwrap(page.url?.port)
+        rig.current.emit(HostMessage(type: "web.ports", ports: [port + 10_000, Int(api) + 10_000]))
+        try await wait { self.pages.tunnel.listeners.ports.contains(api) }
+        let target = try XCTUnwrap(PageAddress.typed("./notes.txt"))
+        page.open(target)
+        try await wait { self.rig.current.sent("web.file").count == 1 }
+        let nonce = try XCTUnwrap(rig.current.sent("web.file").last?.nonce)
+        let missing = try XCTUnwrap(HostMessage.decode(#"{"type":"web.file.error","nonce":"\#(nonce)","reason":"missing"}"#))
+        XCTAssertTrue(pages.tunnel.listeners.ports.contains(api))
+        if stop {
+            page.stop()
+            rig.current.emit(missing)
+        } else {
+            rig.current.emit(missing)
+            try await wait { page.problem != nil }
+            XCTAssertTrue(page.canGoBack)
+            page.goBack()
+        }
+        XCTAssertNil(page.problem)
+        XCTAssertEqual(rig.current.sent("web.watch").map(\.on), [true])
+        XCTAssertTrue(pages.tunnel.listeners.ports.contains(api))
+        // The Mac can find the name and still lose the file before WebKit reads it.
+        var available = false
+        let token = lab.share { _ in available ? .text("notes") : .init(status: 404) }
+        page.open(target)
+        try await wait { self.rig.current.sent("web.file").count == 2 }
+        rig.current.emit(HostMessage(type: "web.file.ready", nonce: rig.current.sent("web.file").last?.nonce, token: token, path: "/notes.txt", name: "notes.txt"))
+        try await wait { page.problem != nil }
+        XCTAssertTrue(pages.tunnel.listeners.ports.contains(api))
+        page.goBack()
+        let reply = try await page.web.callAsyncJavaScript("return (await fetch('http://localhost:\(api)/data')).text()", arguments: [:], in: nil, contentWorld: .page)
+        XCTAssertEqual(reply as? String, "ready")
+        // The same HTTP connection can serve the file once it appears.
+        lab.queue.sync { available = true }
+        page.open(target)
+        try await wait { self.rig.current.sent("web.file").count == 3 }
+        rig.current.emit(HostMessage(type: "web.file.ready", nonce: rig.current.sent("web.file").last?.nonce, token: token, path: "/notes.txt", name: "notes.txt"))
+        try await wait { !page.isLoading && page.isFile }
+        XCTAssertNil(page.problem)
+        XCTAssertEqual(rig.current.sent("web.watch").map(\.on), [true, false])
     }
 
     func testAMissingSocketNamesItsPort() async throws {
@@ -121,6 +334,35 @@ extension PreviewReturnTests {
         let page = try XCTUnwrap(pages.current)
         try await wait { page.hasPainted && !page.isLoading }
         return page
+    }
+
+    func testStaticFilesNeedOneConnectionAndNoPortWatchUntilAWebAppOpens() async throws {
+        let pdf = UIGraphicsPDFRenderer(bounds: CGRect(x: 0, y: 0, width: 80, height: 80)).pdfData { $0.beginPage() }
+        let png = UIGraphicsImageRenderer(size: CGSize(width: 4, height: 4)).pngData { $0.fill(CGRect(x: 0, y: 0, width: 4, height: 4)) }
+        lab.roundTrip = 0.04
+        for (path, type, bytes) in [("notes.txt", "text/plain", Data("报告".utf8)), ("notes.pdf", "application/pdf", pdf), ("chart.png", "image/png", png)] {
+            let before = lab.accepted
+            let page = try await preview(path) { _ in .init(headers: ["Content-Type": type], body: bytes) }
+            XCTAssertNil(page.problem)
+            XCTAssertEqual(lab.accepted - before, 1, path)
+            XCTAssertEqual(lab.idle, 0, path)
+            XCTAssertTrue(rig.current.sent("web.watch").isEmpty, path)
+        }
+        pages.scene(.background)
+        pages.scene(.active)
+        XCTAssertTrue(rig.current.sent("web.watch").isEmpty)
+        let app = try XCTUnwrap(pages.current)
+        let before = lab.accepted
+        let port = UInt16.random(in: 30_000...34_000)
+        try lab.serve(port + 10_000) { _ in .html("<title>app</title>") }
+        app.open(.local(try XCTUnwrap(URL(string: "http://localhost:\(port)/"))))
+        try await wait { self.rig.current.sent("web.watch").last?.on == true }
+        rig.current.emit(HostMessage(type: "web.ports", ports: [Int(port) + 10_000, Int(port) + 10_001]))
+        try await wait { app.title == "app" && self.lab.accepted >= before + 6 }
+        XCTAssertTrue(pages.tunnel.listeners.ports.contains(port + 1))
+        _ = try await preview("another.md") { _ in .text("# Report") }
+        XCTAssertEqual(rig.current.sent("web.watch").map(\.on), [true, false])
+        XCTAssertEqual(lab.idle, 0)
     }
 
     func testLineIsMarkedOnTheMountedTextOnly() async throws {
@@ -186,8 +428,13 @@ extension PreviewReturnTests {
         try await wait { !page.isLoading && page.part == .tail }
         let last = try await page.web.evaluateJavaScript("document.body.textContent")
         XCTAssertTrue((last as? String)?.hasSuffix("last error #1") == true)
-        let scrolled = try await page.web.evaluateJavaScript("scrollY > 0")
-        XCTAssertEqual(scrolled as? Bool, true)
+        // The page goes to its end once it has been laid out.
+        var scrolled = false
+        for _ in 0..<40 where !scrolled {
+            scrolled = try await page.web.evaluateJavaScript("scrollY > 0") as? Bool == true
+            if !scrolled { try await Task.sleep(for: .milliseconds(50)) }
+        }
+        XCTAssertTrue(scrolled)
         // Refreshing the tail keeps X-Herdr-Tail: 1 and fetches the newer end.
         page.reload()
         try await wait { !page.isLoading && tailCalls == 2 }
@@ -198,6 +445,77 @@ extension PreviewReturnTests {
         try await wait { !page.isLoading && page.part == .headWithTail }
         let old = try await preview("old.log") { _ in .text("first part", "text/plain", ["X-Herdr-Truncated": "1"]) }
         XCTAssertEqual(old.part, .head)
+    }
+
+    func testReportLinkOpensTheLogAsTextBeforeReadingIt() async throws {
+        var whole = 0
+        let page = try await preview("docs/index.html") { request in
+            if request.path == "/docs/index.html" {
+                return .html(#"<script src="app.js"></script><a href="../logs/build.log?run=1">log</a>"#)
+            }
+            if request.path == "/docs/app.js" { return .text("document.title='report'", "application/javascript") }
+            whole += 1
+            return .text("whole log")
+        }
+        XCTAssertEqual(page.title, "report")
+        let token = lab.share { request in
+            let end = request.headers["x-herdr-tail"] == "1"
+            return .text(end ? "last" : "first", "text/plain", ["X-Herdr-Truncated": "1", "X-Herdr-Tail": end ? "1" : "available"])
+        }
+        rig.current.onWrite = { [weak self] request in
+            guard request.type == "web.file" else { return }
+            let answer = HostMessage(type: "web.file.ready", nonce: request.nonce, token: token, path: "/logs/build.log", name: "build.log")
+            Task { @MainActor in self?.rig.current.emit(answer) }
+        }
+        _ = try await page.web.evaluateJavaScript("document.querySelector('a').click()")
+        try await wait { !page.isLoading && page.url?.pathExtension == "log" }
+        XCTAssertEqual(lab.queue.sync { whole }, 0)
+        XCTAssertEqual(rig.current.sent("web.file").compactMap(\.path), ["docs/index.html", "./logs/build.log"])
+        XCTAssertEqual(page.url?.query, "run=1")
+        XCTAssertEqual(page.part, .headWithTail)
+        guard page.part == .headWithTail else { return }
+        page.showEnd(true)
+        try await wait { !page.isLoading && page.part == .tail }
+        let tail = try await page.web.evaluateJavaScript("document.body.textContent")
+        XCTAssertEqual(tail as? String, "last")
+    }
+
+    func testExportOfAChangedFileRequiresAnotherTapAfterRefresh() async throws {
+        var version = "first"
+        let page = try await preview("report.md") { _ in
+            .text(version, "text/plain", ["X-Herdr-File-Version": version])
+        }
+        let original = try await page.fileCopy()
+        XCTAssertEqual(try Data(contentsOf: original.url), Data("first".utf8))
+        lab.queue.sync { version = "later" }
+        do {
+            _ = try await page.fileCopy()
+            XCTFail("shared a replacement without showing it")
+            return
+        } catch {}
+        try await wait { !page.isLoading && page.note != nil }
+        XCTAssertEqual(page.note, "文件刚刚变了，已换成最新的，请再分享一次")
+        let text = try await page.web.evaluateJavaScript("document.body.textContent")
+        XCTAssertEqual(text as? String, "later")
+        let latest = try await page.fileCopy()
+        XCTAssertEqual(try Data(contentsOf: latest.url), Data("later".utf8))
+    }
+
+    func testChangedHTMLCannotBeExportedOverAnEditedForm() async throws {
+        var version = "first"
+        let page = try await preview("form.html") { _ in
+            .text("<input>", "text/html", ["X-Herdr-File-Version": version])
+        }
+        _ = try await page.web.evaluateJavaScript("document.querySelector('input').value = 'edit'")
+        lab.queue.sync { version = "later" }
+        do {
+            _ = try await page.fileCopy()
+            XCTFail("shared a replacement")
+        } catch {}
+        try await wait { !page.isLoading && page.note != nil }
+        XCTAssertEqual(page.note, "网页可能有更新，刷新后查看。")
+        let value = try await page.web.evaluateJavaScript("document.querySelector('input').value")
+        XCTAssertEqual(value as? String, "edit")
     }
 
     func testCompleteNamedCopiesAndCleanup() async throws {

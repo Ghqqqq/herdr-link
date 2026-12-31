@@ -19,12 +19,13 @@ struct FileChoice: Sendable {
     }
 
     enum Problem: Equatable {
-        case line, full, large, unsupported
+        case line, full, large, empty, unsupported
         var words: String {
             switch self {
             case .line: return "没有传上去"
             case .full: return "没有传上去，Mac 上放不下了"
             case .large: return "太大了，一个文件最多 25 MB"
+            case .empty: return FileRules.empty
             case .unsupported: return "这台 Mac 暂时不能接收文件"
             }
         }
@@ -117,6 +118,7 @@ struct FileChoice: Sendable {
         if reading[id]?.isEmpty == true {
             reading[id] = nil
             store.conversation(id).finishedReading()
+            if store.card(id)?.messageLimit != nil { advance() }
         }
     }
 
@@ -204,6 +206,9 @@ struct FileChoice: Sendable {
         let wanted = store.filesToBring.filter { problems[$0.id] == nil && pauses[$0.id] == nil }
         for id in runs.keys where !store.isWanted(id) { finish(id) }
         guard store.delivers, !wanted.isEmpty else { return }
+        // Drafts and queued messages saved before empty files were refused.
+        let empty = wanted.filter { $0.size == 0 }
+        if !empty.isEmpty { return fail(empty.map(\.id), .empty) }
         // Only this connection's welcome can rule out an upload.
         if !store.isDemo, store.hasWeb != nil, store.hasFiles == false {
             return fail(wanted.map(\.id), .unsupported)

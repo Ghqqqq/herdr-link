@@ -581,7 +581,7 @@ class ScreenChange(Action):
                         if "model" in self.data:
                             switch = item["label"]
                     else:
-                        require("enter Select  esc Go Back" in frame[3].text, "engine")
+                        require(menu.menu_action.partition("\n")[0].endswith("  enter select  esc go back"), "engine")
                         await self.key(frame, menu.actions[menu.state.focus][-1])
                     final = await self.changed(p, menu, editor=True, switch=switch)
                     if final[1] and final[1].switch_model:

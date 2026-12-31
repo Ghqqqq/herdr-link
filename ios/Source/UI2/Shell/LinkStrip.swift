@@ -35,6 +35,36 @@ enum LinkNotice: Equatable {
 
     var short: String { if case .reconnecting(_, let short) = self { return short } else { return text } }
 
+    /// Nil current means the whole inbox. Only the caption observes the delayed changes.
+    @MainActor static func progress(_ macs: Macs, current: AppStore?) -> LinkNotice? {
+        let waiting = (current.map { [$0] } ?? macs.all).compactMap { mac -> (AppStore, Connection.Wait)? in
+            guard let wait = mac.linkWait, mac.storageIssue == nil, mac.waitingReason == nil else { return nil }
+            if case .refused = mac.steadyLink { return nil }
+            return (mac, wait)
+        }
+        guard !waiting.isEmpty else { return nil }
+        var full: [String] = [], brief: [String] = []
+        for stage in [Connection.Wait.checking, .sessions, .connecting] {
+            let group = waiting.filter { $0.1 == stage }.map(\.0)
+            guard !group.isEmpty else { continue }
+            let names = group.map(macs.title).joined(separator: "、")
+            switch stage {
+            case .checking:
+                full.append("正在检查与\(names)的连接")
+                brief.append("检查\(names)")
+            case .sessions:
+                full.append("正在更新\(names)的会话")
+                brief.append("更新\(names)")
+            case .connecting:
+                let again = group.contains(where: \.isAway)
+                let time = group.count == 1 && again ? group.first?.inboxAt.map { "，内容截至 " + Words.clock($0) } : nil
+                full.append((again ? "正在重新连接" : "正在连接") + names + (time ?? ""))
+                brief.append((again ? "重新连接" : "连接") + names)
+            }
+        }
+        return .reconnecting(full.joined(separator: "，"), short: brief.joined(separator: "，"))
+    }
+
     /// A short wait is not worth a line that flashes.
     var delay: Duration { self == .updating ? .milliseconds(400) : .zero }
 
@@ -75,25 +105,42 @@ struct LinkCaption<Content: View>: View {
     var isHome = false
     @ViewBuilder var content: Content
     @Environment(AppModel.self) private var app
+    @Environment(Pane.self) private var pane
+
+    private var passing: LinkNotice? {
+        guard active || isHome && pane.leads && app.store.several else { return nil }
+        if let progress = LinkNotice.progress(app.store, current: isHome ? nil : app.current) { return progress }
+        guard active else { return nil }
+        return (isHome ? app.homeLink : app.link).notice.flatMap { $0.isPassing ? $0 : nil }
+    }
 
     var body: some View {
-        let notice = active ? (isHome ? app.homeLink : app.link).notice.flatMap { $0.isPassing ? $0 : nil } : nil
-        ZStack(alignment: .leading) {
-            content.opacity(notice == nil ? 1 : 0).accessibilityHidden(notice != nil)
-            if let notice {
-                HStack(spacing: 5) {
-                    MarkView(mark: .working).frame(height: 1)
-                    ViewThatFits(in: .horizontal) {
-                        Text(notice.text)
-                        Text(notice.short)
-                    }.foregroundStyle(Tone.dim).lineLimit(1)
-                }
-                .transition(.opacity)
-                .accessibilityElement(children: .combine)
-                .accessibilityIdentifier("linkStrip")
+        let notice = passing
+        Group {
+            if Content.self == EmptyView.self {
+                if let notice { line(notice) }
+            } else {
+                content.opacity(notice == nil ? 1 : 0).accessibilityHidden(notice != nil)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .overlay(alignment: .leading) { if let notice { line(notice) } }
             }
         }
         .motion(.strip, value: notice)
+    }
+
+    private func line(_ notice: LinkNotice) -> some View {
+        HStack(spacing: 5) {
+            // A partial inbox keeps its count alongside the check.
+            if !active { content.lineLimit(1).layoutPriority(1) }
+            MarkView(mark: .working).frame(height: 1)
+            ViewThatFits(in: .horizontal) {
+                Text(notice.text)
+                Text(notice.short)
+            }.foregroundStyle(Tone.dim).lineLimit(1).truncationMode(.middle)
+        }
+        .transition(.opacity)
+        .accessibilityElement(children: .combine)
+        .accessibilityIdentifier("linkStrip")
     }
 }
 

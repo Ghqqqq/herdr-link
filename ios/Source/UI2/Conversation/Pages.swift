@@ -195,6 +195,7 @@ struct ShownPage: Equatable, Sendable {
 struct PagesPanel: View {
     let chat: Conversation
     @Binding var wraps: Bool
+    @Binding var rawDiff: Bool
     let quote: (String) -> Void
     @State private var turner: PageTurner
     /// Only for what takes longer than a moment.
@@ -202,9 +203,10 @@ struct PagesPanel: View {
     @Environment(AppModel.self) private var app
     @Environment(\.dynamicTypeSize) private var type
 
-    init(text: PagedText, chat: Conversation, wraps: Binding<Bool>, quote: @escaping (String) -> Void) {
+    init(text: PagedText, chat: Conversation, wraps: Binding<Bool>, rawDiff: Binding<Bool>, quote: @escaping (String) -> Void) {
         self.chat = chat
         _wraps = wraps
+        _rawDiff = rawDiff
         self.quote = quote
         _turner = State(initialValue: PageTurner(text))
     }
@@ -214,7 +216,8 @@ struct PagesPanel: View {
             if let page = turner.page {
                 let end = turner.showsEnd ? turner.tail : nil
                 ReaderBar(facts: end.map { "最后 \($0.split(separator: "\n", omittingEmptySubsequences: false).count) 行" } ?? facts(page),
-                          copy: end ?? page.source, copyLabel: isPaged ? "复制这一页" : "全部复制", wraps: $wraps) {
+                          copy: end ?? page.source, copyLabel: end != nil ? "复制结尾" : isPaged ? "复制这一页" : page.isPart ? "复制收到的部分" : "全部复制", wraps: $wraps) {
+                    if page.isDiff { DiffMode(raw: $rawDiff) }
                     if turner.tail != nil {
                         Button { turner.showsEnd.toggle() } label: {
                             Text(turner.showsEnd ? "回到这页" : "看结尾").role(.liveStrong).foregroundStyle(Tone.ink).frame(minHeight: Size.touch).padding(.horizontal, Space.xs)
@@ -227,7 +230,10 @@ struct PagesPanel: View {
                     else {
                         switch page.content {
                         case .output(let text): TextReader(source: text, style: .output, wraps: wraps, quote: quote)
-                        case .diff(let diff): if diff.rows.isEmpty { words("没有可以显示的改动") } else { DiffPage(diff: diff, wraps: wraps) }
+                        case .diff(let diff):
+                            if rawDiff { TextReader(source: page.source, style: .code("diff"), wraps: wraps, quote: quote) }
+                            else if diff.rows.isEmpty { words("没有可以显示的改动") }
+                            else { DiffPage(diff: diff, wraps: wraps) }
                         }
                     }
                 }

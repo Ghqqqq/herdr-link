@@ -1,15 +1,18 @@
 #!/opt/homebrew/bin/python3 -IB
 """Generic builds only use local signing inputs. Device operations are a separate explicit entry point."""
 import ctypes
+from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 import fcntl
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import plistlib
 import re
+import select
 import shutil
 import stat
 import subprocess
@@ -17,32 +20,43 @@ import sys
 import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from package import HERE, ROOT, copy, digest, stamp
-from probe import Failure, require, scratch
+from iphone_reminder import latest, remember, summary
+from package import HERE, ROOT, copy, digest, release_version, stamp
+from probe import Failure, require, scratch, temporary
 
 PREVIOUS = Path.home() / "Documents/Codex/2026-12-26/he/work/ios-install"
 OUT = HERE / "out/iphone"
 BUNDLE = "local.herdr.handheld"
-VERSION = ("3.5.0", "20")           # a new build number for every delivery, iOS skips an equal one
+VERSION = release_version(ROOT)    # a new build number for every delivery, iOS skips an equal one
 OLD = ("1.2.0", "3")
 APP = "HerdrLink.app"
 PRODUCT = "Build/Products/Release-iphoneos/" + APP
 REACHED = ("wired", "localNetwork")       # a cable, or the same Wi-Fi as this Mac
 LOGIN = "Xcode 未确认原个人账户。请打开 Xcode → Settings → Apple Accounts，登录原账户后重试。"
-CONNECT = "请用数据线连接原 iPhone，或让它和这台 Mac 连同一个 Wi-Fi。解锁并保持亮屏。"
-UNLOCK = "请解锁 iPhone 并保持亮屏，再重新双击安装。"
+CONNECT = "请让原 iPhone 和这台 Mac 连同一个 Wi-Fi，或用数据线连接。"
+UNLOCK = "请解锁 iPhone 并保持亮屏。"
+CLOSE = "请先保存草稿，从多任务界面划掉 Herdr Link，完全退出应用。"
 MODE = "请在 iPhone 的「设置 → 隐私与安全性 → 开发者模式」中开启开发者模式，按提示重新启动。"
 PROFILE_DIRS = ("Library/Developer/Xcode/UserData/Provisioning Profiles", "Library/MobileDevice/Provisioning Profiles")
 LIFETIME = timedelta(days=7)
 DAY = timedelta(days=1)
+WAIT = ContextVar("phone_wait", default=None)
 
 
 def say(text):
     print(text, flush=True)
 
 
+def remaining(seconds=math.inf):
+    if deadlines := WAIT.get():
+        # macOS uptime can stop during sleep. Waking up must not extend consent.
+        seconds = min(seconds, deadlines[0] - time.monotonic(), deadlines[1] - time.time())
+        require(seconds > 0, "等待时间已到，未安装。")
+    return seconds
+
+
 def command(args, error, timeout=30, **kwargs):
-    result = subprocess.run(args, timeout=timeout, capture_output=True, **kwargs)
+    result = subprocess.run(args, timeout=remaining(timeout), capture_output=True, **kwargs)
     require(result.returncode == 0, error)
     return result.stdout
 
@@ -161,6 +175,10 @@ def restore_profiles(checked=None):
                 move_profile(saved, dest.with_name(stamp() + ".mobileprovision"))
 
 
+class Expiring(Failure):
+    pass
+
+
 def verify(app, target, expected):
     command(["/usr/bin/codesign", "--verify", "--strict", "--deep", app], "应用签名校验未通过。")
     ent = plistlib.loads(command(["/usr/bin/codesign", "-d", "--entitlements", ":-", app], "无法核对签名团队。"))
@@ -171,7 +189,8 @@ def verify(app, target, expected):
             (info["CFBundleShortVersionString"], info["CFBundleVersion"]) == expected,
             "签名团队、应用标识、版本或构建号不符。")
     expiry = profile(app / "embedded.mobileprovision", target)
-    require(expiry > now() + timedelta(minutes=5), "签名即将到期或已到期，请重新签名。")
+    if expiry <= now() + timedelta(minutes=5):
+        raise Expiring("签名即将到期或已到期，请重新签名。")
     return expiry
 
 
@@ -197,6 +216,7 @@ def source_hash(base):
 
 
 def cached(target, source=None, installed=False, version=VERSION):
+    expiring = None
     for record in sorted(OUT.glob("*/signed.json"), reverse=True):
         try:
             meta = json.loads(record.read_text())
@@ -207,8 +227,12 @@ def cached(target, source=None, installed=False, version=VERSION):
                 continue
             if meta["app"] == digest(app):
                 return app, verify(app, target, version)
+        except Expiring as exc:
+            expiring = exc
         except (Failure, ValueError, KeyError, OSError):
             continue
+    if installed and expiring:
+        raise expiring
     return None
 
 
@@ -222,13 +246,13 @@ class Renewal:
     declined: bool = False
 
 
-def build(target, *, generic, renewal=None):
+def build(target, *, generic, renewal=None, keep_failed=False):
     if generic:
         require(has_local_profile(target), "没有与原手机匹配的有效本地描述文件。此次不会向 Apple 请求新签名。")
     node(ROOT)
     source = source_hash(ROOT)
     if generic:
-        return signed_build(target, source, updates=False)
+        return signed_build(target, source, updates=False, keep_failed=keep_failed)
     existing = cached(target, source)
     cutoff = now() + LIFETIME - DAY
     if existing and existing[1] > cutoff:
@@ -238,7 +262,7 @@ def build(target, *, generic, renewal=None):
     profiles = list(local_profiles(target, exclusive=True))
     before = existing[1] if existing else max((end for _, _, end, _ in profiles), default=None)
     if before is None or before > cutoff:
-        return signed_build(target, source, updates=True)
+        return signed_build(target, source, updates=True, keep_failed=keep_failed)
     if renewal is None:
         renewal = Renewal()
     renewal.previous = before
@@ -258,7 +282,7 @@ def build(target, *, generic, renewal=None):
             require(os.path.samestat(identity, current) and identity.st_ctime_ns == current.st_ctime_ns,
                     "描述文件有变化，请重试。")
             move_profile(path, saved)
-        result = signed_build(target, source, updates=True, minimum=before)
+        result = signed_build(target, source, updates=True, minimum=before, keep_failed=keep_failed)
         if result[1] > before:
             if checked:
                 move_profile(pending, OUT / ("profiles-" + stamp()))
@@ -275,12 +299,16 @@ def build(target, *, generic, renewal=None):
         require(source_hash(ROOT) == source, "构建期间源码有变化，请重新构建。")
         return existing
     require(has_local_profile(target), "Apple 这次没有给新的描述文件，原签名已到期。请联网后重试。")
-    return signed_build(target, source, updates=False, minimum=before)
+    return signed_build(target, source, updates=False, minimum=before, keep_failed=keep_failed)
 
 
-def signed_build(target, source, *, updates, minimum=None):
+def signed_build(target, source, *, updates, minimum=None, keep_failed=False):
     say("正在构建 {}（{}）并核对个人开发签名…".format(*VERSION))
-    work = scratch()
+    with temporary(scratch(), keep_failed) as work:
+        return sign_in(work, target, source, updates, minimum)
+
+
+def sign_in(work, target, source, updates, minimum):
     project = work / "ios"
     project.mkdir()
     for name in ("Source", "Resources", "Tests", "UITests", "NodeBridge", "_build/Node"):
@@ -330,12 +358,13 @@ def signed_build(target, source, *, updates, minimum=None):
 
 def device_result(*args, timeout=20):
     result = subprocess.run(["/usr/bin/xcrun", "devicectl", *args, "--timeout", str(timeout), "--json-output", "-"],
-                            capture_output=True, timeout=timeout + 15)
+                            capture_output=True, timeout=remaining(timeout + 15))
     if result.returncode:
         text = (result.stdout + result.stderr).lower()
         for word, msg in [(b"developer mode is disabled", MODE), (b"locked", UNLOCK), (b"unlock", UNLOCK),
                           (b"untrusted", "请在「设置 → 通用 → VPN 与设备管理」确认自己的开发者账户。"),
-                          (b"not paired", CONNECT), (b"timed out", CONNECT)]:
+                          (b"not paired", CONNECT), (b"timed out", CONNECT), (b"disconnected", CONNECT),
+                          (b"device is not connected", CONNECT), (b"unable to find a device", CONNECT)]:
             if word in text:
                 raise Failure(msg)
         raise Failure("Xcode 无法完成手机操作。请检查数据线、解锁状态和开发者信任。")
@@ -425,7 +454,7 @@ def may_replace(old, new=VERSION):
 def last_install():
     # An older build may have been installed again more recently than a newer one.
     try:
-        path = max(OUT.glob("*/installed"), key=lambda p: p.stat().st_mtime_ns, default=None)
+        path = latest(OUT)
         if not path:
             return None
         text = path.read_text()
@@ -449,6 +478,7 @@ def record_install(app, version, expiry):
     tmp = folder / "installed.tmp"
     tmp.write_text(json.dumps(dict(version=version[0], build=version[1], expiry=expiry.isoformat())) + "\n")
     tmp.replace(folder / "installed")
+    remember(Path.home(), OUT)
 
 
 def duration(delta):
@@ -458,8 +488,10 @@ def duration(delta):
     return f"{hours} 小时" if hours else "不到 1 小时"
 
 
-def status():
+def status(as_json=False):
     last = last_install()
+    if as_json:
+        return say(summary(last[1] if last else None))
     if not last:
         say("这台 Mac 还没有可读取的 iPhone 安装记录。")
         return
@@ -487,29 +519,82 @@ def signature_result(expiry, before, declined):
     return text + f"，比之前{change} {duration(abs(expiry - before))}。" + retry
 
 
-def install(target, restore=False):
+def ready(target, restore, prepared, renewal, keep_failed):
     device = phone(target)
     old = installed_version(device)
     require(may_replace(old), "当前版本与本次更新不匹配，停止覆盖。")
-    close_leftover(device)
-    require(not running(device), "请先保存草稿，完全退出手机上的 Herdr Link 后再双击。")
-    last = last_install()
-    renewal = Renewal()
+    if not prepared:
+        close_leftover(device)
+    require(not running(device), CLOSE)
     if restore:
         require(old == VERSION, "手机上已是旧版。")
         app, _ = original(target)
         expected = OLD
     else:
-        app, _ = build(target, generic=False, renewal=renewal)
+        app, _ = prepared or build(target, generic=False, renewal=renewal, keep_failed=keep_failed)
         expected = VERSION
-    fallback = original(target) if old == OLD else cached(target, installed=True, version=old)
+    confirmed = False
+    try:
+        fallback = original(target) if old == OLD else cached(target, installed=True, version=old)
+    except Expiring:
+        fallback = None
+        if not restore and old != expected:
+            say("原版本签名已到期或即将到期，升级后无法回退。仍要升级请输入 y 并回车。")
+            try:
+                while WAIT.get() and not select.select([sys.stdin], [], [], remaining(5))[0]:
+                    pass
+                answer = input()
+            except (EOFError, OSError):
+                answer = ""
+            confirmed = answer.strip().lower() == "y"
+            require(confirmed, "已取消升级，未安装。")
+            remaining()
     if restore and not fallback:
         # An interrupted update may have reached the phone but missed its final receipt.
         fallback = cached(target)
-    require(fallback or old == expected, "没有可验证的原版本备份，停止覆盖。")
+    require(fallback or old == expected or confirmed, "没有可验证的原版本备份，停止覆盖。")
     expiry = verify(app, target, expected)
-    require(phone(target) == device and installed_version(device) == old and not running(device),
+    require(phone(target) == device and installed_version(device) == old,
             "安装前手机状态有变化，请解锁、退出应用后重试。")
+    require(not running(device), CLOSE)
+    return device, old, app, expected, fallback, expiry
+
+
+def wait_ready(target, renewal, hours, keep_failed):
+    prepared = build(target, generic=False, renewal=renewal, keep_failed=keep_failed)
+    say(f"最多等待 {hours:g} 小时，条件满足后将安装。按 Ctrl+C 可取消等待。")
+    seen = set()
+    with WAIT.set((time.monotonic() + hours * 3600, time.time() + hours * 3600)):
+        while True:
+            remaining()
+            try:
+                result = ready(target, False, prepared, renewal, keep_failed)
+                remaining()
+                return result
+            except subprocess.TimeoutExpired as exc:
+                remaining()
+                if isinstance(exc.cmd, (list, tuple)) and "devicectl" not in exc.cmd:
+                    raise
+                message = CONNECT
+            except Failure as exc:
+                message = str(exc)
+                if message not in (CONNECT, UNLOCK, CLOSE):
+                    raise
+            if message not in seen:
+                say(message)
+                seen.add(message)
+            time.sleep(remaining(5))
+
+
+def install(target, restore=False, *, hours=None, keep_failed=False):
+    last = last_install()
+    renewal = Renewal()
+    if hours is None:
+        result = ready(target, restore, None, renewal, keep_failed)
+    else:
+        result = wait_ready(target, renewal, hours, keep_failed)
+    # Once an installation starts, only the normal verification and recovery path may run.
+    device, old, app, expected, fallback, expiry = result
     say("已核对原手机、原个人团队和应用标识。正在覆盖安装并启动，不会卸载应用。")
     try:
         deploy(device, app, expected)
@@ -544,9 +629,22 @@ class OriginalKept(Exception):
 
 
 def main(args):
-    if args == ["--status"]:
-        return status()
-    require(args in (["--generic"], ["--install"], ["--rollback"]), "请指定 --status、--generic，或双击安装入口。")
+    if args in (["--status"], ["--status", "--json"]):
+        return status("--json" in args)
+    keep = "--keep-failed" in args
+    if keep:
+        args = args.copy()
+        args.remove("--keep-failed")
+    hours = None
+    if args[:1] == ["--when-near"] and len(args) <= 2:
+        try:
+            hours = float(args[1]) if len(args) == 2 else 1.0
+        except ValueError:
+            hours = 0
+        require(hours > 0 and math.isfinite(hours * 3600), "请填写大于零的等待小时数。")
+    else:
+        require(args in (["--generic"], ["--install"], ["--rollback"]),
+                "请指定 --status [--json]、--generic、--install、--when-near [小时] 或 --rollback。")
     require(args == ["--generic"] or ("HERDR_TEST_ROOT" not in os.environ and not os.getenv("CODEX_CI")),
             "测试环境禁止操作真机，请退出测试环境后双击安装入口。")
     os.umask(0o077)
@@ -559,10 +657,10 @@ def main(args):
         restore_profiles()
         target = previous_target()
         if args == ["--generic"]:
-            _, expiry = build(target, generic=True)
+            _, expiry = build(target, generic=True, keep_failed=keep)
             say("签名、原设备范围、团队与 {}（{}）已核对。有效至 ".format(*VERSION) + local(expiry) + "。未安装到手机。")
         else:
-            install(target, restore=args == ["--rollback"])
+            install(target, restore=args == ["--rollback"], hours=hours, keep_failed=keep)
 
 
 if __name__ == "__main__":

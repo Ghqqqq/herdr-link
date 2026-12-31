@@ -100,8 +100,10 @@ import SwiftUI
         for (index, one) in next.enumerated().reversed() {
             guard let address = one.pairedAddress, let twin = next[..<index].last(where: { $0.pairedAddress == address }) else { continue }
             let loser = one.holdsWords || !twin.holdsWords ? twin : one
+            let winner = loser === twin ? one : twin
+            let saved = winner.keepDetails(of: loser, newer: loser === one)
             next.removeAll { $0 === loser }
-            if loser.holdsWords { loser.rest(); closed.append(loser) } else { loser.forget() }
+            if loser.holdsWords || !saved { loser.rest(); closed.append(loser) } else { loser.forget() }
         }
         if next.contains(where: { $0.pairedAddress != nil }) { next.removeAll { $0.pairedAddress == nil && !$0.isRestoring && !$0.isDemo } }
         if next.isEmpty, let shelf {
@@ -131,6 +133,9 @@ import SwiftUI
     /// In the order in which they came. In the demo there is only its own.
     var all: [AppStore] { stores.first(where: \.isDemo).map { [$0] } ?? stores }
     var several: Bool { all.count > 1 }
+    var affected: String { all.map(title).joined(separator: "、") }
+    // A grant alone does not mean the new path has reached this Mac.
+    var needsExternal: [String] { all.filter { $0.usingWay != .builtIn }.map(title) }
     var isPaired: Bool { all.contains { $0.pairedAddress != nil } }
     var isRestoring: Bool { finding && !front.isDemo || all.contains(where: \.isRestoring) }
     /// Changes when a pairing or the demo has ended, of whichever Mac. One more Mac ends nothing.
@@ -275,15 +280,25 @@ import SwiftUI
         return PartialInbox(total: all.count, missing: missing.count, remembered: Set(missing.flatMap { $0.sessions.map(\.id) }))
     }
 
+    private func spent(_ card: SessionCard, on store: AppStore) -> Bool {
+        guard card.outcome == .limit, store.hasConfirmedInbox else { return false }
+        return UsageLevel.spent(card.agent, model: card.engine?.model, usage: store.usage, now: store.clock.now.linkMilliseconds)
+    }
+
     /// Of all Macs. With several of them every card says where it runs.
     var sessions: [SessionCard] {
         let all = all
-        guard all.count > 1 else { return all[0].sessions }
+        guard all.count > 1 else {
+            var cards = all[0].sessions
+            for i in cards.indices where spent(cards[i], on: all[0]) { cards[i].quotaSpent = true }
+            return cards
+        }
         return all.flatMap { store in
             let name = title(store)
             return store.sessions.map { card in
                 var card = card
                 card.mac = name
+                card.quotaSpent = spent(card, on: store)
                 return card
             }
         }
@@ -336,11 +351,12 @@ import SwiftUI
         let owner = of(id)
         guard var card = owner.card(id) else { return nil }
         if several { card.mac = title(owner) }
+        card.quotaSpent = spent(card, on: owner)
         return card
     }
     func conversation(_ id: SessionID) -> Conversation { of(id).conversation(id) }
     func terminal(_ id: SessionID) -> TerminalLink { of(id).terminal(id) }
-    func markRead(_ id: SessionID) { of(id).markRead(id) }
+    func markRead(_ id: SessionID, following: Bool = false) { of(id).markRead(id, following: following) }
     func isUnread(_ id: SessionID) -> Bool { of(id).isUnread(id) }
     func answer(_ prompt: Prompt, in id: SessionID, with answer: Answer) -> Pending { of(id).answer(prompt, in: id, with: answer) }
     func stop(_ card: SessionCard) -> Pending { of(card.id).stop(card) }
@@ -390,13 +406,22 @@ import SwiftUI
 
 extension AppStore {
     var hasConfirmedInbox: Bool { hasFreshInbox && !isUnsure }
+    var offersApproval: Bool { phone.connectionWay == .builtIn && usingWay == .external && node.state == .permission && node.canAsk }
 
     /// “Studio-Mac” is a name for the network, “Studio Mac” one for people.
     var title: String {
         name ?? ownTitle
     }
 
-    var ownTitle: String { host?.replacingOccurrences(of: "-", with: " ") ?? "Mac" }
+    /// macOS names a Mac after its owner: “annadeMacBook-Pro” is “anna的MacBook Pro” in the network. Every row
+    /// needs the place of the second half for what the session does.
+    var ownTitle: String { Self.title(of: host) }
+
+    nonisolated static func title(of host: String?) -> String {
+        let name = host?.replacingOccurrences(of: "-", with: " ") ?? "Mac"
+        guard let owner = name.firstMatch(of: #/^(.*[^\s])(?:de|的|[’']s )(?=(?:MacBook|iMac|Mac (?:mini|Studio|Pro))\b)/#) else { return name }
+        return String(owner.output.1)
+    }
 }
 
 extension Router {

@@ -8,13 +8,13 @@ import unittest
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from home import Home, marked
 from package import ROOT, RUNTIME, copy
-from probe import Failure, LAB, scratch
+from probe import Failure, LAB, scratch, temporary
 
 
 class HomeIntegration(unittest.TestCase):
     def test_private_server_dashboard_and_rollback(self):
-        work = scratch()
-        root = work / "x/herdr"
+        work = self.enterContext(temporary(scratch()))
+        root = work / ".config/herdr"
         root.mkdir(parents=True)
         self.assertTrue(root.resolve().is_relative_to(LAB / "tmp"))
         copy(ROOT / "mac/desktop/desk", root / "desk", RUNTIME + ("bridge", "assets"))
@@ -25,7 +25,7 @@ class HomeIntegration(unittest.TestCase):
                           'shell_mode = "login"\n[update]\nversion_check = false\nmanifest_check = false\n')
         page = Home(root, False, lambda _: None)
         if len(bytes(page.sock)) >= 104:
-            page.sock = scratch(socket_suffix="herdr.sock") / "herdr.sock"
+            page.sock = self.enterContext(temporary(scratch(socket_suffix="herdr.sock"))) / "herdr.sock"
         env = dict(HOME=str(work), SHELL="/bin/zsh", TERM="xterm-256color", LANG="en_US.UTF-8",
                    PATH="/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin", XDG_CONFIG_HOME=str(root.parent),
                    HERDR_CONFIG_PATH=str(config), HERDR_SOCKET_PATH=str(page.sock))

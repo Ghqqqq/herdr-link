@@ -2,7 +2,7 @@
 from collections import defaultdict, deque
 import re
 
-from crew import _answered, _command, _ms, _number, _question_id, _text
+from crew import _answered, _command, _completed_edit, _ms, _number, _question_id, _text
 from crew_agy import _current, _turn_data
 from crew_codex import _PRIVATE
 from feed._files import digest, valid_id
@@ -79,18 +79,18 @@ def question(q):
     return fields(text=text, options=list(filter(None, options)), expiresAt=_ms(q.get("expiresAt")) or None)
 
 
-def paths(display, values, cwd=""):
+def paths(display, values, cwd="", *, confirmed=False):
     root = display.path(cwd).rstrip("/") + "/" if cwd else ""
     files = {}
     for value in values:
         f = obj(value)
-        if private(f):
+        if private(f) or confirmed and (not _completed_edit(f) or outcome(f).get("state") == "failed"):
             continue
         path = clean(display.path(f.get("path", value)), 1024)
         if path and not path.endswith("…"):
             path = path.removeprefix(root) or "."
-            files[path] = fields(path=path, add=_number(f.get("added", f.get("add"))),
-                                 **{"del": _number(f.get("removed", f.get("del")))})
+            files.setdefault(path, dict(path=path)).update(fields(
+                add=_number(f.get("added", f.get("add"))), **{"del": _number(f.get("removed", f.get("del")))}))
         if len(files) == 200:
             break
     return list(files.values())
@@ -136,6 +136,8 @@ class Events:
         self.info, self.rows, self.refs, self.rounds = {}, {}, {}, {}
         self.pending_question = None
         self.current = None
+        self.action = None
+        self.action_turn = self.moved = 0
         self.length = 0
 
     def emit(self, key, kind, text, at, turn, *, ref=None, **extra):
@@ -156,6 +158,14 @@ class Events:
             self.refs.pop(ident, None)
             extra.pop("revision", None)
         entry = fields(id=ident, kind=kind, text=text, at=at or None, round=turn, more=ref is not None, **extra)
+        # The last public action can fall out of the log while a command runs.
+        if turn > self.action_turn:
+            self.action_turn, self.action, self.moved = turn, None, 0
+        if turn == self.action_turn and kind != "brief":
+            self.moved = max(self.moved, at or 0, entry.get("endedAt", 0))
+            if kind in ("command", "message", "tool", "edit") and (
+                    not self.action or not at or at >= self.action.get("at", 0)):
+                self.action = entry
         self.rows[ident] = entry
         self.length += len(text)
         while len(self.rows) > MAX_ENTRIES or self.length > MAX_TEXT:
@@ -198,6 +208,25 @@ def _activity(e, display, cwd):
         details = question(e) if kind == "question" else {}
         return kind, details.pop("text", None) or e.get(kind) or e.get("message") or text, details
     return "", "", {}
+
+
+def current_item(raw, display, cwd):
+    current = obj(raw.get("currentItem"))
+    if current and not private(raw) and not private(current):
+        kind, text, _ = _activity(current, display, cwd)
+        if kind == "command":
+            text = "Bash" if sensitive(text) else _command(text[:4096])
+        if kind in ("command", "message", "edit", "tool") and (text := clean(text)):
+            return fields(kind=kind, text=text, at=_ms(current.get("at") or current.get("ts")) or None)
+
+
+def _edited(e):
+    if private(e) or not _completed_edit(e) or outcome(e).get("state") == "failed":
+        return
+    if e.get("path"):
+        yield e
+    for key in ("paths", "changes", "patches"):
+        yield from array(e.get(key))
 
 
 def _questions(view, raw, plugin, adopted, turn, calls, posted, question_id, deadline, needs_input):
@@ -310,13 +339,7 @@ def job_view(raw, display, *, sidecar=None, plugin=False, wanted=None, question_
     if prompt := clean(brief):
         view.info["brief"] = prompt
         view.emit("brief", "brief", prompt, first_at, turn)
-    current = obj(raw.get("currentItem"))
-    if current and not private(current):
-        kind, text, _ = _activity(current, display, cwd)
-        if kind == "command":
-            text = "Bash" if sensitive(text) else _command(text[:4096])
-        if kind in ("command", "message", "edit", "tool") and (text := clean(text)):
-            view.current = fields(kind=kind, text=text, at=_ms(current.get("at")) or None)
+    view.current = current_item(raw, display, cwd)
     commands = [c for c in commands if isinstance(c, dict) and not private(c)]
     if first("commandExecutions") is not None or raw.get("commandsRan") is not None:
         checks = [outcome(c) for c in commands]
@@ -368,7 +391,7 @@ def job_view(raw, display, *, sidecar=None, plugin=False, wanted=None, question_
             if kind == "question":
                 extra.update(state="stopped", options=extra.get("options", []))
         if kind == "edit":
-            observed.extend(extra.get("files", []))
+            observed.extend(_edited(e))
         ref = None
         if kind in ("command", "tool", "edit"):
             if call:
@@ -423,8 +446,12 @@ def job_view(raw, display, *, sidecar=None, plugin=False, wanted=None, question_
             view.info.update(commands=len(checks), failedCommands=sum(c["state"] == "failed" for c in checks))
     if any(s.get("changedFilesShared") for s in sources):
         files = []
+    if not adopted and (not plugin or latest == 1):
+        for item in map(obj, array(raw.get("completedItems"))):
+            if item.get("type") in ("fileChange", "edit", "file_change", "patch", "apply_patch"):
+                observed.extend(_edited(item))
     if view.info.get("sandbox") != "read-only" and (files or observed):
-        view.info["files"] = paths(display, [*files, *observed], cwd)
+        view.info["files"] = paths(display, [*files, *observed], cwd, confirmed=True)
     reports = [obj(s.get("structured")) or s for s in (sources if plugin else sources[:-1])]
     reports = [s for s in reports if not private(s)]
     summary = next((s for source in reports if (s := clean(source.get("summary"), 65536))), "")

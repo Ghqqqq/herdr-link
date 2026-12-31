@@ -579,6 +579,7 @@ class Host(unittest.IsolatedAsyncioTestCase):
         self.assertIsNotNone(self.info())
         await until(lambda: not self.running(self.pids()))
         self.assertFalse(list(self.sockets.iterdir()))
+        self.assertEqual(host.failed(PANE)[0], "socket")
 
     async def test_bridge_times_out_during_server_startup(self):
         self.settings.update(mode="unready", ready=5, descendant=True)
@@ -586,6 +587,7 @@ class Host(unittest.IsolatedAsyncioTestCase):
             self.assertIsNone(await self.start())
         self.assertIsNotNone(self.info())
         self.assertFalse(self.running(self.pids()) or list(self.sockets.iterdir()))
+        self.assertEqual(host.failed(PANE)[0], "socket")
 
     async def test_login_shell_blocks(self):
         self.settings["mode"] = "blocked"

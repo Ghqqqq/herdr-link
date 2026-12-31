@@ -2,6 +2,7 @@ import SwiftUI
 
 /// What closing a session really does, said before it happens. Pure, tested.
 struct CloseNote: Equatable {
+    var place: String
     /// In the order in which it matters to somebody who has to decide.
     var sentences: [String]
     /// The words above say that something stops. Exactly this is told to the Mac.
@@ -10,6 +11,7 @@ struct CloseNote: Equatable {
     var text: String { sentences.joined(separator: "") }
 
     init(_ card: SessionCard, unclear: Bool = false) {
+        place = Words.whole(card)
         if card.agent == .shell {
             sentences = ["这个终端里还在运行的东西会一起停下。"]
             stopsWork = true
@@ -44,10 +46,14 @@ struct ClosePanel: View {
     @Environment(\.dynamicTypeSize) private var type
     /// The conversation that the user means. Another one in this terminal is not closed.
     @State private var named: SessionCard?
-    /// Nobody can have read words that are newer than this.
-    @State private var isFresh = false
+    /// Only the warning that has been on screen long enough can be confirmed.
+    @State private var ready: CloseNote?
 
-    private var card: SessionCard? { app.store.sessions.first { $0.id == id } }
+    private var card: SessionCard? {
+        guard var card = app.store.card(id) else { return nil }
+        if card.mac == nil { card.mac = app.store.title(app.store.of(id)) }
+        return card
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: Space.l) {
@@ -57,27 +63,29 @@ struct ClosePanel: View {
                 VStack(alignment: .leading, spacing: Space.s) {
                     VStack(alignment: .leading, spacing: 1) {
                         Text(app.actions.title(card)).role(.name).foregroundStyle(Tone.ink).lines(2).accessibilityAddTraits(.isHeader)
-                        Text(Words.whole(card)).role(.note).foregroundStyle(Tone.quiet).lines(1)
+                        Text(note.place).role(.note).foregroundStyle(Tone.quiet).fixedSize(horizontal: false, vertical: true)
                     }
                     Text(note.text).role(.said).foregroundStyle(Tone.dim).fixedSize(horizontal: false, vertical: true)
                         .accessibilityIdentifier("closeNote")
                 }
                 .task(id: note) {
-                    isFresh = true
+                    ready = nil
                     try? await Task.sleep(for: .milliseconds(400))
-                    if !Task.isCancelled { isFresh = false }
+                    if !Task.isCancelled { ready = note }
                 }
                 let row = type.isAccessibilitySize ? AnyLayout(VStackLayout(spacing: Space.s)) : AnyLayout(HStackLayout(spacing: Space.s))
                 row {
                     Button("取消", action: done).buttonStyle(.pill(.raised)).accessibilityIdentifier("closeCancel")
                     Button(app.canAct(id) ? (unclear ? "仍要关闭" : "关闭") : "连上后才能关闭") {
+                        guard ready == note, let current = self.card, current.goesOn(with: card),
+                              CloseNote(current, unclear: app.actions.needsCloseWarning(current)) == note else { return }
                         app.actions.close(card, stopsWork: note.stopsWork, from: column)
                         done()
                     }
-                    .buttonStyle(.pill(.danger)).disabled(!app.canAct(id) || isFresh).accessibilityIdentifier("closeConfirm")
+                    .buttonStyle(.pill(.danger)).disabled(!app.canAct(id) || ready != note).accessibilityIdentifier("closeConfirm")
                 }
-                .onChange(of: note.stopsWork) { _, stops in
-                    if stops { UIAccessibility.post(notification: .announcement, argument: note.text) }
+                .onChange(of: note) { _, note in
+                    UIAccessibility.post(notification: .announcement, argument: note.text)
                 }
             } else if let was = named ?? seen, card != nil {
                 VStack(alignment: .leading, spacing: Space.s) {

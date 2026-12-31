@@ -496,6 +496,41 @@ def pastes(server):
 
 
 class DelayedPieces(ClockedSend):
+    async def test_changed_media_tray(self):
+        for icon in ("▶ 📎", "▶ 🖼"):
+            tray = f"  {icon} 1 media attached  (ctrl+o to expand)\n"
+            for sure in (False, True):
+                for after in (False, True):
+                    with self.subTest(icon=icon, sure=sure, after=after):
+                        self.window("agy")
+                        self.paint = lambda tid: (tray if self.effects or not after else "") + field(
+                            "agy", self.drafts.get(tid, ""))
+                        reply = await self.execute(self.op(sure=sure))
+                        self.assertEqual(self.keys, ["mine"] if after else [])
+                        self.assertEqual(reply["status"], "unknown" if after else "rejected")
+            odd = prompts.Screen(tray + "Other editor >", "", 80, 30, False)
+            self.assertIsNone(prompts.agy_media(odd, override=True))
+
+    async def test_summary_is_not_a_copy_of_the_mac_draft(self):
+        for agent, visible in (("agy", "[Pasted text #1 +3 lines]"), ("codex", "[Pasted Content 1512 chars]"),
+                               ("claude", "[Pasted text #1]"), ("claude", "[Image #1] caption"),
+                               ("codex", "photo [Image #2]"), ("agy", "已附加 1 个文件\ncaption")):
+            with self.subTest(agent=agent, visible=visible):
+                self.window(agent)
+                if visible.startswith("已附加"):
+                    self.paint = lambda tid: "▸ 📎 1 media attached  (ctrl+o to expand)\n" + field(agent, "caption")
+                else:
+                    self.drafts[lab.TID] = visible
+                refusal = await self.execute(self.op())
+                self.assertEqual(refusal.get("draft"), visible)
+                self.assertIs(refusal.get("draftReadOnly"), True)
+                self.assertEqual(self.w.ledger.lookup(refusal["nonce"]), refusal)
+                for choice in ("aside", "join"):
+                    reply = await self.execute(self.op(mac=dict(do=choice, text=visible)))
+                    self.assertEqual((reply["status"], reply["code"]), ("rejected", "draft"))
+                    self.assertTrue(reply["draftReadOnly"])
+                    self.assertFalse(self.keys)
+
     async def test_codex_folds_only_the_caption(self):
         self.w.files.claim = lambda keys, nonce: [("/tmp/file.txt", "text/plain")]
         text = "\n".join("第" + str(i) + "行" for i in range(40))
@@ -704,10 +739,11 @@ class Paste(unittest.TestCase):
             c.act("send", text="new", mac=dict(do="join", text=result["draft"]),
                   status="rejected", code="draft")
             self.assertFalse(s.effects)
-            c.act("send", text="new", mac=dict(do="aside", text=result["draft"]))
-            self.assertEqual([params.get("keys") for _, params, _ in s.effects],
-                             [["esc"], ["ctrl+u"], None, ["enter"]])
-            self.assertEqual(s.media, 0)
+            c.act("send", "rejected", "draft", text="new", mac=dict(do="aside", text=result["draft"]))
+            self.assertFalse(s.effects)
+            self.assertEqual((s.media, s.drafts[lab.TID]), (2, "from Mac"))
+            s.media = 0
+            s.drafts.clear()
             _, b = upload(c, "another.png", "image/png")
             c.act("send", text="看两张图", files=[a, b])
             self.assertEqual(s.media, 2)
@@ -716,13 +752,13 @@ class Paste(unittest.TestCase):
         with phone("agy") as (c, s):
             s.media, s.fault = 1, "stuck"
             n = c.issue("send", text="new", mac=dict(do="aside", text="已附加 1 个文件"))
-            c.outcome(n, "unknown", "unavailable", timeout=5)
-            self.assertEqual([params["keys"] for _, params, _ in s.effects], [["esc"]])
+            c.outcome(n, "rejected", "draft", timeout=5)
+            self.assertFalse(s.effects)
             s.media, s.fault = 0, "jump"
             _, a = upload(c)
             n = c.issue("send", text="caption", files=[a])
             c.outcome(n, "unknown", "unavailable", timeout=5)
-            self.assertEqual(len(s.effects), 2)
+            self.assertEqual(len(s.effects), 1)
 
     def test_agy_join_keeps_picture_paste_separate(self):
         with phone("agy") as (c, s):
@@ -742,10 +778,10 @@ class Paste(unittest.TestCase):
             s.media = 1
             c.act("send", text="new", mac=dict(do="aside", text=old), status="rejected", code="draft")
             self.assertFalse(s.effects)
-            path, a = upload(c)
-            c.act("send", text="", mac=dict(do="aside", text="已附加 1 个文件"), files=[a])
-            self.assertEqual([params.get("keys") for _, params, _ in s.effects], [["esc"], None, ["enter"]])
-            self.assertEqual(pastes(s), [f'"{path}"'])
+            _, a = upload(c)
+            c.act("send", "rejected", "draft", text="", mac=dict(do="aside", text="已附加 1 个文件"), files=[a])
+            self.assertFalse(s.effects)
+            self.assertEqual(s.media, 1)
 
     def test_recover_only_a_proven_partial_draft(self):
         for agent, keypress in (("claude", "ctrl+u"), ("codex", "ctrl+c")):

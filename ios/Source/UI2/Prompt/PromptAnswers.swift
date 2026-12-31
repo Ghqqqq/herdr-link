@@ -234,8 +234,8 @@ struct PromptAnswers: View {
             }
             .frame(maxWidth: .infinity, alignment: .leading).padding(.top, Space.xs).padding(.horizontal, Space.xs)
         }
-        if prompt.freeText, prompt.kind == .plan || prompt.kind == .approval, choices.reject != nil {
-            Button(action: startWriting) { quiet("说说怎么改") }.buttonStyle(.link).accessibilityIdentifier("write-\(card.id)")
+        if let action = prompt.writeAction, prompt.kind == .plan || prompt.kind == .approval, choices.reject != nil {
+            Button(action: startWriting) { quiet(action) }.buttonStyle(.link).accessibilityIdentifier("write-\(card.id)")
         }
         if choices.wider.count > 1, isInbox, opened != prompt.id {
             Button { open { opened = prompt.id } } label: { quiet("更多选择") }
@@ -289,9 +289,10 @@ struct PromptAnswers: View {
 
     private func submit(_ ticks: Ticks, _ choices: PromptChoices, fixed: Bool) -> some View {
         let ids = ticks.ids(prompt)
-        let word = choices.submit.map { OptionWords.label($0) } ?? "提交"
+        let word = prompt.batchAction?.rawValue ?? choices.submit.map { OptionWords.label($0) } ?? "提交"
         let none = card.takesEveryTick ? word == "下一题" ? "都不选，下一题" : "都不选，提交" : "至少选一项"
-        let title = blocked.map { $0 + "提交" } ?? (fixed ? word : ids.isEmpty ? none : word == "下一题" ? "选好 \(ids.count) 项，下一题" : "提交 \(ids.count) 项")
+        let selected = word == "下一题" || word == "全部提交" ? "选好 \(ids.count) 项，\(word)" : "提交 \(ids.count) 项"
+        let title = blocked.map { $0 + "提交" } ?? (fixed ? word : ids.isEmpty ? none : selected)
         let isReady = blocked == nil && (fixed ? choices.submit != nil : !ids.isEmpty || card.takesEveryTick)
         return pill(title, isReady ? .ink : side, by: "submit") {
             if fixed, let submit = choices.submit { answer(.option(submit.id), by: "submit") } else { answer(.options(ids), by: "submit") }
@@ -373,14 +374,17 @@ private struct WiderLabel: View {
     let single: Bool
     var body: some View {
         let meaning = OptionWords.meaning(option)
-        VStack(alignment: single && meaning == nil ? .center : .leading, spacing: 1) {
-            Text(option.label).role(.live).fontWeight(.medium).foregroundStyle(Tone.dim)
-                .lines(3)
+        let action = OptionWords.action(option)
+        let centered = single && meaning == nil && action == nil
+        VStack(alignment: centered ? .center : .leading, spacing: 1) {
+            if let action { Text(action).role(.liveStrong).foregroundStyle(Tone.ink) }
+            Text(option.label).role(action == nil ? .live : .note).fontWeight(.medium).foregroundStyle(Tone.dim)
             if let meaning { Text(meaning).role(.note).foregroundStyle(Tone.dim) }
         }
-        .multilineTextAlignment(single && meaning == nil ? .center : .leading)
+        .fixedSize(horizontal: false, vertical: true)
+        .multilineTextAlignment(centered ? .center : .leading)
         .padding(.vertical, Space.s).padding(.horizontal, Space.xs)
-        .frame(maxWidth: .infinity, minHeight: Size.touch, alignment: single && meaning == nil ? .center : .leading)
+        .frame(maxWidth: .infinity, minHeight: Size.touch, alignment: centered ? .center : .leading)
         .accessibilityElement(children: .combine)
     }
 }

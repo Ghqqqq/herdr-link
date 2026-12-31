@@ -87,11 +87,17 @@ enum PageAddress: Hashable, Sendable {
 /// folder of the session.
 struct MacFile: Hashable, Sendable {
     static let kinds: Set<String> = ["html", "htm", "xhtml", "svg", "pdf", "png", "jpg", "jpeg", "gif", "webp", "avif", "heic"]
-    private static let text: Set<String> = [
+    static let text: Set<String> = [
         "txt", "log", "md", "csv", "json", "jsonl", "yaml", "yml", "toml", "xml", "css", "js", "jsx", "ts", "tsx", "py",
         "swift", "m", "mm", "c", "h", "cc", "cpp", "hpp", "go", "rs", "rb", "java", "kt", "sh", "bash", "zsh", "sql"
     ]
     private static let scheme = "macfile"
+
+    /// HTML and SVG can run scripts and ask for other ports on the Mac.
+    static func needsWebPorts(_ ext: String) -> Bool {
+        let ext = ext.lowercased()
+        return !text.contains(ext) && (!kinds.contains(ext) || ["html", "htm", "xhtml", "svg"].contains(ext))
+    }
 
     /// Keep the written path for the bar. Text needs an explicit path on
     /// the Mac, which alone knows the session's folder and checks its bounds.

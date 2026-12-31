@@ -170,6 +170,8 @@ class Whole(unittest.TestCase):
 
     def test_refused_and_kept(self):
         term = self.select(self.desk(80, 24))
+        flag = self.home / "state" / f"replies-{term.program.pid}"
+        self.assertEqual(flag.read_bytes(), b"0")
         term.key(" ").wait("Found it")
         self.server.change(OTHER, "blocked", frame("claude-bash"))
         term.wait("◆").key("later").wait("later").key("\r").wait("它在等你回答")
@@ -184,6 +186,7 @@ class Whole(unittest.TestCase):
         self.assertIn("later", term.text())
         self.assertFalse(self.server.effects)
         term.key("\x1b").wait("草稿：later")
+        self.assertEqual(flag.read_bytes(), b"1")
 
     def test_rest(self):
         """A home that nobody touches does nothing, also with the page open."""

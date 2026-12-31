@@ -4191,7 +4191,7 @@ class CommandScreens(unittest.TestCase):
                         changed = frame("\n".join(rows))
                         self.assertIsNone(prompts.navigation(agent, None, changed))
                         owned = prompts.navigation(agent, None, changed, command=True)
-                        self.assertEqual(bool(owned), danger != "1. Allow once")
+                        self.assertIsNone(owned)
                         self.assertNotEqual(owned, prompts.navigation(agent, None, view, command=True))
         view = command_screen("claude", "resume")
         parsed = parse("claude", view)
@@ -4201,13 +4201,21 @@ class CommandScreens(unittest.TestCase):
         self.assertEqual(parsed.actions["2"][0].keys, ["down"])
         self.assertEqual(parsed.actions["2"][1].keys, ["enter"])
 
+    def report_page(self, agent, text):
+        if agent == "agy":
+            return frame("\n".join(["─"*72, ">", "─"*72, text, "Keyboard: ↑/↓ Navigate  esc Close", "Gemini Neon · high"]))
+        if agent == "claude":
+            return frame("\n".join(["▔"*72, text, "  ←/→ to switch · esc to close"]))
+        return frame("\n".join(["  >_ Report", text, "  ←/→ tabs · esc close"]))
+
     def test_unfamiliar_command_page(self):
         for agent in self.menus:
             text = "Garden report\n12:31  ⠸  72%\nResults"
             def nav(value):
-                view = frame(value)
+                view = self.report_page(agent, value)
                 return prompts.navigation(agent, parse(agent, view), view, command=True)
             self.assertFalse(prompts.navigation(agent, None, frame(text)))
+            self.assertIsNone(prompts.navigation(agent, None, frame(text), command=True))
             self.assertTrue(nav(text))
             self.assertEqual(nav(text), nav("Garden report\n12:32  ⠼  84%\nResults"))
             self.assertEqual(nav(text), nav("Garden report  ⠼ Loading…\nResults"))
@@ -4222,6 +4230,9 @@ class CommandScreens(unittest.TestCase):
             raw = trust_screen(agent)
             ask = Screen(herdr.parser_text(raw), raw, 120, 40, False)
             self.assertIsNone(prompts.navigation(agent, parse(agent, ask), ask, command=True))
+        beside = replace(frame("Sign in to continue\nChoose account"), codex_side=True,
+                         panel=" Diff       ×    +  ›\n ⠙ Opening…")
+        self.assertIsNone(prompts.navigation("codex", None, beside, command=True))
 
     def test_replaced_report(self):
         from inbox import Inbox
@@ -4233,7 +4244,7 @@ class CommandScreens(unittest.TestCase):
                          unsupported=False, launch_pending=False, completion_seq=None)
                 inbox.command(p, "/details")
                 stamp = ("same", 1, False)
-                inbox.observe(p, None, True, stamp, frame("Garden report\nResults"))
+                inbox.observe(p, None, True, stamp, self.report_page(agent, "Garden report\nResults"))
                 self.assertIn("term_report", inbox.pages)
                 changed = frame("Garden report\nDelete all files?\n  1. Yes\n  2. No\nenter to confirm · esc to cancel")
                 self.assertTrue(looks_open(agent, changed))
@@ -4344,7 +4355,7 @@ class CommandScreens(unittest.TestCase):
 
         inbox.command(p, "/plugins")
         def show(text):
-            inbox.observe(p, None, False, ("same", 1, False), frame(text))
+            inbox.observe(p, None, False, ("same", 1, False), self.report_page("agy", text))
             return inbox.pages.get(p["terminal_id"])
         token = show("Plugins\nLoading…")
         self.assertTrue(token)

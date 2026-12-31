@@ -336,6 +336,51 @@ import XCTest
         try await until("short") { if case .diff(let diff, false)? = memory.detail(edit, in: chat) { return diff.rows.count == 2 } else { return false } }
     }
 
+    func testAnOpenToolReloadsEvenWhenOnlyItsOutputChanged() async throws {
+        let (rig, chat) = try start(["feed.detail.pages"]), memory = FeedMemory()
+        var output = "first"
+        rig.current.onWrite = { [weak socket = rig.current] request in
+            guard request.type == "feed.detail" else { return }
+            socket?.emit(HostMessage(type: "feed.detail", id: request.id, gen: request.gen, nonce: request.nonce, item: request.item,
+                                     body: output, diff: false, truncated: false))
+        }
+        let window = try feedWindow(DetailView(item: item, chat: chat, memory: memory))
+        defer { window.isHidden = true }
+        try await until("first") { memory.detail(item, in: chat) == .output("first", OutputText.Preview("first"), isPart: false) }
+        let first = FeedMemory.key(item, in: chat)
+        rig.current.emit(HostMessage(type: "feed.delta", id: chat.id, gen: "g1", cursor: "c2", items: [chat.items[1]], turn: .idle))
+        XCTAssertEqual(FeedMemory.key(item, in: chat), first)
+        output = "latest"
+        rig.current.emit(HostMessage(type: "feed.delta", id: chat.id, gen: "g1", cursor: "c3", items: [item], turn: .idle))
+        XCTAssertNotEqual(FeedMemory.key(item, in: chat), first)
+        XCTAssertEqual(memory.detail(item, in: chat), .output("first", OutputText.Preview("first"), isPart: false), "Nothing blinks meanwhile")
+        try await until("latest") { memory.detail(item, in: chat) == .output("latest", OutputText.Preview("latest"), isPart: false) }
+        memory.load(item, from: chat)
+        XCTAssertEqual(rig.current.sent("feed.detail").count, 2)
+    }
+
+    func testAnOlderToolRequestCannotReplaceTheNewResult() async throws {
+        let (rig, chat) = try start([]), memory = FeedMemory()
+        memory.load(item, from: chat)
+        try await until("first request") { rig.current.sent("feed.detail").count == 1 }
+        let old = try XCTUnwrap(rig.current.sent("feed.detail").first)
+        var changed = item
+        changed.state = .failed
+        chat.rebuildDeltas = true
+        rig.current.emit(HostMessage(type: "feed.delta", id: chat.id, gen: "g1", cursor: "c2", items: [changed], turn: .idle))
+        XCTAssertNil(memory.detail(changed, in: chat))
+        memory.load(changed, from: chat)
+        try await until("second request") { rig.current.sent("feed.detail").count == 2 }
+        let new = try XCTUnwrap(rig.current.sent("feed.detail").last)
+        rig.current.emit(HostMessage(type: "feed.detail", id: chat.id, gen: "g1", nonce: new.nonce, item: item.id, body: "failed", diff: false, truncated: false))
+        let latest = FeedMemory.Detail.output("failed", OutputText.Preview("failed"), isPart: false)
+        try await until("updated") { memory.detail(changed, in: chat) == latest }
+        rig.current.emit(HostMessage(type: "error", nonce: old.nonce, code: "gone"))
+        try await until("both finished") { !chat.loading }
+        await Task.yield()
+        XCTAssertEqual(memory.detail(changed, in: chat), latest)
+    }
+
     /// A page of an answer that nobody waits for is dropped, and nothing else waits for it.
     func testClosingEndsTheWait() async throws {
         let (_, chat) = try start(["feed.detail.pages"]), turner = PageTurner(PagedText(item: item))

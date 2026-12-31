@@ -1,5 +1,23 @@
 import Foundation
 
+extension Prompt {
+    /// Codex also numbers questions whose answers go out one at a time.
+    enum BatchAction: String { case next = "下一题", submit = "全部提交" }
+    var batchAction: BatchAction? {
+        guard batch != nil, assurance == .bound, kind == .choice, let (at, of) = Trail.place(self), of > 1 else { return nil }
+        return at < of ? .next : .submit
+    }
+
+    var writeAction: String? {
+        guard freeText else { return nil }
+        switch kind {
+        case .approval: return "拒绝并说明理由"
+        case .plan: return "说说怎么改"
+        default: return batchAction?.rawValue
+        }
+    }
+}
+
 /// What a request says, in the words of mac/desktop/desk/asks.py. Fixed titles
 /// of the agents are translated when they match exactly. Everything else stays
 /// as it was sent. Pure, tested.
@@ -28,6 +46,8 @@ struct Ask: Equatable {
     var replies: [Reply] = []
     /// File of a diff when neither title nor detail name it.
     var file: String?
+    enum Preview: String { case overwrite, append, replace }
+    var preview: Preview?
     /// “2/3”
     var step: String?
     /// The Mac could not send the text that this is about.
@@ -45,7 +65,11 @@ struct Ask: Equatable {
         notes = Self.lines(prompt.note ?? "").filter { !Self.empty.contains($0) }.map(Self.note)
         draft = Self.draft(in: &notes)
         warning = prompt.warning.flatMap { $0.isEmpty ? nil : Self.warnings[$0] ?? $0 }
-        let isEdit = Self.edits[title] != nil || Self.made(title) != nil
+        if prompt.kind == .approval, prompt.assurance == .bound {
+            // Older bridges give the same operation in the title alone.
+            preview = prompt.preview.flatMap(Preview.init(rawValue:)) ?? Self.fragments[title]
+        }
+        let isEdit = preview != nil || Self.edits[title] != nil || Self.made(title) != nil
         if prompt.kind == .plan {
             lead = "计划写好了，照着做吗？"
             body = Self.plans.contains(title) ? "" : title
@@ -60,6 +84,18 @@ struct Ask: Equatable {
         } else if isEdit {
             lead = Self.edits[title] ?? Self.made(title)?.0 ?? ""
             shape = .file
+            switch preview {
+            case .overwrite:
+                lead = "想覆盖整个文件"
+                notes.append("原内容会被替换，手机上看不到原文。")
+            case .append:
+                lead = "想追加到文件"
+                notes.append("只显示追加到末尾的内容，手机上看不到原文。")
+            case .replace:
+                lead = "想替换文件中的内容"
+                notes.append("只显示要替换的片段，看不到上下文。")
+            case nil: break
+            }
             // The first line is the file. What follows are lines of the change.
             var lines = Self.lines(detail)
             body = Self.made(title)?.1 ?? (lines.isEmpty ? "" : lines.removeFirst())
@@ -133,6 +169,8 @@ struct Ask: Equatable {
     static let commands: Set = ["Bash command", "Run this command?", "Would you like to run the following command?"]
     static let edits = ["Would you like to make the following edits?": "想修改文件", "Accept this file edit?": "想修改文件",
                         "Allow creation of this file?": "想新建文件", "Edit notebook": "想修改文件"]
+    private static let fragments: [String: Preview] = ["Overwrite this file?": .overwrite, "Append to this file?": .append,
+                                                        "Accept this file edit?": .replace]
     static let others = ["Fetch": "想读取网页", "Read file": "想读取文件"]
     static let plans: Set = ["Would you like to proceed?", "Implement this plan?"]
     private static let leads = ["Environment": "环境："]
@@ -239,6 +277,30 @@ enum OptionWords {
         let words = explanation(option)
         guard option.role == .acceptMore, let scope = hint(option, in: nil), scope != words else { return words }
         return [words, scope].compactMap { $0 }.joined(separator: "\n")
+    }
+
+    /// The full label and scope stay directly below this action.
+    static func action(_ option: Prompt.Option) -> String? {
+        guard option.role == .acceptMore else { return nil }
+        let label = option.label.replacingOccurrences(of: "’", with: "'")
+        switch label {
+        case "Yes, and always allow in this conversation", "Yes, and allow this host for this conversation",
+             "Yes, and don't ask again for this command in this session", "Yes, and don't ask again for these files",
+             "Yes, and allow these permissions for this session", "Yes, grant these permissions for this session",
+             "Allow for this session": return "本次会话允许"
+        case "Yes, and always allow (Persist to settings.json)", "Yes, and allow this host in the future",
+             "Yes, and always allow non-workspace access", "Always allow": return "始终允许"
+        case "Yes, and switch to auto mode · auto mode handles these prompts for you": return "切换到自动模式"
+        case "Yes, and switch to accept edits (auto-approve file edits and common file commands) for this session (shift+tab)":
+            return "本次会话自动允许编辑"
+        default:
+            guard explanation(option) != nil else { return nil }
+            if label.hasPrefix("Yes, and always allow in this conversation for commands that start with ")
+                || label.hasPrefix("Yes, allow reading from ") { return "本次会话允许" }
+            if label.hasPrefix("Yes, and always allow ") { return "始终允许" }
+            if label.hasPrefix("Yes, and don't ask again for ") || label.hasPrefix("Yes, and don't ask again for: ") { return "允许并记住" }
+            return nil
+        }
     }
 
     private static func explanation(_ option: Prompt.Option) -> String? {
@@ -365,6 +427,7 @@ struct Trail: Equatable {
         var answer: String
     }
     private(set) var total = 0
+    private var batch: String?
     private(set) var steps: [Step] = []
 
     static func place(_ prompt: Prompt) -> (Int, Int)? {
@@ -374,14 +437,14 @@ struct Trail: Equatable {
 
     mutating func answered(_ prompt: Prompt, with answer: String) {
         guard let (at, of) = Self.place(prompt), of > 1 else { return }
-        if of != total { self = Trail(); total = of }
+        if of != total || batch != prompt.batch { self = Trail(); total = of; batch = prompt.batch }
         steps.removeAll { $0.id >= at }
         steps.append(Step(id: at, question: prompt.title, answer: answer))
     }
 
     /// What was answered before this question of the same row.
     func before(_ prompt: Prompt) -> [Step] {
-        guard let (at, of) = Self.place(prompt), of == total else { return [] }
+        guard let (at, of) = Self.place(prompt), of == total, batch == prompt.batch else { return [] }
         return steps.filter { $0.id < at }
     }
 }

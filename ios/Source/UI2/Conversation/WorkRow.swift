@@ -119,7 +119,7 @@ private struct NewestStep: View {
             }
             Spacer(minLength: 0)
         }
-        .frame(minHeight: Size.touch).padding(.vertical, type.isAccessibilitySize ? 3 : -5)
+        .frame(minHeight: Size.touch).padding(.vertical, type.isAccessibilitySize ? Space.s : 0)
         .accessibilityElement(children: .combine)
     }
 }

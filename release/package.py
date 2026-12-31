@@ -5,17 +5,18 @@ import json
 import os
 from pathlib import Path
 import plistlib
+import re
 import shutil
 import stat
 import subprocess
 
-from probe import PYTHON, require, scratch
+from probe import PYTHON, require, scratch, temporary
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent
 APP = "Herdr Link.app"
 PANEL = "HerdrPanel.app"
-VERSION = "3.0"
+VERSION = "3.0"  # Host status and rollback format, independent of the product release.
 BUNDLE = "local.ghostty.herdr-link"
 DESK_VERSION = "Herdr 首页 3.0"
 DESK_FILES = ("VERSION", ".zshenv", "desk.py", "bridge_client.py", "asks.py", "frame.py", "sky.py",
@@ -55,11 +56,26 @@ def digest(path):
     return h.hexdigest()
 
 
+def release_version(root):
+    project = (root / "ios/project.yml").read_text()
+    versions = re.findall(r"""^    MARKETING_VERSION: *['"]?([0-9]+\.[0-9]+\.[0-9]+)['"]? *$""", project, re.M)
+    builds = re.findall(r"""^    CURRENT_PROJECT_VERSION: *['"]?([1-9][0-9]*)['"]? *$""", project, re.M)
+    require(len(versions) == len(builds) == 1, "请核对 ios/project.yml 的版本和构建号。")
+    return versions[0], builds[0]
+
+
+def build_stamp(work, *, tested):
+    version, number = release_version(work)
+    # Hash the snapshot before tests and compilers write to it, including uncommitted edits.
+    source = hashlib.sha256("".join(digest(work / name) for name in ("mac", "assets", "release")).encode())
+    return dict(version=version, number=int(number), source=source.hexdigest()[:12], tested=tested)
+
+
 def version(app):
     data = plistlib.loads((app / "Contents/Info.plist").read_bytes())
     require(data["CFBundleIdentifier"] == BUNDLE and data["CFBundleExecutable"] == "HerdrLink",
             "应用标识不符，已停止。")
-    return data["CFBundleShortVersionString"]
+    return data.get("HerdrHostVersion", data["CFBundleShortVersionString"])
 
 
 def verify(app):
@@ -70,7 +86,11 @@ def verify(app):
 
 def manifest(folder):
     entries = (APP, "desk", "config.toml") + ((PANEL,) if (folder / PANEL).exists() else ())
-    return {entry: digest(folder / entry) for entry in entries}
+    result = {entry: digest(folder / entry) for entry in entries}
+    path = folder / APP / "Contents/Resources/build.json"
+    if path.is_file():
+        result["build"] = json.loads(path.read_bytes())
+    return result
 
 
 def verify_panel(app, fake=False):
@@ -108,16 +128,17 @@ def package_desk(source, output, bridge):
     validate_desk(desk)
     require(digest(desk / "assets/scene.json") == digest(source / "assets/scene.json"), "首页图像副本不一致。")
     # Never run code from the payload during --check. Drawing belongs to the build.
-    home = scratch()
-    subprocess.run([PYTHON, "-I", "-B", HERE / "desk_probe.py", desk.resolve()],
-                   cwd=home, timeout=20, check=True,
-                   env=dict(HOME=str(home), TMPDIR=str(home), LANG="en_US.UTF-8",
-                            HERDR_SOCKET_PATH=str(home / "unused.sock"), PATH="/opt/homebrew/bin:/usr/bin:/bin"))
+    with temporary(scratch()) as home:
+        subprocess.run([PYTHON, "-I", "-B", HERE / "desk_probe.py", desk.resolve()],
+                       cwd=home, timeout=20, check=True,
+                       env=dict(HOME=str(home), TMPDIR=str(home), LANG="en_US.UTF-8",
+                                HERDR_SOCKET_PATH=str(home / "unused.sock"), PATH="/opt/homebrew/bin:/usr/bin:/bin"))
     validate_desk(desk)
 
 
 def validate(folder, fake=False, *, preview=False):
-    require(json.loads((folder / "ready.json").read_text()) == manifest(folder),
+    receipt = json.loads((folder / "ready.json").read_text())
+    require(receipt == manifest(folder),
             "构建不完整或内容已变化，请重新构建。")
     app = folder / APP
     require(version(app) == VERSION, "Mac 版本不符。")
@@ -135,6 +156,19 @@ def validate(folder, fake=False, *, preview=False):
     # the 3.0 dashboard landed. Never let --apply install it as a 3.0 release.
     if preview and (desk / "VERSION").read_text().strip() == "Herdr Dusk 2.4.1 · Afterglow":
         return False
+    build = receipt.get("build")
+    info = plistlib.loads((app / "Contents/Info.plist").read_bytes())
+    require(isinstance(build, dict) and set(build) == {"version", "number", "source", "tested"}
+            and isinstance(build["version"], str) and re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", build["version"])
+            and type(build["number"]) is int and build["number"] > 0 and type(build["tested"]) is bool
+            and isinstance(build["source"], str) and re.fullmatch(r"[0-9a-f]{12}", build["source"])
+            and (build["version"], str(build["number"])) ==
+            (info["CFBundleShortVersionString"], info.get("CFBundleVersion")), "构建版本记录不符，请重新构建。")
     verify_panel(folder / PANEL, fake)
     validate_desk(desk)
+    helper = desk / "AccountBridge"
+    require(helper.is_file() and os.access(helper, os.X_OK) and
+            (desk / "LICENSE-SwitcherCore.txt").is_file(), "账号切换程序或许可不完整，请重新构建。")
+    if not fake:
+        verify(helper)
     return True

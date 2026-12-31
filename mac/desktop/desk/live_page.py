@@ -52,6 +52,7 @@ class View:
         self.goal = False
         self.cleared = set()
         self.past = False       # all that have ended, not only the newest
+        self.next_past = None   # first hidden result reached by the count
         self.outputs = {}       # (worker, entry) -> text
         self.frame = 0          # of the animals
         self.calm = False       # less motion
@@ -166,16 +167,20 @@ def prose(text, w, tone=INK, indent=0, act=None):
 def headline(c, snapshot, view, now):
     workers = snapshot["workers"]
     waits, runs = (sum(w["state"] == s for w in workers) for s in ("waiting", "running"))
+    queued = sum(1 for w in workers if w["state"] == "running" and w.get("queued"))
+    runs -= queued
     x = c.put(2, 0, "Fugato", INK, bold=True)+2
     if view.problem:
         c.put(x, 0, "读取失败，正在重试…", LAMP)
         return 1
     if waits:
         x = c.put(x, 0, f"{waits} 个在等", LAMP, bold=True)
-        x = c.put(x, 0, "，" if runs else "", DIM)
+        x = c.put(x, 0, "，" if runs or queued else "", DIM)
     if runs:
         x = c.put(x, 0, f"{runs} 个在跑", DIM)
-    if not waits and not runs:
+    if queued:
+        x = c.put(x, 0, ("，" if runs else "")+f"{queued} 个排队", DIM)
+    if not waits and not runs and not queued:
         x = c.put(x, 0, f"{len(workers)} 个都停了" if workers else HOSTS.get(snapshot["host"], ""), DIM)
     right = "  ".join(filter(None, [count(snapshot.get("tokens")) and "↓ "+count(snapshot.get("tokens")), ""]))
     if right and x+width(right)+3 < c.w:
@@ -186,7 +191,7 @@ def headline(c, snapshot, view, now):
 PROOF = dict(passed=("✓", ADD), failed=("✗", BAD))
 
 
-def goal(c, snapshot, view, y):
+def goal(c, snapshot, view, y, compact=False):
     """What all of it is for, in one line, and how much of that is proved. All of it: purpose."""
     run = snapshot.get("run")
     if not run or not run.get("goal"):
@@ -199,6 +204,9 @@ def goal(c, snapshot, view, y):
     lines = fold(run["goal"].strip(), w)
     c.put(2, y, fit(lines[0].rstrip("，。、；：")+"……", w) if len(lines) > 1 else lines[0], INK)
     y += 1
+    if compact:
+        c.hit(0, y-1, c.w, 1, "goal")
+        return y
     if tests:
         x = 2
         for t in tests[:max(1, (w-24)//2)]:
@@ -241,16 +249,24 @@ def doing(w):
     if w["state"] == "waiting":
         return "问主对话："+first(q), LAMP
     if w["state"] == "running":
-        return ("排队，等别的先做完" if w.get("queued") else plain(first(w.get("activity")) or "刚开始")), DIM
+        return ("排队，等别的先做完" if w.get("queued") else plain(first(w.get("activity")) or "还没有动静")), DIM
     word = VERDICTS.get(w.get("verdict")) or STATES.get(w["state"], w["state"])
     text = first(w.get("summary"))
     return word+("："+text if text else ""), BAD if w["state"] == "failed" else DIM
 
 
-def lasted(w, now):
+def lasted(w, now, room):
     start = w.get("roundAt") or w.get("startedAt")
     end = None if w["state"] in ACTIVE else w.get("endedAt")
-    return span((end or now)-start) if start else ""
+    elapsed = span((end or now)-start) if start else ""
+    moved = w.get("movedAt")
+    if moved and w["state"] in ACTIVE and not w.get("queued"):
+        age = now-moved*1000
+        quiet = "静了 "+span(age) if age >= 10000 else "刚有动静"
+        both = " · ".join(filter(None, (elapsed, quiet)))
+        if width(both) <= room:
+            return both
+    return elapsed
 
 
 def about(w):
@@ -276,11 +292,11 @@ def block(c, w, view, y, on, now):
         ground = SEL if on else None
         c.pixels(3, y, [[p or ground for p in row] for row in animal])
     left = 11 if animal else 3
-    x = c.put(left, y, w["name"], INK, bg, True, n=max(8, c.w-left-12))
+    time = c.right(c.w-3, y, lasted(w, now, c.w-left-12), QUIET, bg)
+    x = c.put(left, y, w["name"], INK, bg, True, n=time-left-3)
     mark = dict(waiting=("!", LAMP), failed=("✗", BAD)).get(w["state"])
     if mark:
         x = c.put(x+1, y, *mark, bg, True)
-    time = c.right(c.w-3, y, lasted(w, now), QUIET, bg)
     task = w.get("task") or w.get("role") or ""
     if task and task != w["name"]:
         c.put(x+2, y, task, DIM, bg, n=time-x-4)
@@ -304,12 +320,12 @@ def row(c, w, view, y, on, now):
     if w["state"] == "running" and not w.get("queued"):
         c.spin(3, y)
     live = w["state"] in ACTIVE
-    time = c.right(c.w-3, y, lasted(w, now), QUIET, bg)
+    time = c.right(c.w-3, y, lasted(w, now, c.w-23), QUIET, bg)
     text, said = doing(w)
     if not live and w["state"] != "failed":
         # An agent of Claude Code has its task for a name. Then there is nothing to add to it.
         text, said = w["task"] if w.get("task") != w["name"] and w.get("task") else "", QUIET
-    x = c.put(5, y, w["name"], INK if live or on else DIM, bg, live, n=14 if text else time-7)
+    x = c.put(5, y, w["name"], INK if live or on else DIM, bg, live, n=min(14, time-7) if text else time-7)
     c.put(max(x+2, 15), y, text, said, bg, n=time-max(x+2, 15)-2)
     c.hit(0, y, c.w, 1, "pick:"+w["id"])
 
@@ -342,17 +358,21 @@ def window(sizes, at, room):
 def roster(c, snapshot, view, y, bottom, now):
     """Animals for who is at work, as far as there is room. Of what has ended only the newest, one line each."""
     live, past = listed(snapshot, view)
-    room = bottom-y
+    room = max(1, bottom-y)
     place = lambda some: next((i for i, one in enumerate(some) if one["id"] == view.chosen), None)
-    # Those at work come first. What is over never takes their animals away.
-    most = FEW if live and not view.past else room
-    few = len(past) if len(past) <= most else most-(most == room)
-    if live:
-        few = min(few, max(place(past) is not None, room-len(live)*(BLOCK+1)-(len(past) > few), 0))
-    space = room-few-(len(past) > few)
+    # Keep the animals until the reader opens the results.
+    reserve = min(room, len(live)*(1 if view.past else BLOCK+1))
+    if place(past) is not None:
+        reserve = min(reserve, max(0, room-2))
+    most = room-reserve
+    few = min(len(past), max(0, most-(room > 1 and len(past) > most)))
+    if live and not view.past:
+        few = min(few, FEW)
+    count_past = len(past) > few and room > 1
+    space = room-few-count_past
     big, rows = set(), len(live)
     for one in live:
-        if "backend" not in one or rows+BLOCK > space:
+        if view.past or "backend" not in one or rows+BLOCK > space:
             continue
         big.add(one["id"])
         rows += BLOCK
@@ -371,20 +391,33 @@ def roster(c, snapshot, view, y, bottom, now):
         return y+1
 
     sizes = [BLOCK+1 if one["id"] in big else 1 for one in live]
-    first, last = window(sizes, place(live) or 0, space)
-    if first:
+    if space < 3:
+        first = max(0, (place(live) or 0)-space+1)
+        last = first+space
+    else:
+        first, last = window(sizes, place(live) or 0, space)
+    if first and space >= 3:
         c.put(5, y, f"上面还有 {first} 个", QUIET)
         y += 1
     for one in live[first:last]:
         y = draw(one, y)
-    if last < len(live):
+    if last < len(live) and space >= 3:
         c.put(5, y, f"下面还有 {len(live)-last} 个", QUIET)
         y += 1
     first = max(0, min((place(past) or 0)-few+1, len(past)-few))
+    if view.past and few:
+        first = min((place(past) or 0)//few*few, len(past)-few)
     for one in past[first:first+few]:
         y = draw(one, y)
-    if len(past) > few:
-        c.put(5, y, f"还有 {len(past)-few} 个做完的" if few else f"{len(past)} 个做完的", QUIET)
+    view.next_past = None
+    if count_past:
+        after = first+few
+        view.next_past = past[after if few and (view.past or not first) and after < len(past) else 0]["id"]
+        failed = sum(one.get("state") in ("failed", "stopped") for one in past[:first]+past[after:])
+        label = "个结果" if failed else "个做完的"
+        x = c.put(5, y, ("还有 " if few else "")+f"{len(past)-few} {label}", QUIET)
+        if failed:
+            c.put(x, y, f"，{failed} 个没做完", BAD)
         c.hit(0, y, c.w, 1, "past")
         y += 1
     return y
@@ -703,9 +736,11 @@ def title(c, snapshot, view, y, now):
 def keys(c, snapshot, view, y, behind):
     c.put(1, y, "─"*(c.w-2), RULE)
     x = 2
-    ended = bool(listed(snapshot, view)[1])
+    ended = listed(snapshot, view)[1]
     items = [("↑↓", "选", "next"), ("空格", "往下", "page"), ("e", "全展开" if not view.open else "收起", "all")]
-    items += [("c", "清掉做完的", "clear")] if ended else []
+    if ended:
+        unfinished = sum(one.get("state") in ("failed", "stopped") for one in ended)
+        items.append(("c", "隐藏已结束的"+(f"（含 {unfinished} 个没做完）" if unfinished else ""), "clear"))
     items += [("g", "目标", "goal")] if (snapshot.get("run") or {}).get("goal") else []
     if view.goal:
         items, behind = [("g", "收起目标", "goal"), ("空格", "往下", "page")], 0
@@ -716,12 +751,17 @@ def keys(c, snapshot, view, y, behind):
         c.hit(2, y+1, end-2, 1, "end")
         x = end+3
         items = items[-1:]
-    # The way out always has its place, the others give way from the right.
-    size = lambda some: sum(width(k)+1+width(t)+3 for k, t, _ in some)-3
+    # Keep the way out and, when it fits, what clearing the list would hide.
+    gap = 3
+    size = lambda some: sum(width(k)+1+width(t)+gap for k, t, _ in some)-gap
     while len(items) > 1 and x+size(items) > c.w-2:
-        items.pop(-2)
+        if items[-2][2] == "clear" and gap > 1:
+            gap = 1
+        else:
+            keep = len(items) > 2 and items[-2][2] == "clear" and x+size(items[-2:]) <= c.w-2
+            items.pop(-3 if keep else -2)
     for key, label, act in items:
-        x = c.key(x, y+1, key, label, act)+3
+        x = c.key(x, y+1, key, label, act)+gap
 
 
 def compose(snapshot, log, view, w, h, now, *, picked=False):
@@ -734,19 +774,26 @@ def compose(snapshot, log, view, w, h, now, *, picked=False):
         view.chosen = pick(snapshot, view)
     view.goal = view.goal and bool((snapshot.get("run") or {}).get("goal"))
     y = headline(c, snapshot, view, now)
-    y = goal(c, snapshot, view, y)
+    compact = h < 20
+    y = goal(c, snapshot, view, y, compact)
     if not view.goal and not snapshot["workers"] and not snapshot.get("rooms"):
         nobody(c, snapshot, y)
         return c
-    y += 1
+    y += not compact
     if not view.goal and not order(snapshot, view):
-        c.put(2, y, "做完的都清掉了，有新的会出现在这里。", QUIET)
+        c.put(2, y, "已结束的都隐藏了", QUIET)
         keys(c, snapshot, view, h-2, 0)
         return c
     # The list takes what it needs, but never more than half: the lower part is what one came for.
-    y = roster(c, snapshot, view, y, min(h-10, max(y+BLOCK+1, h*48//100)), now)
-    top = title(c, snapshot, view, y, now)+1
     bottom = h-2
+    if compact:
+        # Keep the selected row, a divider and four lines of the answer.
+        y = roster(c, snapshot, view, y, min(bottom-5, h//2), now)
+        c.put(1, y, "─"*(w-2), RULE)
+        top = y+1
+    else:
+        y = roster(c, snapshot, view, y, min(h-10, max(y+BLOCK+1, h*48//100)), now)
+        top = title(c, snapshot, view, y, now)+1
     room = next((r for r in snapshot.get("rooms") or () if r["id"] == view.chosen), None)
     # Of the one that was chosen before, for one picture.
     log = [e for e in log if ("number" if room else "id") in e]

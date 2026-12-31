@@ -1,5 +1,6 @@
 """User-invoked local upgrade. Journal the swap identities before the first live change."""
 import ctypes
+from contextlib import nullcontext
 from datetime import datetime
 import fcntl
 import hashlib
@@ -17,9 +18,10 @@ import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from config_merge import merge, undo_merge
-from home import Home
+from home import Home, marked, matches
+from iphone_reminder import remember
 from package import APP, HERE, PANEL, VERSION, digest, stamp, validate, verify, verify_panel, version
-from probe import Failure, probe, require, scratch
+from probe import Failure, probe, require, scratch, temporary
 
 KEEP = ("AccountBridge", "LICENSE-SwitcherCore.txt", ".zshenv", "lock", "launch.lock")
 VOLATILE = {"status.json", "tailscaled.log1.txt", "tailscaled.log2.txt", "ledger.db", "ledger.db-journal"}
@@ -189,7 +191,7 @@ class Installer:
         except (OSError, ValueError, AttributeError, RecursionError):
             require(self.recovering, "无法核对手机连接，请先检查主机。")
             attached = self.control_state().get("attached")
-        require(not attached, "远控正在使用，请先断开手机端远控后重试。")
+        require(not attached, "请在这台 Mac 的菜单栏选「暂停接入」，等远控断开后重试。其他 Mac 可继续使用。")
 
     def closed(self):
         return (self.state / "closed").exists()
@@ -301,7 +303,7 @@ class Installer:
         if self.fake:
             self.run(self.tools / "menu", "start")
         else:
-            self.run("/usr/bin/open", "-g", "-j", self.menu)
+            self.run("/usr/bin/open", "-g", "-j", self.menu, "--args", "--after-install")
         self.wait(self.menu_running, "菜单启动失败。", 12)
 
     def reload(self):
@@ -361,11 +363,14 @@ class Installer:
                   + 2 * len(merged) + 1024 * 1024)
         require(shutil.disk_usage(self.root).free >= needed, "磁盘空间不足，请为备份和新版本留出空间。")
         if check:
-            action = f"Mac {old} → {VERSION}" if old else f"首次安装 Mac {VERSION}"
             if current_desk:
-                print(f"只读检查 · {action}（12），构建 {release.name}，签名与文件通过。")
+                build = load(release / "ready.json")["build"]
+                action = "更新 Mac" if old else "首次安装 Mac"
+                tests = "通过测试" if build["tested"] else "快速构建，跳过测试"
+                print(f"只读检查 · {action} {build['version']}（{build['number']}），构建 {release.name}，签名与文件通过。")
+                print(f"源码 {build['source']}，{tests}。")
             else:
-                print(f"只读检查 · {action}（12）。已有构建仍带旧首页，无法安装。")
+                print("只读检查 · 已有构建仍带旧首页，无法安装。")
                 print("请重新构建。以下按当前源码的新版首页与配置预览。")
             if closed:
                 print(CLOSED)
@@ -514,9 +519,9 @@ class Installer:
                 self.log("主机授权通过" if record["enabled"] else "主机已启动，接入未启用")
             require(state_hash(self.state) == record["stable"], "原授权或私网身份发生变化。")
             self.begin("检查桥接")
-            work = self.work if self.fake else scratch()
-            probe(self.menu / "Contents/Resources/Bridge/worker.py", self.page.sock,
-                  work, self.page.snapshot()["panes"])
+            with nullcontext(self.work) if self.fake else temporary(scratch()) as work:
+                probe(self.menu / "Contents/Resources/Bridge/worker.py", self.page.sock,
+                      work, self.page.snapshot()["panes"])
             self.log("桥接心跳通过")
             self.begin("替换首页")
             save(self.current / "reopen", True)
@@ -528,11 +533,14 @@ class Installer:
             self.log("私网状态校验通过")
             save(self.current / "installed", True)
             self.log("安装完成")
+            remember(self.home, self.out / "iphone")
             if record["closed"]:
                 self.log(CLOSED)
             elif not record["old"]:
                 self.log("1. 在 Mac 菜单栏的 Herdr Link 和手机的 Tailscale App 登录 Tailscale，用同一个账号。")
                 self.log("2. 在 Herdr 首页打开「手机」，选中这台手机，允许接入。")
+            elif not record["enabled"] and (self.state / "access.json").is_file():
+                self.log("若刚才为更新暂停了接入，请在这台 Mac 的菜单栏选「继续接入」。")
         except (Exception, KeyboardInterrupt) as exc:
             reason = self.stage + "未完成。" + message(exc)
             if self.current:
@@ -629,6 +637,11 @@ class Installer:
         record = load(folder / "record.json")
         if manual:
             self.detached()
+            if (folder / "reopen").exists():
+                session = self.page.snapshot()
+                for pane in session["panes"]:
+                    if marked(pane) and not matches(pane, record["page"]["old"]):
+                        self.page.guard(session, pane, replacing=True)
         def private_hash():
             try:
                 return state_hash(self.state)

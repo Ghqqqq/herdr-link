@@ -272,6 +272,35 @@ class FeedTests(unittest.TestCase):
         self.addCleanup(f.close)
         return f
 
+    def test_first_record_is_a_screenshot(self):
+        path = self.paths[CLAUDE]
+        data = gif(7) + b"x" * (900 * 1024)
+        image = dict(type="image", source=dict(type="base64", data=b64encode(data).decode()))
+        row = human(1, [image, dict(type="text", text="look")])
+        sid = row.pop("sessionId")
+        row["message"]["sessionId"] = sid
+        refs = (ref(CLAUDE), ref(CLAUDE, str(path), "path"))
+        for record in (line(dict(row, sessionId=sid))[:-1], line(row),
+                       line(dict(row, sessionId="other")) + line(human(2))):
+            path.write_bytes(record)
+            for match in refs:
+                with self.assertRaisesRegex(FeedUnavailable, "no_record"):
+                    self.reader(CLAUDE, match)
+        path.write_bytes(line(dict(row, sessionId=sid)))
+        for match in refs:
+            with self.subTest(kind=match["kind"]):
+                f = self.reader(CLAUDE, match)
+                self.assertEqual(texts(f.snapshot(5)), ["look"])
+                self.assertEqual(f.picture("u1:1", 0), data)
+        path.write_bytes(line(human(0)))
+        f = self.reader(CLAUDE)
+        f.snapshot(5)
+        path.rename(path.with_suffix(".old"))
+        append(path, dict(sessionId=sid, **row), human(2))
+        batch = f.poll()
+        self.assertTrue(batch.reset)
+        self.assertEqual(texts(batch), ["look", "2"])
+
     def test_claude_pictures(self):
         path = self.paths[CLAUDE]
         def image(w):
@@ -878,6 +907,19 @@ class FeedTests(unittest.TestCase):
         self.assertEqual(f.poll().items, expected)
         self.assertEqual(self.reader(CLAUDE).since(page.gen, page.cursor).items, expected)
 
+    def test_resume_without_undelivered_page(self):
+        path = self.paths[CLAUDE]
+        append(path, human(0), start_call("old"), human(1))
+        f = self.reader(CLAUDE)
+        snap = f.snapshot(1)
+        page = f.before(snap.items[0]["id"], 2)
+        self.assertEqual(page.items[-1]["state"], "running")
+        append(path, end_call("old"))
+        self.assertEqual(f.since(snap.gen, snap.cursor).items, [])
+        self.assertIsNone(f.poll())
+        again = f.before(snap.items[0]["id"], 2)
+        self.assertEqual(again.items[-1], dict(page.items[-1], state="ok", more=True))
+
     def test_distant_result_on_next_page(self):
         path = self.paths[CLAUDE]
         append(path, human(0), start_call("unseen"), dict(type="progress", data="x"*1_100_000), human(1))
@@ -1037,6 +1079,36 @@ class FeedTests(unittest.TestCase):
             self.assertEqual([i["text"] for i in actual[:200]], ["花" * (i % 29 * 32) + str(i) for i in range(200)])
             self.assertEqual(actual[200]["text"], "s" * BLOCK)
             self.assertEqual(actual, self.reader(agent).snapshot(500).items)
+
+    def test_newest_answer_on_older_page(self):
+        def answer(text):
+            return dict(type="assistant", uuid="answer", message=dict(content=text))
+        append(self.paths[CLAUDE], human(0), answer("draft"), answer("final"),
+               *(human(n) for n in range(1, 61)))
+        f = self.reader(CLAUDE)
+        snap = f.snapshot(60)
+        page = f.before(snap.items[0]["id"], 2)
+        self.assertEqual(texts(page), ["0", "final"])
+        self.assertFalse(page.has_more)
+        self.assertEqual(f.before("answer:0", 1).items, page.items[:1])
+        self.assertEqual(f.snapshot(62).items, page.items + snap.items)
+
+    def test_newest_command_detail_on_reverse_read(self):
+        path = self.paths[CODEX]
+        def command(output):
+            return item("CommandExecution", "key", command="date", output=output)
+        for started in (False, True):
+            with self.subTest(started=started):
+                path.write_bytes(line(meta()) + line(msg(0)))
+                if started:
+                    append(path, item("CommandExecution", "key", True, command="date"))
+                append(path, *(command(str(i)) for i in range(6)), msg(1))
+                f = self.reader(CODEX)
+                snap = f.snapshot(10)
+                self.assertEqual(f.detail("spring:key").body, "5")
+                self.assertEqual([i["id"] for i in snap.items], ["spring:a0", "spring:key", "spring:a1"])
+                self.assertEqual(self.pages(f, 1), snap.items)
+                self.assertEqual(f.detail_page("spring:key")["body"], "5")
 
     def test_continuation(self):
         for use_bytes in (False, True):
@@ -2169,6 +2241,39 @@ class FeedTests(unittest.TestCase):
         self.assertEqual(f.detail(finished["id"]), Detail(body, False, False))
         self.assertIsNone(f.title())
 
+    def test_native_structured_results(self):
+        path = self.paths[CLAUDE]
+        directory = path.with_suffix("") / "subagents"
+        directory.mkdir(parents=True)
+        append(directory / "agent-leaf.meta.json", dict(toolUseId="call", name="Leaf"))
+        append(path, human(0), dict(type="assistant", uuid="launch", message=dict(content=[
+            dict(type="tool_use", id="call", name="Agent", input=dict(description="核对清单"))])),
+            dict(type="user", uuid="receipt", message=dict(content=[dict(type="tool_result", tool_use_id="call")]),
+                 toolUseResult=dict(agentId="leaf", agentName="Leaf")))
+        f = self.reader(CLAUDE)
+        f.snapshot(10)
+        def notice(status, summary, result):
+            return ("<task-notification><task-id>leaf</task-id><tool-use-id>call</tool-use-id>"
+                    f"<status>{status}</status><summary>{summary}</summary>"
+                    f"<result>{json.dumps(result)}</result></task-notification>")
+        summary = 'Agent "核对清单" completed'
+        append(path, human(1, notice("completed", summary, {"findings": ["hidden"]}),
+                           origin=dict(kind="task-notification")),
+               dict(type="attachment", uuid="queued", attachment=dict(type="queued_command",
+                    commandMode="task-notification", prompt=notice("stopped", "", [{"value": "hidden"}]))),
+               human(2, notice("failed", summary, {"status": "ok", "summary": "hidden"}),
+                     origin=dict(kind="task-notification")),
+               human(3, notice("completed", '{"data":"hidden"}', {}),
+                     origin=dict(kind="task-notification")))
+        rows = f.poll().items
+        self.assertEqual([(r["state"], r["text"]) for r in rows],
+                         [("ok", summary), ("cancelled", "结果里没有文字"), ("failed", summary),
+                          ("ok", "结果里没有文字")])
+        for row in rows:
+            self.assertEqual(row["worker"], dict(id="leaf", name="Leaf", event="finished"))
+            self.assertEqual(f.detail(row["id"]).body, row["text"])
+        self.assertEqual(self.reader(CLAUDE).snapshot(10).items[-4:], rows)
+
     def test_paging_across_delayed_worker_launch(self):
         path = self.paths[CLAUDE]
         args = dict(description="检查清单", prompt="PRIVATE")
@@ -2958,6 +3063,21 @@ class AntigravityTests(unittest.TestCase):
         self.assertEqual(page.items[0]["state"], "ok")
         self.assertIsNone(f.poll())
 
+    def test_resume_without_undelivered_page(self):
+        call = agy_call("old", "run_command", CommandLine="date")
+        self.step(0, 132, b"", status=2, call=call)
+        self.step(1, 15, pb((1, "newest")))
+        f = self.reader()
+        snap = f.snapshot(1)
+        page = f.before(snap.items[0]["id"], 1)
+        self.assertEqual(page.items[0]["state"], "running")
+        self.step(0, 132, agy_result("RunCommand", b"", "Friday"), call=call)
+        self.assertEqual(f.since(snap.gen, snap.cursor).items, [])
+        self.assertIsNone(f.poll())
+        self.assertEqual(f.before(snap.items[0]["id"], 1).items[0]["state"], "ok")
+        self.step(0, 132, agy_result("RunCommand", b"", "Saturday"), call=call)
+        self.assertEqual(f.poll().items[0]["id"], page.items[0]["id"])
+
     def test_schema_and_corruption(self):
         self.step(0, 14, pb((2, "ok")))
         f = self.reader()
@@ -3253,6 +3373,45 @@ class EchoTests(unittest.IsolatedAsyncioTestCase):
         await self.feeds.more(dict(type="feed.before", id=self.tid, gen=snap["gen"], nonce="before_01",
                                    before=snap["items"][0]["id"], limit=100), self.feeds.active)
         return self.frames[-1]
+
+    async def test_pace_expensive_trajectory_scans(self):
+        self.prepare(AGY)
+        await self.read(limit=5)
+        handle = self.feeds.cache[self.tid].handle
+        scan = handle._scan
+        clock = Mock()
+        clock.monotonic.return_value = 100
+        def costly_scan():
+            clock.monotonic.return_value += .06
+            return scan()
+        with patch("readers.time", clock), patch.object(handle, "_scan", side_effect=costly_scan) as scans:
+            # A slow wake on a short conversation is not a history scan.
+            self.answer(1)
+            await self.read()
+            self.answer(2)
+            await self.read()
+            for n in range(3, 40):
+                self.answer(n)
+            await self.read(limit=5)
+            scans.reset_mock()
+            self.answer(40)
+            await self.read()
+            self.log.step(40, 15, pb((1, "BB")))
+            for _ in range(3):
+                clock.monotonic.return_value += .1
+                await self.feeds.update(self.p, self.feeds.active)
+            self.assertEqual(scans.call_count, 1)
+            clock.monotonic.return_value += .7
+            self.assertEqual((await self.read())["items"][-1]["text"], "BB")
+            self.assertEqual(scans.call_count, 2)
+            self.answer(41)
+            self.feeds.open(dict(type="feed.open", id=self.tid, limit=5))
+            await self.feeds.update(self.p, self.feeds.active, True)
+            self.assertEqual([frame["items"][-1]["text"] for frame in self.frames[-2:]], ["BB", "41"])
+            scans.side_effect = scan
+            for n in (42, 43):
+                self.answer(n)
+                self.assertEqual((await self.read())["items"][-1]["text"], str(n))
 
     async def test_copy_command(self):
         from feeds import validate

@@ -46,6 +46,18 @@ import SwiftUI
         XCTAssertNotEqual(Shot(item: "a", path: "/a/x.png").id, Shot(item: "b", path: "/a/x.png").id, "The file may be another one by then")
     }
 
+    func testTheComparisonNamesAndTheSourceOfNinePictures() {
+        let page = MarkdownPages.page("Compare [before](/tmp/a.png) and [after](/tmp/b.png).")
+        XCTAssertEqual(page.pictures.compactMap { page.pictureLabels[$0] }, ["before", "after"])
+        let steps = [3, 4, 2].enumerated().map { index, count in
+            FeedItem(id: "t\(index)", kind: .tool, pictures: Array(repeating: .init(w: 640, h: 360), count: count))
+        }
+        let shots = Shot.all(steps)
+        XCTAssertEqual(shots.count, 9)
+        XCTAssertEqual(shots.map(\.label), [3, 4, 2].enumerated().flatMap { Array(repeating: "第 \($0.offset + 1) 步", count: $0.element) })
+        XCTAssertEqual(shots.last?.id, "t2/1")
+    }
+
     func testTheMacSaysWhyNot() async throws {
         let (rig, _, chat) = try open()
         for (reason, problem) in [("access", WebFileProblem.access), ("missing", .missing), ("new reason", .failed)] {

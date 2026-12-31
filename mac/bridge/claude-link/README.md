@@ -23,7 +23,8 @@ the folder to undo it. Claude loads only one when a launch brings its own copy.
 ## Conversation and actions
 
 The relay checks the bridge's Herdr server path in the version 2 handshake. Each
-connection requests its own full snapshot. The provider requires exactly one
+connection requests its own full snapshot. The relay echoes the version on state
+frames. Older relays can omit it. The provider requires exactly one
 matching peer for the pane, with the same Claude session ID and process ID or
 group where those fields are available on both sides. A window that moved to another
 workspace has a new pane ID and is known by its process and group. The module supplies the
@@ -76,6 +77,11 @@ pending hook call and respects any decision from the remaining hooks.
 - Native stop requires the exact main turn ID. The module can miss it if loaded
   during a turn. Native model and effort changes are available when idle and
   both built-ins are present. The module verifies the model or effort response.
+
+The relay opens before command discovery. A missing, failed or pending list
+leaves ordinary input connected and model changes on the terminal. Only a
+bounded list of built-ins filters the command menu. The local report separates
+the launch probe, listener, handshake, first state and command list.
 
 The bridge checks the relay's local user on the private Unix socket. The socket
 permissions and in-memory connection token protect the bridge at the local

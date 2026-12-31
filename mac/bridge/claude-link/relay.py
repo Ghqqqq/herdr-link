@@ -31,7 +31,7 @@ class Relay:
         # process group may be separate, so ask for the parent's group.
         self.server = os.path.realpath(os.getenv("HERDR_SOCKET_PATH")
                                       or Path.home() / ".config/herdr/herdr.sock")
-        self.identity = dict(server=self.server)
+        self.identity = dict(server=self.server, v=2)
         pid = os.getppid()
         if pid > 1:
             self.identity["pid"] = pid
@@ -65,7 +65,7 @@ class Relay:
                 await asyncio.sleep(.05)
                 reader, writer = await asyncio.open_unix_connection(path, limit=LIMIT)
             first = json.loads(await asyncio.wait_for(reader.readline(), 3))
-            if first.get("v") != 2 or first.get("server") != self.server:
+            if first.get("v") != self.identity["v"] or first.get("server") != self.server:
                 self.foreign.add(path)
                 return
             route = first["token"]

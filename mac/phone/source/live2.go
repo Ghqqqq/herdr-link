@@ -34,6 +34,24 @@ type live2Config struct {
 	idle, checkEvery time.Duration
 }
 
+// Read the signed app's stamp once. A running host keeps its own version across a swap.
+var macBuild = readMacBuild(filepath.Join(filepath.Dir(phonePath()), "..", "build.json"))
+
+func readMacBuild(path string) json.RawMessage {
+	var build struct {
+		Version string `json:"version"`
+		Number  int    `json:"number"`
+		Source  string `json:"source"`
+		Tested  bool   `json:"tested"`
+	}
+	data, err := os.ReadFile(path)
+	if err != nil || json.Unmarshal(data, &build) != nil || build.Version == "" || build.Number < 1 || len(build.Source) != 12 {
+		return nil
+	}
+	raw, _ := json.Marshal(build)
+	return raw
+}
+
 func bridgeCommand(ctx context.Context, home string) *exec.Cmd {
 	cmd := clientCmd(ctx, home)
 	cmd.Args = []string{cmd.Path, "-I", "-B", filepath.Join(filepath.Dir(phonePath()), "..", "Bridge", "worker.py")}
@@ -769,6 +787,11 @@ func (w *bridgeWorker) readOutput(out io.Reader) {
 		}
 		if kind == "welcome" {
 			welcomeFeatures(m, true, primary)
+			if macBuild != nil {
+				m["build"] = macBuild
+			} else {
+				delete(m, "build")
+			}
 		}
 		delete(m, "conn")
 		line := m.encode()

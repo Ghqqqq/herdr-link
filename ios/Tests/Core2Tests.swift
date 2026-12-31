@@ -535,7 +535,7 @@ extension Core2Tests {
         let ping = try XCTUnwrap(third.sent("ping").last?.t)
         rig.clock.advance(1100)
         third.emit(HostMessage(type: "pong", t: ping))
-        XCTAssertEqual(store.link, .online(.init(kind: .direct, rtt: 1100)))
+        XCTAssertEqual(store.link, .online(.init(kind: .unknown, rtt: 1100)))
         rig.clock.advance(8899)
         XCTAssertEqual(third.sent("ping").count, 1)
         rig.clock.advance(1)
@@ -1888,10 +1888,15 @@ extension Core2Tests {
             XCTAssertEqual(pending.id, id)
             XCTAssertEqual(pending.state, .done)
             XCTAssertTrue(pending.notSent)
-            XCTAssertTrue(chat.items.isEmpty)
-            XCTAssertEqual(chat.draft, late ? "第一条\n继续写" : "第一条")
+            XCTAssertEqual(chat.items.map(\.nonce), late ? [nonce] : [])
+            XCTAssertEqual(chat.draft, late ? "继续写" : "第一条")
             XCTAssertEqual(rig.disk.record?.drafts[id], chat.draft)
-            XCTAssertEqual(rig.disk.record?.outbox, [])
+            XCTAssertEqual(rig.disk.record?.outbox.map(\.nonce), late ? [nonce] : [])
+            if late {
+                XCTAssertEqual(chat.items.first?.text, "第一条")
+                XCTAssertEqual(chat.recovery(nonce), .draftOnly)
+                XCTAssertEqual(rig.disk.record?.outbox.first?.needsAdoption, true)
+            }
             XCTAssertEqual(rig.sockets.flatMap { $0.sent("launch") }.count, 1)
             XCTAssertTrue(rig.sockets.flatMap { $0.sent("send") }.isEmpty)
         }

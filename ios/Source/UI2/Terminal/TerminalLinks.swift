@@ -48,8 +48,11 @@ enum TerminalLinks {
         return url
     }
 
+    // Allow for two cells per character. Stop at the end of a token, never at a valid prefix.
+    static let searchCells = 2 * 2048
+    private static let separators = #"\s<>"'`|│┃，。！？、；（）【】《》「」"#
     private static let pattern = try! NSRegularExpression(
-        pattern: #"(?i)(?<![\w./@-])(?:https?://[^\s<>"'`|│┃，。！？、；（）【】《》「」]{2,1500}|(?:localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1\]):[0-9]{4,5}(?![\w@])(?:[/?#][^\s<>"'`|│┃，。！？、；（）【】《》]{0,1500})?)"#)
+        pattern: #"(?i)(?<![\w./@-])(?:https?://[^\#(separators)]{2,1500}(?![^\#(separators)])|(?:localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1\]):[0-9]{4,5}(?![\w@])(?:[/?#][^\#(separators)]{0,1500}(?![^\#(separators)]))?(?![/?#]))"#)
 
     /// Only paths from the top or from home. What a program prints as `a/b.html`
     /// can belong to any folder.
@@ -57,19 +60,19 @@ enum TerminalLinks {
         pattern: #"(?i)(?<![\w./~@:-])(?:file://)?(?:~?/)[^\s<>"'`|│┃:*?，。！？、；（）【】《》「」()\[\]{}]{1,1000}\.(?:html?|xhtml|svg|pdf|png|jpe?g|gif|webp|avif)(?![\w/-]|[.:]\w)"#)
 
     /// `rows` are the lines of one screen or a part of the older output.
-    static func find(in rows: [TerminalRow], cols: Int? = nil) -> [Found] {
+    static func find(in rows: [TerminalRow], cols: Int? = nil, clipped: Bool = false) -> [Found] {
         var result: [Found] = []
         var start = 0
         while start < rows.count {
             var end = start
             while end + 1 < rows.count, rows[end].runsInto(rows[end + 1], cols: cols) { end += 1 }
-            result += find(paragraph: start...end, rows)
+            result += find(paragraph: start...end, rows, clipped: clipped && end == rows.count - 1)
             start = end + 1
         }
         return result
     }
 
-    private static func find(paragraph range: ClosedRange<Int>, _ rows: [TerminalRow]) -> [Found] {
+    private static func find(paragraph range: ClosedRange<Int>, _ rows: [TerminalRow], clipped: Bool) -> [Found] {
         var result: [Found] = []
         for row in range {
             var col = 0
@@ -95,9 +98,11 @@ enum TerminalLinks {
         }
         let whole = NSRange(location: 0, length: text.utf16.count)
         for match in pattern.matches(in: text, range: whole) + (text.contains("/") ? paths.matches(in: text, range: whole) : []) {
+            // A full last row can be only the beginning. An OSC 8 target above is explicit.
+            if clipped, NSMaxRange(match.range) == whole.length { continue }
             guard let area = Range(match.range, in: text) else { continue }
             var address = String(text[area])
-            while let last = address.last, ".,;:!?'*_".contains(last) || last == ")" && !address.contains("(") || last == "]" && !address.dropFirst(8).contains("[") || last == "}" {
+            while let last = address.last, ".,;:!?'*".contains(last) || last == "_" && !address.contains("?") || last == ")" && !address.contains("(") || last == "]" && !address.dropFirst(8).contains("[") || last == "}" {
                 address.removeLast()
             }
             guard let url = web(address), !address.isEmpty else { continue }

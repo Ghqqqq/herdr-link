@@ -6,6 +6,7 @@ checks the listener's Herdr server and asks the live module for a fresh snapshot
 import asyncio
 from collections import OrderedDict
 from contextlib import ExitStack
+from dataclasses import dataclass, field
 import difflib
 from functools import lru_cache
 import hashlib
@@ -193,7 +194,7 @@ def _file_preview(tool, body, cwd, notes):
     if tool == "NotebookEdit":
         pair = _cell(cwd, name, body, notes)
         title = f"Do you want to make this edit to {Path(name).name}?"
-        return title, name, _unified(name, [pair], False, notes)
+        return title, name, _unified(name, [pair], False, notes), "notebook"
     missing, original = _original(cwd, name)
     create = missing and tool == "Write"
     action = "make this edit to"
@@ -215,7 +216,8 @@ def _file_preview(tool, body, cwd, notes):
         else:
             pairs = [(original, result)]
     title = f"Do you want to {action} {Path(name).name}?"
-    return title, name, _unified(name, pairs, create, notes)
+    kind = "overwrite" if tool == "Write" and original is not None else None
+    return title, name, _unified(name, pairs, create, notes), kind
 
 
 def _value(value):
@@ -246,6 +248,11 @@ def _arguments(args, cuts):
     return "\n".join(lines)
 
 
+@dataclass(frozen=True)
+class _Approval(Question):
+    action: tuple[str, str] | None = field(default=None, compare=False)
+
+
 def _approval(raw, tool, body, cwd):
     options = []
     if raw["via"] == "hook":
@@ -256,6 +263,7 @@ def _approval(raw, tool, body, cwd):
         options.append(Option("no", no, "reject"))
 
     title, detail, diff = tool, "", ""
+    action = None
     notes, warnings, cuts = [], [], []
     args = dict(body)
     for key, value in body.items():
@@ -272,18 +280,22 @@ def _approval(raw, tool, body, cwd):
         notes.extend(f"{k}: {_value(v)}" for k, v in args.items())
     elif tool in FILE_TOOLS:
         if options:
-            title, detail, diff = _file_preview(tool, args, cwd, notes)
+            title, detail, diff, kind = _file_preview(tool, args, cwd, notes)
+            if kind:
+                action = kind, detail
         else:
             # A rendered dialog can arrive before PermissionRequest binds
             # it to a cwd. Leave the preview to the screen in that case.
             detail = _text(args.get("file_path", args.get("notebook_path", "")))
     elif tool == "Read" and "file_path" in args:
         title, detail = "Read file", _text(args.pop("file_path"))
+        action = "read", detail
         notes.extend(f"{k}: {_value(v)}" for k, v in args.items())
     else:
         if tool == "WebFetch":
             title = "Fetch"
             url = _text(args.pop("url"))
+            action = "fetch", url
             args = {"url": url, **args}
             try:
                 if host := urlsplit(url).hostname:
@@ -318,8 +330,8 @@ def _approval(raw, tool, body, cwd):
             or tool in FILE_TOOLS and (not detail.strip() or not any(
                 line.startswith(("+", "-")) for line in diff.splitlines()[3:]))):
         options = [o for o in options if o.role == "reject"]
-    return Question("1", title, tuple(options), detail, free_text=bool(options),
-                    note="\n".join(filter(None, [*cuts, note])), warning=warning, diff=diff)
+    return _Approval("1", title, tuple(options), detail, free_text=bool(options),
+                     note="\n".join(filter(None, [*cuts, note])), warning=warning, diff=diff, action=action)
 
 
 def _choice(index, q):
@@ -907,7 +919,8 @@ class ClaudeLink(Provider):
         if installed and (not wanted or installed == wanted):
             if target.health:
                 target.health.see("module", "send", True)
-                target.health.see("listener" if self.server is None else "state", "send", False)
+                if "handshake" not in target.health.missing:
+                    target.health.see("listener" if self.server is None else "state", "send", False)
             return
         if wanted:
             self.unavailable[tid] = "reopen"
@@ -977,13 +990,24 @@ class ClaudeLink(Provider):
                         break
                     if peer.view == message:
                         continue
+                    # Older relays do not echo the negotiated version.
+                    compatible = message.get("v", 2) == 2
                     try:
+                        require(compatible)
                         await peer.snapshot(message)
                     except (ValueError, TypeError, KeyError, AttributeError, Reject):
-                        if (target := self._attribute(message, peer)) and target.health and not self._older_module(target):
+                        if ((target := self._attribute(message, peer)) and target.health and not self._older_module(target)
+                                and (not target.session_id or message.get("session", target.session_id) == target.session_id)
+                                and (target.terminal_id not in self.backends or self.backends[target.terminal_id].peer is peer)):
                             target.health.versioned(message.get("version"))
                             target.health.see("module", "send", True)
-                            target.health.see("state", "send", False)
+                            target.health.see("handshake", "send", compatible, ("v",))
+                            if compatible:
+                                fields = ("session", "cwd", "turn", "status", "requests", "queued", "echoes")
+                                missing = tuple(k for k in fields if k not in message)
+                                if type(message.get("engine")) is not bool:
+                                    missing += ("engine",)
+                                target.health.see("state", "send", False, missing)
                         raise
                     self.met.add((peer.pid, peer.pane))
                     self._match(peer)

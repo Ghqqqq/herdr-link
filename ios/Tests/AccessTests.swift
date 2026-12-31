@@ -40,6 +40,7 @@ import XCTest
     }
 
     func testTheWordsSayBothFacts() {
+        XCTAssertEqual(Launches.name(.ask), "按需询问")
         for kind in [AgentKind.claude, .codex, .agy] {
             let full = Launches.meaning(.full, for: kind)
             XCTAssertTrue(full.contains("不再询问权限"))

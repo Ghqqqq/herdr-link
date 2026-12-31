@@ -191,6 +191,11 @@ final class TermUITests: XCTestCase {
         capture("pinyin-composing")
         // The keyboard puts a thin space between the syllables.
         XCTAssertTrue(screen.contains("❯ ani\u{2006}hao"), screen)
+        tap("terminalKeyboard")
+        XCTAssertTrue(candidate.exists)
+        item("terminalReady").coordinate(withNormalizedOffset: CGVector(dx: 0.8, dy: 0.1)).tap()
+        XCTAssertTrue(candidate.exists)
+        XCTAssertTrue(screen.contains("❯ ani\u{2006}hao"), screen)
         if hasHinge {
             fold(open: true)
             Thread.sleep(forTimeInterval: 1)
@@ -202,12 +207,87 @@ final class TermUITests: XCTestCase {
         }
         candidate.tap()
         shows("❯ a你好")
+        XCTAssertFalse(screen.contains("你好你好"))
         capture("pinyin-chosen")
         // Ctrl takes a letter also here.
         tap("key-ctrl")
         app.keyboards.keys["c"].firstMatch.tap()
         gone("ctrl-d")
         XCTAssertFalse(candidate.exists)
+    }
+
+    func testWideTableOfNinetyColumns() throws {
+        let host = try TalkHost(), id = "term_table"
+        defer { host.stop() }
+        host.add(id, agent: "shell", title: "Table", state: "shell", items: [])
+        host.change(id, ["feed": "none"])
+        let cells = (1...10).map { String(format: "col-%04d|", $0) }
+        let row = cells.joined()
+        XCTAssertEqual(row.count, 90)
+        // Only the right half has a link. A long press proves what is under the finger.
+        let linked = cells.prefix(5).joined() + "\u{1B}]8;;https://example.org/table\u{7}" + cells.suffix(5).joined() + "\u{1B}]8;;\u{7}"
+        host.screen = Array(repeating: linked, count: 8).joined(separator: "\r\n")
+        app.launchArguments = ["--fixture-port", String(host.port), "--screen", "terminal", "--session", id]
+        app.launch()
+        let terminal = wait("terminalReady", 12)
+        let original = try XCTUnwrap(host.terminal.last?["cols"] as? Int)
+        func choose(_ title: String) {
+            tap("terminalMore")
+            let button = app.buttons[title].firstMatch
+            XCTAssertTrue(button.appears(within: 4))
+            button.tapAtRest()
+        }
+        choose("看宽一点")
+        shows(row)
+        XCTAssertEqual(host.terminal.last?["cols"] as? Int, 100)
+        capture("table-left")
+        terminal.swipeLeft(velocity: .fast)
+        capture("table-right")
+        terminal.coordinate(withNormalizedOffset: CGVector(dx: 0.52, dy: 0.08)).press(forDuration: 0.8)
+        XCTAssertTrue(app.staticTexts["拷贝链接"].appears(within: 3) || app.buttons["拷贝链接"].exists || app.menuItems["拷贝链接"].exists)
+        terminal.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.8)).tap()
+        choose("恢复宽度")
+        XCTAssertTrue(eventually(4) { host.terminal.last?["cols"] as? Int == original })
+        XCTAssertEqual(host.terminal.filter { $0["type"] as? String == "term.open" }.count, 1)
+    }
+
+    func testNewTaskHereAfterChangingShellFolders() throws {
+        let host = try TalkHost(), id = "term_shell"
+        defer { host.stop() }
+        host.add(id, agent: "shell", title: "Terminal", state: "shell", items: [])
+        host.change(id, ["feed": "none", "path": "~/work/atlas"])
+        host.add("term_other", title: "Project", items: [])
+        host.change("term_other", ["folder": "lumen", "path": "~/work/lumen"])
+        app.launchArguments = ["--fixture-port", String(host.port), "--screen", "terminal", "--session", id]
+        app.launch()
+        wait("terminalReady", 12)
+        func move(_ name: String) {
+            host.change(id, ["folder": name, "path": "~/work/" + name])
+            XCTAssertTrue(app.descendants(matching: .any).matching(NSPredicate(format: "label CONTAINS %@", "在 " + name)).firstMatch.appears(within: 4))
+        }
+        func startHere() {
+            tap("terminalMore")
+            let entry = app.buttons["在这里开新任务"].firstMatch
+            XCTAssertTrue(entry.appears(within: 4))
+            entry.tapAtRest()
+            wait("folder")
+            XCTAssertTrue(item("folder").label.contains("lumen"))
+        }
+        move("one")
+        move("lumen")
+        startHere()
+        tap("agent-claude")
+        wait("taskDraft").enter("tidy up")
+        tap("panelDone")
+        gone("taskDraft")
+        move("two")
+        startHere()
+        XCTAssertEqual(wait("taskDraft").value as? String, "tidy up")
+        tap("startTask")
+        XCTAssertTrue(eventually(6) { host.launches.count == 1 })
+        XCTAssertEqual(host.launches.first?["ref"] as? String, "term_other")
+        XCTAssertEqual(host.launches.first?["text"] as? String, "tidy up")
+        XCTAssertTrue(host.closes.isEmpty)
     }
 
     func testFoldKeepsTheTerminal() throws {

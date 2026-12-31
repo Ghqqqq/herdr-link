@@ -973,7 +973,11 @@ extension Core2Tests {
             XCTAssertEqual(chat.items.map(\.text), ["第一条", "第二条"])
             XCTAssertEqual(chat.items.first?.delivery, result == "unknown" ? .unknown : nil)
             XCTAssertEqual(pending.notSent, result == "not_sent")
-            XCTAssertEqual(chat.draft, result == "not_sent" ? "第一条\n还没写完" : "还没写完")
+            XCTAssertEqual(chat.draft, "还没写完")
+            if result == "not_sent" {
+                XCTAssertEqual(chat.items.first, row)
+                XCTAssertNil(chat.recovery(nonce), "An exact echo already holds this message")
+            }
             if result == "unknown" {
                 XCTAssertEqual(chat.items.first?.recorded, true)
                 XCTAssertEqual(chat.recovery(nonce), .draftOnly)
@@ -1340,7 +1344,19 @@ extension Core2Tests {
             }
             XCTAssertEqual(rig.sockets.flatMap { $0.sent("answer") }.count, 1)
             XCTAssertEqual(pending.returnedText, status == "delivered" ? nil : "第一条")
-            XCTAssertEqual(chat.draft, status == "delivered" ? "第二条" : "第一条\n第二条")
+            XCTAssertEqual(chat.draft, "第二条")
+            if status == "delivered" {
+                XCTAssertTrue(chat.items.isEmpty)
+            } else {
+                let item = try XCTUnwrap(rig.disk.record?.outbox.first)
+                XCTAssertEqual(item.nonce, nonce)
+                XCTAssertEqual(item.text, "第一条")
+                XCTAssertEqual(item.recipient.request, prompt.id)
+                XCTAssertEqual(item.isUncertain, status != "rejected")
+                XCTAssertEqual(chat.items.map(\.nonce), [nonce])
+                XCTAssertEqual(chat.recovery(nonce), .draftOnly)
+                XCTAssertFalse(chat.retry(nonce), "An answer cannot be retried as an ordinary message")
+            }
             XCTAssertEqual(rig.disk.record?.drafts[card.id], chat.draft)
             XCTAssertNil(rig.disk.record?.answers?[nonce])
         }
@@ -1756,21 +1772,26 @@ extension Core2Tests {
         rig.current.emit(result)
         XCTAssertTrue(pending.notSent)
         XCTAssertEqual(chat.draft, "xiang")
-        XCTAssertEqual(rig.disk.record?.returned?[id]?.map(\.text), ["第一条"])
+        XCTAssertNil(rig.disk.record?.returned?[id])
+        XCTAssertEqual(rig.disk.record?.outbox.map(\.nonce), [nonce])
+        XCTAssertEqual(chat.items.map(\.text), ["第一条"])
         XCTAssertFalse(chat.send(.fill))
         XCTAssertFalse(chat.send(.submit))
         chat.returnText("引用")
         chat.draft = "想继续"
         chat.isComposing = false
         chat.isComposing = false
-        XCTAssertEqual(chat.draft, "第一条\n引用\n想继续")
+        XCTAssertEqual(chat.draft, "引用\n想继续")
+        XCTAssertEqual(chat.recovery(nonce), .retry)
         XCTAssertEqual(rig.disk.record?.drafts[id], chat.draft)
         XCTAssertNil(rig.disk.record?.returned?[id])
         XCTAssertTrue(rig.current.sent("send").isEmpty)
         chat.isComposing = true
         chat.returnText("重新打开")
         let restored = rig.make()
-        XCTAssertEqual(restored.conversation(id).draft, "重新打开\n第一条\n引用\n想继续")
+        XCTAssertEqual(restored.conversation(id).draft, "重新打开\n引用\n想继续")
+        XCTAssertEqual(restored.conversation(id).items.map(\.nonce), [nonce])
+        XCTAssertEqual(restored.conversation(id).items.map(\.text), ["第一条"])
         XCTAssertEqual(rig.make().conversation(id).draft, restored.conversation(id).draft)
     }
 
@@ -1811,7 +1832,7 @@ extension Core2Tests {
         XCTAssertEqual(destination.draft, "新草稿")
         rig.disk.failWrites = false
         XCTAssertTrue(store.moveLeftover(rig.id, to: target.id))
-        XCTAssertEqual(destination.draft, "排队的消息\n仍在写\n新草稿")
+        XCTAssertEqual(destination.draft, "新草稿\n排队的消息\n仍在写")
         XCTAssertEqual(destination.draftTarget, .same)
         XCTAssertTrue(store.leftovers.isEmpty)
         XCTAssertTrue(store.conversation(rig.id).draft.isEmpty)
@@ -1924,9 +1945,18 @@ extension Core2Tests {
         XCTAssertEqual(pending.returnedText, "排队\n继续")
         XCTAssertEqual(editor.draft, "pin")
         XCTAssertNil(rig.disk.record?.answers?[try XCTUnwrap(answer.nonce)])
-        XCTAssertEqual(rig.disk.record?.returned?[rig.id]?.first?.text, pending.returnedText)
+        XCTAssertNil(rig.disk.record?.returned?[rig.id])
+        let item = try XCTUnwrap(rig.disk.record?.outbox.first)
+        XCTAssertEqual(item.text, pending.returnedText)
+        XCTAssertEqual(item.nonce, answer.nonce)
+        XCTAssertEqual(item.agent, card.agent)
+        XCTAssertEqual(item.key, card.key)
+        XCTAssertEqual(item.recipient.request, card.prompt?.id)
         editor.draft = "拼"
         editor.isComposing = false
+        XCTAssertEqual(editor.draft, "拼")
+        XCTAssertEqual(editor.recovery(item.nonce), .draftOnly)
+        XCTAssertTrue(editor.putBack(item.nonce))
         XCTAssertEqual(editor.draft, "排队\n继续\n拼")
         XCTAssertEqual(editor.draftTarget, .otherAgent(.codex))
         XCTAssertFalse(editor.send(.submit))
@@ -1949,6 +1979,91 @@ extension Core2Tests {
         guard case .failed = chat.items.first?.delivery else { return XCTFail("Missing failure") }
         XCTAssertTrue(rig.current.sent("send").isEmpty)
         XCTAssertNotNil(store.storageIssue)
+    }
+
+    @MainActor func testFailedWithdrawalIsStillPausedAfterBackgroundAndRestart() throws {
+        let rig = Rig(), store = try rig.online(), chat = store.conversation(rig.id)
+        rig.current.closed?(nil)
+        chat.draft = "queued"
+        rig.disk.holdWrites = true
+        XCTAssertTrue(chat.send(.submit))
+        let nonce = try XCTUnwrap(rig.disk.record?.outbox.first?.nonce)
+        rig.disk.failWrites = true
+        XCTAssertFalse(chat.withdraw(nonce, toDraft: true))
+        try XCTUnwrap(rig.disk.writes.first)(true)
+        XCTAssertNotNil(store.storageIssue)
+        rig.disk.holdWrites = false
+        rig.disk.failWrites = false
+        store.scene(.background)
+        XCTAssertNil(store.storageIssue)
+        let cold = rig.make()
+        rig.current.welcome()
+        rig.current.inbox([rig.card()])
+        XCTAssertTrue(rig.current.sent("send").isEmpty)
+        let row = try XCTUnwrap(cold.conversation(rig.id).items.first { $0.nonce == nonce })
+        XCTAssertEqual(row.text, "queued")
+        guard case .failed = row.delivery else { return XCTFail("Withdrawal was forgotten") }
+    }
+
+    @MainActor func testFailedDraftAndAttachmentSaveRetryOnReturnAndOnChange() throws {
+        let rig = Rig(), store = try rig.online(), chat = store.conversation(rig.id)
+        rig.disk.failWrites = true
+        chat.draft = "first"
+        rig.clock.advance(400)
+        XCTAssertNotNil(store.storageIssue)
+        store.scene(.background)
+        rig.disk.failWrites = false
+        store.scene(.active)
+        XCTAssertEqual(rig.disk.record?.drafts[rig.id], "first")
+        XCTAssertNil(store.storageIssue)
+        rig.disk.failWrites = true
+        let file = Attachment(id: UUID().uuidString, name: "a.jpg", kind: "image/jpeg", size: 1, at: rig.clock.now.linkMilliseconds)
+        let copy = try FileDesk.draft(file.name)
+        try Data([1]).write(to: copy)
+        XCTAssertTrue(store.attach(file, from: copy, to: rig.id))
+        XCTAssertNotNil(store.storageIssue)
+        rig.disk.failWrites = false
+        chat.draft += " edit"
+        rig.clock.advance(400)
+        XCTAssertEqual(rig.disk.record?.drafts[rig.id], chat.draft)
+        XCTAssertEqual(rig.disk.record?.attached?[rig.id], [file])
+        XCTAssertNil(store.storageIssue)
+        let saves = rig.disk.saves
+        store.scene(.background)
+        XCTAssertEqual(rig.disk.saves, saves)
+    }
+
+    @MainActor func testFollowingLiveOutputBatchesMarksUntilAnActionOrBackground() throws {
+        let rig = Rig(), store = try rig.online(), app = AppModel(store: store)
+        rig.current.answerPings()
+        app.router.open(rig.id)
+        rig.current.snapshot(rig.id, items: [FeedItem(id: "i1", kind: .assistant)])
+        let saves = rig.disk.saves
+        var card = rig.card()
+        for n in 1...120 {
+            card.lastItem = "row-\(n)"
+            rig.current.inbox([card])
+            app.router.markVisible()
+            XCTAssertFalse(store.isUnread(card))
+            rig.clock.advance(500)
+        }
+        XCTAssertEqual(rig.disk.saves - saves, 3)
+        var other = rig.card("term_b")
+        rig.current.inbox([card, other])
+        XCTAssertEqual(rig.disk.record?.read[other.id], other.lastItem)
+        other.lastItem = "other"
+        rig.current.inbox([card, other])
+        app.router.read(other.id)
+        XCTAssertEqual(rig.disk.record?.read[other.id], other.lastItem)
+        card.lastItem = "end"
+        rig.current.inbox([card, other])
+        app.router.markVisible()
+        let before = rig.disk.saves
+        store.scene(.background)
+        XCTAssertEqual(rig.disk.saves, before + 1)
+        XCTAssertEqual(rig.disk.record?.read[card.id], "end")
+        rig.clock.advance(20_000)
+        XCTAssertEqual(rig.disk.saves, before + 1)
     }
 
     @MainActor func testCacheWritesInABusyMinute() throws {
@@ -2618,7 +2733,12 @@ extension Core2Tests {
             rig.current.inbox([target])
             XCTAssertEqual(store.leftovers.first?.isUncertain, true)
             chat.isComposing = false
-            XCTAssertEqual(chat.draft, status == "recorded" ? "新输入" : "原文\n新输入")
+            XCTAssertEqual(chat.draft, status == "unknown" ? "原文\n新输入" : "新输入")
+            if answer {
+                XCTAssertEqual(store.leftovers.first?.texts, ["原文", "新输入"])
+                XCTAssertEqual(rig.disk.record?.outbox.first?.nonce, request.nonce)
+                XCTAssertEqual(rig.disk.record?.outbox.first?.delivery, .unknown)
+            }
             XCTAssertFalse(store.moveLeftover(rig.id, to: target))
             let restored = rig.make()
             rig.current.inbox([target])
@@ -3765,6 +3885,56 @@ extension Core2Tests {
 
     private func drop(_ nonce: String, in id: String = "term_a") throws -> HostMessage {
         try XCTUnwrap(HostMessage.decode(#"{"type":"result","id":"\#(id)","nonce":"\#(nonce)","status":"rejected","code":"dropped","late":true,"message":"\#(reason)"}"#))
+    }
+
+    func testAReturnedQueueEntryNeedsConfirmationAndItsOwnEcho() throws {
+        for missedDrop in [false, true] {
+            let rig = Rig(), store = try rig.online(), chat = store.conversation(rig.id)
+            var card = rig.card()
+            card.agent = .agy
+            rig.current.inbox([card])
+            chat.open()
+            chat.draft = "first"
+            XCTAssertTrue(chat.send(.submit))
+            let sent = try XCTUnwrap(rig.current.sent("send").first), nonce = try XCTUnwrap(sent.nonce)
+            rig.current.result(sent)
+            if !missedDrop { rig.current.emit(try drop(nonce)) }
+            let returned = HostMessage(type: "result", id: rig.id, nonce: nonce, status: "unknown", late: true, code: "restored")
+            rig.current.emit(returned)
+            let row = try XCTUnwrap(chat.items.first)
+            XCTAssertEqual(row.delivery, .unknown)
+            XCTAssertTrue(row.mayDuplicate)
+            XCTAssertEqual(SendTrouble(row, recovery: chat.recovery(nonce))?.steps, [.again(twice: true), .putBack, .terminal])
+            let saves = rig.disk.saves
+            rig.current.emit(returned)
+            XCTAssertEqual(rig.disk.saves, saves)
+            let echo = FeedItem(id: "record", kind: .user, at: sent.madeAt, text: sent.text, nonce: nonce)
+            rig.current.snapshot(rig.id, items: [echo])
+            rig.current.emit(returned)
+            XCTAssertTrue(store.stuck.isEmpty)
+            XCTAssertEqual(chat.items, [echo])
+            XCTAssertEqual(rig.current.sent("send"), [sent])
+        }
+    }
+
+    func testTheRecordWinsWhenTheFirstAnswerIsAlreadyACorrection() throws {
+        for echoFirst in [false, true] {
+            let rig = Rig(), store = try rig.online(), chat = store.conversation(rig.id)
+            var card = rig.card()
+            card.agent = .agy
+            rig.current.inbox([card])
+            chat.open()
+            chat.draft = "first"
+            XCTAssertTrue(chat.send(.submit))
+            let sent = try XCTUnwrap(rig.current.sent("send").first), nonce = try XCTUnwrap(sent.nonce)
+            let echo = FeedItem(id: "record", kind: .user, at: sent.madeAt, text: sent.text, nonce: nonce)
+            if echoFirst { rig.current.snapshot(rig.id, items: [echo]) }
+            rig.current.emit(HostMessage(type: "result", id: rig.id, nonce: nonce, status: "unknown", code: "restored"))
+            if !echoFirst { rig.current.snapshot(rig.id, items: [echo]) }
+            XCTAssertEqual(chat.items, [echo])
+            XCTAssertTrue(rig.disk.record?.outbox.isEmpty == true)
+            XCTAssertFalse(chat.retry(nonce))
+        }
     }
 
     func testOnlyOneFailureWithoutDisturbingTheNextSend() throws {

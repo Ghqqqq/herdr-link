@@ -44,6 +44,8 @@ enum Tone {
         static let ink = Swatch(0xF1F1F7, 0x1A1B26, more: (0xFFFFFF, 0x000000))
         static let dim = Swatch(0xB0B3C8, 0x4F5268, more: (0xD6D9E8, 0x2E3042))
         static let quiet = Swatch(0x9397B1, 0x5F627A, more: (0xC3C6DA, 0x3C3F54))
+        /// `quiet` on glass over a dark sky stays below 4.5 to 1.
+        static let hint = Swatch(dim.dark, quiet.light, more: (dim.darkMore, quiet.lightMore))
         static let lit = Swatch(0x33292A, 0xFFF2DF)
         static let litFill = Swatch(0x4B3D3A, 0xFAE0BF)
         static let lamp = Swatch(0xFFBE5C, 0xFFB547)
@@ -73,8 +75,10 @@ enum Tone {
     static let ink = Color(uiColor: Role.ink.uiColor)
     /// Secondary text and live activity.
     static let dim = Color(uiColor: Role.dim.uiColor)
-    /// Times, project names, placeholders.
+    /// Times, project names, placeholders on a panel.
     static let quiet = Color(uiColor: Role.quiet.uiColor)
+    /// Placeholders in fields that float.
+    static let hint = Color(uiColor: Role.hint.uiColor)
     /// A card that waits for a decision.
     static let lit = Color(uiColor: Role.lit.uiColor)
     /// Secondary buttons and choices on such a card.

@@ -110,7 +110,8 @@ struct PromptCard: View {
     }
 
     private func header(_ shown: SessionCard) -> some View {
-        HStack(alignment: .top, spacing: Space.m) {
+        let heading = phase.heading
+        return HStack(alignment: .top, spacing: Space.m) {
             if place == .session {
                 MarkView(mark: !isLit ? .seen : card.worksMeanwhile ? .working : isCalm ? .idle : .waiting, frozen: app.frozenAt(card.id) != nil).padding(.top, 2)
             } else {
@@ -118,11 +119,15 @@ struct PromptCard: View {
             }
             VStack(alignment: .leading, spacing: 1) {
                 HStack(alignment: .firstTextBaseline, spacing: Space.s) {
-                    Text(place == .session ? Words.state(shown) : app.actions.title(card)).role(.name).foregroundStyle(Tone.ink)
+                    Text(place == .session ? heading ?? Words.state(shown) : app.actions.title(card)).role(.name).foregroundStyle(Tone.ink)
                         .lineLimit(place == .session ? nil : 2)
                     Spacer(minLength: 0)
-                    ElapsedText(start: shown.began, frozen: app.frozenAt(card.id), prefix: isCalm ? "" : "等了 ").role(.note).monospacedDigit().foregroundStyle(Tone.dim)
-                        .layoutPriority(1)
+                    if let heading {
+                        if place != .session { Text(heading).role(.note).foregroundStyle(Tone.dim).layoutPriority(1) }
+                    } else {
+                        ElapsedText(start: shown.began, frozen: app.frozenAt(card.id), prefix: isCalm ? "" : "等了 ").role(.note).monospacedDigit().foregroundStyle(Tone.dim)
+                            .layoutPriority(1)
+                    }
                 }
                 HStack(alignment: .firstTextBaseline, spacing: Space.s) {
                     let lost = place == .session ? nil : app.store.stuck[card.id].map(Words.stuck)
@@ -146,7 +151,7 @@ struct PromptCard: View {
             guard isCalm, isLit else { return Words.place(card) }
             return place == .session ? card.worksMeanwhile ? "它先继续做，不等这个回答" : "这一轮已经结束，不答也能接着发消息" : "可稍后答，" + Words.place(card)
         }
-        if isCalm, let prompt = shown.prompt { return Herald.later + Ask(prompt, agent: card.agent).summary }
+        if isCalm, isLit, let prompt = shown.prompt { return Herald.later + Ask(prompt, agent: card.agent).summary }
         return shown.prompt.map { $0.kind == .menu ? $0.title : Ask($0, agent: card.agent).summary } ?? Words.state(card)
     }
 
@@ -177,7 +182,7 @@ private struct UnreadableRequest: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: Space.m) {
-            Text(app.store.of(card.id).isSilent ? "连上后才能看到问题和回答。" : isNew ? "正在看它在问什么。" : "它在等你，要到终端里处理。")
+            Text(app.store.of(card.id).isSilent ? "连上后才能看到问题和回答。" : isNew ? "正在看它在问什么。" : Words.terminalQuestion(card))
                 .role(.live).foregroundStyle(Tone.dim).fixedSize(horizontal: false, vertical: true)
             if !app.store.of(card.id).isSilent, !isNew {
                 Button("打开终端") { app.router.open(card.id, terminal: true) }.buttonStyle(.pill(.lit))

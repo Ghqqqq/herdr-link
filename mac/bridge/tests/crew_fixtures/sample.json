@@ -54,9 +54,9 @@
   "expected": {
     "run":{"goal":"检查果园记录","startedAt":50,"criteria":2,"mode":"ultra"},
     "workers":[
-      {"id":"tree","name":"Oak","task":"设计土壤试验","backend":"gemini","model":"gemini-field","speed":"ultrafast","state":"waiting","question":"用哪种土壤？","round":1,"startedAt":1150,"roundAt":1150},
-      {"id":"mound","name":"检查土堆","task":"检查土堆","backend":"claude","model":"sonnet","state":"running","activity":"读取 soil.txt","activityAt":1110,"round":1,"startedAt":1100,"roundAt":1100},
-      {"id":"petal","name":"Iris","task":"验证花瓣","backend":"codex","model":"iris-mini","effort":"high","speed":"fast","state":"running","activity":"运行 pytest","activityAt":1003,"tools":4,"tokens":123,"round":1,"startedAt":1001,"roundAt":1002},
+      {"id":"tree","name":"Oak","task":"设计土壤试验","backend":"gemini","model":"gemini-field","speed":"ultrafast","state":"waiting","question":"用哪种土壤？","asking":{"at":1151,"options":["沙土","黏土"]},"movedAt":1,"round":1,"startedAt":1150,"roundAt":1150},
+      {"id":"mound","name":"检查土堆","task":"检查土堆","backend":"claude","model":"sonnet","state":"running","activity":"读取 soil.txt","activityAt":1110,"movedAt":1,"round":1,"startedAt":1100,"roundAt":1100},
+      {"id":"petal","name":"Iris","task":"验证花瓣","backend":"codex","model":"iris-mini","effort":"high","speed":"fast","state":"running","activity":"运行 pytest","activityAt":1003,"movedAt":1,"tools":4,"tokens":123,"round":1,"startedAt":1001,"roundAt":1002},
       {"id":"water","name":"Rain","task":"观察水量","backend":"claude","state":"done","summary":"水量充足。","startedAt":900,"roundAt":900,"endedAt":960,"round":1},
       {"id":"job-pink","name":"Rose","task":"整理花期","backend":"codex","speed":"normal","state":"done","startedAt":810,"roundAt":810,"endedAt":910,"round":1,"verdict":"accepted"},
       {"id":"frond","name":"Fern","task":"修复计数","backend":"codex","speed":"normal","state":"done","summary":"修复了叶片计数。\n覆盖了空树。","tools":6,"tokens":120,"round":3,"startedAt":100,"roundAt":701,"endedAt":800,"verdict":"accepted"},

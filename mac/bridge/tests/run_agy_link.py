@@ -19,7 +19,8 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
 import agy_link as agy
 from backend import Answer, Target, Uncertain, before_write
-from sessions import Session
+from inbox import Inbox
+from sessions import QuestionView, Session
 from wire import Reject
 
 
@@ -382,6 +383,28 @@ class Tests(unittest.IsolatedAsyncioTestCase):
         await b.answer(req.id, (Answer(q.id, ("deny",), "try later"),))
         self.assertEqual(self.fake.writes[0][1]["interaction"]["permission"],
                          dict(allow=False, scope="PERMISSION_SCOPE_ONCE", userDenyInstruction="try later"))
+
+    async def test_file_fragments_describe_the_operation(self):
+        for kind, arguments, expected in (
+                ("overwrite", dict(Overwrite=True, Content="pear"), "@@ -0,0 +1,1 @@\n+pear\n"),
+                ("append", dict(Append=True, Content="pear"), "@@ -0,0 +1,1 @@\n+pear\n"),
+                ("replace", dict(Edits=[dict(Target="a", Replacement="A"), dict(Target="b", Replacement="B")]),
+                 "@@ -1,1 +1,1 @@\n-a\n+A\n@@ -1,1 +1,1 @@\n-b\n+B\n")):
+            with self.subTest(kind=kind):
+                step = deepcopy(FILE)
+                step["generic"]["args"] = dict(Path="fruit.txt", **arguments)
+                if kind == "replace":
+                    step["requestedInteraction"]["permission"]["resource"]["action"] = "edit_file"
+                req = agy._request(step, 1, TRAJ, T.cwd)
+                prompt = QuestionView(T.session_id, req).prompt
+                self.assertEqual(prompt["diff"], expected)
+                self.assertEqual(prompt.get("preview"), kind)
+
+    async def test_typed_permission_answer_denies_with_the_same_words(self):
+        b = await self.attach(COMMAND)
+        await b.answer(next(iter(b.requests)), (Answer("1", text="OK"),))
+        self.assertEqual(self.fake.writes[0][1]["interaction"]["permission"],
+                         dict(allow=False, scope="PERMISSION_SCOPE_ONCE", userDenyInstruction="OK"))
 
     async def mismatch(self, mode, step=COMMAND):
         self.fake.mode = mode
@@ -1193,6 +1216,51 @@ class Tests(unittest.IsolatedAsyncioTestCase):
             async with asyncio.timeout(3):
                 await send
         self.assertEqual(len(self.fake.writes), 1)
+
+    def inline_route(self):
+        worker = SimpleNamespace(feeds=SimpleNamespace(summary=lambda _: {}, refresh=asyncio.Event()),
+                                 engines=SimpleNamespace(waiting={}), crews=SimpleNamespace(counts=lambda _: None),
+                                 files=SimpleNamespace(device="phone"), phone=True, stop=asyncio.Event())
+        inbox = Inbox(worker)
+        inbox.live.set()
+        pane = dict(terminal_id=T.terminal_id, pane_id="p", kind="agy", unsupported=False,
+                    project="/orchard", user_title="Fruit", agent_status="idle", launch_pending=False, completion_seq=None)
+        session = inbox.sessions.for_pane(pane)
+        return worker, inbox, pane, session
+
+    async def test_polling_advertises_the_limit_after_the_turn(self):
+        self.fake.mode, self.fake.status = "poll", RUN
+        backend = await self.attach()
+        worker, inbox, pane, session = self.inline_route()
+        session.bind(backend)
+        card = inbox.published_card(T.terminal_id, pane, False)
+        self.assertNotIn("inlineLimit", card)
+        self.assertEqual(card.get("inlineLimitAfterTurn"), 64 << 20)
+        self.assertNotIn("inlineLimitAfterTurn", inbox.published_card(T.terminal_id, pane, True))
+        worker.files.device = None
+        self.assertNotIn("inlineLimitAfterTurn", inbox.card(T.terminal_id, pane))
+        worker.files.device = "phone"
+        self.fake.status = IDLE
+        await until(lambda: "files" in backend.can)
+        session.bind(backend)
+        card = inbox.published_card(T.terminal_id, pane, False)
+        self.assertEqual(card.get("inlineLimit"), 64 << 20)
+        self.assertNotIn("inlineLimitAfterTurn", card)
+        session.bind(None)
+        self.assertNotIn("inlineLimitAfterTurn", inbox.published_card(T.terminal_id, pane, False))
+
+    async def test_inline_limit_only_on_a_live_file_route(self):
+        backend = await self.attach()
+        worker, inbox, pane, session = self.inline_route()
+        self.assertNotIn("inlineLimit", inbox.published_card(T.terminal_id, pane, False))
+        session.bind(backend)
+        self.assertEqual(inbox.published_card(T.terminal_id, pane, False).get("inlineLimit"), 64 << 20)
+        self.assertNotIn("inlineLimit", inbox.published_card(T.terminal_id, pane, True))
+        worker.files.device = None
+        self.assertNotIn("inlineLimit", inbox.card(T.terminal_id, pane))
+        worker.files.device = "phone"
+        session.bind(None)
+        self.assertNotIn("inlineLimit", inbox.published_card(T.terminal_id, pane, False))
 
     async def test_media_too_large_for_stream(self):
         b = await self.attach()

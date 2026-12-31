@@ -459,7 +459,7 @@ final class ShellController: UIViewController, UIGestureRecognizerDelegate {
         if recognizer === pullsDrawer { return canPull(recognizer) }
         guard animator == nil else { return false }
         if let bar = recognizer as? UIPanGestureRecognizer, bar === pullsBar { return isPull(bar) }
-        guard let edge = recognizer as? UIScreenEdgePanGestureRecognizer else { return false }
+        guard let edge = recognizer as? UIScreenEdgePanGestureRecognizer, !app.terminals.isComposing else { return false }
         return edge.edges == .left ? route.session != nil || route.page != nil : route.stack.last == .session
     }
 

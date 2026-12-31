@@ -1,6 +1,7 @@
 """Invented stores, simulated Herdr. Run with python3 -I -B."""
 import asyncio
 from compression import zstd
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 import json
 import os
@@ -108,6 +109,39 @@ class Listing(unittest.IsolatedAsyncioTestCase):
     def claude(self, sid, *rows):
         return put(self.dirs.claude[0] / f"projects/album/{sid}.jsonl", *rows)
 
+    async def test_complete_shared_title_index(self):
+        from feed import open_feed
+        index = self.dirs.codex[0] / "session_index.jsonl"
+        readers = []
+        for sid in ("rose", "lily"):
+            codex(self.dirs, sid, self.cwd, item("UserMessage", "u", content="first"))
+            for _ in range(3):
+                f = open_feed("codex", dict(kind="id", value=sid), "", self.dirs)
+                self.addCleanup(f.close)
+                readers.append(f)
+        padding = line(dict(id="other", thread_name="x" * 2048)) * 600
+        title = line(dict(id="rose", thread_name="Middle", updated_at=3))
+        index.write_bytes(padding + title + padding + line(dict(id="rose", thread_name="older", updated_at=2))
+                          + line(dict(id="lily", thread_name="Spring", updated_at=1))
+                          + line(dict(id="rose", thread_name="unfinished", updated_at=4))[:-1])
+        original, reads = open, []
+        def opened(path, *args, **kwargs):
+            if path == index:
+                reads.append(path)
+            return original(path, *args, **kwargs)
+        with patch("io.open", opened), patch("builtins.open", opened), ThreadPoolExecutor(6) as pool:
+            def names():
+                return list(pool.map(lambda f: f.title(), readers))
+            self.assertEqual(names(), ["Middle"] * 3 + ["Spring"] * 3)
+            with self.subTest("history"):
+                self.assertEqual([r["title"] for r in (await self.page(query="middle"))["items"]], ["Middle"])
+            with self.subTest("one scan"):
+                self.assertEqual(len(reads), 1)
+            with original(index, "ab") as out:
+                out.write(b"\n")
+            self.assertEqual(names(), ["unfinished"] * 3 + ["Spring"] * 3)
+            self.assertEqual(len(reads), 2)
+
     async def test_projection_and_search(self):
         garden = self.claude("story", user("story", self.cwd, "<system-reminder>hidden</system-reminder>"),
                              user("story", self.cwd, "Begin\npears"), user("story", self.cwd, "hidden", isMeta=True),
@@ -134,7 +168,8 @@ class Listing(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([r["at"] for r in rows], [3000, 2000, 1000])
         self.assertTrue(all(r["open"] is None and r["path"] == "~/My Garden" for r in rows))
         self.assertNotIn("hidden", json.dumps(rows))
-        self.assertEqual((await self.page(query="bRIGHT PEARS garden SECOND"))["items"], rows[-1:])
+        self.assertEqual((await self.page(query="bRIGHT PEARS garden SECOND"))["items"],
+                         [dict(rows[-1], match=dict(field="first", text="Begin pears"))])
         self.assertFalse((await self.page(query="hidden"))["items"])
         self.assertFalse((await self.page(query="pears river"))["items"])
         self.assertEqual((await self.page(agent="agy", folder="My Garden"))["items"], rows[1:2])
@@ -315,6 +350,105 @@ class Listing(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("turns", row)
         self.assertIsNone((await self.page(limit=1))["after"])
 
+    async def cold_page(self, saved):
+        self.enterContext(patch.dict(os.environ, HERDR_LINK_SHARED=str(self.home / "shared")))
+        file = history.names_path(self.home)
+        file.parent.mkdir()
+        with closing(sqlite3.connect(file, autocommit=True)) as db:
+            db.execute("create table names (id text primary key, title text not null)")
+            for path, title in saved:
+                db.execute("insert into names values (?,?)", (history.name_key("claude", path, path.stem), title))
+        for i in range(80):
+            sid = f"other-{i}"
+            path = self.claude(sid, user(sid, self.cwd, sid))
+            os.utime(path, (100 + i, 100 + i))
+        index = self.view.index
+        publish, resume = index.publish, threading.Event()
+        read, opened = history.claude_log, set()
+
+        def track(path, *args, **kwargs):
+            opened.add(path.stem)
+            return read(path, *args, **kwargs)
+
+        def pause(*args):
+            publish(*args)
+            if len(index.rows) >= 40 and not resume.is_set():
+                resume.wait(4)
+
+        with patch.object(index, "publish", pause), patch.object(history, "claude_log", track):
+            try:
+                start = time.monotonic()
+                first = await self.page()
+                self.assertLess(time.monotonic() - start, 1)
+                self.assertFalse(index.complete)
+                self.assertEqual(len(first["items"]), 40)
+                self.assertIsNotNone(first["after"])
+                self.assertNotIn("other-0", opened)
+                self.assertNotIn("link-50", opened)
+                return first
+            finally:
+                resume.set()
+                await self.view.task
+
+    async def test_cold_claude_names(self):
+        old = self.claude("old", user("old", self.cwd, "Old"), dict(type="continued-in", session_id="middle"))
+        middle = self.claude("middle", user("middle", self.cwd, "Middle", continuedFromSessionId="old"))
+        prior = self.claude("prior", user("prior", self.cwd, "Prior " * 4000))
+        forward = put(self.dirs.claude[0] / 'projects/花"园/forward.jsonl', user("forward", self.cwd, "First"),
+                      dict(type="continued-in", continuedInSessionId="next"))
+        for n, path in enumerate((old, middle, prior, forward), 1):
+            os.utime(path, (n, n))
+        self.claude("last", user("last", self.cwd, "Generated", resumedFromSessionId="middle"))
+        self.claude("new", user("new", self.cwd, "Another", session_id="prior"))
+        self.claude("next", user("next", self.cwd, "After"))
+        self.claude("fork", user("fork", self.cwd, "Separate", forkedFromSessionId="prior"))
+        codex(self.dirs, "old", self.cwd, response("user", "Water"))
+        agy(self.dirs, "pond", self.cwd)
+        first = await self.cold_page([(middle, "Earlier"), (old, "Orchard"), (prior, "Garden"), (forward, "Flowers")])
+        rows = {r["last"]: r for r in first["items"]}
+        self.assertEqual(rows["Generated"]["title"], "Orchard")
+        self.assertEqual(rows["Another"]["title"], "Garden")
+        self.assertEqual(rows["After"]["title"], "Flowers")
+        self.assertEqual(rows["Separate"]["title"], "Separate")
+        self.assertEqual((rows["Water"]["agent"], rows["Water"]["title"]), ("codex", "Water"))
+        self.assertEqual(rows["白鹅"]["title"], "鹅的故事")
+        found, = (await self.page(query="Orchard"))["items"]
+        self.assertEqual(found["ref"], rows["Generated"]["ref"])
+        second = await self.page(after=first["after"])
+        self.assertFalse({r["ref"] for r in second["items"]}.intersection(r["ref"] for r in first["items"]))
+
+    async def test_cold_claude_unusable_links(self):
+        loop = self.claude("loop", user("loop", self.cwd, "Loop", continuedFromSessionId="circular"))
+        unreadable = self.claude("unreadable", user("unreadable", self.cwd, "Before"))
+        gap = self.claude("gap", user("gap", self.cwd, "Gap", continuedFromSessionId="absent"))
+        duplicate = self.claude("twice", user("twice", self.cwd, "One"))
+        copy = put(duplicate.parent.parent / "second/twice.jsonl", user("twice", self.cwd, "Two"))
+        for path in (loop, unreadable, gap, duplicate, copy):
+            os.utime(path, (1, 1))
+        for i in range(100):
+            sid = f"link-{i}"
+            parent = dict(continuedFromSessionId=f"link-{i+1}") if i < 99 else {}
+            path = self.claude(sid, user(sid, self.cwd, sid, **parent))
+            os.utime(path, (2, 2))
+        self.claude("broken", user("broken", self.cwd, "Broken", continuedFromSessionId="gap"))
+        self.claude("ambiguous", user("ambiguous", self.cwd, "Ambiguous", continuedFromSessionId="twice"))
+        self.claude("circular", user("circular", self.cwd, "Circular", continuedFromSessionId="loop"))
+        self.claude("recent", user("recent", self.cwd, "Recent", continuedFromSessionId="unreadable"))
+        self.claude("long", user("long", self.cwd, "Long", continuedFromSessionId="link-0"))
+        read = history.claude_log
+
+        def load(file, *args, **kwargs):
+            if file == unreadable:
+                raise PermissionError()
+            return read(file, *args, **kwargs)
+
+        with patch.object(history, "claude_log", load):
+            first = await self.cold_page([(loop, "Loop name"), (unreadable, "Old name"), (path, "Distant name"),
+                                          (gap, "Incomplete"), (duplicate, "Unsure")])
+        for row in first["items"][:5]:
+            self.assertEqual(row["title"], row["last"])
+        self.assertEqual({r["title"] for r in first["items"][:5]}, {"Broken", "Circular", "Recent", "Long", "Ambiguous"})
+
     async def test_codex_forks(self):
         def thread(sid, answer, **fields):
             return codex(self.dirs, sid, self.cwd, response("user", "Continue"),
@@ -476,6 +610,12 @@ class Listing(unittest.IsolatedAsyncioTestCase):
         try:
             found, = (await self.page(query="问题 水面 2567"))["items"]
             self.assertEqual(found["at"], 433)
+            index.rows = tuple(history.Conversation("claude", str(i), (self.cwd / str(i),), (str(i),),
+                               str(self.cwd), "Title", 5000-i, 1, "ß " * 20000 + "Orchard", "Done")
+                               for i in range(40))
+            hits = (await self.page(query="orchard"))["items"]
+            self.assertEqual(len(hits), 40)
+            self.assertTrue(all("Orchard" in r["match"]["text"] for r in hits))
             await asyncio.sleep(.005)
             self.assertLess(max(gaps), .015)
         finally:

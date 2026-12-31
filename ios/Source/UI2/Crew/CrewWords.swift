@@ -7,10 +7,10 @@ enum CrewWords {
         var parts: [String] = []
         if !crew.running.isEmpty { parts.append("\(crew.running.count) 个在跑") }
         if !crew.waiting.isEmpty { parts.append("\(crew.waiting.count) 个在等") }
-        let failed = crew.workers.filter { $0.state == .failed }.count
-        let done = crew.finished.count - failed
-        if done > 0 { parts.append("\(done) 个已完成") }
-        if failed > 0 { parts.append("\(failed) 个没做完") }
+        for (state, label) in [(Worker.State.failed, "没做完"), (.stopped, "已停止"), (.done, "已完成"), (.unknown, "状态未知")] {
+            let count = crew.workers.filter { $0.state == state }.count
+            if count > 0 { parts.append("\(count) 个\(label)") }
+        }
         return parts.joined(separator: "，")
     }
 
@@ -35,8 +35,10 @@ enum CrewWords {
             case .reassigned: return "已转交"
             default: return "已交回"
             }
-        case .running: return worker.verdict == .rework || worker.round > 1 ? "返工中" : nil
-        case .unknown: return nil
+        case .running:
+            if worker.verdict == .rework { return "返工中" }
+            return worker.round > 1 ? "第 \(worker.round) 轮" : nil
+        case .unknown: return "状态未知"
         }
     }
 
@@ -58,19 +60,56 @@ enum CrewWords {
         }
     }
 
-    /// The newest movement, for the second line of the strip.
+    private static func waiting(_ crew: CrewState) -> [Worker] {
+        crew.waiting.sorted { ($0.asking?.at ?? $0.movement ?? .max) < ($1.asking?.at ?? $1.movement ?? .max) }
+    }
+
+    /// The oldest open question takes precedence over recent activity.
     static func latest(_ crew: CrewState) -> String? {
-        (crew.running.max { ($0.activityAt ?? 0) < ($1.activityAt ?? 0) } ?? crew.waiting.first).map { worker in
+        let waits = waiting(crew)
+        let latest = crew.running.max { ($0.movement ?? $0.activityAt ?? 0) < ($1.movement ?? $1.activityAt ?? 0) }
+        return (waits.first { $0.question != nil } ?? waits.first ?? latest).map { worker in
             // A worker without a name is called by its whole order.
             let name = worker.name.count > 18 ? worker.name.prefix(14).trimmingCharacters(in: .whitespaces) + "…" : worker.name
             return "\(name)：\(line(worker))"
         }
     }
 
+    static func progress(_ run: CrewRun) -> String {
+        var parts = ["验收条件 \(run.criteria) 项"]
+        switch run.closed {
+        case .passed: parts.append("已通过")
+        case .blocked: parts.append("受阻")
+        case .abandoned: parts.append("已放弃")
+        default: break
+        }
+        return parts.joined(separator: "，")
+    }
+
+    static func usage(_ crew: CrewState) -> String? {
+        let tokens = crew.workers.compactMap(\.tokens)
+        guard !tokens.isEmpty else { return nil }
+        return "已记录 \(amount(tokens.reduce(0, +))) token（\(tokens.count)/\(crew.workers.count) 个）"
+    }
+
+    /// Eight digits in a row say nothing at a glance.
+    static func amount(_ count: Int) -> String {
+        if count < 10_000 { return "\(count)" }
+        let (value, unit) = count < 100_000_000 ? (Double(count) / 10_000, "万") : (Double(count) / 100_000_000, "亿")
+        return value.formatted(.number.precision(.fractionLength(0...(value < 10 ? 1 : 0))).grouping(.never).locale(Locale(identifier: "zh_CN"))) + " " + unit
+    }
+
+    static func hidden(_ all: CrewState, listed: CrewState) -> String? {
+        let count = all.workers.count - listed.workers.count
+        guard count > 0 else { return nil }
+        let failed = all.workers.filter { $0.state == .failed }.count - listed.workers.filter { $0.state == .failed }.count
+        return "已隐藏 \(count) 个" + (failed > 0 ? "，含 \(failed) 个没做完" : "")
+    }
+
     // MARK: Lists
 
     struct Group: Equatable, Identifiable {
-        enum Kind: String { case running, waiting, failed, finished }
+        enum Kind: String { case running, waiting, failed, stopped, finished, unknown }
         var kind: Kind
         var workers: [Worker]
         var id: String { kind.rawValue }
@@ -79,7 +118,9 @@ enum CrewWords {
             case .running: return "在跑"
             case .waiting: return "在等主会话"
             case .failed: return "没做完"
+            case .stopped: return "已停止"
             case .finished: return "已完成"
+            case .unknown: return "状态未知"
             }
         }
     }
@@ -88,10 +129,12 @@ enum CrewWords {
     /// that nobody has accepted yet stands above work that is settled.
     static func groups(_ crew: CrewState) -> [Group] {
         func open(_ worker: Worker) -> Int { worker.verdict == .rework ? 0 : worker.verdict == .accepted || worker.verdict == .reassigned ? 2 : 1 }
-        let done = crew.finished.filter { $0.state != .failed && $0.state != .stopped }
+        let done = crew.workers.filter { $0.state == .done }
         let sorted = done.enumerated().sorted { (open($0.element), $0.offset) < (open($1.element), $1.offset) }.map(\.element)
-        return [Group(kind: .running, workers: crew.running), Group(kind: .waiting, workers: crew.waiting),
-                Group(kind: .failed, workers: crew.finished.filter { $0.state == .failed || $0.state == .stopped }),
+        return [Group(kind: .waiting, workers: waiting(crew)), Group(kind: .running, workers: crew.running),
+                Group(kind: .unknown, workers: crew.workers.filter { $0.state == .unknown }),
+                Group(kind: .failed, workers: crew.workers.filter { $0.state == .failed }),
+                Group(kind: .stopped, workers: crew.workers.filter { $0.state == .stopped }),
                 Group(kind: .finished, workers: sorted)].filter { !$0.workers.isEmpty }
     }
 

@@ -129,19 +129,29 @@ class Ledger:
             if digest is not None and not hmac.compare_digest(stored, digest):
                 return result(nonce, "rejected", "mismatch")
             return record
-        row = self.db.execute("SELECT digest,status,code,result_id,kind FROM actions WHERE nonce=?",
+        row = self.db.execute("SELECT digest,status,code,result_id,kind,created FROM actions WHERE nonce=?",
                               (nonce,)).fetchone()
         if row is None:
             return None
-        stored, status, code, tid, kind = row
+        stored, status, code, tid, kind, created = row
         if digest is not None and not hmac.compare_digest(stored, digest):
             return result(nonce, "rejected", "mismatch")
         if status in ("pending_text", "submitting"):
             return dict(result(nonce, "pending", tid=tid), created=True)
         if status == "reserved":
             return result(nonce, "pending", tid=tid)
+        if status == "paused" and kind == "send":
+            # Older holds have only the reservation's age on the retention clock.
+            age = now() - int(code) if code else self.time() - created
+            if age > 43_200_000:
+                with self.db:
+                    self.db.execute("UPDATE actions SET status='rejected',code='expired',updated=? "
+                                    "WHERE nonce=? AND status='paused'", (self.time(), nonce))
+                return result(nonce, "rejected", "expired", tid)
         if status in ("held", "paused"):
             return result(nonce, "pending", "waiting", tid)
+        if kind == "send" and code == "restored":
+            return self.restored(nonce, tid)
         if kind in ("engine.set", "launch") and status in ("queued", "delivered"):
             saved = self.db.execute("SELECT value FROM engines WHERE nonce=?", (nonce,)).fetchone()
             if saved:
@@ -210,7 +220,8 @@ class Ledger:
             stamp = self.time()
             if stamp >= self.next_prune:
                 self.prune()
-            status, code = ("held" if action.get("when") else "reserved"), ""
+            # While held, keep the start of the send window, even across a reboot.
+            status, code = ("held", str(action["madeAt"])) if action.get("when") else ("reserved", "")
             row_target = action.get("id") or action["ref"]
             if cancel:
                 # Both outcomes commit together. Compete with dispatch on
@@ -272,25 +283,53 @@ class Ledger:
                 self.db.execute("INSERT OR REPLACE INTO engines VALUES (?,?)",
                                 (record["nonce"], json.dumps(record["engine"])))
 
-    def drop(self, nonce):
-        """The assistant had only queued this message and threw it away.
-        Only what nobody asked for is `late`: it follows a delivered result."""
+    @staticmethod
+    def restored(nonce, tid):
+        return dict(result(nonce, "unknown", "restored", tid), message="消息又回到了队列，重发前请先核对")
+
+    def drop(self, nonce, restored=False):
+        """Only an unsolicited correction is late. Its nonce may reappear in the queue."""
+        if restored:
+            self.early.pop(nonce, None)
+        if nonce in self.unflushed:
+            # Replace the buffered answer itself before maintenance can commit it.
+            if not self.db.execute("SELECT 1 FROM actions WHERE nonce=? AND kind='send'", (nonce,)).fetchone():
+                return
+            old, code, digest = self.unflushed[nonce]
+            if restored and code == "dropped":
+                record = self.restored(nonce, old.get("id"))
+            elif not restored and (old["status"] == "delivered" or code == "restored"):
+                record = result(nonce, "rejected", "dropped", old.get("id"))
+            else:
+                return
+            self.unflushed[nonce] = record, record["code"], digest
+            self.flush(record, record["code"])
+            return dict(record, late=True)
         with self.db:
-            updated = self.db.execute("UPDATE actions SET status='rejected',code='dropped',updated=? "
-                                      "WHERE nonce=? AND kind='send' AND status='delivered'", (self.time(), nonce))
-            if not updated.rowcount and (nonce in self.unflushed or self.db.execute(
-                    "SELECT 1 FROM actions WHERE nonce=? AND kind='send' AND status='reserved'", (nonce,)).fetchone()):
+            if restored:
+                updated = self.db.execute("UPDATE actions SET status='unknown',code='restored',updated=? "
+                                          "WHERE nonce=? AND kind='send' AND status='rejected' AND code='dropped'",
+                                          (self.time(), nonce))
+            else:
+                updated = self.db.execute("UPDATE actions SET status='rejected',code='dropped',updated=? "
+                                          "WHERE nonce=? AND kind='send' AND (status='delivered' OR "
+                                          "(status='unknown' AND code='restored'))", (self.time(), nonce))
+            if not restored and not updated.rowcount and self.db.execute(
+                    "SELECT 1 FROM actions WHERE nonce=? AND kind='send' AND status='reserved'", (nonce,)).fetchone():
                 # It came and went before the answer to the send. That answer must not say delivered.
                 self.early[nonce] = True
                 if len(self.early) > 64:
                     self.early.popitem(last=False)
-        return dict(self.lookup(nonce), late=True) if updated.rowcount else None
+            return dict(self.lookup(nonce), late=True) if updated.rowcount else None
 
     def dropped(self):
         """For a phone that was away when it happened."""
-        return [dict(self.lookup(n), late=True) for n, in self.db.execute(
-            "SELECT nonce FROM actions WHERE status='rejected' AND code='dropped' AND updated>? ORDER BY rowid",
+        saved = [dict(self.lookup(n), late=True) for n, in self.db.execute(
+            "SELECT nonce FROM actions WHERE ((status='rejected' AND code='dropped') OR "
+            "(status='unknown' AND code='restored')) AND updated>? ORDER BY rowid",
             (self.time() - 86_400_000,)).fetchall()]
+        return saved + [dict(record, late=True) for record, code, _ in self.unflushed.values()
+                        if code in ("dropped", "restored")]
 
     def complete(self, record, code, action):
         digest = self.digest(action)

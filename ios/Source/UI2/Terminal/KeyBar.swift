@@ -11,23 +11,25 @@ struct KeyBar: View {
     let canEdit: () -> Bool
     let press: (ControlKey) -> Void
     let type: (String) -> Void
-    /// The text, and what was in the terminal when paste was tapped.
-    let paste: (String, PasteTarget) -> Void
-    let target: () -> PasteTarget
+    /// Capture the place of a paste before asking for its text.
+    let beginPaste: () -> (String) -> Void
+    let drawer: TerminalDrawer
     /// Nil: as it suits the place. Over a conversation most of it is lists.
     @State private var showsArrows: Bool?
     @ScaledMetric(relativeTo: .subheadline) private var large: CGFloat = 15
     @ScaledMetric(relativeTo: .caption2) private var small: CGFloat = 11
     @Environment(Pane.self) private var pane
 
-    static let key: CGFloat = 46
+    nonisolated static let key: CGFloat = 46
+    nonisolated private static let gap: CGFloat = 6
     /// Height without the second row and without the keyboard.
-    static func rest(hasRail: Bool) -> CGFloat { Space.s + key + (hasRail ? 2 : Space.s) }
+    nonisolated static func rest(hasRail: Bool) -> CGFloat { Space.s + key + (hasRail ? 2 : Space.s) }
+    nonisolated static func typing(extra: Bool) -> CGFloat { rest(hasRail: false) + (extra ? key + gap : 0) }
 
     private var extra: Extra? { keyboard.holdsControl ? .control : showsArrows ?? (pane.drawer > 0 && !keyboard.isActive) ? .arrows : nil }
 
     var body: some View {
-        VStack(spacing: 6) {
+        VStack(spacing: Self.gap) {
             if let extra {
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 5) { if extra == .control { controls } else { arrows } }
@@ -43,15 +45,17 @@ struct KeyBar: View {
                 TerminalKey(label: "Tab", id: "key-tab") { press(.tab) }
                 TerminalKey(label: "Ctrl", id: "key-ctrl", lit: keyboard.holdsControl) { if canEdit() { Motion.strip.run { keyboard.holdsControl.toggle() } } }
                     .accessibilityHint("然后选一个字母")
-                Joystick(expanded: extra == .arrows && showsArrows == true, step: { if ready { press(keyboard.holdsControl ? ControlKey(rawValue: "ctrl-\($0.rawValue)") : $0) } }) {
+                Joystick(expanded: extra == .arrows, step: { if ready { press(keyboard.holdsControl ? ControlKey(rawValue: "ctrl-\($0.rawValue)") : $0) } }) {
                     Motion.strip.run { showsArrows = extra != .arrows; keyboard.holdsControl = false }
                 }
                 TerminalKey(label: "回车", symbol: "return", id: "key-enter") { press(.enter) }
                 TerminalKey(label: keyboard.isActive ? "收起键盘" : "键盘", symbol: keyboard.isActive ? "keyboard.chevron.compact.down" : "keyboard",
-                            id: "terminalKeyboard", isLocal: true) { keyboard.toggle() }
+                            id: "terminalKeyboard", isLocal: true) { if canEdit() { keyboard.toggle() } }
             }
         }
         .environment(\.terminalReady, ready)
+        // The automatic second row goes away as soon as a keyboard appears.
+        .onChange(of: keyboard.holdsControl || showsArrows == true, initial: true) { _, extra in drawer.extra = extra }
         .padding(.horizontal, Space.s).padding(.top, Space.s)
         // On one line with the corner of the rail.
         .padding(.bottom, pane.rail == nil || pane.keyboard > 0 ? Space.s : 2)
@@ -63,7 +67,7 @@ struct KeyBar: View {
             TerminalKey(label: key.label, symbol: "arrow.\(key.rawValue)", id: "key-\(key.rawValue)", repeats: true) { press(key) }.frame(width: 54)
         }
         TerminalKey(label: "Shift+Tab", text: "⇧Tab", id: "key-shift-tab") { press(.backtab) }.frame(width: 66)
-        PasteKey(paste: paste, target: { canEdit() ? target() : nil }).frame(width: 54, height: Self.key)
+        PasteKey(begin: { canEdit() ? beginPaste() : nil }).frame(width: 54, height: Self.key)
         if agent == .codex {
             TerminalKey(label: ControlKey.shiftLeft.label, text: "⇧←", id: "key-shift-left") { press(.shiftLeft) }.frame(width: 60)
             TerminalKey(label: ControlKey.shiftRight.label, text: "⇧→", id: "key-shift-right") { press(.shiftRight) }.frame(width: 60)
@@ -95,17 +99,15 @@ struct KeyBar: View {
 
 /// The paste button of the system. With any other one iOS asks for permission every time.
 private struct PasteKey: UIViewRepresentable {
-    let paste: (String, PasteTarget) -> Void
-    let target: () -> PasteTarget?
+    let begin: () -> ((String) -> Void)?
 
     final class Target: UIView {
-        var paste: ((String, PasteTarget) -> Void)?
-        var target: (() -> PasteTarget?)?
+        var begin: (() -> ((String) -> Void)?)?
         override func paste(itemProviders: [NSItemProvider]) {
-            guard let provider = itemProviders.first(where: { $0.canLoadObject(ofClass: String.self) }), let target = target?() else { return }
+            guard let provider = itemProviders.first(where: { $0.canLoadObject(ofClass: String.self) }), let paste = begin?() else { return }
             // Loading takes a moment. The terminal or its program may be another one by then.
-            _ = provider.loadObject(ofClass: String.self) { [weak self] text, _ in
-                if let text { DispatchQueue.main.async { self?.paste?(text, target) } }
+            _ = provider.loadObject(ofClass: String.self) { text, _ in
+                if let text { DispatchQueue.main.async { paste(text) } }
             }
         }
     }
@@ -127,7 +129,7 @@ private struct PasteKey: UIViewRepresentable {
         return view
     }
 
-    func updateUIView(_ view: Target, context: Context) { view.paste = paste; view.target = target }
+    func updateUIView(_ view: Target, context: Context) { view.begin = begin }
 }
 
 /// What Ctrl with a letter does in the program of a session. Other letters come
@@ -272,7 +274,7 @@ private struct Joystick: View {
         .onChange(of: isHeld) { _, held in if !held, run != nil { cancelled() } }
         .accessibilityElement()
         .accessibilityLabel("方向键")
-        .accessibilityHint("按住拖动，或轻点展开更多按键")
+        .accessibilityHint(expanded ? "按住拖动，或轻点收起更多按键" : "按住拖动，或轻点展开更多按键")
         .accessibilityAddTraits(.isButton)
         .accessibilityAction { toggle() }
         .accessibilityIdentifier("joystick")

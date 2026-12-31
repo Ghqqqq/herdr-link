@@ -13,7 +13,7 @@ TERMINAL = re.compile(r"term_[A-Za-z0-9_-]{1,96}")
 FOCUSED = "@focused"
 NONCE = re.compile(r"[A-Za-z0-9_-]{8,64}")
 AGENTS = {"codex": "Codex", "claude": "Claude Code", "agy": "Antigravity", "shell": "终端"}
-ACTIONS = {"send", "send.cancel", "answer", "launch", "rename", "stop", "close", "engine.set", "look.set"}
+ACTIONS = {"send", "send.cancel", "answer", "launch", "rename", "stop", "close", "engine.set", "look.set", "folders.make"}
 LOOK_ITEMS = ("wallpaper", "strength", "sky", "icon")
 LOOK_DEFAULTS = {f"{agent}.{part}" for agent in ("claude", "codex", "agy")
                  for part in ("model", "effort", "access")}
@@ -23,9 +23,13 @@ MESSAGES = {
     "stale": "页面已变化，请查看最新内容。",
     "replaced": "已被新的模型或思考深度选择替代。",
     "folder_gone": "原来的文件夹已不存在，无法接着聊。",
+    "denied": "无法访问这个文件夹，请在 Mac 上检查权限。",
+    "waiting": "还在等 Mac 打开文件夹，请稍后再试。",
+    "exists": "这里已有同名项目。",
     "open": "这个会话已经打开。",
     "changed": "终端中的助手或会话已变化，未发送。",
     "draft": "输入框里已有文字，请在终端中查看，未发送。",
+    "paste_unverified": "没能核对粘贴的长文，没有按回车。重发前请先在 Mac 上查看输入框。",
     "busy": "会话正忙，请稍后查看。",
     "prompt_pending": "有待处理的请求，请先查看。",
     "prompt_changed": "请求已变化，请查看最新内容。",
@@ -109,6 +113,12 @@ def action(message):
     data = dict(type=kind, nonce=nonce(message.get("nonce")))
     if kind == "send.cancel":
         return dict(data, ref="@cancel", target=nonce(message.get("target")))
+    if kind == "folders.make":
+        name = message.get("name")
+        require(isinstance(name, str) and all(unicodedata.category(ch) not in ("Cc", "Cs") for ch in name))
+        name = name.strip()
+        require(1 <= len(name.encode()) <= 255 and not name.startswith(".") and "/" not in name and ":" not in name)
+        return dict(data, ref=token(message.get("ref")), name=name)
     if kind == "launch" and "folder" in message:
         require(not message.keys() & {"ref", "path", "folderKey", "resume", "reopen"})
         data["folder"] = token(message["folder"])
@@ -196,6 +206,9 @@ def action(message):
         require(title and title != "Herdr · 首页")
         require(len(title) <= 64, "too_long")
         data["title"] = title
+        if "agent" in message or "key" in message:
+            require(isinstance(message.get("agent"), str) and message["agent"] in AGENTS)
+            data.update(agent=message["agent"], key=token(message.get("key")))
     elif kind == "close":
         require(isinstance(message.get("agent"), str) and message["agent"] in AGENTS)
         require(type(message.get("working")) is bool)
@@ -234,7 +247,7 @@ def _send_preview(nonce, tid, code):
 
 
 def result(nonce, status, code="", tid=None, *, kind=None, screen=None, draft=None, can_close=False, engine=None,
-           agent=None):
+           agent=None, draft_read_only=False):
     record = dict(type="result", nonce=nonce, status=status, code=code,
                   message=MESSAGES.get(code, ""))
     if kind == "send" and status == "delivered" and code in ("turn", "queue", "new"):
@@ -252,6 +265,10 @@ def result(nonce, status, code="", tid=None, *, kind=None, screen=None, draft=No
         preview = _send_preview(nonce, tid, code)
         if draft is not None:
             preview["draft"] = draft
+            if draft_read_only:
+                preview["draftReadOnly"] = True
+            else:
+                preview.pop("draftReadOnly", None)
         if screen is not None:
             preview["screen"] = screen
             if can_close and code == "prompt_pending":
@@ -275,6 +292,8 @@ def result(nonce, status, code="", tid=None, *, kind=None, screen=None, draft=No
         record["message"] = "Mac 的输入框里还有没发的字，没有关闭。"
     if kind == "close" and code == "changed":
         record["message"] = "终端里的助手或会话已经变了，没有关闭。"
+    if kind == "rename" and code == "changed":
+        record["message"] = "终端里的助手或会话已经变了，没有保存对话名称。"
     if tid:
         record["id"] = tid
     if status == "delivered" and code == "busy":
@@ -283,6 +302,11 @@ def result(nonce, status, code="", tid=None, *, kind=None, screen=None, draft=No
         record["message"] = "发送结果未确认，文字可能还在输入框里，请在终端中查看。"
         if kind == "send" and code == "draft" and "draft" in record:
             record["message"] = "未能核对粘贴的文字，没有按回车。请在终端中查看输入框。"
+        if code in ("paste_unverified", "paste_unreadable"):
+            record.update(code="draft" if code == "paste_unverified" else "unavailable",
+                          message=MESSAGES["paste_unverified"])
+    if status == "unknown" and kind == "folders.make":
+        record["message"] = "无法确认文件夹是否已创建，请在 Mac 上查看。"
     # The ledger reconstructs results from their internal code, including after reconnect.
     if kind == "launch" and status == "delivered" and code.startswith("reopened."):
         record.update(code="", key=code.removeprefix("reopened."))

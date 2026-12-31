@@ -22,7 +22,7 @@ struct PageProblem: Equatable {
     static let crashed = PageProblem(kind: .crashed, text: "网页停止了，它可能用了太多内存。", remedy: .retry)
 
     static func silent(_ port: UInt16) -> PageProblem {
-        PageProblem(kind: .silent(port), text: "Mac 的 \(port) 端口上没有网页在运行。", remedy: .retry)
+        PageProblem(kind: .silent(port), text: "Mac 的 \(port) 端口上没有网页在运行，正在等它启动。", remedy: .retry)
     }
 
     static func taken(_ port: UInt16) -> PageProblem {

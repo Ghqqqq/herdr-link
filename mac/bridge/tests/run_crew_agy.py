@@ -209,6 +209,11 @@ class TestAgy(unittest.TestCase):
         self.assertEqual(w["job-worker0"]["task"], "reviewer")
         self.assertEqual(w["job-worker0"]["activity"], "运行 pytest")
         self.assertEqual(w["job-worker0"]["activityAt"], T+2000)
+        self.assertEqual(w["job-worker1"]["activity"], "排队中")
+        self.assertNotIn("movedAt", w["job-worker1"])
+        jobs[1]["status"] = "running"
+        save(self.folder, *jobs)
+        w = {x["id"]: x for x in self.reader.poll()["workers"]}
         self.assertEqual(len(w["job-worker1"]["activity"]), 160)
         self.assertEqual(len(w["job-worker2"]["question"]), 500)
         self.assertEqual(len(w["job-worker3"]["summary"]), 300)

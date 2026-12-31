@@ -2,6 +2,12 @@ import SwiftUI
 
 /// Every sentence that more than one screen needs. Pure functions, tested.
 enum Words {
+    static func macBuild(_ build: MacBuild, newest: Int) -> String {
+        let older = "版本较旧，在那台 Mac 上更新后功能才齐"
+        if build == .legacy { return older }
+        return "Herdr Link \(build.version)" + (build.number < newest ? " · " + older : "")
+    }
+
     static func agent(_ kind: AgentKind) -> String {
         switch kind {
         case .codex: return "Codex"
@@ -13,19 +19,22 @@ enum Words {
 
     /// “Claude Code 在 lumen”
     static func place(_ card: SessionCard) -> String {
-        if card.unsupportedAgent == true { return card.folder.isEmpty ? "只能在终端里用" : "在 \(card.folder)，只能在终端里用" }
-        if card.agent == .shell { return card.folder.isEmpty ? "终端" : "在 \(card.folder)" }
-        return card.folder.isEmpty ? agent(card.agent) : "\(agent(card.agent)) 在 \(card.folder)"
+        if card.unsupportedAgent == true { return card.folder.isEmpty ? "只能在终端里用" : "\(at(card.folder))，只能在终端里用" }
+        if card.agent == .shell { return card.folder.isEmpty ? "终端" : at(card.folder) }
+        return card.folder.isEmpty ? agent(card.agent) : "\(agent(card.agent)) \(at(card.folder))"
     }
+
+    /// “~” is a word of the shell.
+    static func at(_ folder: String) -> String { folder == "~" || folder == "主目录" ? "在主目录" : "在 \(folder)" }
 
     /// Where only one session is on the screen: with several Macs also on which one.
     static func whole(_ card: SessionCard) -> String { [place(card), card.mac].compactMap { $0 }.joined(separator: "，") }
 
     static func state(_ card: SessionCard) -> String {
-        if card.state == .done || card.state == .idle, let outcome = card.outcome {
+        if card.state == .done || card.state == .idle || card.mainTrouble, let outcome = card.outcome {
             switch outcome {
-            case .failed: return "出错了"
-            case .limit: return "额度用完了"
+            case .failed: return card.mainTrouble ? "没做完" : "出错了"
+            case .limit: return card.quotaSpent ? "额度用完了" : "请求受限"
             case .stopped: return "已停止"
             }
         }
@@ -52,6 +61,10 @@ enum Words {
         return card.state == .working ? card.activity : card.preview
     }
 
+    static func terminalQuestion(_ card: SessionCard) -> String {
+        card.hasOptionalQuestion ? "可稍后答，请到终端查看。" : "它在等你，要到终端里处理。"
+    }
+
     static func background(_ count: Int) -> String { "后台还有 \(count) 个任务" }
 
     /// A session whose message did not arrive, or may not have.
@@ -67,8 +80,8 @@ enum Words {
         var parts: [String] = []
         if counts.running > 0 { parts.append("\(counts.running) 个 worker 在跑") }
         if counts.waiting > 0 { parts.append(parts.isEmpty ? "\(counts.waiting) 个 worker 在等主会话" : "\(counts.waiting) 个在等主会话") }
-        if parts.isEmpty { parts.append("\(counts.done + counts.failed) 个 worker 已完成") }
-        else if counts.failed > 0 { parts.append("\(counts.failed) 个没做完") }
+        if parts.isEmpty, counts.done > 0 { parts.append("\(counts.done) 个 worker 已完成") }
+        if counts.failed > 0 { parts.append(parts.isEmpty ? "\(counts.failed) 个 worker 没做完" : "\(counts.failed) 个没做完") }
         return parts.joined(separator: "，")
     }
 
@@ -128,10 +141,13 @@ struct ElapsedText: View {
     var frozen: Date? = nil
     /// “已用 ”, “等了 ”. The first minute always reads “刚刚”.
     var prefix = ""
+    var movedAt: Int64?
 
-    private func words(_ end: Int64) -> String {
-        if end - start < 60_000 { return "刚刚" }
-        return prefix + Words.elapsed(from: start, to: end)
+    func words(_ end: Int64) -> String {
+        let elapsed = end - start < 60_000 ? "刚刚" : prefix + Words.elapsed(from: start, to: end)
+        guard let movedAt, movedAt <= end else { return elapsed }
+        if end - movedAt < 60_000 { return end - start < 60_000 ? elapsed : elapsed + " · 刚有动作" }
+        return elapsed + " · " + Words.elapsed(from: movedAt, to: end) + "前有动作"
     }
 
     var body: some View {

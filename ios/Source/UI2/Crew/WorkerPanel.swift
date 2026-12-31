@@ -48,7 +48,7 @@ struct WorkerPanel: View {
     @Environment(AppModel.self) private var app
     @Environment(\.dynamicTypeSize) private var type
     @State private var detail: WorkerDetail?
-    @State private var detailRound: Int?
+    @State private var detailKey: Source?
     @State private var problem: String?
     @State private var waits = false
     @State private var showsLog = false
@@ -57,26 +57,38 @@ struct WorkerPanel: View {
 
     private static let few = 12
     private var worker: Worker? { chat.crew?.workers.first { $0.id == id } }
+    private var offset: Int64 { app.store.of(chat.id).clockOffset }
+    private var source: Source {
+        Source(id: id, gen: chat.request.gen, run: chat.crew?.run?.startedAt, started: worker?.startedAt,
+               round: worker?.round, roundAt: worker?.roundAt)
+    }
 
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 22) {
                 if let worker { head(worker) }
-                if let detail, detailRound == worker?.round { content(detail) }
-                else if let problem {
+                if let detail, detailKey == source {
+                    if problem != nil || chat.isStale {
+                        Text("记录还没更新，显示上次收到的内容。").role(.note).foregroundStyle(Tone.dim)
+                        if !chat.isStale, worker?.state != .running {
+                            Button("再试一次") { Task { await load() } }.buttonStyle(.pill(.raised))
+                        }
+                    }
+                    content(detail)
+                } else if let problem, detailKey == source {
                     VStack(alignment: .leading, spacing: Space.m) {
                         Text(problem).role(.live).foregroundStyle(Tone.dim)
                         Button("再试一次") { Task { await load() } }.buttonStyle(.pill(.raised))
                     }
-                } else if waits { Text("正在取它的记录").role(.live).foregroundStyle(Tone.dim) }
+                } else if waits { Text(chat.isStale ? "连上后再取记录" : "正在取它的记录").role(.live).foregroundStyle(Tone.dim) }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding(.bottom, Space.xl)
         }
         .scrollBounceBehavior(.basedOnSize)
         .scrollIndicators(.hidden)
-        .task(id: TaskKey(id: id, state: worker?.state, round: worker?.round, isBehind: app.isBehind)) {
-            guard !app.isBehind else { return }
+        .task(id: TaskKey(source: source, state: worker?.state, paused: app.isBehind || chat.isStale)) {
+            guard !app.isBehind, !chat.isStale else { return }
             // Follows a running worker calmly, not with every line it writes.
             repeat {
                 await load()
@@ -86,7 +98,14 @@ struct WorkerPanel: View {
         .task { try? await Task.sleep(for: .milliseconds(400)); waits = true }
     }
 
-    private struct TaskKey: Equatable { var id: String; var state: Worker.State?; var round: Int?; var isBehind: Bool }
+    private struct Source: Equatable {
+        var id: String
+        var gen: String?
+        var run, started: Int64?
+        var round: Int?
+        var roundAt: Int64?
+    }
+    private struct TaskKey: Equatable { var source: Source; var state: Worker.State?; var paused: Bool }
 
     // MARK: Head
 
@@ -97,9 +116,13 @@ struct WorkerPanel: View {
                 VStack(alignment: .leading, spacing: 3) {
                     if worker.task != worker.name { Text(worker.task).role(.name).foregroundStyle(Tone.ink).fixedSize(horizontal: false, vertical: true) }
                     HStack(spacing: 0) {
-                        Text((CrewWords.state(worker) ?? "在跑") + "，").foregroundStyle(worker.state == .failed ? Tone.bad : Tone.dim)
+                        if let state = CrewWords.state(worker), worker.state != .running || worker.verdict == .rework {
+                            Text(state).foregroundStyle(worker.state == .failed ? Tone.bad : Tone.dim).padding(.trailing, Space.s)
+                        }
                         if let end = worker.endedAt { Text("用时 " + Words.elapsed(from: worker.roundAt, to: end)) }
-                        else { ElapsedText(start: worker.roundAt, frozen: app.frozenAt, prefix: "已用 ") }
+                        else if worker.state == .running || worker.state == .waiting {
+                            ElapsedText(start: worker.roundAt + offset, frozen: app.frozenAt, prefix: "已用 ", movedAt: worker.movement.map { $0 + offset })
+                        }
                     }.role(.live).monospacedDigit().foregroundStyle(Tone.dim)
                     Text(Self.facts(worker)).role(.note).monospacedDigit().foregroundStyle(Tone.quiet)
                 }
@@ -113,6 +136,12 @@ struct WorkerPanel: View {
             if worker.state == .waiting {
                 VStack(alignment: .leading, spacing: Space.xs) {
                     if let question = worker.question { Text(LinkWords.text(question)).role(.said).foregroundStyle(Tone.ink).fixedSize(horizontal: false, vertical: true) }
+                    if let options = worker.asking?.options, !options.isEmpty {
+                        Text(LinkWords.text(options.joined(separator: " / "))).role(.live).foregroundStyle(Tone.dim)
+                    }
+                    if let end = worker.asking?.expiresAt, (1...253_402_300_799_999).contains(end) {
+                        Text("截止 " + Words.stamp(end + offset)).role(.note).monospacedDigit().foregroundStyle(Tone.dim)
+                    }
                     Text("由主会话回答，不需要你处理。").role(.note).foregroundStyle(Tone.dim)
                 }
                 .padding(.leading, 14).overlay(alignment: .leading) { Capsule().fill(Tone.raised).frame(width: 3) }
@@ -125,7 +154,14 @@ struct WorkerPanel: View {
         var parts: [String] = []
         if worker.round > 1 { parts.append("第 \(worker.round) 轮") }
         parts += [worker.model ?? (worker.backend == .claude ? "Claude" : nil), worker.effort].compactMap { $0 }
+        switch worker.speed {
+        case .normal: parts.append("常速")
+        case .fast: parts.append("快速")
+        case .ultrafast: parts.append("极速")
+        default: break
+        }
         if let tools = worker.tools, tools > 0 { parts.append("\(tools) 步") }
+        if let tokens = worker.tokens { parts.append("\(CrewWords.amount(tokens)) token") }
         return parts.joined(separator: "，")
     }
 
@@ -154,8 +190,9 @@ struct WorkerPanel: View {
                 }
             }
         }
-        if !detail.log.isEmpty { part("最近动作") { log(detail.log) } }
-        else if detail.report == nil { Text("没有记录").role(.live).foregroundStyle(Tone.dim) }
+        let entries = Self.entries(detail.log, for: worker)
+        if !entries.isEmpty { part("最近动作") { log(entries) } }
+        else if worker?.question == nil, detail.report == nil { Text("没有记录").role(.live).foregroundStyle(Tone.dim) }
     }
 
     static func checks(_ report: WorkerDetail.Report) -> String {
@@ -190,10 +227,18 @@ struct WorkerPanel: View {
         .frame(minHeight: 32).accessibilityElement(children: .combine)
     }
 
+    static func entries(_ entries: [WorkerDetail.Entry], for worker: Worker?) -> [WorkerDetail.Entry] {
+        // Only the open question stands above already. The same words may
+        // have been asked in earlier rounds.
+        guard worker?.state == .waiting, let question = worker?.question,
+              let index = entries.lastIndex(where: { $0.kind == .question && $0.resolution == nil && $0.text == question }) else { return entries }
+        var result = entries
+        result.remove(at: index)
+        return result
+    }
+
     private func log(_ entries: [WorkerDetail.Entry]) -> some View {
-        // The open question stands above already.
-        let open = worker?.state == .waiting ? worker?.question : nil
-        let newest = Array(entries.enumerated().reversed()).filter { !($0.element.kind == .question && $0.element.text == open) }
+        let newest = Array(entries.enumerated().reversed())
         let shown = showsLog ? newest : Array(newest.prefix(Self.few))
         return LazyVStack(alignment: .leading, spacing: 0) {
             ForEach(shown, id: \.offset) { offset, entry in line(entry, key: "\(entry.at)-\(offset)") }
@@ -207,8 +252,8 @@ struct WorkerPanel: View {
     /// Two lines of a command say what it is. A tap shows all of it.
     private func line(_ entry: WorkerDetail.Entry, key: String) -> some View {
         let isCode = entry.kind == .command
-        let round = entry.kind == .report ? entry.round.map { "第 \($0) 轮报告：" } ?? "" : ""
-        let text = round + PathWords.home(entry.text)
+        let prefix = Self.prefix(entry)
+        let text = prefix + PathWords.home(entry.text)
         return Button { if open.remove(key) == nil { open.insert(key) } } label: {
             HStack(alignment: .firstTextBaseline, spacing: Space.s) {
                 Image(systemName: Self.symbol(entry.kind)).font(.system(.footnote, weight: .medium)).foregroundStyle(Tone.quiet).frame(minWidth: 20)
@@ -226,7 +271,16 @@ struct WorkerPanel: View {
             .padding(.vertical, 7)
         }
         .buttonStyle(.fade)
-        .accessibilityElement(children: .ignore).accessibilityLabel("\(Self.name(entry.kind))：\(round)\(entry.text)，\(Words.stamp(entry.at))")
+        .accessibilityElement(children: .ignore).accessibilityLabel("\(Self.name(entry.kind))：\(prefix)\(entry.text)，\(Words.stamp(entry.at))")
+    }
+
+    static func prefix(_ entry: WorkerDetail.Entry) -> String {
+        if entry.kind == .report, let round = entry.round { return "第 \(round) 轮报告：" }
+        if entry.kind == .question {
+            if entry.resolution == "answered" { return "已回答：" }
+            if entry.resolution == "expired" { return "已超时：" }
+        }
+        return ""
     }
 
     private func part<Content: View>(_ title: String, @ViewBuilder content: () -> Content) -> some View {
@@ -263,18 +317,24 @@ struct WorkerPanel: View {
     }
 
     private func load() async {
-        let round = worker?.round
+        let key = source
+        let held = detailKey == key ? detail : nil
         do {
-            let result = try await chat.workerDetail(id)
-            guard !Task.isCancelled, round == worker?.round else { return }
-            detail = result
-            detailRound = round
-            problem = nil
+            let result = try await chat.workerDetail(id, since: held)
+            guard !Task.isCancelled, key == source else { return }
+            if result.logRev == nil || held?.logRev != result.logRev {
+                detail = result
+                detailKey = key
+            }
+            if problem != nil { problem = nil }
         } catch is CancellationError {
         } catch {
-            if !Task.isCancelled, round == worker?.round, detail == nil || detailRound != round {
-                problem = error.localizedDescription
+            guard !Task.isCancelled, key == source else { return }
+            if detailKey != key {
+                detail = nil
+                detailKey = key
             }
+            if problem != error.localizedDescription { problem = error.localizedDescription }
         }
     }
 }

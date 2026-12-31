@@ -308,9 +308,11 @@ function refused($, m, sent, why) {
 async function enter($, m, sent) {
   try {
     const result = await $.prompt.submit({text: m.text, asUser: true, wait: false})
-    // Another mod can have changed the words. They have arrived all the same.
-    if (result.drop === undefined) confirm($, m, sent)
-    else refused($, m, sent, result.drop)
+    // A drop never entered, whatever its reason says. Other mods and hooks can have changed
+    // the words or put something beside them. They have arrived all the same.
+    if (typeof result?.drop === 'string') refused($, m, sent, result.drop)
+    else if (typeof result?.text === 'string' || echoes.has(m.nonce)) confirm($, m, sent)
+    else confirm($, m, sent, 'unknown')  // neither: a newer Claude says it in another way
   } catch { confirm($, m, sent, 'unknown') }
   if (waiting.get(m.nonce) === sent) waiting.delete(m.nonce)
   publish($)
@@ -323,9 +325,9 @@ function entering(message) {
   const open = [...waiting.values()].filter(s => !echoes.has(s.nonce))
   // Claude wraps one that joins a turn in words of its own. A short one can
   // stand inside of a longer one, so the longest that fits is meant.
+  // Words that fit nowhere are somebody else's.
   return open.find(s => plain(s.text) === text) ||
-    open.filter(s => text.includes(plain(s.text))).sort((a, b) => b.text.length - a.text.length)[0] ||
-    (open.length === 1 ? open[0] : undefined)
+    open.filter(s => text.includes(plain(s.text))).sort((a, b) => b.text.length - a.text.length)[0]
 }
 
 // Only the loop that owns the helper takes a failed read for its end. One made
@@ -418,7 +420,8 @@ async function loadCommands($, token) {
         list.some(x => !x || typeof x !== 'object' || typeof x.name !== 'string')) return
     const names = [...new Set(list.filter(x => x.source === 'builtin').map(x => x.name))]
     if (!names.length) return
-    commands = names
+    // Optional metadata must fit alongside a full permission request.
+    if (names.length <= 256 && names.every(name => name && name.length <= 128)) commands = names
     engine = ['model', 'effort'].every(name => names.includes(name))
     publish($)
   } catch {}

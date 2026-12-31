@@ -28,6 +28,8 @@ struct OutgoingItem: Codable, Equatable {
     var awaitingRecipient: Bool?
     var needsAdoption: Bool?
     var title: String?
+    /// A returned answer can be edited, but cannot be retried as an ordinary message.
+    var draftRequest: Prompt.ID?
     // A resolved recipient can be used for recovery, but a replay of a
     // previously attempted nonce must retain the exact original payload.
     var replayKey: String?
@@ -72,9 +74,20 @@ struct OutgoingItem: Codable, Equatable {
     var recipient: DraftRecipient {
         var owner = DraftRecipient(agent: agent, key: key, title: title)
         owner.afterClear = afterClear
-        if needsAdoption == true { owner.mixed = true }
+        owner.request = draftRequest
+        owner.awaitingFirstCard = awaitingRecipient
+        if needsAdoption == true, draftRequest == nil { owner.mixed = true }
         if isUncertain { owner.isUncertain = true }
         return owner
+    }
+
+    static func unsent(_ text: String, in id: SessionID, for owner: DraftRecipient,
+                       nonce: String = UUID().uuidString, at time: Int64) -> Self {
+        // 3.5.0 ignores draftRequest. Its adoption guard still allows editing, never a direct retry.
+        Self(id: id, nonce: nonce, text: text, mode: .submit, madeAt: time,
+             delivery: owner.isUncertain == true ? .unknown : .failed("这条消息没有发出去"),
+             agent: owner.agent, key: owner.key, awaitingRecipient: owner.awaitingFirstCard,
+             needsAdoption: owner.request == nil ? owner.mixed : true, title: owner.title, draftRequest: owner.request, afterClear: owner.afterClear)
     }
 
     var message: PhoneMessage {
@@ -119,7 +132,9 @@ struct OutgoingItem: Codable, Equatable {
     var active: Bool { isLaunch != true && isNoticeReply != true && (delivery == .queued || delivery == .sending) }
 
     // Even after the assistant reports a discard, its record takes precedence.
-    var awaitsRecord: Bool { delivery == .delivered || deliveredAt != nil && ["dropped", Self.unsureRecall].contains(deliveryCode ?? "") }
+    var awaitsRecord: Bool {
+        delivery == .delivered || deliveryCode == "restored" || deliveryCode == "dropped" || deliveredAt != nil && deliveryCode == Self.unsureRecall
+    }
     /// The connection broke while it was being taken out of the queue.
     static let unsureRecall = "recall"
 
@@ -229,6 +244,7 @@ struct PendingClear: Codable, Equatable {
     var from: DraftRecipient
     var successor: DraftRecipient?
     var deadline: Int64?
+    var needsFreshCard: Bool?
 }
 
 /// Settled workers that the user took out of the list of one conversation. They
@@ -246,7 +262,11 @@ struct ClearedCrew: Codable, Equatable {
     /// Conversations that are remembered, the latest ones.
     static let most = 40
     var workers: [String: Mark] = [:]
+    /// How many of the failures that the Mac counts are hidden ones. Fewer than there are marks once one of them works again.
+    var failed: Int?
     var at: Int64
+
+    var hiddenFailures: Int { min(failed ?? .max, workers.values.filter { $0.outcome == .failed }.count) }
 
     func hides(_ worker: Worker) -> Bool {
         guard worker.isSettled, let mark = workers[worker.id] else { return false }
@@ -263,6 +283,7 @@ struct ClearedCrew: Codable, Equatable {
         for worker in settled where worker.isSettled {
             workers[worker.id] = Mark(round: worker.round, endedAt: worker.endedAt, isDone: worker.state == .done, state: worker.state)
         }
+        failed = nil
         at = now
     }
 }
@@ -281,6 +302,7 @@ struct Landed: Codable, Equatable {
 /// How far the queue of an assistant is. A turn ends and the next one takes the first message: the card at rest, the
 /// record of that message and the working card tell of one and the same step, in any order and not always all of them.
 struct QueueStep: Codable, Equatable {
+    var owner: DraftRecipient?
     /// The last end before the turn that the queue stands behind.
     var end: String?
     /// Who goes with the next turn, once this one is over.
@@ -492,6 +514,28 @@ struct PhoneRecord: Codable {
         recipients?[id] = isEmpty ? nil : recipient
     }
 
+    /// Automatic returns never join the editor, even when the two texts are identical.
+    /// A marked range or a file still being read can occupy a visually empty editor.
+    mutating func keepUnsent(_ item: OutgoingItem, busy: Bool) -> OutgoingItem? {
+        let id = item.id, owner = item.recipient
+        guard !item.text.isEmpty || item.files?.isEmpty == false else { return nil }
+        if !busy, drafts[id, default: ""].isEmpty, !hasFiles(id), returned?[id]?.isEmpty != false,
+           recipients?[id] == nil || recipients?[id] == owner {
+            setDraft(item.text, in: id, for: owner)
+            if let files = item.files { attach(files, to: id, for: owner) }
+            return nil
+        }
+        // A late launch correction can follow the exact record of the first message.
+        guard item.nonceEcho != true else { return nil }
+        outbox.append(item)
+        if let files = item.files {
+            if sent == nil { sent = [:] }
+            sent?[item.nonce] = SentFiles(id: id, files: files)
+        }
+        return item
+    }
+
+    /// Only explicit edits, including a withdrawal, may combine with an existing draft.
     mutating func returnText(_ text: String, in id: SessionID, for recipient: DraftRecipient?, composing: Bool) {
         guard !text.isEmpty else { return }
         if composing {
@@ -516,7 +560,8 @@ struct PhoneRecord: Codable {
     }
 
     mutating func moveReopened(from old: SessionID, to id: SessionID, oldKey: String,
-                               key: String, composing: Bool) -> [OutgoingItem] {
+                               key: String, busy: Bool, at time: Int64) -> [OutgoingItem] {
+        var moved: [OutgoingItem] = []
         func matches(_ owner: DraftRecipient?) -> Bool {
             owner?.agent == .claude && owner?.key == oldKey && owner?.mixed != true
         }
@@ -526,23 +571,25 @@ struct PhoneRecord: Codable {
                 recipients?[id] = owner
             } else {
                 let text = drafts.removeValue(forKey: old) ?? ""
-                let files = attached?.removeValue(forKey: old) ?? []
+                var item = OutgoingItem.unsent(text, in: id, for: owner, at: time)
+                item.files = attached?.removeValue(forKey: old)
                 recipients?[old] = nil
-                returnText(text, in: id, for: owner, composing: composing)
-                attach(files, to: id, for: owner)
+                if let row = keepUnsent(item, busy: busy) { moved.append(row) }
             }
         }
         if let deferred = returned?[old] {
-            let moved = deferred.compactMap { draft -> ReturnedDraft? in
-                guard matches(draft.recipient) else { return nil }
-                var copy = draft
-                copy.recipient?.key = key
-                return copy
-            }
             returned?[old]?.removeAll { matches($0.recipient) }
-            returned?[id, default: []].append(contentsOf: moved)
+            for draft in deferred where matches(draft.recipient) {
+                guard var owner = draft.recipient else { continue }
+                owner.key = key
+                if old == id {
+                    returned?[id, default: []].append(ReturnedDraft(text: draft.text, recipient: owner))
+                } else {
+                    let item = OutgoingItem.unsent(draft.text, in: id, for: owner, at: time)
+                    if let row = keepUnsent(item, busy: busy) { moved.append(row) }
+                }
+            }
         }
-        var moved: [OutgoingItem] = []
         for i in outbox.indices where outbox[i].id == old && matches(outbox[i].recipient)
             && outbox[i].isLaunch != true && !outbox[i].isUncertain {
             if outbox[i].attemptedAt != nil {
@@ -595,6 +642,7 @@ struct InboxCache: Codable {
     /// The newest old conversations.
     var history: [PastChat]?
     var abilities: Set<String>?
+    var macBuild: MacBuild?
     var look: MacLook?
     var feeds: [SessionID: SavedFeed] = [:]
     var commands: [SessionID: CommandList]?
@@ -641,6 +689,7 @@ struct InboxEncoder {
         let inboxAt: Date?
         let history: [PastChat]?
         let abilities: Set<String>?
+        let macBuild: MacBuild?
         let look: MacLook?
         let commands: [SessionID: CommandList]?
         let takesFiles: Bool?
@@ -667,7 +716,7 @@ struct InboxEncoder {
         let json = JSONEncoder()
         var data = try json.encode(Header(address: cache.address, sessions: cache.sessions, usage: cache.usage,
                                           inboxAt: cache.inboxAt, history: cache.history, abilities: cache.abilities,
-                                          look: cache.look, commands: cache.commands, takesFiles: cache.takesFiles))
+                                          macBuild: cache.macBuild, look: cache.look, commands: cache.commands, takesFiles: cache.takesFiles))
         data.removeLast()
         data.append(contentsOf: #","feeds":{"#.utf8)
         var first = true
@@ -725,6 +774,8 @@ struct InboxEncoder {
 
 @MainActor protocol CoreDisk: AnyObject {
     func load(_ receive: @escaping @MainActor (PhoneRecord?, InboxCache?) -> Void)
+    /// Preparation can overlap the inbox read. Only the final callback publishes the trimmed cache.
+    func load(prepare: @escaping @MainActor (PhoneRecord) -> Void, _ receive: @escaping @MainActor (PhoneRecord?, InboxCache?) -> Void)
     func save(_ record: PhoneRecord, completion: @escaping @MainActor (Bool) -> Void)
     func withdraw(_ record: PhoneRecord) -> Bool
     func cache(_ snapshot: InboxCache)
@@ -741,6 +792,14 @@ struct InboxEncoder {
 }
 
 extension CoreDisk {
+    func load(prepare: @escaping @MainActor (PhoneRecord) -> Void, _ receive: @escaping @MainActor (PhoneRecord?, InboxCache?) -> Void) {
+        load { saved, cache in
+            var cache = cache
+            cache?.trim()
+            receive(saved, cache)
+        }
+    }
+
     func finishJournal() { flush() }
     var hasRecord: Bool { false }
     var files: URL { URL.temporaryDirectory.appending(path: "files", directoryHint: .isDirectory) }
@@ -795,11 +854,18 @@ private final class CacheWriter: @unchecked Sendable {
     }
 
     func load(_ receive: @escaping @MainActor (PhoneRecord?, InboxCache?) -> Void) {
+        load(prepare: { _ in }, receive)
+    }
+
+    func load(prepare: @escaping @MainActor (PhoneRecord) -> Void, _ receive: @escaping @MainActor (PhoneRecord?, InboxCache?) -> Void) {
         journal.async { [weak self, directory, history] in
             let decoder = JSONDecoder()
             let phone = directory.appending(path: "phone")
             let record = try? decoder.decode(PhoneRecord.self, from: Data(contentsOf: phone))
             let found = record != nil || Self.mayExist(phone)
+            if let record, record.embeddedID != nil {
+                DispatchQueue.main.async { prepare(record) }
+            }
             // A demo can end before the last real snapshot has finished.
             history.sync {}
             let cacheURL = directory.appending(path: "inbox")

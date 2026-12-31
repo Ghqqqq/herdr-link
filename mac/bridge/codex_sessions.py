@@ -621,6 +621,33 @@ def _said(roots, sid):
     return {(role, line) for _, _, role, message in segment.messages if len(line := _nfc(message).strip()) >= 12}
 
 
+def shows(p, sid, view):
+    """Does the window still show this conversation? None when nothing proves either.
+
+    Herdr keeps the last id until the next message, so before a delayed write the title is asked.
+    Only another conversation is a reason to stop. A title that is new or not saved yet is none."""
+    from readers import roots
+    title = _title(p)
+    if not title:
+        return None
+    try:
+        deadline = monotonic() + .2
+        stores = roots()
+        found, incomplete = _lookup(stores, {title}, deadline)
+        choices = found.get(title) or {}
+        if not choices or title[0] in incomplete:
+            return None
+        if sid not in choices:
+            return False
+        if len(choices) == 1 and not p.get("codex_competing") and _nfc(os.path.basename(choices[sid])) == title[1]:
+            # Also rule out an unnamed thread showing its first message.
+            return unique_saved(sid, title[0], choices[sid], title[1]) or None
+        seen = _evidence(view.text, title, choices, stores, deadline)
+        return seen == sid if seen else None
+    except (OSError, sqlite3.Error, ValueError, RecursionError, EOFError, ImportError, zstd.ZstdError):
+        return None
+
+
 def namesake(p, sid, screen):
     """The other conversation of this title that the window proves to show, or None."""
     from readers import roots

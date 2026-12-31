@@ -24,7 +24,7 @@ struct FilesKey: View {
             // Always there. Whoever has asked for the clipboard once is asked by UIKit again each time the app
             // comes to the front, on the main thread, and on a real phone that has taken 1.2 seconds.
             Button("粘贴图片", systemImage: "doc.on.clipboard") {
-                take(Clipboard.pictures(), orSay: Clipboard.hasPicture ? "剪贴板里的图片没有读到" : "剪贴板里没有图片")
+                take(Clipboard.pictures(), orSay: "剪贴板里没有图片")
             }
         } label: {
             Image(systemName: "plus").font(.system(size: 17, weight: .semibold)).foregroundStyle(Tone.ink)
@@ -96,22 +96,37 @@ private struct PickedPhoto: Transferable {
 
 /// Pictures that were copied somewhere else.
 @MainActor enum Clipboard {
-    static var hasPicture: Bool { UIPasteboard.general.hasImages }
-
-    /// Read at once: what the user has allowed is this one paste.
+    /// Take the providers during the paste. FileDesk reserves their recipient before loading any bytes.
     static func pictures() -> [FileChoice] {
-        let board = UIPasteboard.general
-        return (0..<board.numberOfItems).prefix(FileRules.most + 1).compactMap { index in
-            let item = IndexSet(integer: index)
-            for name in board.types(forItemSet: item)?.first ?? [] {
-                guard let type = UTType(name), type.conforms(to: .image), let data = board.data(forPasteboardType: name, inItemSet: item)?.first, !data.isEmpty else { continue }
-                return FileChoice {
+        pictures(from: UIPasteboard.general.itemProviders)
+    }
+
+    static func pictures(from providers: [NSItemProvider]) -> [FileChoice] {
+        providers.prefix(FileRules.most + 1).compactMap { provider in
+            let types = provider.registeredTypeIdentifiers.compactMap { UTType($0) }.filter { $0.conforms(to: .image) }
+            guard !types.isEmpty else { return nil }
+            let picture = Picture(provider)
+            return FileChoice {
+                for type in types {
+                    try Task.checkCancellation()
+                    guard let data = await picture.read(type), !data.isEmpty else { continue }
                     let place = try FileDesk.draft("pasted." + (type.preferredFilenameExtension ?? "png"))
                     try data.write(to: place)
                     return place
                 }
+                throw CocoaError(.fileReadUnknown)
             }
-            return nil
+        }
+    }
+
+    private actor Picture {
+        let provider: NSItemProvider
+        init(_ provider: NSItemProvider) { self.provider = provider }
+
+        func read(_ type: UTType) async -> Data? {
+            await withCheckedContinuation { resume in
+                provider.loadDataRepresentation(forTypeIdentifier: type.identifier) { data, _ in resume.resume(returning: data) }
+            }
         }
     }
 }

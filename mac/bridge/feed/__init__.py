@@ -11,7 +11,7 @@ from secrets import token_hex
 
 import engine
 from . import _rollout, claude, codex
-from ._files import FeedUnavailable, Log, RolloutWatch, Roots, digest, identity, resolve, stream
+from ._files import FeedUnavailable, Log, RolloutWatch, Roots, digest, header_record, identity, resolve, stream
 from ._shared import Detail, Display, clip, obj
 from ._timeline import Timeline
 from ._workers import Workers
@@ -115,12 +115,16 @@ class Feed:
             raise
         self.gen = token_hex(12)
         self._decoder()
-        self._index_stamp = self._index_title = self._first_title = None
+        self.unknown_steps = self._counted_end = 0
+        self._unknown = set()
+        self.skipped_phases = 0
+        self._first_title = None
         if not self._claude:
+            self._phases = codex.Phases(self._log.end)
             _, ref, roots = self._request
             directory = self._log.path.parents[3]
             home = next(root for root in roots.codex if (root / "sessions").resolve() == directory)
-            self._index = home / "session_index.jsonl"
+            self._index = home.resolve() / "session_index.jsonl"
             self._thread = ref["value"] if ref["kind"] == "id" else self._log.sid
         self._first_end = -1
         self._title_authoritative = False
@@ -160,6 +164,16 @@ class Feed:
                 return None
             decode = codex.decode if not self._claude and len(line) > _rollout.LIMIT else self._decode
             event = decode(row, pos, self._display, self._logs[pos[0]].sid, detail)
+            if (not detail and hasattr(self, "_phases") and pos[0] == len(self._logs) - 1
+                    and pos[1] >= self._phases.start):
+                self._phases.observe(row, pos[1], event)
+                self.skipped_phases = self._phases.count
+            # A join can revisit a row, and a page can be years older. Only
+            # count distinct positions in the new part of the current log.
+            if (not event and not detail and hasattr(self, "_unknown") and pos[0] == len(self._logs) - 1
+                    and pos[1] >= self._counted_end and len(self._unknown) < 256
+                    and (claude.unknown_step(row, self._log.sid) if self._claude else codex.unknown_step(row))):
+                self._unknown.add(pos[1])
             if event:
                 source = None
                 for part in event.parts:
@@ -196,6 +210,9 @@ class Feed:
         return state or "idle"
 
     def _batch(self, items, more=False):
+        self._counted_end = self._log.end
+        self.unknown_steps += len(self._unknown)
+        self._unknown.clear()
         self._last_turn = self._turn()
         return Batch(self.gen, self._cursor(), items, more, self._last_turn)
 
@@ -217,7 +234,7 @@ class Feed:
         if (identity(stat) != identity(log.stat) and not log.compressed
                 and not log.path.is_symlink() and log.path.is_file()):
             with log.path.open("rb") as replacement:
-                if not replacement.readline(1024 * 1024).endswith(b"\n"):
+                if header_record(replacement, self._request[0]) is None:
                     raise FileNotFoundError("incomplete replacement")
         if self._watch and self._watch.changed(log.path, stat.st_size > log.stat.st_size):
             chain = self._resolve()
@@ -324,7 +341,7 @@ class Feed:
             replay = Timeline(self, end)
             floor = (index, byte, part)
             if self._timeline and not self._fresh:
-                floor = min(floor, self._timeline.floor)
+                # The phone may never have received the reader's last page.
                 replay.pictures = self._timeline.pictures | replay.pictures
             if not replay.restore(self, floor):
                 replay.close()
@@ -491,14 +508,9 @@ class Feed:
 
     def _thread_name(self):
         try:
-            stat = self._index.stat()
-            stamp = (identity(stat), stat.st_size, stat.st_mtime_ns)
-            if stamp != self._index_stamp:
-                self._index_title = codex.index_title(self._index, self._thread, self._display)
-                self._index_stamp = stamp
+            return codex.index_titles(self._index, self._display).get(self._thread)
         except OSError:
-            self._index_stamp = self._index_title = None
-        return self._index_title
+            return None
 
     def title(self) -> str | None:
         # Observing a changed title must not consume a pending poll delta.

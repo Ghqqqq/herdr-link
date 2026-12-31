@@ -20,6 +20,15 @@ def _status(value):
     return "failed"
 
 
+def _structured(text):
+    if text.startswith(("{", "[")) or text[:7].lower() == "```json":
+        try:
+            return obj(json.loads(text))
+        except (ValueError, RecursionError):
+            if not text.startswith("["):  # a Markdown link can start with [
+                return {}
+
+
 class Workers:
     def __init__(self, path, display):
         self.directory = path.with_suffix("") / "subagents"
@@ -145,10 +154,15 @@ class Workers:
             return Part({"state": _status(status)}, maybe_shell=key)
 
         report = {}
-        if raw.startswith("{"):
-            report = obj(json.loads(raw))
-            if not report.get("status"):
-                return None
+        payload = _structured(raw)
+        if payload is not None:
+            # Native agents can return arbitrary data, including a status
+            # of their own. Only a worker report overrides the notification.
+            if string(payload.get("status")) and (valid_id(payload.get("jobId"))
+                                                  or string(payload.get("worker"))):
+                report = payload
+            else:
+                raw = ""
         if not valid_id(agent):
             agent = self.by_call.get(key, "")
         if not agent:
@@ -169,6 +183,8 @@ class Workers:
         else:
             body = raw
         body = self.display.clean(body or summary)
+        if not asking and (not body.strip() or _structured(body.strip()) is not None):
+            body = "结果里没有文字"
         event = "message" if asking else "finished"
         data = {"kind": "worker", "worker": {"id": agent, "name": name, "event": event},
                 "text": self.display.text(body) if report else body[:4000]}

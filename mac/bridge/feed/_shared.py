@@ -171,10 +171,52 @@ def file_label(path, name_limit=None):
     return (path.rstrip("/").rsplit("/", 1)[-1] or "/")[:name_limit]
 
 
-def notice(kind):
+_LIMIT = re.compile(r"usage[ _-]?limit|rate[ _-]?limit|quota[ _-]?(?:exceeded|exhausted)|"
+                    r"resource_exhausted|hit your (?:.*? )?limit|too many requests|\b429\b", re.I)
+_TEMPORARY = re.compile(r"overloaded|(?:service|temporarily)[ _-]?unavailable|^unavailable$|temporarily refused|"
+                        r"try again later|\b(?:502|503|504|529)\b", re.I)
+
+
+def failure_reason(error, depth=0):
+    """Only service errors. A specific limit takes priority over a suggestion to retry."""
+    if isinstance(error, dict) and depth < 5:
+        found = None
+        for key in ("codexErrorInfo", "codex_error_info", "code", "type", "status", "statusCode",
+                    "status_code", "error", "message", "content"):
+            value = error.get(key)
+            if value is None:
+                continue
+            if key == "content" and isinstance(value, list):
+                parts = [b.get("text") for b in value[:8] if isinstance(b, dict)]
+            elif isinstance(value, dict):
+                for name in value:
+                    if isinstance(name, str):
+                        if _LIMIT.search(name[:128]):
+                            return "limit"
+                        if _TEMPORARY.search(name[:128]):
+                            found = "temporary"
+                parts = [value]
+            else:
+                parts = [value]
+            for part in parts:
+                reason = failure_reason(part, depth + 1)
+                if reason == "limit":
+                    return reason
+                found = reason or found
+        return found
+    if error == 429 or isinstance(error, str) and _LIMIT.search(error[:2048]):
+        return "limit"
+    if error in (502, 503, 504, 529) or isinstance(error, str) and _TEMPORARY.search(error[:2048]):
+        return "temporary"
+
+
+def notice(kind, error=None):
     text = {"error": "执行出错，请在终端里查看", "interrupted": "已中断",
             "compacted": "上下文已压缩"}[kind]
-    return {"kind": "notice", "notice": kind, "text": text}
+    item = {"kind": "notice", "notice": kind, "text": text}
+    if kind == "error" and (reason := failure_reason(error)):
+        item["reason"] = reason
+    return item
 
 
 def state(status, code=None):

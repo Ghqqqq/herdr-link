@@ -30,8 +30,10 @@ import SwiftUI
     private(set) var isLive = false
     /// Older output is on the screen.
     private(set) var isReading = false
+    private(set) var isWide = false { didSet { canvas.setWide(isWide) } }
     /// The Mac does not send a picture, or has closed the terminal.
     private(set) var isLost = false
+    private(set) var closeCode: String?
     /// Counts keys that the Mac did not pass on, because it was writing itself.
     private(set) var dropped = 0
     /// Changes when the line to run may have changed.
@@ -92,7 +94,8 @@ import SwiftUI
             self.size = size
             guard self.wanted else { return }
             // Attached already: only the size is new. Otherwise the terminal opens now.
-            if self.link.ready { self.link.resize(cols: size.cols, rows: size.rows) } else { self.connect() }
+            if self.link.ready { self.link.resize(cols: size.cols, rows: size.rows) }
+            else if !self.isLost { self.connect() }
         }
         canvas.readingChanged = { [weak self] in self?.isReading = $0 }
         canvas.wantsHistory = { [weak self] limit in
@@ -112,6 +115,14 @@ import SwiftUI
             self.glance()
         }
         link.onDropped = { [weak self] n in self?.lost(n) }
+        // A refusal can come before ready has ever changed.
+        link.onClosed = { [weak self] code in
+            guard let self, self.wanted else { return }
+            self.watch?.cancel()
+            self.renewal = nil
+            self.closeCode = code
+            self.readyChanged(false, online: true)
+        }
         followAnswers()
     }
 
@@ -125,9 +136,15 @@ import SwiftUI
 
     // MARK: Opening and closing
 
+    func toggleWidth() {
+        guard wanted, isLive, link.ready, !isRenewing, !isComposing else { return }
+        isWide.toggle()
+    }
+
     func open() {
         wanted = true
         isLost = false
+        closeCode = nil
         renewal = nil
         if !isLive { canvas.goStale() }
         canvas.isOnStage = true
@@ -178,6 +195,7 @@ import SwiftUI
         wanted = false
         isLive = false
         isLost = false
+        closeCode = nil
         hasLostKeys = false
         renewal = nil
         watch?.cancel()
@@ -188,17 +206,20 @@ import SwiftUI
         canvas.toEnd(animated: false)
         isTrusted = false
         link.close()
+        if isWide { isWide = false }
     }
 
     func readyChanged(_ ready: Bool, online: Bool) {
         guard wanted else { return }
+        if !ready, isLost, !isLive { return }
         // The own quiet renewal. Its picture comes right behind.
         if renewed?.view == link.view, ready || isRenewing { return }
         renewal = nil
         forgetTyping()
+        if link.unconfirmed { hasLostKeys = true }
         if ready {
             isLost = false
-            if link.unconfirmed { hasLostKeys = true }
+            closeCode = nil
             // Behind the same prompt there may be another machine by now.
             isTrusted = false
             canvas.requestHistory(historyLimit)
@@ -207,17 +228,22 @@ import SwiftUI
         isLive = false
         canvas.goStale()
         // The Mac has closed it although the connection is fine.
-        if online { isLost = true } else { watch?.cancel() }
+        if online {
+            isLost = true
+            if isWide { isWide = false }
+        } else { watch?.cancel() }
     }
 
     /// Back online the store attaches by itself. A picture is expected again.
     func cameOnline() {
-        guard wanted else { return }
+        guard wanted, link.attached else { return }
         isLost = false
+        closeCode = nil
         expectPicture()
     }
 
     func end() {
+        if isWide { rest() }
         watch?.cancel()
         settling?.cancel()
         pasteTurn += 1
@@ -225,6 +251,7 @@ import SwiftUI
         link.onFrame = nil
         link.onHistory = nil
         link.onDropped = nil
+        link.onClosed = nil
         canvas.close()
     }
 
@@ -240,7 +267,7 @@ import SwiftUI
     }
 
     @discardableResult
-    func press(_ key: ControlKey, view: Int? = nil) -> Bool {
+    func press(_ key: ControlKey, view: Int? = nil, program: String? = nil) -> Bool {
         guard !isComposing else { return false }
         stopPaste()
         if key == .newline {
@@ -250,7 +277,7 @@ import SwiftUI
             return enter(ControlKey(rawValue: "newline"), view: view, for: recipient)
         }
         if key.isModifiedArrow, key != .shiftLeft, key != .shiftRight, !link.extendedKeys { return false }
-        return enter(key, view: view)
+        return enter(key, view: view, program: program)
     }
 
     /// Return for a line that was looked at. Trust comes with the answer of the Mac.
@@ -268,8 +295,8 @@ import SwiftUI
         return true
     }
 
-    private func enter(_ key: ControlKey, view: Int?, for recipient: TerminalLink.Recipient? = nil) -> Bool {
-        guard wanted, isLive, !isRenewing, link.key(key, view: view ?? link.view, for: recipient) else { miss(); return false }
+    private func enter(_ key: ControlKey, view: Int?, for recipient: TerminalLink.Recipient? = nil, program: String? = nil) -> Bool {
+        guard wanted, isLive, !isRenewing, link.key(key, view: view ?? link.view, for: recipient, program: program) else { miss(); return false }
         let isTyping = key == .backspace && echo.canErase
         count { $0.press(key) }
         if !isTyping { change = link.lastSequence; isNewLine = key == .enter; isLate = false }
@@ -279,6 +306,7 @@ import SwiftUI
     /// Only what was written counts, so that the numbers stay those of the link.
     private func count(_ change: (inout TerminalEcho) -> Void) {
         canvas.toEnd(animated: false)
+        canvas.followCursor()
         if hasLostKeys { forgetLostKeys() }
         change(&echo)
         isSettled = false
@@ -302,7 +330,7 @@ import SwiftUI
 
     func compose(_ text: String) {
         guard text != marked else { return }
-        if !text.isEmpty { stopPaste() }
+        if !text.isEmpty { stopPaste(); canvas.followCursor() }
         marked = text
         glance()
         showEcho()
@@ -413,13 +441,13 @@ import SwiftUI
     /// The text of the clipboard comes a moment after the tap. `target` is what was
     /// here when paste was tapped. Returns what has to be looked at, nil when all
     /// of it is on its way.
-    func paste(_ paste: TerminalPaste, for target: PasteTarget) -> PasteDraft? {
+    func paste(_ paste: TerminalPaste, for target: PasteTarget, review: Bool = false) -> PasteDraft? {
         guard !paste.text.isEmpty else { return PasteDraft(text: "", target: target, problem: paste.problem) }
         guard !isComposing else { return PasteDraft(text: paste.text, target: target, note: "请先选好正在输入的字") }
         guard target == self.target else { return PasteDraft(text: paste.text, target: target, note: PasteResult(reason: .moved).note) }
         guard let recipient = target.recipient else { return PasteDraft(text: paste.text, target: target, note: "还不知道这里运行的是什么，没有发出去。") }
         if target.isShell, let problem = paste.problem { return PasteDraft(text: paste.text, target: target, problem: problem) }
-        if !paste.needsReview {
+        if !paste.needsReview, !review {
             stopPaste()
             if enter(paste.text, view: nil, for: recipient) { return nil }
         }
@@ -492,12 +520,19 @@ import SwiftUI
     }
 }
 
+/// Only changes to the space above the keyboard concern the shell.
+@MainActor @Observable final class TerminalDrawer {
+    var extra = false
+    var line: CGFloat = 17
+}
+
 /// Keeps the one terminal that is or was on the screen, and the last pictures
 /// of the others, so that opening one shows something at once.
 @MainActor final class TerminalRack {
     private struct Picture { var id: SessionID; var grid: TerminalGrid; var history: [TerminalCanvas.HistoryLine] }
     private let store: Macs
     private var current: TerminalSession?
+    let drawer = TerminalDrawer()
     private var pictures: [Picture] = []
     var isHidden = false { didSet { current?.canvas.isSuspended = isHidden || isBehind } }
     var isBehind = false { didSet { current?.canvas.isSuspended = isHidden || isBehind } }
@@ -523,7 +558,13 @@ import SwiftUI
 
     /// The keyboard writes into the terminal.
     var isTyping: Bool { current?.canvas.catcher.isFirstResponder == true }
+    var isComposing: Bool { current?.isComposing == true }
     var typingChanged: (() -> Void)?
+
+    func followsEnd(of id: SessionID) -> Bool {
+        guard let current, current.id == id, current.isLive, current.link.ready, !current.isRenewing else { return false }
+        return !current.isReading && !current.canvas.hasSelection && !current.canvas.isSuspended && current.canvas.isOnStage
+    }
 
     /// The route has left this terminal.
     func rest(_ id: SessionID) { if current?.id == id { current?.rest() } }

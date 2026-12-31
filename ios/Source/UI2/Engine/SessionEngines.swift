@@ -9,8 +9,9 @@ import SwiftUI
     private(set) var shared: Set<SessionID> = []
     /// Tapped, and the Mac has not answered yet.
     private(set) var sending: [SessionID: EngineChoice] = [:]
-    /// When the one that waits will count, in the words of its Mac. An older one waits for the end of the turn.
+    /// When the one that waits will count, in the words of its Mac.
     private(set) var times: [SessionID: String] = [:]
+    @ObservationIgnored private var timed: [SessionID: (DraftRecipient, EngineChoice)] = [:]
     /// Why it did not work, and what was wanted.
     private(set) var problems: [SessionID: (reason: String, wanted: EngineChoice?)] = [:]
     @ObservationIgnored private var turns: [SessionID: Int] = [:]
@@ -41,21 +42,24 @@ import SwiftUI
         shared = []
         sending = [:]
         times = [:]
+        timed = [:]
         problems = [:]
         turns = [:]
     }
 
     /// What there is, and once more what is in force.
-    func load(_ id: SessionID) async {
+    @discardableResult func load(_ id: SessionID) async -> SessionEngine? {
         let mac = store.of(id)
-        guard mac.accepts else { return }
-        let answer = await mac.ask(PhoneMessage(type: "engine.list", id: id))
+        guard mac.accepts else { return nil }
+        let reply = await mac.ask(PhoneMessage(type: "engine.list", id: id))
+        let answer = reply?.type == "engine" && (reply?.id == nil || reply?.id == id) ? reply : nil
         mac.noteEngine(answer?.current, of: id)
         if let list = answer?.models, !list.isEmpty {
             models[id] = list
             if answer?.shared == true { shared.insert(id) } else { shared.remove(id) }
             if problems[id]?.wanted == nil { problems[id] = nil }
         } else if mac.accepts, models[id] == nil { problems[id] = ("没有收到 Mac 的回音", nil) }
+        return answer?.current
     }
 
     /// It goes out at once. A later tap counts instead of an earlier one.
@@ -69,9 +73,12 @@ import SwiftUI
         store.setEngine(wanted.change(from: now), for: card) { [weak self] answer in
             guard let self, self.turns[id] == turn else { return }
             self.sending[id] = nil
+            if answer?.status != "queued", self.times[id] != nil { self.times[id] = nil }
             switch answer?.status {
             case "delivered": break
-            case "queued": self.times[id] = Self.time(answer?.message)
+            case "queued":
+                self.timed[id] = (DraftRecipient(card), wanted)
+                self.times[id] = Self.time(answer?.message)
             case nil where answer == nil, "unknown": self.verify(wanted, id)
             // Somebody has chosen something else on the Mac or here.
             default: if answer?.code != "replaced" { self.fail(Self.reason(answer?.code, answer?.message), wanted, id) }
@@ -92,10 +99,18 @@ import SwiftUI
     private func verify(_ wanted: EngineChoice, _ id: SessionID) {
         let turn = turns[id]
         Task {
-            await load(id)
-            guard turns[id] == turn, let engine = store.sessions.first(where: { $0.id == id })?.engine else { return }
-            let truth = engine.waiting ?? engine.value
-            if truth.model != wanted.model || truth.effort != wanted.effort { fail("没有换成，这里是它现在用的", wanted, id) }
+            let engine = await load(id)
+            guard turns[id] == turn, store.card(id) != nil else { return }
+            guard let truth = engine?.waiting ?? engine?.value,
+                  wanted.model == nil || truth.model != nil, wanted.effort == nil || truth.effort != nil else {
+                let reason = "还没确认换成没有，连上后会再看一次"
+                problems[id] = (reason, nil)
+                if shown != id { toaster.show(reason, in: .session) }
+                return
+            }
+            if wanted.model != nil && truth.model != wanted.model || wanted.effort != nil && truth.effort != wanted.effort {
+                fail("没有换成，这里是它现在用的", wanted, id)
+            }
         }
     }
 
@@ -109,6 +124,20 @@ import SwiftUI
     nonisolated static func time(_ message: String?) -> String? {
         let words = (message ?? "").trimmingCharacters(in: CharacterSet(charactersIn: "。. ").union(.whitespacesAndNewlines))
         return words.isEmpty ? nil : words
+    }
+
+    func time(for card: SessionCard) -> String? {
+        guard let words = times[card.id], let (owner, wanted) = timed[card.id], card.owns(owner),
+              let next = card.engine?.waiting, next.model == wanted.model, next.effort == wanted.effort else { return nil }
+        return words
+    }
+
+    nonisolated static func brief(_ when: String?) -> String {
+        switch when {
+        case "等 Mac 上空出来就立即生效": return "空闲后换"
+        case "这一轮结束后生效": return "本轮后换"
+        default: return "待切换"
+        }
     }
 
     /// Pure, tested.
@@ -129,13 +158,15 @@ struct EngineKey: View {
     @Environment(AppModel.self) private var app
 
     var body: some View {
-        let when = app.tuning.times[card.id] ?? EngineWords.later
+        let when = app.tuning.time(for: card)
         let waiting = card.engine?.waiting, value = waiting ?? card.engine?.value ?? EngineChoice(), words = value.words()
+        let brief = waiting == nil ? nil : SessionEngines.brief(when)
         let symbol = waiting == nil ? "cpu" : "clock"
         Button(action: act) {
             ViewThatFits(in: .horizontal) {
-                if !words.isEmpty { text(words, isWaiting: waiting != nil) }
-                if value.model != nil, value.effort != nil { text(value.label ?? value.model ?? "", isWaiting: waiting != nil) }
+                if !words.isEmpty { text(words, when: brief) }
+                if value.model != nil, value.effort != nil { text(value.label ?? value.model ?? "", when: brief) }
+                if let brief { Text(brief).font(.caption2).lineLimit(1) }
                 Image(systemName: symbol).font(.system(size: 16, weight: .medium))
             }
             .foregroundStyle(Tone.dim)
@@ -145,15 +176,15 @@ struct EngineKey: View {
         }
         .buttonStyle(.fade)
         .accessibilityShowsLargeContentViewer { Label(words.isEmpty ? "模型" : words, systemImage: symbol) }
-        .accessibilityLabel("模型").accessibilityValue(waiting == nil ? words : words + "，" + when)
+        .accessibilityLabel("模型").accessibilityValue(waiting == nil ? words : words + "，" + (when ?? "待切换"))
         .accessibilityIdentifier("sessionEngine")
     }
 
-    private func text(_ words: String, isWaiting: Bool) -> some View {
+    private func text(_ words: String, when: String?) -> some View {
         VStack(alignment: .trailing, spacing: 0) {
             Text(words).font(.footnote)
             // Short, or the name of the model has to go for it.
-            if isWaiting { Text(EngineWords.later).font(.caption2) }
+            if let when { Text(when).font(.caption2) }
         }
         .lineLimit(1).padding(.horizontal, Space.s)
     }
@@ -180,7 +211,7 @@ private struct SessionEnginePage: View {
     var body: some View {
         let tuning = app.tuning, problem = tuning.problems[id], sending = tuning.sending[id]
         if let card = app.store.sessions.first(where: { $0.id == id }) {
-            EnginePicker(models: tuning.models[id], current: card.engine?.value ?? EngineChoice(), waiting: sending ?? card.engine?.waiting, when: tuning.times[id] ?? EngineWords.later, isSending: sending != nil,
+            EnginePicker(models: tuning.models[id], current: card.engine?.value ?? EngineChoice(), waiting: sending ?? card.engine?.waiting, when: tuning.time(for: card) ?? "待切换", isSending: sending != nil,
                          isShared: tuning.shared.contains(id), issue: app.store.of(id).isSilent ? "连上 Mac 后才能换" : problem?.reason,
                          retry: app.canAct(id) ? { tuning.again(card) } : nil) { tuning.choose($0, for: card) }
                 .disabled(app.store.of(id).isSilent)

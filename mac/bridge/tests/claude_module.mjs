@@ -64,6 +64,7 @@ class Host {
         if (this.cut.commands === 'rejected') throw new Error()
         if (this.cut.commands === 'changed') return {items: []}
         if (this.cut.commands === 'pending') return new Promise(() => {})
+        if (this.cut.commands === 'oversized') return [{source: 'builtin', name: 'x'.repeat(LIMIT)}]
         return ['model', 'effort'].map(name => ({name, source: 'builtin'}))
       })},
 
@@ -246,7 +247,7 @@ const open = {}
 
 const scenarios = {
   async 'command metadata is optional, even if listing never settles'() {
-    for (const commands of ['rejected', 'changed', 'pending']) {
+    for (const commands of ['rejected', 'changed', 'pending', 'oversized']) {
       const h = await session({commands})
       equal('engine', h.view?.engine, false)
       await h.send('1')
@@ -687,6 +688,33 @@ const scenarios = {
       h.submits[1].ok({drop: 'blocked by a UserPromptSubmit hook'})
       await settle()
       equal('a hook of the user', [h.results('2'), h.untaken('2'), h.view.held], [['unavailable'], [false], false])
+    }
+  },
+  async 'a receipt in a form nobody knows is uncertain, and never goes to the keys'() {
+    for (const result of [{declined: 'not now'}, {}, {status: 'entered'}]) {
+      const h = await session()
+      await h.send('1')
+      h.submits[0].ok(result)
+      await settle()
+      equal('uncertain', [h.results('1'), h.untaken('1'), h.view.held], [['unknown'], [false], false])
+    }
+  },
+  async 'what a hook puts beside the words does not make them uncertain'() {
+    const h = await session()
+    await h.send('1')
+    h.submits[0].ok({text: 'text of 1', context: ['from a hook'], origin: {kind: 'plugin', name: 'herdr-link', asUser: true}})
+    await settle()
+    equal('arrived', h.results('1'), [''])
+  },
+  async 'only words that fit stand for a receipt'() {
+    for (const text of ['text of 1', 'other words']) {
+      const h = await session()
+      await h.send('1')
+      await h.fire('session.append', {door: 'prompt', uuid: 'row', origin: {
+        kind: 'plugin', name: 'herdr-link', asUser: true}, message: {content: [{type: 'text', text}]}})
+      h.submits[0].ok({status: 'different'})
+      await settle()
+      equal('receipt', h.results('1'), [text === 'text of 1' ? '' : 'unknown'])
     }
   },
   async 'a message that is dropped after it was confirmed is named'() {

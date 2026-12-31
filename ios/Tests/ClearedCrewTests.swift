@@ -32,11 +32,32 @@ import XCTest
         XCTAssertEqual(names(store, all).count, 6)
         store.clear(all, in: "term_a")
         XCTAssertEqual(names(store, all), ["run", "wait", "odd"])
-        XCTAssertEqual(CrewWords.headline(try XCTUnwrap(store.listed(all, in: "term_a"))), "1 个在跑，1 个在等，1 个已完成", "The odd one is nobody's guess")
+        let listed = try XCTUnwrap(store.listed(all, in: "term_a"))
+        XCTAssertEqual(CrewWords.headline(listed), "1 个在跑，1 个在等，1 个状态未知", "The odd one is nobody's guess")
+        XCTAssertEqual(CrewWords.hidden(all, listed: listed), "已隐藏 3 个，含 1 个没做完")
         // The pages of all of them stay.
         XCTAssertEqual(all.workers.count, 6)
         let settled = crew(worker("done", .done), worker("failed", .failed))
         XCTAssertEqual(names(store, settled), [], "Nothing is left, and the strip goes")
+    }
+
+    func testRestoreTheLastRowsAfterRestart() throws {
+        let rig = Rig(), store = try start(rig)
+        let all = crew(worker("a", .done), worker("b", .failed), worker("c", .stopped))
+        store.clear(all, in: rig.id)
+        let again = rig.make()
+        rig.current.welcome()
+        let counts = CrewCounts(running: 0, waiting: 0, done: 1, failed: 1)
+        let next = card(rig, key: "k2", was: "k1", counts: counts)
+        rig.current.inbox([next])
+        let listed = try XCTUnwrap(again.listed(all, in: rig.id))
+        XCTAssertTrue(listed.workers.isEmpty)
+        XCTAssertEqual(CrewWords.hidden(all, listed: listed), "已隐藏 3 个，含 1 个没做完")
+        again.restoreCrew(in: rig.id)
+        XCTAssertEqual(names(again, all), ["a", "b", "c"])
+        XCTAssertNil(CrewWords.hidden(all, listed: try XCTUnwrap(again.listed(all, in: rig.id))))
+        XCTAssertEqual(again.withoutCleared(next).crew, counts)
+        XCTAssertTrue(rig.disk.record?.cleared?.isEmpty == true)
     }
 
     func testOneComesBackWhenItWorksAgain() throws {
@@ -109,6 +130,27 @@ import XCTest
         XCTAssertNotNil(store.cleared["n59"])
         XCTAssertNil(store.cleared["n0"], "The oldest goes first")
         XCTAssertEqual(rig.disk.record?.cleared?.count, ClearedCrew.most)
+    }
+
+    func testHiddenFailureNeedsTheCurrentRoster() throws {
+        let rig = Rig(), store = try start(rig)
+        let counts = CrewCounts(running: 1, waiting: 0, done: 0, failed: 1)
+        let shown = card(rig, counts: counts)
+        rig.current.inbox([shown])
+        let chat = store.conversation(rig.id)
+        store.open(chat)
+        rig.current.snapshot(rig.id)
+        let old = crew(worker("a", .failed), worker("b", .running))
+        rig.current.emit(HostMessage(type: "crew", id: rig.id, workers: old.workers))
+        store.clear(old, in: rig.id, only: "a")
+        XCTAssertEqual(store.withoutCleared(shown).crew?.failed, 0)
+        store.close(chat)
+        XCTAssertEqual(store.withoutCleared(shown).crew?.failed, 0, "Hidden is hidden, also when the conversation is closed")
+        var running = shown
+        running.crew = CrewCounts(running: 2, waiting: 0, done: 0, failed: 0)
+        rig.current.inbox([running])
+        rig.current.inbox([shown])
+        XCTAssertEqual(store.withoutCleared(shown).crew?.failed, 1)
     }
 
     /// The inbox knows numbers only. What runs and waits is never touched.

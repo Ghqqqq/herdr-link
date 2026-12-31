@@ -15,7 +15,27 @@ struct PastChat: Codable, Equatable, Identifiable {
     var openKey: String?
     /// Its folder is missing, so nobody can go on there.
     var gone: Bool?
+    struct Match: Codable, Equatable { var field: String, text: String }
+    var match: Match?
     var id: String { ref }
+
+    /// Include the parent from the first page, even if its twin comes much later.
+    var place: String {
+        guard folder != "~" else { return "主目录" }
+        guard let parent = path?.split(separator: "/").dropLast().last, parent != "~" else { return folder }
+        return "\(parent)/\(folder)"
+    }
+
+    var preview: String {
+        guard let match, !match.text.isEmpty else { return last ?? "" }
+        switch match.field {
+        case "first": return "开头 · " + match.text
+        case "last": return "结尾 · " + match.text
+        case "title": return "原标题 · " + match.text
+        case "name": return "取的名字 · " + match.text
+        default: return last ?? ""
+        }
+    }
 
     /// The same conversation in a newer list, where it may have another `ref`.
     func isSame(as other: PastChat) -> Bool {

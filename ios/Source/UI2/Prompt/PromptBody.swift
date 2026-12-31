@@ -57,6 +57,9 @@ struct FoldCut: Equatable {
 
 /// What is being asked: title, command, plan, changes.
 struct PromptBody: View {
+    #if DEBUG
+    static var meteredLines = 0
+    #endif
     let prompt: Prompt
     let ask: Ask
     let before: [Trail.Step]
@@ -88,9 +91,12 @@ struct PromptBody: View {
             FoldLayout(height: isWhole ? nil : isMeasured ? cut?.height : limit) {
                 long(diff)
                     .frame(maxWidth: .infinity, alignment: .leading)
-                    .modifier(LineMeter(prompt: prompt.id, line: line) { lines, full in
+                    .modifier(LineMeter(prompt: prompt.id, line: line, isWhole: isWhole) { lines, full in
+                        #if DEBUG
+                        Self.meteredLines += lines.count
+                        #endif
                         // Nothing is known before there is a line.
-                        guard !isWhole, isShort || lines.contains(where: { $0.height > 0 }) else { return }
+                        guard isShort || lines.contains(where: { $0.height > 0 }) else { return }
                         let next = FoldCut(lines: lines, full: full, limit: limit, more: more, laid: min(rows, count))
                         guard cut != next || !isMeasured else { return }
                         var value = measure
@@ -141,7 +147,7 @@ struct PromptBody: View {
     /// The part that can be longer than a card.
     private func long(_ diff: DiffRows?) -> some View {
         VStack(alignment: .leading, spacing: 5) {
-            if !before.isEmpty { AnswersBefore(steps: before) }
+            if !before.isEmpty { AnswersBefore(steps: before, kept: prompt.batch != nil) }
             if ask.shape != .file { title }
             if !ask.replies.isEmpty { Replies(replies: ask.replies) }
             ForEach(Array(ask.code.enumerated()), id: \.offset) { _, line in
@@ -155,7 +161,7 @@ struct PromptBody: View {
                 .environment(\.showsAllCode, true)
                 .padding(.top, Space.xs)
             }
-            if let diff { PromptDiff(diff: diff, file: ask.file, limit: rows).padding(.top, Space.xs) }
+            if let diff { PromptDiff(diff: diff, file: ask.file, limit: rows, preview: ask.preview).padding(.top, Space.xs) }
         }
     }
 
@@ -164,6 +170,11 @@ struct PromptBody: View {
         let missing = ask.lacksChanges ? "手机上看不到具体改了什么。" : prompt.kind == .plan && ask.isIncomplete && isWhole && writtenPlan == nil ? "计划没有传到手机上。" : nil
         ForEach(Array((ask.notes + [ask.draft.map { "Mac 上已经写了：\($0)" }, missing].compactMap { $0 }).enumerated()), id: \.offset) { _, note in
             Text(LinkWords.text(note)).role(.live).foregroundStyle(Tone.dim).fixedSize(horizontal: false, vertical: true)
+        }
+        if let action = prompt.batchAction, prompt.multi != true || prompt.freeText {
+            let end = prompt.options.contains { $0.endsBatch == true } ? "，拒绝或取消会结束请求" : ""
+            Text((action == .next ? "暂存回答，进入下一题" : "答完这题，全部提交") + end)
+                .role(.note).foregroundStyle(Tone.dim).fixedSize(horizontal: false, vertical: true)
         }
     }
 
@@ -200,18 +211,27 @@ struct PromptBody: View {
     }
 }
 
+extension Trail.Step {
+    func spoken(kept: Bool) -> String { "第 \(id) 题，\(question) \(kept ? "已暂存的回答" : "已回答")：\(answer)" }
+}
+
 /// The answers to the earlier questions of the same row.
 private struct AnswersBefore: View {
     let steps: [Trail.Step]
+    let kept: Bool
+    @Environment(\.dynamicTypeSize) private var type
     var body: some View {
+        let large = type.isAccessibilitySize
+        let layout = large ? AnyLayout(VStackLayout(alignment: .leading, spacing: 2)) : AnyLayout(HStackLayout(alignment: .firstTextBaseline, spacing: Space.s))
         VStack(alignment: .leading, spacing: 2) {
+            if kept { Text("已暂存，尚未提交").role(.note).foregroundStyle(Tone.dim) }
             ForEach(steps) { step in
-                HStack(alignment: .firstTextBaseline, spacing: Space.s) {
-                    Text(step.question).foregroundStyle(Tone.dim).lineLimit(1)
-                    Text(step.answer).fontWeight(.semibold).foregroundStyle(Tone.ink).lineLimit(1).layoutPriority(1)
+                layout {
+                    Text(step.question).foregroundStyle(Tone.dim).lineLimit(large ? nil : 1).fixedSize(horizontal: false, vertical: true)
+                    Text(step.answer).fontWeight(.semibold).foregroundStyle(Tone.ink).fixedSize(horizontal: false, vertical: true)
                 }
                 .role(.note)
-                .accessibilityElement(children: .ignore).accessibilityLabel("第 \(step.id) 题，已回答：\(step.answer)")
+                .accessibilityElement(children: .ignore).accessibilityLabel(step.spoken(kept: kept))
             }
         }
         .padding(.bottom, Space.s)
@@ -243,20 +263,30 @@ struct PromptDiff: View {
     let diff: DiffRows
     let file: String?
     let limit: Int
+    let preview: Ask.Preview?
     @ScaledMetric(relativeTo: .footnote) private var gutter: CGFloat = 30
+
+    private var contents: String? {
+        if preview == .overwrite { return "覆盖后的内容，共 \(diff.added) 行" }
+        if preview == .append { return "追加 \(diff.added) 行" }
+        return nil
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
             HStack(alignment: .firstTextBaseline, spacing: Space.s) {
                 if let file { Text(file).role(.path).foregroundStyle(Tone.ink).fixedSize(horizontal: false, vertical: true) }
-                if diff.added > 0 || diff.deleted == 0 { Text("+\(diff.added)").role(.liveStrong).foregroundStyle(Tone.add) }
-                if diff.deleted > 0 { Text("−\(diff.deleted)").role(.liveStrong).foregroundStyle(Tone.bad) }
+                if let contents { Text(contents).role(.liveStrong).foregroundStyle(Tone.ink) }
+                else {
+                    if diff.added > 0 || diff.deleted == 0 { Text("+\(diff.added)").role(.liveStrong).foregroundStyle(Tone.add) }
+                    if diff.deleted > 0 { Text("−\(diff.deleted)").role(.liveStrong).foregroundStyle(Tone.bad) }
+                }
             }
             .monospacedDigit()
             .accessibilityElement(children: .ignore)
-            .accessibilityLabel((file.map { $0 + "，" } ?? "") + "新增 \(diff.added) 行，删除 \(diff.deleted) 行")
+            .accessibilityLabel((file.map { $0 + "，" } ?? "") + (contents ?? "新增 \(diff.added) 行，删除 \(diff.deleted) 行"))
             VStack(alignment: .leading, spacing: 0) {
-                ForEach(diff.rows.prefix(limit)) { PromptDiffLine(row: $0, gutter: gutter).equatable() }
+                ForEach(diff.rows.prefix(limit)) { PromptDiffLine(row: $0, gutter: gutter, preview: preview).equatable() }
             }
             // Once for all lines, because there can be hundreds.
             .role(.diff).monospacedDigit()
@@ -272,11 +302,14 @@ struct PromptDiff: View {
 private struct PromptDiffLine: View, Equatable {
     let row: DiffRows.Row
     let gutter: CGFloat
+    let preview: Ask.Preview?
 
     var body: some View {
         HStack(alignment: .firstTextBaseline, spacing: 0) {
-            if row.kind != .file {
-                Text(row.kind == .skip ? "" : row.number.map(String.init) ?? "").foregroundStyle(Tone.dim).frame(minWidth: gutter, alignment: .trailing)
+            if row.kind != .file, preview != .overwrite {
+                if preview == nil {
+                    Text(row.kind == .skip ? "" : row.number.map(String.init) ?? "").foregroundStyle(Tone.dim).frame(minWidth: gutter, alignment: .trailing)
+                }
                 Text(row.kind == .added ? "+" : row.kind == .deleted ? "−" : row.kind == .skip ? "…" : " ").fontWeight(.semibold)
                     .foregroundStyle(row.kind == .added ? Tone.add : row.kind == .deleted ? Tone.bad : Tone.dim)
                     .frame(width: gutter * 0.7)
@@ -284,12 +317,12 @@ private struct PromptDiffLine: View, Equatable {
             Text(row.text.isEmpty ? " " : row.text).foregroundStyle(Tone.ink)
                 .fontWeight(row.kind == .file ? .semibold : nil)
                 .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(.leading, row.kind == .file ? Space.m : 0).padding(.trailing, Space.s)
+                .padding(.leading, row.kind == .file || preview == .overwrite ? Space.m : 0).padding(.trailing, Space.s)
         }
         .padding(.vertical, row.kind == .file ? Space.xs : 1)
-        .background(row.kind == .added ? Tone.addBack : row.kind == .deleted ? Tone.deleteBack : .clear)
+        .background(preview == .overwrite ? .clear : row.kind == .added ? Tone.addBack : row.kind == .deleted ? Tone.deleteBack : .clear)
         .accessibilityElement(children: .ignore)
-        .accessibilityLabel((row.kind == .added ? "新增：" : row.kind == .deleted ? "删除：" : "") + row.text)
+        .accessibilityLabel((preview == .overwrite ? "" : row.kind == .added ? "新增：" : row.kind == .deleted ? "删除：" : "") + row.text)
     }
 }
 
@@ -313,12 +346,14 @@ private struct LineMeter: ViewModifier {
     /// The same words can be asked again. They have to be measured again then.
     let prompt: Prompt.ID
     let line: CGFloat
+    let isWhole: Bool
     let report: ([CGRect], CGFloat) -> Void
 
     private struct Reading: Equatable { var prompt: Prompt.ID; var lines: [CGRect]; var height: CGFloat }
 
     func body(content: Content) -> some View {
-        if #available(iOS 18.0, *) {
+        if isWhole { content }
+        else if #available(iOS 18.0, *) {
             content.overlayPreferenceValue(Text.LayoutKey.self) { layouts in
                 GeometryReader { proxy in
                     let reading = Reading(prompt: prompt, lines: layouts.flatMap { item in

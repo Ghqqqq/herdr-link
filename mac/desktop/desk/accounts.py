@@ -197,6 +197,10 @@ class Manager:
                        for name,_,value,hours,due in parts)
         compact=short.replace("GPT","Claude/GPT")
         forms=(until+" "+when,full+" "+when,compact+" "+when,short+" "+when,short+when.replace(" ",""),full)
+        if until!=full and not self.refreshing:
+            timed=" ".join(abbr+value+(f" 5h{hours}%" if hours is not None else "")+
+                           ("→"+resumes(due)[:5] if due else "") for _,abbr,value,hours,due in parts)
+            forms=(forms[0],until,timed,*forms[1:])
         return next((s for s in forms if width(s)<=room),short)
 
     def poll(self):

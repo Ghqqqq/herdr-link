@@ -34,6 +34,23 @@ enum TerminalPrompt {
         return grid.lines[row][grid.cursor.col...].allSatisfy { $0.isBlank && !$0.isConcealing } && grid.lines[(row + 1)...].allSatisfy { $0.inked == 0 }
     }
 
+    /// As in TerminalEcho, the shell draws a suggestion in faint ink after the
+    /// cursor. An ordinary character anywhere in the tail means a mid-line edit.
+    private static func hasSuggestion(_ grid: TerminalGrid) -> Bool {
+        var seen = false
+        for index in grid.cursor.row..<grid.rows {
+            let row = grid.lines[index], start = index == grid.cursor.row ? grid.cursor.col : 0
+            for cell in row[start...] {
+                if cell.isConcealing { return false }
+                if cell.isBlank { continue }
+                guard cell.ink == TerminalCell.paletteBit | 8 || cell.flags.contains(.dim) else { return false }
+                seen = true
+            }
+            if row.inked < grid.cols - 1 { break }
+        }
+        return seen
+    }
+
     /// The whole line that a Return would run. `isCertain` is false when a part of
     /// it may be missing: rows do not say whether a line only wrapped there.
     /// `above` is the row before the screen, nil when there is none.
@@ -57,12 +74,13 @@ enum TerminalPrompt {
             guard upper.runsInto(row) || row.inked == 0 && upper.last?.isBlank == false else { isCertain = false; break }
             low -= 1
         }
-        while high + 1 < grid.rows, isFull(grid.lines[high]), grid.lines[high + 1].inked > 0 {
+        let end = hasSuggestion(grid) ? grid.cursor.col : grid.cols
+        while end == grid.cols, high + 1 < grid.rows, isFull(grid.lines[high]), grid.lines[high + 1].inked > 0 {
             guard grid.lines[high].runsInto(grid.lines[high + 1]) else { isCertain = false; break }
             high += 1
         }
         if matches(more, grid.lines[low].text) { isCertain = false }
-        let text = (low...high).map { grid.lines[$0].string(in: 0..<grid.cols, trimmed: $0 == high) }.joined()
+        let text = (low...high).map { grid.lines[$0].string(in: 0..<($0 == high ? end : grid.cols), trimmed: $0 == high) }.joined()
         return (text, isCertain)
     }
 }

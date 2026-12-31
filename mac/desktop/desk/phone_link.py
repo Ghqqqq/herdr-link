@@ -55,6 +55,16 @@ def _quit_this_session(path):
     return saved == str(session.value).encode() + b" " + boot.value
 
 
+def _marker(path):
+    try:
+        saved = path.lstat()
+    except FileNotFoundError:
+        return "-"
+    except OSError:
+        return "?"
+    return f"{saved.st_dev}:{saved.st_ino}:{saved.st_ctime_ns}"
+
+
 def _snapshot(raw):
     try:
         obj = json.loads(raw.decode("utf-8"))
@@ -148,7 +158,8 @@ class PhoneLink:
         self._deadline = 0
         self.online = self.closed = self.installed = False
         self.state = {}
-        self._latest = (0, {}, False, False)
+        self._observed = "-,-"
+        self._latest = (0, {}, False, False, self._observed)
         self._stopped = False
         self._commands = queue.Queue(maxsize=32)
         self._ui, self._io = socket.socketpair()
@@ -168,7 +179,7 @@ class PhoneLink:
                 return False
         except OSError:
             return False
-        self._conn, self.state, self.closed, self.installed = self._latest
+        self._conn, self.state, self.closed, self.installed, self._observed = self._latest
         self.online = bool(self._conn)
         return True
 
@@ -241,11 +252,13 @@ class PhoneLink:
 
     def start_app(self):
         if self._can_start and not self._stopped and not self.online:
-            self._requested = time.time()
+            self._requested = self._observed
             _wake(self._ui)
 
     def _publish(self, conn=0, state=None):
-        latest = (conn, state or {}, (self._root / "closed").exists(), self._app.is_dir())
+        closed = _marker(self._root / "closed")
+        quit_id = "-" if conn else _marker(self._stamp.with_name("phone-quit"))
+        latest = (conn, state or {}, closed != "-", self._app.is_dir(), closed + "," + quit_id)
         if latest != self._latest:
             self._latest = latest
             _wake(self._io)
@@ -327,10 +340,14 @@ class PhoneLink:
                                       or _quit_this_session(self._stamp.with_name("phone-quit")))):
                     return False
                 stat = os.fstat(fd)
-                if stat.st_size and 0 <= time.time() - stat.st_mtime < 60:
+                token = requested.encode() if requested else b"1"
+                if (stat.st_size and 0 <= time.time() - stat.st_mtime < 60 and
+                        (not requested or requested == "-,-" or stamp.read() == token)):
                     return True
-                stamp.write(b"1")
-            args = ["--requested", str(requested)] if requested else ["--automatic"]
+                stamp.seek(0)
+                stamp.write(token)
+                stamp.truncate()
+            args = ["--requested", requested] if requested else ["--automatic"]
             subprocess.run(["/usr/bin/open", "-g", "-j", str(self._app), "--args", *args], timeout=5,
                            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         except (OSError, subprocess.TimeoutExpired):
