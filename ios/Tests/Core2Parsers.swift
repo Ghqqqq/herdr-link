@@ -28,6 +28,44 @@ extension Core2Tests {
         XCTAssertTrue(Markdown.parse("\n   \n\r\n").isEmpty)
     }
 
+    func testATextForSomebodyElseIsADraft() throws {
+        func drafts(_ source: String) -> [Markdown.Draft] {
+            Markdown.parse(source).compactMap { if case .draft(let draft) = $0.kind { draft } else { nil } }
+        }
+        let body = "**更新**完成\n\n- 甲\n- 乙"
+        let source = "先看这个。\n:::writing{variant=\"chat_message\" id=\"1\" title=\"第一版 \\\"草稿\\\"\"}\n\(body)\n:::\n\n要改吗？"
+        let blocks = Markdown.parse(source)
+        XCTAssertEqual(blocks.count, 3)
+        XCTAssertEqual(blocks[1], .init(id: "先看这个。\n".utf8.count, kind: .draft(.init(variant: "chat_message", title: "第一版 \"草稿\"", text: body, isComplete: true))))
+        XCTAssertEqual(blocks[2].kind, .paragraph("要改吗？"))
+        XCTAssertEqual(Markdown.unwrapped(source), "先看这个。\n第一版 \"草稿\"\n\(body)\n\n要改吗？")
+
+        let mail = try XCTUnwrap(drafts("  :::writing{variant='email' subject='周报' recipient=\"a@example.org\"}\r\n你好\r\n  :::\r\n").first)
+        XCTAssertEqual(mail, .init(variant: "email", title: "周报", recipient: "a@example.org", text: "你好", isComplete: true))
+        XCTAssertEqual(drafts(":::writing\na\n:::\n:::writing{variant=document}\nb\n:::").map(\.name), ["草稿", "文档"])
+
+        // The signs in code belong to the code, on both sides.
+        let code = "```md\n:::\n```\n完"
+        XCTAssertEqual(drafts(":::writing{id=\"1\"}\n\(code)\n:::").first?.text, code)
+        let shown = "```\n:::writing{id=\"1\"}\na\n:::\n```"
+        XCTAssertTrue(drafts(shown).isEmpty)
+        XCTAssertEqual(Markdown.unwrapped(shown), shown)
+
+        // As it arrives: never the signs, and complete only at the end.
+        let whole = ":::writing{variant=\"email\" title=\"标题\"}\n第一行\n第二行\n:::"
+        for count in ":::writing".count...whole.count {
+            let draft = try XCTUnwrap(drafts(String(whole.prefix(count))).first, "\(count)")
+            XCTAssertFalse(draft.text.contains(":"), "\(count)")
+            XCTAssertEqual(draft.isComplete, count == whole.count)
+        }
+        for other in [":::", ":::note\na\n:::", "::writing{a=\"b\"}", ":::writings\na", ":::writing{a=\"b\"} a\nb", ":::writing{a\nb"] {
+            XCTAssertTrue(drafts(other).isEmpty, other)
+            XCTAssertEqual(Markdown.unwrapped(other), other)
+        }
+        XCTAssertEqual(RowText.flat(":::writing{variant=\"email\" title=\"**周**报\"}"), "**周**报")
+        XCTAssertEqual(RowText.flat(":::writing{variant=\"chat_message\" title=\"很长的标"), "消息")
+    }
+
     func testMarkdownInlineRunsPreserveChineseMarkersAndCode() throws {
         let samples: [(String, String, String, InlinePresentationIntent)] = [
             ("📌**重点**：检查", "📌重点：检查", "重点", .stronglyEmphasized),
@@ -156,7 +194,7 @@ extension Core2Tests {
     }
 
     func testParsersAtEveryByteOffsetOffMainActor() async {
-        let markdown = "# 中文📱\n\n**重点**： [预览](http://localhost:8080)\n\n- [x] a\n  - b\n\n|x|y|\n|---|---|\n|`c|d`|a\\|b|\n\n```swift\nlet x = \"`\"\n```\n> ~~a~~\n\n---\n"
+        let markdown = ":::writing{title=\"甲\"}\n- 乙\n:::\n# 中文📱\n\n**重点**： [预览](http://localhost:8080)\n\n- [x] a\n  - b\n\n|x|y|\n|---|---|\n|`c|d`|a\\|b|\n\n```swift\nlet x = \"`\"\n```\n> ~~a~~\n\n---\n"
         let diff = "diff --git a/中 b/中\n--- a/中\n+++ b/中\n@@ -9,2 +9,2 @@\n 代码\n-旧\n+新📱\n\\ No newline at end of file\ndiff --git a/d b/e\nrename from d\nrename to e"
         let valid = await Task.detached {
             for i in 0...markdown.utf8.count {

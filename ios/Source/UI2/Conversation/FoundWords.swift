@@ -37,6 +37,7 @@ enum FoundWords {
                 case .paragraph(let text), .heading(_, let text): return has(text)
                 case .list(let items): return items.contains { has($0.text) }
                 case .quote(let blocks): return look(blocks)
+                case .draft(let draft, let blocks): return has(AttributedString(draft.name)) || look(blocks)
                 case .code(let code):
                     if has(code.text) { return true }
                     if found == nil, code.isCut, first(words, in: code.source) != nil { found = code.whole }
@@ -49,7 +50,7 @@ enum FoundWords {
             }
         }
         guard !words.isEmpty, !look(page.blocks) else { return nil }
-        if found == nil, page.isCut, first(words, in: text) != nil { found = Reading(title: "全文", kind: .words(text)) }
+        if found == nil, page.isCut, first(words, in: text) != nil { found = Reading(title: "全文", kind: .words(page.hasDrafts ? Markdown.unwrapped(text) : text)) }
         found?.words = words
         return found
     }

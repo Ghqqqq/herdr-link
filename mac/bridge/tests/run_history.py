@@ -20,6 +20,7 @@ sys.path[:0] = [str(HERE), str(HERE.parent)]
 from feed import Roots
 import history
 import herdr
+import readers
 from run_feed import pb, item, response, line
 from run_worker import fixture, NEW, TID, pane
 from startup_timeline import Timeline
@@ -260,6 +261,14 @@ class Listing(unittest.IsolatedAsyncioTestCase):
               dict(type="event_msg", payload=dict(type="user_message", turn_id="spring", message="Second")))
         row, = (await self.page(query="first second"))["items"]
         self.assertEqual(row["turns"], 2)
+
+    async def test_a_text_for_somebody_else_is_listed_by_its_title(self):
+        for name, head, last in (("mail", ' {variant="email" subject="周\\"报\\""}'.strip(), '周"报"'), ("plain", "", "正文")):
+            codex(self.dirs, name, self.cwd, item("UserMessage", "u", content="写 "+name),
+                  item("AgentMessage", "a", content=[dict(type="Text", text=f":::writing{head}\n\n正文\n:::")]))
+            row, = (await self.page(query="写 "+name))["items"]
+            self.assertEqual(row["last"], last)
+            self.assertEqual(readers.preview(dict(text=f"\n:::writing{head}\n**正文**\n:::")), last)
 
     async def test_codex_inline_image(self):
         picture = dict(type="image", url="data:image/png;base64,AA==")

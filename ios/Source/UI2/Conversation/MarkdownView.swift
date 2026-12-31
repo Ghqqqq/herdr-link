@@ -20,7 +20,7 @@ struct MarkdownView: View {
             if page.isCut {
                 Text("很长，这里只显示开头。").role(.note).foregroundStyle(Tone.dim)
                 if let read {
-                    Button { read(Reading(title: "全文", kind: .words(text))) } label: { Text("看全部").role(.liveStrong).foregroundStyle(Tone.ink).frame(minWidth: Size.touch, minHeight: Size.touch, alignment: .leading) }
+                    Button { read(Reading(title: "全文", kind: .words(page.hasDrafts ? Markdown.unwrapped(text) : text))) } label: { Text("看全部").role(.liveStrong).foregroundStyle(Tone.ink).frame(minWidth: Size.touch, minHeight: Size.touch, alignment: .leading) }
                         .buttonStyle(.fade).accessibilityIdentifier("readAll")
                 }
             }
@@ -72,7 +72,60 @@ private struct MarkdownBlock: View {
             MarkdownColumn(blocks: blocks, ground: ground, isPart: true, read: read).foregroundStyle(Tone.dim).padding(.leading, 14)
                 .overlay(alignment: .leading) { Capsule().fill(Tone.raised).frame(width: 3) }
         case .table(let table): MarkdownTable(table: table, ground: ground, read: read)
+        case .draft(let draft, let blocks): DraftCard(draft: draft, blocks: blocks, read: read)
         case .rule: Rectangle().fill(Tone.line).frame(height: 0.5).padding(.bottom, 6)
+        }
+    }
+}
+
+/// A text for somebody else. Its key takes only the text, so that nothing has to be cut off elsewhere.
+private struct DraftCard: View {
+    let draft: Markdown.Draft
+    let blocks: [MarkdownPages.Block]
+    let read: ((Reading) -> Void)?
+
+    var body: some View {
+        let name = AttributedString(draft.name)
+        VStack(alignment: .leading, spacing: 0) {
+            VStack(alignment: .leading, spacing: 10) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(name).role(.name).foregroundStyle(Tone.ink).marksWords(name, .name).accessibilityAddTraits(.isHeader)
+                    if let recipient = draft.recipient { Text("收件人：\(recipient)").role(.note).foregroundStyle(Tone.dim) }
+                }
+                .fixedSize(horizontal: false, vertical: true)
+                if !blocks.isEmpty { MarkdownColumn(blocks: blocks, ground: Tone.surface, isPart: true, read: read) }
+            }
+            .padding(.horizontal, 14).padding(.vertical, 12)
+            // Half of a text looks like all of it once it is pasted.
+            if draft.isComplete, !draft.text.isEmpty { CopyRow(text: draft.text) }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Tone.surface, in: RoundedRectangle.soft(Radius.code))
+        .overlay { RoundedRectangle.soft(Radius.code).stroke(Tone.line, lineWidth: 0.5) }
+        .clipShape(RoundedRectangle.soft(Radius.code))
+        .accessibilityElement(children: .contain)
+    }
+}
+
+private struct CopyRow: View {
+    let text: String
+    @State private var copied = false
+
+    var body: some View {
+        Button {
+            UIPasteboard.general.string = text
+            Haptic.tick.play()
+            copied = true
+        } label: {
+            Label(copied ? "已复制" : "复制正文", systemImage: copied ? "checkmark" : "doc.on.doc").role(.liveStrong).foregroundStyle(Tone.ink)
+                .contentTransition(.symbolEffect(.replace))
+                .frame(maxWidth: .infinity, minHeight: Size.touch).hairline(.top)
+        }
+        .buttonStyle(.fade).accessibilityIdentifier("copyDraft")
+        .task(id: copied) {
+            guard copied else { return }
+            try? await Task.sleep(for: .seconds(1.6))
+            copied = false
         }
     }
 }

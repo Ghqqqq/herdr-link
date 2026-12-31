@@ -1409,6 +1409,14 @@ class Prose(unittest.TestCase):
         self.assertEqual(self.look("***都要*** 和 **a*b**", "都要"), (paint.INK, True))
         self.assertEqual(self.plain("2 * 3 * 4，a*b*c，snake_case_name，__init__.py"), ["2 * 3 * 4，a*b*c，snake_case_name，__init__.py"])
 
+    def test_a_text_for_somebody_else(self):
+        text = '好了：\n:::writing{variant="email" id="1" subject="周\\"报\\""}\n**你好**\n```\n:::\n```\n:::\n要改吗？'
+        self.assertEqual(self.plain(text), ["好了：", "", '周"报"', "你好", "▏ :::", "", "要改吗？"])
+        self.assertEqual(self.look(text, "周"), (paint.INK, True))
+        self.assertEqual(self.plain(":::writing\n甲\n:::"), ["甲"])
+        for other in ("```\n:::writing\n:::\n```", ":::note\n甲\n:::"):
+            self.assertIn(":::", "".join(self.plain(other)))
+
     def test_lists_hang(self):
         self.assertEqual(self.plain("- 一二三四五六七八\n  1. 甲\n- [x] 好\n- [ ] 没好", 12), ["• 一二三四五", "  六七八", "  1. 甲", "✓ 好", "○ 没好"])
 

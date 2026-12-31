@@ -277,6 +277,7 @@ struct AssistantRow: View {
     let chat: Conversation
     let memory: FeedMemory
     @Environment(AppModel.self) private var app
+    private var words: String { page.hasDrafts ? Markdown.unwrapped(item.text ?? "") : item.text ?? "" }
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             MarkdownView(text: item.text ?? "", prepared: page) { memory.reading = $0 }
@@ -288,9 +289,9 @@ struct AssistantRow: View {
             .frame(maxWidth: .infinity, alignment: .leading)
             .watchesLinks(page, row: item.id, in: chat.id, app.router.pages)
             .contentShape(Rectangle())
-            .contextMenu { MessageMenu(text: item.text ?? "", chat: chat, memory: memory, clipped: item.clipped == true) }
+            .contextMenu { MessageMenu(text: words, chat: chat, memory: memory, clipped: item.clipped == true) }
             // A long press is hard to find with VoiceOver.
-            .accessibilityActions { MessageMenu(text: item.text ?? "", chat: chat, memory: memory, clipped: item.clipped == true) }
+            .accessibilityActions { MessageMenu(text: words, chat: chat, memory: memory, clipped: item.clipped == true) }
     }
 }
 

@@ -26,7 +26,7 @@ from feed._shared import Display, array, human, obj, string
 from folders import Folder, Folders, refusal
 import herdr
 from ledger import private_file
-from readers import roots
+from readers import opening, roots
 from wire import AGENTS, Reject, encode, integer, nonce, require, token
 
 WINDOW = 256 * 1024
@@ -1249,7 +1249,7 @@ class History:
             title = titles.get(tid)
             item = dict(ref=self.reference(row), agent=row.agent, at=row.at, open=tid,
                         title=herdr.display(title)[:96] if title else row.name or row.title,
-                        last=next(iter(row.last.splitlines()), "")[:200],
+                        last=opening(row.last)[:200],
                         **herdr.project_labels({"project": row.cwd}))
             if words and (match := excerpt(row, words, item)):
                 item["match"] = match

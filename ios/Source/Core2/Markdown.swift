@@ -29,7 +29,33 @@ enum Markdown {
         case quote(AttributedString)
         case code(language: String?, text: String)
         case table(header: [AttributedString], rows: [[AttributedString]])
+        case draft(Draft)
         case rule
+    }
+
+    /// A text that is meant for somebody else. ChatGPT's desktop app has its assistants write
+    /// `:::writing{variant="email" subject="…"}` above and `:::` below, and shows a card. A conversation
+    /// that began there keeps the habit in Codex, which leaves both lines as they are.
+    struct Draft: Equatable, Sendable {
+        var variant: String?
+        /// Of an email this is the subject.
+        var title: String?
+        var recipient: String?
+        /// As it was written.
+        var text: String
+        /// The line below has come. Without it something may still be missing.
+        var isComplete: Bool
+
+        var name: String {
+            if let title { return title }
+            switch variant {
+            case "email": return "邮件"
+            case "chat_message": return "消息"
+            case "social_post": return "帖子"
+            case "document": return "文档"
+            default: return "草稿"
+            }
+        }
     }
 
     struct ListItem: Identifiable, Equatable, Sendable {
@@ -56,7 +82,17 @@ enum Markdown {
             if line.content.isEmpty { continue }
             left -= 1
             let kind: Kind
-            switch line.prefix {
+            var prefix = line.prefix
+            // Half of such a line is one only while it is the last, and still being written.
+            if case .draft(_, isWhole: false) = prefix, i < lines.count { prefix = .plain }
+            switch prefix {
+            case .draft(let info, _):
+                let end = draftEnd(lines, from: i)
+                var last = end
+                // The line below may have come in part.
+                if end == lines.count, last > i, lines[last - 1].closes(58, 1) { last -= 1 }
+                kind = .draft(draft(info, text: last == i ? "" : string(bytes[lines[i].id..<lines[last - 1].raw.endIndex]), isComplete: end < lines.count))
+                i = min(end + 1, lines.count)
             case let .fence(mark, width, language):
                 let start = i
                 while i < lines.count && !lines[i].closes(mark, width) { i += 1 }
@@ -127,6 +163,65 @@ enum Markdown {
         return blocks
     }
 
+    /// The line that ends a draft, or the number of lines. The same signs in code belong to the code.
+    private static func draftEnd(_ lines: [Line], from start: Int) -> Int {
+        var fence: (mark: UInt8, width: Int)?
+        for i in start..<max(start, lines.count) {
+            if let open = fence {
+                if lines[i].closes(open.mark, open.width) { fence = nil }
+            } else if lines[i].closes(58, 3) { return i }
+            else if case let .fence(mark, width, _) = lines[i].prefix { fence = (mark, width) }
+        }
+        return lines.count
+    }
+
+    private static let attribute = #/([A-Za-z_][\w:-]*)\s*=\s*(?:"((?:\\.|[^"\\])*)"|'((?:\\.|[^'\\])*)'|([^\s}",']+))/#
+
+    private static func draft(_ info: Bytes, text: String, isComplete: Bool) -> Draft {
+        var values: [String: String] = [:]
+        if info.count <= 4_000 {
+            for match in string(info).matches(of: attribute) {
+                let value = (match.2 ?? match.3 ?? match.4 ?? "").replacing(#/\\(.)/#) { $0.1 }.trimmingCharacters(in: .whitespaces)
+                if !value.isEmpty { values[String(match.1)] = value }
+            }
+        }
+        return Draft(variant: values["variant"], title: values["title"] ?? values["subject"], recipient: values["recipient"],
+                     text: text.trimmingCharacters(in: .newlines), isComplete: isComplete)
+    }
+
+    /// The words as they are seen: the name of a draft in place of the line above it, and no line below.
+    static func unwrapped(_ source: String) -> String {
+        guard source.contains(":::writing") else { return source }
+        let lines = Array(source.utf8).split(separator: 10, omittingEmptySubsequences: false).map(Line.init)
+        var result: [String] = [], i = 0
+        while i < lines.count {
+            let line = lines[i]
+            i += 1
+            switch line.prefix {
+            case let .fence(mark, width, _):
+                result.append(string(line.raw))
+                while i < lines.count {
+                    result.append(string(lines[i].raw))
+                    i += 1
+                    if lines[i - 1].closes(mark, width) { break }
+                }
+            case .draft(let info, isWhole: true):
+                let end = draftEnd(lines, from: i)
+                result.append(draft(info, text: "", isComplete: true).name)
+                result += lines[i..<end].map { string($0.raw) }
+                i = min(end + 1, lines.count)
+            default: result.append(string(line.raw))
+            }
+        }
+        return result.joined(separator: "\n")
+    }
+
+    /// What such a line stands for in a list, where only the first line of an answer is known. It may be cut.
+    static func draftName(_ line: String) -> String? {
+        guard line.contains(":::writing"), case .draft(let info, _) = Line(Array(line.utf8)[...]).prefix else { return nil }
+        return draft(info, text: "", isComplete: false).name
+    }
+
     fileprivate typealias Bytes = ArraySlice<UInt8>
     private static func string(_ bytes: Bytes) -> String { String(decoding: bytes, as: UTF8.self) }
     private static func space(_ b: UInt8) -> Bool { b == 32 || b == 9 || b == 10 || b == 13 }
@@ -143,6 +238,7 @@ enum Markdown {
         case heading(Int, Bytes)
         case fence(UInt8, Int, String?)
         case item(Int?, Bool?, Bytes)
+        case draft(Bytes, isWhole: Bool)
     }
 
     private struct Line {
@@ -162,6 +258,13 @@ enum Markdown {
             let end = content.endIndex
             switch first {
             case 62: return .quote
+            case 58:
+                guard content.starts(with: ":::writing".utf8) else { return .plain }
+                let info = trim(content.dropFirst(10))
+                if info.isEmpty { return .draft(info, isWhole: true) }
+                guard info.first == 123 else { return .plain }
+                if info.last == 125 { return .draft(info.dropFirst().dropLast(), isWhole: true) }
+                return info.contains(125) ? .plain : .draft(info.dropFirst(), isWhole: false)
             case 35:
                 while i < end && content[i] == 35 { i += 1 }
                 let level = i - content.startIndex

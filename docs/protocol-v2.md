@@ -72,7 +72,7 @@ SessionCard {
   end?: string          // short opaque identity of the latest completed main turn
   background?: int      // confirmed shells or tasks still running after the main turn, excluding crew
   activity?: string     // one line, ≤ 120: running tool or crew activity
-  preview?: string      // ≤ 160: first line of the latest assistant message in this turn, plain text
+  preview?: string      // ≤ 160: first line of the latest assistant message in this turn, plain text; for a draft (`:::writing{…}`) its title
   lastItem?: string     // id of the newest feed item, for unread marks
   lastAt?: int
   feed: "ready"|"none"  // none: open the terminal instead

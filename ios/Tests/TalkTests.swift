@@ -277,6 +277,57 @@ final class TalkTests: XCTestCase {
         XCTAssertEqual(try selection(diff.source, "diff", change), change)
     }
 
+    func testADraftIsCopiedAsItWasWritten() throws {
+        let body = "[说明](notes:1) 在 `/Users/anna/a/b.swift`\n\n> 引用\n\n![图](/tmp/a.png)"
+        let text = "好了。\n\n:::writing{variant=\"document\" title=\"周报\"}\n\(body)\n:::"
+        let page = MarkdownPages.page(text)
+        XCTAssertTrue(page.hasDrafts)
+        XCTAssertEqual(page.pictures, ["/tmp/a.png"])
+        XCTAssertTrue(page.linksMac)
+        guard case .draft(let draft, let blocks)? = page.blocks.last?.kind else { return XCTFail("No draft") }
+        XCTAssertEqual(draft.text, body)
+        XCTAssertEqual(blocks.count, 3)
+        XCTAssertFalse(MarkdownPages.page("好了。").hasDrafts)
+        XCTAssertNil(FoundWords.hidden(["周报"], in: page, of: text))
+        // Nothing may be missing from what is approved.
+        XCTAssertFalse(PlanPage.isExact(text))
+        let long = MarkdownPages.page(":::writing{title=\"a\"}\n" + String(repeating: "- a\n", count: 3_000) + ":::")
+        XCTAssertTrue(long.isCut)
+    }
+
+    /// `HL_SHOTS`: a folder for the pictures.
+    @MainActor func testADraftOnTheScreen() async throws {
+        let folder = ProcessInfo.processInfo.environment["HL_SHOTS"]
+        for dark in [false, true] {
+            let stage = try Stage(dark: dark)
+            stage.show([stage.card(agent: .codex, prompt: nil, state: .done)])
+            stage.app.router.open("term_a")
+            stage.channel.snapshot("term_a", items: [
+                FeedItem(id: "u1", kind: .user, at: 1, text: "总结一下 changelog，准备发给训练侧"),
+                FeedItem(id: "i1", kind: .assistant, at: 2, text: """
+                可以直接发：
+
+                :::writing{variant="chat_message" id="83621" title="示例项目中规模更新通知"}
+                [example-harness](https://example.org) 的 master 分支已完成一次**中规模更新（`47fc363`）**，主要提升长任务的稳定性。
+
+                - **新增工具调用死循环保护**　连续第 3 轮提醒，第 6 轮暂停。
+                - **增强错误识别**　覆盖参数格式。
+
+                ```sh
+                make check
+                ```
+                :::
+
+                要不要再短一点？
+                """)
+            ])
+            try await stage.wait(1.2)
+            let picture = stage.picture()
+            XCTAssertGreaterThan(picture.size.width, 0)
+            if let folder { try picture.pngData()?.write(to: URL(fileURLWithPath: folder).appendingPathComponent("draft-\(dark ? "dark" : "light").png")) }
+        }
+    }
+
     func testOnlyFailureNoticesCarryKnownReasons() throws {
         func item(_ kind: String, _ notice: String, _ reason: String) throws -> FeedItem {
             try JSONDecoder().decode(FeedItem.self, from: Data(#"{"id":"n","kind":"\#(kind)","notice":"\#(notice)","reason":"\#(reason)","text":"执行出错，请在终端里查看"}"#.utf8))

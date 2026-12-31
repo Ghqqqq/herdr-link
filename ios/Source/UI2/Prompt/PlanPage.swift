@@ -32,6 +32,8 @@ enum PlanPage {
             case .paragraph(let text), .heading(_, let text): return String(text.characters)
             case .list(let items): return items.map { ($0.number.map(String.init) ?? "") + String($0.text.characters) }.joined(separator: "\n")
             case .quote(let inside): return words(inside)
+            // The line above it is not shown as it is, so such a plan always stays as it was written.
+            case .draft(let draft, let inside): return draft.name + "\n" + words(inside)
             case .code(let code): return code.source
             case .table(let table):
                 return table.source ?? ([table.header] + table.rows).map { $0.map { String($0.characters) }.joined(separator: " ") }.joined(separator: "\n")

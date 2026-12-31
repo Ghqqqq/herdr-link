@@ -413,9 +413,10 @@ final class Controller: NSObject, NSApplicationDelegate, NSMenuDelegate {
     @objc private func folderAccess() {
         let workspace = NSWorkspace.shared
         let program = URL(fileURLWithPath: HerdrServer.program).resolvingSymlinksInPath()
-        if FileManager.default.isExecutableFile(atPath: program.path) {
-            workspace.activateFileViewerSelecting([program])
-        }
+        // This app opens the folder of a conversation before Herdr does, so macOS asks about both.
+        var programs = [Bundle.main.bundleURL]
+        if FileManager.default.isExecutableFile(atPath: program.path) { programs.append(program) }
+        workspace.activateFileViewerSelecting(programs)
         if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles") {
             workspace.open(url)
         }

@@ -10,6 +10,8 @@ from paint import ACCENT, ADD, BAD, DIM, INK, MORE, QUIET, RULE
 
 FENCE = re.compile(r"\s*(`{3,}|~{3,})\s*([\w+#.-]*)")
 HEAD = re.compile(r" {0,3}(#{1,6})\s+(.*?)\s*#*\s*$")
+DRAFT = re.compile(r"\s*:::writing(?:\{(.*)\})?\s*$")
+NAMED = re.compile(r"""(?:^|\s)(?:title|subject)\s*=\s*(["'])((?:\\.|(?!\1)[^\\])+)\1""")
 RULER = re.compile(r"\s*([-*_])(?:\s*\1){2,}\s*$")
 ITEM = re.compile(r"(\s*)([-*+•]|\d{1,3}[.)])\s+(?:\[([ xX])\]\s+)?(.*)")
 QUOTE = re.compile(r"\s*>\s?(.*)")
@@ -163,9 +165,29 @@ def table(head, edge, body, w):
     return out
 
 
+def undraft(source):
+    """ChatGPT's desktop app has its assistants write `:::writing{variant="email" subject="…"}` above a text for
+    somebody else and `:::` below. Here the title stands above it, and nothing below."""
+    out, fence, inside = [], None, False
+    for line in source:
+        mark = FENCE.match(line)
+        if fence:
+            fence = None if re.match(r"\s*"+re.escape(fence)+r"+\s*$", line) else fence
+        elif mark:
+            fence = mark[1]
+        elif inside and re.match(r"\s*:{3,}\s*$", line):
+            inside, line = False, ""
+        elif not inside and (m := DRAFT.match(line)):
+            inside, name = True, NAMED.search(m[1] or "")
+            line = "## "+re.sub(r"\\(.)", r"\1", name[2]) if name else ""
+        out.append(line)
+    return out
+
+
 def rows(text, w, tone=INK):
     """All of it in w cells."""
     w, out, source, i = max(8, w), [], text.replace("\r\n", "\n").split("\n"), 0
+    source = undraft(source) if ":::writing" in text else source
 
     def gap():
         if out and out[-1]:

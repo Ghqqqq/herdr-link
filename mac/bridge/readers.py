@@ -123,9 +123,24 @@ def sent_nonces(tid, candidates):
     return found
 
 
+_DRAFT = re.compile(r"\s*:::writing(?:\{(.*)\})?\s*")
+_NAMED = re.compile(r"""(?:^|\s)(?:title|subject)\s*=\s*(["'])((?:\\.|(?!\1)[^\\])+)\1""")
+
+
+def opening(text):
+    """The first line that says something. ChatGPT's desktop app has its assistants write a line of its own
+    above a text for somebody else, `:::writing{variant="email" subject="…"}`. That one stands for its title."""
+    for line in text.splitlines():
+        if draft := _DRAFT.fullmatch(line):
+            name = _NAMED.search(draft[1] or "")
+            line = re.sub(r"\\(.)", r"\1", name[2]) if name else ""
+        if line.strip():
+            return line
+    return ""
+
+
 def preview(item):
-    text = herdr.display(item.get("text", ""))
-    line = next((s for s in text.splitlines() if s.strip()), "")
+    line = opening(herdr.display(item.get("text", "")))
     line = re.sub(r"^#{1,6} ", "", line)
     return re.sub(r"^(\*\*|__|`)(.+)\1$", r"\2", line)[:160]
 

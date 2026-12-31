@@ -271,6 +271,7 @@ struct RowText: Equatable {
             if !line.isEmpty || end == rest.endIndex { break }
             rest = rest[rest.index(after: end)...]
         }
+        if let name = Markdown.draftName(line) { return name }
         for mark in ["**", "`"] { line = line.replacingOccurrences(of: mark, with: "") }
         if let lead = line.range(of: "^(#{1,6}|>|[-*•]) +", options: .regularExpression) { line.removeSubrange(lead) }
         return line

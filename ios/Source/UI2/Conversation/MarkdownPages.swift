@@ -164,6 +164,7 @@ enum MarkdownPages {
         case quote([Block])
         case code(CodeText)
         case table(TableText)
+        case draft(Markdown.Draft, [Block])
         case rule
     }
 
@@ -176,6 +177,8 @@ enum MarkdownPages {
         /// Pictures on the Mac that it names, each once.
         var pictures: [String] = []
         var pictureLabels: [String: String] = [:]
+        /// Two of its lines are no words, see `Markdown.unwrapped`.
+        var hasDrafts = false
     }
 
     /// More of them are links, as before.
@@ -189,6 +192,8 @@ enum MarkdownPages {
     private struct Budget {
         var left = MarkdownPages.most
         var isCut = false
+        /// The drafts as they were written, where links were made plain for the screen.
+        var drafts: [String] = []
         mutating func take(_ count: Int) -> Int {
             let given = min(left, count)
             left -= given
@@ -225,8 +230,12 @@ enum MarkdownPages {
         let key = exact ? "\u{0}" + text : text
         if let hit = cache[key] { return hit }
         var budget = Budget()
-        let blocks = parse(exact ? text : MarkdownSource.plainLinks(text), depth: 0, &budget, exact)
-        var page = Page(blocks: blocks, isCut: budget.isCut, linksMac: linksMac(blocks))
+        let shown = exact ? text : MarkdownSource.plainLinks(text), hasDrafts = text.contains(":::writing")
+        if hasDrafts, shown != text {
+            budget.drafts = Markdown.parse(text).compactMap { if case .draft(let draft) = $0.kind { draft.text } else { nil } }.reversed()
+        }
+        let blocks = parse(shown, depth: 0, &budget, exact)
+        var page = Page(blocks: blocks, isCut: budget.isCut, linksMac: linksMac(blocks), hasDrafts: hasDrafts)
         if !exact { pictures(blocks, in: &page) }
         cache.keep(page, for: key, since: epoch)
         return page
@@ -246,7 +255,7 @@ enum MarkdownPages {
             switch block.kind {
             case .paragraph(let text), .heading(_, let text): look(text)
             case .list(let items): items.forEach { look($0.text) }
-            case .quote(let inside): pictures(inside, in: &page)
+            case .quote(let inside), .draft(_, let inside): pictures(inside, in: &page)
             case .table(let table): table.original.forEach { $0.forEach(look) }
             case .code, .rule: break
             }
@@ -266,7 +275,7 @@ enum MarkdownPages {
             switch block.kind {
             case .paragraph(let text), .heading(_, let text): return leads(text)
             case .list(let items): return items.contains { leads($0.text) }
-            case .quote(let inside): return linksMac(inside)
+            case .quote(let inside), .draft(_, let inside): return linksMac(inside)
             case .table(let table): return table.original.contains { $0.contains(where: leads) }
             case .code, .rule: return false
             }
@@ -287,6 +296,10 @@ enum MarkdownPages {
                 let blocks = inside.contains("\n") ? parse(inside, depth: depth + 1, &budget, exact)
                     : budget.take(1) == 1 ? [Block(id: 0, kind: .paragraph(dressed(words, exact: exact)))] : []
                 result.append(Block(id: block.id, kind: .quote(blocks)))
+            case .draft(var draft):
+                let blocks = depth < 3 ? parse(draft.text, depth: depth + 1, &budget, exact) : []
+                if depth == 0, let original = budget.drafts.popLast() { draft.text = original }
+                result.append(Block(id: block.id, kind: .draft(draft, blocks)))
             case .list(let items):
                 let count = budget.take(items.count)
                 result.append(Block(id: block.id, kind: .list(items.prefix(count).map {
@@ -330,6 +343,7 @@ enum MarkdownPages {
         case .list(let items): kind = .list(items)
         case .table(let header, let rows): kind = table(header, rows, exact)
         case .code(let language, let text): kind = .code(CodeText(text, language: language))
+        case .draft(let draft): kind = .draft(draft, []) // `parse` has it as well
         case .rule: kind = .rule
         }
         return Block(id: block.id, kind: kind)

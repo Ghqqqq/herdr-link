@@ -146,6 +146,8 @@ The command rows show which send at once. Skills and other custom entries leave 
 
 **Reading a turn.** Tap `LiveRow` to switch between its last line and three lines of progress. A quiet command uses the activity on the card. `FoldLine` keeps its own 44 points even inside an open group. A failure takes its reason from the notice itself. 查看额度 opens the accounts of the Mac that owns this conversation.
 
+**Texts for somebody else.** ChatGPT's desktop app has its assistants put `:::writing{variant="chat_message" title="…"}` above a text that is meant to be sent, and `:::` below. A conversation that began there keeps doing so in Codex. `Markdown.parse` makes a `Draft` of it, `DraftCard` shows its title and the text. “复制正文” takes only the text, as it was written, and is there once the line below has come. Copying the whole message has the title in place of the line (`Markdown.unwrapped`). The same signs in code stay code. Lists show the title: `RowText.flat` on the phone, `opening` in `readers.py`, and `undraft` in `prose.py` for the home.
+
 **Reading and copying.** `TableText` shows eight rows. The full reader has the original cells and links, with headings beside each value when lines wrap. Hold a code block or a diff for 选择文字. `TextReader` keeps tabs and the raw diff of the current page. `PictureStrip` numbers thumbnails and identifies the named pictures or the steps that produced them.
 Hold a phrase for 放进输入框 to keep writing with the chosen photos. Hold a complete message of your own for 放进另一会话 to open its text as a draft. The picker asks before adding to existing text and checks the recipient and draft again. Attachments need choosing again.
 
