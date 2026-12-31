@@ -17,7 +17,7 @@ import sqlite3
 import stat
 import threading
 import time
-from urllib.parse import unquote, urlsplit
+from urllib.parse import quote, unquote, urlsplit
 
 import arbiter
 from feed import FeedUnavailable, agy, claude, codex, resolve
@@ -116,7 +116,9 @@ def remember(pane, title, agent, key):
         os.close(private_file(file))
         with closing(sqlite3.connect(file, timeout=.1, autocommit=True)) as db:
             db.execute("create table if not exists names (id text primary key, title text not null)")
-            db.execute("insert or replace into names values (?,?)", (name_key(agent, path, sid), herdr.display(title)))
+            title = herdr.display(title)
+            db.execute("insert or replace into names values (?,?)", (name_key(agent, path, sid), title))
+        return agent, path, sid, title
     except (herdr.ApiError, *BAD):
         # Neither an unconfirmed conversation nor a busy store undoes the rename.
         return
@@ -441,6 +443,11 @@ def codex_log(path, size, display):
     return Segment(sid, cwd, None, tuple(messages), thread, base, full, links, fork)
 
 
+def sqlite_uri(path):
+    # Path.as_uri loads the whole network library. The scan would pay for that with a pause.
+    return "file://" + quote(os.fsencode(path))
+
+
 def database(path):
     # Closed WAL stores often have no -shm. Immutable prevents SQLite creating
     # sidecars. Only attach a live WAL when both sidecars already exist.
@@ -448,7 +455,7 @@ def database(path):
     if path.is_symlink() or wal.is_symlink() or shm.is_symlink():
         raise ValueError
     flags = "?mode=ro" if stamp(wal) and stamp(shm) else "?mode=ro&immutable=1"
-    db = sqlite3.connect(path.as_uri() + flags, uri=True, timeout=0, autocommit=True)
+    db = sqlite3.connect(sqlite_uri(path) + flags, uri=True, timeout=0, autocommit=True)
     db.execute("pragma query_only=on")
     db.execute("pragma trusted_schema=off")
     return db
@@ -626,7 +633,7 @@ class Index:
         self.demand = 0
         self.notify = None
         self.names = {}
-        self.name_version = None
+        self.name_version = self.named = None
 
     def pace(self):
         # Sleep on this thread alone. Measure actual CPU, not I/O or wall time.
@@ -694,7 +701,7 @@ class Index:
         self.db = None
         if version:
             try:
-                self.db = sqlite3.connect(file.as_uri() + "?mode=ro", uri=True, timeout=0, autocommit=True)
+                self.db = sqlite3.connect(sqlite_uri(file) + "?mode=ro", uri=True, timeout=0, autocommit=True)
             except BAD:
                 pass
         try:
@@ -705,7 +712,10 @@ class Index:
             if self.db:
                 self.db.close()
         self.cache = {path: value for path, value in self.cache.items() if path in self.seen}
-        self.complete = True
+        self.complete, self.named = True, version
+
+    def renamed(self):
+        return stamp(names_path(self.roots.home)) != self.named
 
     def checked(self, row):
         # A directory can disappear or return without changing any transcript.
@@ -1036,6 +1046,7 @@ class History:
         self.stop = threading.Event()
         self.published = asyncio.Event()
         self.refs, self.keys = {}, {}
+        self.given = {}
         self.pages = OrderedDict()
 
     def disconnect(self):
@@ -1045,6 +1056,25 @@ class History:
     def close(self):
         self.disconnect()
         self.pool.shutdown(wait=False, cancel_futures=True)
+
+    def named(self, saved):
+        # The next scan of a large archive takes a second or more, and people
+        # look for a conversation right after naming it.
+        agent, path, sid, title = saved
+        self.given.pop((agent, path, sid), None)
+        self.given[agent, path, sid] = title
+
+    def with_names(self, rows):
+        if not self.given:
+            return rows
+        rows = list(rows)
+        for (agent, path, sid), title in self.given.items():
+            key = name_key(agent, path, sid)
+            for i, row in enumerate(rows):
+                if row.agent == agent and (path in row.paths[:1] + row.aliases if agent == "claude" else
+                                           row.sid == sid and name_key(agent, row.paths[0], sid) == key):
+                    rows[i] = replace(row, name=title)
+        return tuple(rows)
 
     def lookup(self, ref, agent):
         row = self.refs.get(ref)
@@ -1177,9 +1207,12 @@ class History:
             partial = source is None and not self.index.complete
             if partial:
                 self.published.clear()
+            if self.given and not self.index.renamed():
+                self.given.clear()  # the list published by now has read them all
             snapshot = self.index.rows if source is None else source
             labels = ({}, {}, {}) if folders else self.labels()
-            rows, more = await self.select(snapshot, offset, criteria, search or labels,
+            shown = snapshot if folders or source is not None else self.with_names(snapshot)
+            rows, more = await self.select(shown, offset, criteria, search or labels,
                                            floor, limit, serial, folders)
             if not partial or len(rows) >= limit or loop.time() >= deadline:
                 break
@@ -1230,7 +1263,7 @@ class History:
             if partial:
                 self.pages[cursor] = criteria, None, 0, floor, None
             else:
-                self.pages[cursor] = criteria, snapshot, more, None, search or labels
+                self.pages[cursor] = criteria, shown, more, None, search or labels
                 # Bound old snapshots even if the archive changes on every query.
                 generations = set()
                 for page_id in reversed(list(self.pages)):

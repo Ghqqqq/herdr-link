@@ -674,6 +674,63 @@ class Listing(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(self.view.index.complete)
         self.assertFalse(self.view.index.rows)
 
+    async def test_new_name_is_found_at_once(self):
+        self.enterContext(patch.dict(os.environ, HERDR_LINK_SHARED=str(self.home / "shared")))
+        old = self.claude("a", user("a", self.cwd, "How do plums grow?"))
+        self.claude("b", user("b", self.cwd, "And in winter?", continuedFromSessionId="a"))
+        self.claude("c", user("c", self.cwd, "Pears"))
+        log = codex(self.dirs, "d", self.cwd, item("UserMessage", "u", content="Apples"))
+        os.utime(old, (1, 1))
+        index = self.view.index
+        file = history.names_path(self.home)
+        file.parent.mkdir()
+
+        def name(agent, path, sid, title):
+            with closing(sqlite3.connect(file, autocommit=True)) as db:
+                db.execute("create table if not exists names (id text primary key, title text not null)")
+                db.execute("insert or replace into names values (?,?)", (history.name_key(agent, path, sid), title))
+            self.view.named((agent, path, sid, title))
+
+        async def titles(query):
+            return sorted(r["title"] for r in (await self.page(query=query))["items"])
+
+        everything = await titles("~")
+        self.assertEqual(everything, ["And in winter?", "Apples", "Pears"])
+        resume, scan = threading.Event(), index.scan
+
+        def early(stop):
+            scan(stop)  # this one has read the store before the names are in it
+            resume.wait(5)
+
+        with patch.object(index, "scan", early):
+            begun = time.monotonic()
+            await titles("~")
+            name("claude", old, "a", "Summer")
+            name("claude", old, "a", "Spring")
+            name("codex", log, "d", "Autumn")
+            # The name of an older part belongs to its continuation.
+            self.assertEqual(await titles("spring"), ["Spring"])
+            self.assertEqual(await titles("autumn"), ["Autumn"])
+            self.assertEqual(await titles("summer"), [])
+            self.assertEqual(await titles("~"), ["Autumn", "Pears", "Spring"])
+            self.assertLess(time.monotonic() - begun, 1)
+            resume.set()
+            await self.view.task
+        self.assertEqual(await titles("~"), ["Autumn", "Pears", "Spring"])
+        await self.view.task
+        self.assertEqual(await titles("spring"), ["Spring"])
+        self.assertFalse(self.view.given)
+        self.assertEqual(sorted(r.name for r in index.rows), ["", "Autumn", "Spring"])
+
+    def test_store_addresses(self):
+        for name in ("a b.db", "50% #1?.db", "鹅.db"):
+            path = self.home / name
+            self.assertEqual(history.sqlite_uri(path), path.as_uri())
+            with closing(sqlite3.connect(path)) as db:
+                db.execute("create table t (a)")
+            with closing(sqlite3.connect(history.sqlite_uri(path) + "?mode=ro", uri=True)) as db:
+                self.assertEqual(db.execute("select name from sqlite_master").fetchall(), [("t",)])
+
     async def test_partial_page(self):
         for n in (1, 2, 3):
             path = self.claude(str(n), user(str(n), self.cwd, str(n)))

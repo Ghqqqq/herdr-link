@@ -1412,7 +1412,9 @@ class ScreenAction:
                 from history import remember
             except ImportError:
                 return  # A pane can still be renamed without history readers.
-            await self.worker.io(remember, p, self.data["title"], agent, key)
+            saved = await self.worker.io(remember, p, self.data["title"], agent, key)
+            if saved and getattr(self.worker, "history", None):
+                self.worker.history.named(saved)
 
     async def close(self, p):
         inspect = not self.data["working"] and p["kind"] != "shell"

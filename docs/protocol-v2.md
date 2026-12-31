@@ -606,7 +606,7 @@ class Crew:                                        # one per Claude session, use
 - Optional `openKey` is the recipient key sampled together with `open`. The phone checks it against the current card before opening a session directly. With older bridges it compares the card from before the list request. When the owner changes it asks the Mac via `launch.resume`.
 - While another worker is starting the same conversation and its terminal has no confirmed session yet, a second resume returns `rejected`, `busy`. The reservation lasts at most 20 seconds after creation.
 - `launch` with `resume` starts in the folder of the conversation (`folder_gone` when it no longer exists), with `claude --resume <id>`, `codex resume <id>`, `agy --conversation <id>` and the switches of `access`. `ref`/`path` of a normal launch are not allowed together with it. A warning of the assistant that the conversation is open elsewhere is shown to the user like any other text; the worker does not answer it.
-- The list is an index in memory, built in the background at the first `history.list` and kept current. The first page comes within 300 ms when the index is there, and within 2 s the first time, with what is known until then and `after` set. It never delays a message of a session.
+- The list is an index in memory, built in the background at the first `history.list` and kept current. A name given by `rename` is in the very next answer. The first page comes within 300 ms when the index is there, and within 2 s the first time, with what is known until then and `after` set. It never delays a message of a session.
 
 ### Commands
 
