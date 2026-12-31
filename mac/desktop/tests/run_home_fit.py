@@ -1,4 +1,5 @@
 """The home beside another tab. Only recorded questions and invented sessions."""
+from pathlib import Path
 import runpy
 import sys
 import threading
@@ -6,6 +7,7 @@ import time
 import unittest
 from unittest.mock import patch
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 import fakes
 from fake_phone_link import FakeLink
 from fakes import busy, choose, quiet, session

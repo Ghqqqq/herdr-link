@@ -1,7 +1,10 @@
 """The deciding keys shown beside a single question on Home."""
+from pathlib import Path
+import sys
 import unittest
 from unittest.mock import patch
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 from fakes import approve, choose, session
 import run_home as home
 

@@ -291,7 +291,9 @@ controller.check(CommandLine.arguments[2])
                                     marker.write_bytes(current)
                             finally:
                                 link.close()
-                        run("explicit", "--requested", str(marker.stat().st_mtime+1))
+                        # The home names the markers that it has seen, never a time.
+                        seen = [phone_link._marker(p) for p in (root/"closed", root.parent/"desk-state/phone-quit")]
+                        run("explicit", "--requested", ",".join(seen))
                         self.assertFalse(marker.exists())
 
 

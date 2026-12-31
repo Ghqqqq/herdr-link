@@ -1,6 +1,9 @@
 """Answers that the bridge holds only until the last question of a form."""
+from pathlib import Path
+import sys
 import unittest
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 from fakes import choose, session
 from run_home import Case
 

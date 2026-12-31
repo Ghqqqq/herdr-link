@@ -1,10 +1,12 @@
 """A folder waiting for macOS must leave the home usable."""
 from pathlib import Path
+import sys
 import tempfile
 import threading
 import unittest
 from unittest.mock import patch
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 import fakes
 from fakes import desk_module, runtime
 from hands import Hands
