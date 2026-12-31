@@ -679,6 +679,8 @@ def screen(p, *, bottom=False, sample=None):
     if "✕" in ansi and (p.get("kind") in ("claude", "codex", "agy") or
                         "Folder access" in ansi or "Accessing workspace:" in ansi):
         ansi, width = prompts.undock(ansi)
+    if p.get("kind") == "claude" and "▔ " in ansi:
+        ansi = prompts.unnote(ansi)
     if p.get("kind") == "codex":
         if width is None:
             ansi, width = prompts.undock(ansi, "codex", panel=panel)

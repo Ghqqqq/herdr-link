@@ -231,7 +231,9 @@ class ScreenAction:
             if session:
                 if self.kind == "answer":
                     # The start of a window has just read its question itself.
-                    require(self.startup or not session.owns() or session.screen_menu(), "prompt_changed")
+                    # Between two Esc the page is claimed by this answer, so nobody else is offered it.
+                    require(self.startup or not session.owns() or session.screen_menu()
+                            or self.page and self.tid in self.inbox.menus, "prompt_changed")
                 else:
                     require(not session.locked, "prompt_pending")
                     require(not session.moving(), "busy")
@@ -396,7 +398,8 @@ class ScreenAction:
             return False
         appearance, previous, before = self.dismissing
         if (stamp[0], navigation) == (appearance, previous):
-            return before == view or bool(prompts.navigation(p["kind"], parsed, view))
+            return (before == view or bool(prompts.navigation(p["kind"], parsed, view))
+                    or p["kind"] == "claude" and prompts.claude_modal(view))
         # Codex returns from reasoning level to model, or from advanced
         # reasoning to the level list. Another picker is not a parent.
         command = self.inbox.commands.get(self.tid)

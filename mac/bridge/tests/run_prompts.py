@@ -4201,6 +4201,52 @@ class CommandScreens(unittest.TestCase):
         self.assertEqual(parsed.actions["2"][0].keys, ["down"])
         self.assertEqual(parsed.actions["2"][1].keys, ["enter"])
 
+    def test_pages_in_any_window(self):
+        rail, tabs = "▔"*72, "  Settings  Status   Config   Usage   Stats"
+        def nav(agent, *rows, width=72):
+            view = frame("\n".join(rows), width)
+            self.assertIsNone(parse(agent, view))
+            return prompts.navigation(agent, None, view, command=True)
+        whole = nav("claude", rail, tabs, "", "  Loading usage…", "", "  ←/→ to switch · esc to close")
+        self.assertTrue(whole)
+        for rows in ([tabs, "", "  ❯ Auto-compact   on", "    ↓ 34 more"],
+                     [tabs, "", "  What's contributing", "  to your usage?", "  no hurry", "  Usage:  0 input"],
+                     ["  Settings  Status   Config   Usage", "            Stats", "", "  12% used      ↓"],
+                     ["  Settings  Status   Config", "            Usage   Stats", "", "  ⌕ Search settings…", "",
+                      "  space to toggle · / to search · esc to", "  close"]):
+            self.assertEqual(nav("claude", rail, *rows), whole, rows)
+            self.assertTrue(prompts.claude_modal(frame("\n".join([rail, *rows]))))
+            for danger in ("Sign in", "Payment", "Do you trust this?", "❯ 1. Yes", "1. Allow once", "enter to confirm"):
+                self.assertIsNone(nav("claude", rail, *rows[:-1], "  " + danger, rows[-1]), (rows, danger))
+        self.assertTrue(nav("claude", rail, "  Help  General   Commands", "        Custom commands", "", "  For more help:"))
+        self.assertIsNone(nav("claude", rail, "  Garden  Trees   Pears", "", "  12% used"))
+        # What was done last stands in the rule for a moment.
+        noted = "\x1b[38;5;4m" + "▔"*50 + " \x1b[0m\x1b[2mKept model as \x1b[1mOpus \x1b[0m▔\x1b[0m"
+        self.assertEqual(re.sub(r"\x1b\[[0-9;]*m", "", prompts.unnote(noted)), "▔"*71)
+        for other in (rail, "▔▔ a ▔", "▔"*20 + " open", "a " + "▔"*20 + " b ▔"):
+            self.assertEqual(prompts.unnote(other), other)
+        for narrow, wide in (("  ←→  ↑/↓/j/k  c all  u usage  esc", "  ←/→ tabs · c copy all · esc close"),):
+            for row in (narrow, wide):
+                self.assertTrue(nav("codex", "  >_ Session status", "   Overview   Session", "", "  Server:  garden", "", row))
+        self.assertTrue(nav("codex", "  Usage", "  Account usage and resets.", "", "› 1. View analytics", "", "  enter open · esc back"))
+        self.assertIsNone(nav("codex", "  Usage", "  Buy water", "", "› 1. View analytics", "", "  enter open · esc back"))
+        for keys in (["  left/right group · / search · space toggle · esc clear search/close"],
+                     ["  left/right group · / search · enter open ·", "  esc clear search/close"]):
+            self.assertTrue(nav("codex", "  Configuration", "  Changes save automatically", "", "› Theme   Automatic ›", "", *keys))
+        page = ["─"*72, ">", "─"*72, "Models", "Refreshes in 2d 1h 13m", "Keyboard: ↑/↓ Navigate  esc Close", "Gemini Neon · high"]
+        later = [row.replace("2d 1h 13m", "59m") for row in page]
+        self.assertTrue(nav("agy", *page))
+        self.assertEqual(nav("agy", *page), nav("agy", *later))
+
+    def test_a_clipped_interrupt_hint(self):
+        claude = ComposerTests().claude
+        for end in range(4, 20):
+            hint = " · esc to interrupt"[:end] + "…"
+            view = claude("⏵⏵ bypass permissions on" + hint)
+            self.assertEqual(composer("claude", view), "", hint)
+        for hint in (" · esc to cancel", " · esc to c…", " · enter to…"):
+            self.assertIsNone(composer("claude", claude("⏵⏵ bypass permissions on" + hint)), hint)
+
     def report_page(self, agent, text):
         if agent == "agy":
             return frame("\n".join(["─"*72, ">", "─"*72, text, "Keyboard: ↑/↓ Navigate  esc Close", "Gemini Neon · high"]))

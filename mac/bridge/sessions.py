@@ -789,8 +789,9 @@ class Session:
             self.unshown = False  # Keep the input fence. No screen approval for an unknown write.
         pending = asked and not self.unshown
         if owned != self.owns() or pending != self.pending:
-            # Drop even a passive read already queued in the executor.
-            self.inbox.invalidate(self.tid)
+            # Drop even a passive read already queued in the executor. A page that the phone's own command
+            # has opened makes Claude wait as well, and stays the phone's to close.
+            self.inbox.invalidate(self.tid, keep_command=not pending)
             self.inbox.request_screen(self.tid)
         if pending and answered is not None and view is not self.previous:
             # Another one stood before it when its own time to look again came.
@@ -979,7 +980,8 @@ class Session:
             return SCREEN.state(self, p)  # stopped in the shell, it can't do anything
         # While somebody reads further up the screen cannot show it, and the provider knows. Otherwise
         # the screen decides: an answered one can stay open there for a moment.
-        if self.pending or self.covered and self.has("turn") and self.driver.backend.state == "needs_you":
+        if self.pending or (self.covered and self.has("turn") and self.driver.backend.state == "needs_you"
+                            and self.tid not in self.inbox.menus and not self.inbox.starting(self.tid)):
             return "needs_you"
         dialog = self.tid in self.inbox.dialogs
         if self.has("turn") and (not dialog or self.browsing(p)):

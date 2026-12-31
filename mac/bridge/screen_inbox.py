@@ -53,7 +53,8 @@ class ScreenInbox:
     def command_active(self, p):
         tid = p["terminal_id"]
         command = self.commands.get(tid)
-        during = p["kind"] == "claude" and turn(p) and command and command[1] == "working"
+        # Claude counts some commands as a turn of their own, with their page open.
+        during = p["kind"] == "claude" and turn(p) and command and (command[1] == "working" or tid in self.turned)
         if (not during and p["agent_status"] not in ("idle", "done", "blocked")) or p.get("launch_pending"):
             return False
         shown = self.panes.get(tid)
@@ -114,15 +115,17 @@ class ScreenInbox:
             pending = True
         if command:
             _, state, text, at, _ = command
-            during = (p["kind"] == "claude" and state == "working" and turn(p)
-                      and view and prompts.claude_modal(view))
+            during = p["kind"] == "claude" and turn(p) and view and prompts.claude_modal(view)
+            if during and state != "working":
+                self.turned.add(tid)
             if p["agent_status"] == "working" and not during and self.starting(tid):
                 self.turned.add(tid)
                 self.due[tid] = time.monotonic() + .2
             elif self.command_active(p) and (p["agent_status"] != "working" or during):
                 # After a turn, however short, a list can be the assistant's
-                # question. A page only ever takes Esc.
-                if not (parsed and tid in self.turned):
+                # question. A page only ever takes Esc, and Claude's own
+                # panel in place of the editor is never a question.
+                if not (parsed and tid in self.turned) or during:
                     navigation = prompts.navigation(p["kind"], parsed, view, command=True)
                 previous = self.menus.get(tid)
                 if navigation and previous and not previous.matches(stamp, navigation) and not any(
@@ -138,7 +141,7 @@ class ScreenInbox:
                         self.changed.set()
                 elif parsed or tid in self.menus:
                     self.commands.pop(tid, None)
-                elif time.monotonic() - at < 2 and not pending and view and (
+                elif time.monotonic() - at < 2 and view and (
                         prompts.command_redraw(p["kind"], view) or prompts.draft(p["kind"], view) is None):
                     # Between Return and the page stand half-painted frames,
                     # some without an editor.
@@ -211,7 +214,8 @@ class ScreenInbox:
         if tid in self.dialogs:
             if tid in self.menus:
                 return self.menus[tid].state
-            if tid not in self.browsed:
+            # What a command has begun to paint is not known to ask for anything yet.
+            if tid not in self.browsed and not self.starting(tid):
                 return "needs_you"
         if self.process_cache.get(tid, (0, False))[1]:
             return "stopped"

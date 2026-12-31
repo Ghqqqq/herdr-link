@@ -405,6 +405,20 @@ def answer_pages():
             phone.wait_card(menu=None, page=None, state="idle")
 
 
+def settings_page():
+    """Its rows take the first Esc, its tabs the second."""
+    top = "▔"*80 + "\n  Settings  Status   Config   Usage   Stats\n\n  ❯ Auto-compact   on\n\n  "
+    with scripted("claude") as (phone, server, effects, frames):
+        frames.extend([("idle", editor("claude", "/config")), ("idle", top + "↓ to navigate · ↑ to switch tabs · esc to go back")])
+        phone.act("send", text="/config")
+        token = phone.wait_card(state="idle", menu=True)["page"]
+        frames.extend([("idle", top + "↑/↓ to navigate · space to toggle · / to search · esc to\n  close"),
+                       ("idle", editor("claude"))])
+        phone.act("answer", prompt=token, fp=token, option="esc")
+        assert effects[1:] == [["enter"], ["esc"], ["esc"]], effects
+        phone.wait_card(menu=None, page=None, state="idle")
+
+
 def page_replaced():
     with scripted("agy") as (phone, server, effects, frames):
         frames.extend([("idle", captured("agy", "usage-typed")), ("blocked", captured("agy", "usage-open"))])
@@ -1088,5 +1102,5 @@ def close_redraw():
 cases = [timed_queue, queue_quiet, queue_disconnected, more_command_pages, unknown_command, agy_questions, agy_write_in,
          long_questions, answer_inbox, queued_questions, queued_other, queued_guards, paste_repaints, paste_changes,
          plan_and_transcript, narrow_plan, command_pages, unfamiliar_pages,
-         menu_answers, drawer_page, answer_pages, page_replaced, scrolling_menu, send_drafts, send_sure, child_menus,
+         menu_answers, drawer_page, answer_pages, settings_page, page_replaced, scrolling_menu, send_drafts, send_sure, child_menus,
          delayed_menu, close_navigation, close_limits, close_questions, close_replaced, close_redraw]

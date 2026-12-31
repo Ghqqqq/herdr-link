@@ -340,6 +340,57 @@ class Sessions(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual((await op.execute())["status"], status)
                 keys.assert_not_awaited()
 
+    async def test_a_page_of_the_phones_own_command_stays_its_own(self):
+        w, b = await self.claude()
+        box, idle = w.inbox, b.can
+        rail = "▔" * 80
+        half = prompts.Screen(rail + "\n  Settings  Status   Config   Usage   Stats", "", 80, 40, False)
+        keys = replace(half, text=half.text + "\n\n  Loading usage…\n\n  ←/→ to switch · esc to close")
+        # Longer than the window: no keys in sight, and a sentence that begins like an answer.
+        full = replace(half, text=half.text + "\n\n  12% used\n  What's contributing to your usage?\n"
+                       "  No attribution data yet\n  Usage:   0 input, 0 output")
+        editor = replace(half, text="─" * 80 + "\n❯ /usage\n" + "─" * 80 + "\n  ? for shortcuts")
+
+        def look(view, appearance):
+            box.observe(box.panes[TID], None, view is not editor, (appearance, 1, False), view)
+
+        def mine():
+            card = self.card(w)
+            self.assertTrue(card.get("menu"))
+            self.assertTrue(card.get("page"))
+            self.assertNotEqual(card["state"], "needs_you")
+            return card["page"]
+
+        for state in ("idle", "working"):
+            with self.subTest(state=state):
+                self.p = pane("claude", state)
+                self.p.update(sequence=1, completion_seq=5)
+                box.apply({TID: self.p.copy()}, set())
+                b.state, b.turn, b.can = state, "t" if state == "working" else None, idle
+                w.inbox.sessions.providers["claude"].changed(TID)
+                box.command(box.panes[TID], "/usage")
+                look(editor, "main")
+                # Half painted it asks for nothing yet. Then Claude itself reports that it waits.
+                look(half if state == "idle" else editor, "main")
+                self.assertNotEqual(self.card(w)["state"], "needs_you")
+                b.state, b.can = "needs_you", idle - {"requests", "send", "files", "engine"}
+                w.inbox.sessions.providers["claude"].changed(TID)
+                look(keys, "page")
+                page = mine()
+                # The command is a short turn of its own below the page.
+                for status, sequence, done in (("working", 2, 5), ("done", 3, 6)):
+                    self.p.update(agent_status=status, sequence=sequence, completion_seq=done)
+                    box.apply({TID: self.p.copy()}, set())
+                    b.state, b.can = "idle", idle
+                    w.inbox.sessions.providers["claude"].changed(TID)
+                    look(full, "page")
+                    self.assertEqual(mine(), page)
+                # Another panel in its place is not the page of that command.
+                look(replace(keys, text=rail + "\n  Garden\n\n  Pears\n\n  ←/→ to switch · esc to close"), "other")
+                self.assertNotIn(TID, box.menus)
+                self.assertNotIn("page", self.card(w))
+                look(editor, "main")
+
     async def test_a_stop_at_the_mac_during_a_send_does_not_wait(self):
         w, b = await self.claude()
         op = self.op("send", w)

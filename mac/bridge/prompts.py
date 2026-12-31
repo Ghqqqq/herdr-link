@@ -33,6 +33,7 @@ class Screen:
 
 
 _SGR = re.compile(r"\x1b\[([0-9;]*)m")
+_NOTED = re.compile(r"(?m)^((?:\x1b\[[0-9;]*m)*)(▔{10,} [^\r\n]*[^▔\s][^\r\n]*▔)(?=(?:\x1b\[[0-9;]*m)*\r?$)")
 _DOCK = re.compile(r"((?:\x1b\[[0-9;]*m)+)│(?:\x1b\[[0-9;]*m| )*✕(?:\x1b\[[0-9;]*m| )*\r?$")
 
 
@@ -53,6 +54,11 @@ def _edge(row, column):
         cells += _cells(row[at])
         at += 1
     return -1
+
+
+def unnote(ansi):
+    """During a turn Claude writes what it has just done ("Help dialog dismissed") into the rule above the next page."""
+    return _NOTED.sub(lambda m: m[1] + "▔" * len(_SGR.sub("", m[2])), ansi)
 
 
 def undock(ansi, agent="claude", *, panel=None):
@@ -2834,10 +2840,16 @@ def _claude_layout(screen, lines):
 
 
 def claude_modal(screen):
-    """Only the painted panel over a passive editor can own a mid-turn page."""
+    """Only the painted panel over a passive editor can own a mid-turn page, or one that stands in place of the
+    editor: below its heavy rule, with keys for moving about in it or with the tabs of Settings and Help."""
     try:
         lines = _lines(screen, dialog=True)
-        return engine.claude_backdrop(lines, screen.ansi) is not None and _claude_layout(screen, lines) is not lines
+        if engine.claude_backdrop(lines, screen.ansi) is not None:
+            return _claude_layout(screen, lines) is not lines
+        lines = _joined_tabs(lines)
+        top = max((i for i, row in enumerate(lines[:-1]) if re.fullmatch("▔{10,}", row)), default=None)
+        return (top is not None and draft("claude", screen) is None
+                and (bool(_TABS.fullmatch(lines[top+1].strip())) or page("claude", screen)))
     except _Unsafe:
         return False
 
@@ -3202,19 +3214,38 @@ _TRANSCRIPT = re.compile(r"Browsing transcript · ↑↓/jk scroll · ←→/hl 
 # app_backtrack/prompt_navigation.rs: the hints give way on a narrow window.
 _BROWSING = re.compile(r"Browsing(?: transcript)?(?: · (?:↑↓/jk(?: ←→/hl)?(?: scroll)?|←→/hl prompts|\S+ details|"
                        r"↵ rewind|esc(?: back)?))*(?:  +.*)?")
+_CODEX_TABS = re.compile(r"←/→ tabs · (?:.+ · )?esc close|←→(?:  \S+(?: \w+)?)*  esc")
 _SETTINGS = re.compile(r"Settings +Status +Config +Usage +Stats")
+# Two pages with tabs. In a small window they are longer than it, and their keys are not to be seen.
+_TABS = re.compile(_SETTINGS.pattern + r"|Help +General +Commands +Custom commands")
+# Its own sentences that sound like a question, in a window of any width.
+_SETTINGS_SAYS = re.compile("|".join(r"\s+".join(map(re.escape, words.split())) for words in (
+    "What's contributing to your usage?", "No attribution data yet", "No usage limits to show for this sign-in.",
+    "Other limits and usage credits aren't shown for this sign-in.")))
+_HELP_SAYS = re.compile("|".join(r"\s+".join(map(re.escape, words.split())) for words in (
+    "New here? Run /powerup to learn the features most people miss.",
+    "Something else? Use /feedback to report bugs or request features.")))
 # Codex 0.180 resume_picker.rs, picker footer. Even the compact version
 # changes sessions with Return. Esc there can exit or start a new session.
 _SESSION_PICKER = re.compile(r"\benter (?:resume|fork|restore)\b.*\besc (?:new|exit|clear|start new)\b", re.I)
 _METER = re.compile(r"[⠁-⣿✢✳✶✻✽✦✧✷✸✹✺✼✾✿❋◐◓◑◒]|[▀-▟]+|"
-                    r"\d{1,2}(?::\d\d){1,2}(?: ?[ap]m)?|\d{1,3}(?:\.\d+)?%", re.I)
+                    r"\d{1,2}(?::\d\d){1,2}(?: ?[ap]m)?|\d{1,3}(?:\.\d+)?%|\b\d+[dhms](?: \d+[dhms])*\b", re.I)
+
+
+def _joined_tabs(lines):
+    """In a narrow window the tabs of Claude's pages take two rows. They are one title."""
+    for i in range(len(lines)-2, 0, -1):
+        if re.fullmatch("▔{10,}", lines[i-1]):
+            title = lines[i].strip() + "  " + lines[i+1].strip()
+            return lines[:i] + ["  " + title] + lines[i+2:] if _TABS.fullmatch(title) else lines
+    return lines
 
 
 def page(agent, screen):
     """An overlay with navigation controls, including those without safe rows."""
     lines = screen.text.rstrip().splitlines()
     if agent == "claude":
-        lines = _claude_layout(screen, [s.rstrip() for s in lines])
+        lines = _joined_tabs(_claude_layout(screen, [s.rstrip() for s in lines]))
     rows = [s.strip() for s in lines if s.strip()]
     if not rows:
         return False
@@ -3249,7 +3280,7 @@ def page(agent, screen):
     return agent == "codex" and (_TRANSCRIPT.fullmatch(rows[-1]) is not None or
         bool(_SESSION_PICKER.search(" ".join(rows[-3:]))) or
         "tab focus sort/filter" in " ".join(rows[-2:]) or bool(
-        re.fullmatch(r"←/→ tabs · (?:.+ · )?esc close", rows[-1])))
+        _CODEX_TABS.fullmatch(rows[-1])))
 
 
 def browsing(agent, screen):
@@ -3266,7 +3297,7 @@ def _command_controls(agent, screen, rows):
         body = _trim(rows[start+1:-1])
         _require(body)
         title = body[0].strip()
-        _require(_SETTINGS.fullmatch(title) and re.fullmatch(r"Estimated cost: +\$[\d.]+ +↓", footer)
+        _require(_TABS.fullmatch(title)
                  or title == "Changelog" and "  ⌕ type to search" in body and re.fullmatch(r"↓ \d+ more", footer)
                  or title.startswith("Artifacts  All ") and footer.startswith("c to copy url · d to delete · ")
                  and footer.endswith(" · esc to close"))
@@ -3288,13 +3319,17 @@ def _command_controls(agent, screen, rows):
     if re.fullmatch(r"Warnings · \d+ of \d+ · Startup", rows[0].strip()):
         _require(footer == "k keep & next · esc dismiss & close · ⌃o copy · ←/→ warning")
         return rows[:-1], footer
-    title = {"space toggle · enter save · esc cancel": "Experimental features",
+    title = {"space toggle · enter save · esc cancel": "Experimental features", "enter open · esc back": "Usage",
              "enter details · esc close": "Hooks", "t trust all · enter review · esc close": "Hooks",
              "enter select · esc back": "Apps"}.get(footer)
+    if re.fullmatch(r"left/right group · / search · .+ · esc clear search/close",
+                    _words(rows[-2:]) if footer.startswith("esc ") else footer):
+        title = "Configuration"
     _require(title)
     start = max(i for i, row in enumerate(rows[:-1]) if row.strip() == title)
     intro = {"Experimental features": "Checked features are configured on.", "Hooks": "Lifecycle hooks from config",
-             "Apps": "Loading installed and available apps"}
+             "Apps": "Loading installed and available apps", "Usage": "Account usage and resets.",
+             "Configuration": "Changes save automatically"}
     _require(start + 2 < len(rows) and rows[start+1].strip().startswith(intro[title]))
     return rows[start:-1], "esc close" if title == "Hooks" else footer
 
@@ -3332,6 +3367,9 @@ def _command_page(agent, screen, rows):
         line = re.sub(r"\bLoading(?:…|\.\.\.)", "", line, flags=re.I)
         if stable := " ".join(_METER.sub("", line).split()):
             body.append(stable)
+    if agent == "claude" and body and _TABS.fullmatch(body[0]):
+        # One page: its figures arrive later, and Esc first leaves the rows, then the tabs.
+        return agent, _digest([body[0].split()[0]])
     return (agent, _digest(body)) if body else None
 
 
@@ -3351,7 +3389,7 @@ def navigation(agent, parsed, screen, *, command=False):
                 and "tab focus sort/filter" not in " ".join(rows[-3:])):
             return None
         if agent == "claude":
-            rows = _claude_layout(screen, rows)
+            rows = _joined_tabs(_claude_layout(screen, rows))
         if not known or command and screen.panel:
             body, footer = _command_controls(agent, screen, rows)
         elif agent == "claude":
@@ -3370,7 +3408,7 @@ def navigation(agent, parsed, screen, *, command=False):
             # The transcript itself can contain old questions.
             body, footer = ["Browsing transcript"], "esc back"
             _picker_safe(re.split(r"  +", rows[-1].strip())[1:])
-        elif rows[-1].strip().startswith("←/→ tabs "):
+        elif _CODEX_TABS.fullmatch(rows[-1].strip()):
             # The conversation stands above this page, with its questions.
             start = max(i for i, row in enumerate(rows) if row.strip().startswith(">_ "))
             body, footer = _trim(rows[start:-1]), rows[-1]
@@ -3384,17 +3422,14 @@ def navigation(agent, parsed, screen, *, command=False):
                 footer == "enter to add · esc to cancel"):
             _neutral_heading(title.partition("  ")[0])
         _picker_safe([body[0]])
+        says = _SETTINGS_SAYS if settings else _HELP_SAYS if command and agent == "claude" and title.startswith("Help  General ") else None
+        if says:
+            body = says.sub("", "\n".join(body)).split("\n")
         for i, row in enumerate(body):
             line = re.sub(r"^(?:[›❯>] +)?(?:\d+[.)] +)?", "", row.strip(" │┃║"))
             _safe_text(line)
             if settings:
                 line = line.removeprefix("Login method:").strip()
-                if line == "What's contributing to your usage?":
-                    continue
-            if command and agent == "claude" and title.startswith("Help  General ") and line in (
-                    "New here? Run /powerup to learn the features most people miss.",
-                    "Something else? Use /feedback to report bugs or request features."):
-                continue
             if command and (title, line) in (("Artifacts", "No artifacts"), ("Hooks", "no hooks yet")):
                 continue
             if agent == "agy":
@@ -3427,9 +3462,10 @@ def navigation(agent, parsed, screen, *, command=False):
             _require(not (_DIALOG_HEAD.match(line) or _SECRET_FIELD.match(line) or _TRUST.match(line) or re.search(
                 r"[?？]|\b(?:trust this|sign[- ]?in|log[- ]?in|confirm|proceed|allow once|always allow|"
                 r"grant access|request(?:ing)? (?:access|permission)|permission request|authorize|payment|"
-                r"purchase|credit card|pay now)\b|"
-                r"^(?:yes|no|allow|deny|approve|reject|accept|decline)\b|是否|批准|确认|登录|信任|授予|支付|授权",
-                line, re.I)))
+                r"purchase|credit card|pay now)\b|是否|批准|确认|登录|信任|授予|支付|授权", line, re.I)
+                # Prose of Settings breaks anywhere. Its numbered or marked answers are looked for below.
+                or not (command and settings) and re.match(
+                    r"(?:yes|no|allow|deny|approve|reject|accept|decline)\b", line, re.I)))
         if command:
             return _command_page(agent, screen, rows)
         # Tabs can share both a heading and a footer. The selected tab
@@ -3719,6 +3755,10 @@ def _claude_roster(rows):
         r"(?:❯ )?◯ (?!main\b).+|[↑↓] \d+ more", s.strip())]
 
 
+# Beside the mode a narrow window has no room for all of "esc to interrupt".
+_CUT_INTERRUPT = re.compile(r" · e(?:s(?:c(?: (?:t(?:o(?: (?:i(?:n(?:t(?:e(?:r(?:r(?:u(?:p)?)?)?)?)?)?)?)?)?)?)?)?)?)?…$")
+
+
 def _takes_keys(agent, rows):
     if agent == "claude":
         rows = _claude_roster(rows)
@@ -3727,6 +3767,8 @@ def _takes_keys(agent, rows):
         s = row.strip(" │┃║").replace("\u200d", "")
         if not s:
             continue
+        if agent == "claude" and _CLAUDE_MODE.match(s):
+            s = _CUT_INTERRUPT.sub("", s)
         if s.lower().startswith("to ") and _CUT_KEY.search(previous):
             return True
         previous = s

@@ -105,16 +105,18 @@ class Inbox(ScreenInbox):
     def online(self):
         return self.live.is_set()
 
-    def invalidate(self, tid, *, keep_dialog=False):
+    def invalidate(self, tid, *, keep_dialog=False, keep_command=False):
+        """keep_command: who opened the page still holds, only what was read of the screen does not."""
         self.cards.pop(tid, None)
         self.folded.pop(tid, None)
         self.appearances.pop(tid, None)
         self.parsed.pop(tid, None)
         self.versions[tid] = object()
         if not keep_dialog:
-            self.commands.pop(tid, None)
-            self.menus.pop(tid, None)
-            self.pages.pop(tid, None)
+            if not keep_command:
+                self.commands.pop(tid, None)
+                self.menus.pop(tid, None)
+                self.pages.pop(tid, None)
             self.previews.pop(tid, None)
         if not keep_dialog and tid in self.dialogs:
             self.dialogs.discard(tid)
@@ -551,7 +553,10 @@ class Inbox(ScreenInbox):
                         self.footers[tid] = seen, recorded, (source, True, held[2])
                 command = self.commands.get(tid)
                 counted = command and not same_command(command[0], command_binding(new))
-                if (started or counted) and self.starting(tid):
+                if (started or counted) and (self.starting(tid) or tid in self.menus and (
+                        not started or time.monotonic() - command[3] < 3)):
+                    # A short turn of the command itself can begin and end below its page, as with
+                    # Claude's /usage. What stands there then is still compared with that page.
                     self.turned.add(tid)
                     self.commands[tid] = command_binding(new), *command[1:]
                 elif started or counted:
