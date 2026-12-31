@@ -537,7 +537,7 @@ class Tests(unittest.IsolatedAsyncioTestCase):
         b = await self.attach()
         stream = self.fake.stream
         worker = SimpleNamespace(feeds=SimpleNamespace(refresh=asyncio.Event()), engines=SimpleNamespace(waiting={}))
-        inbox = SimpleNamespace(invalidate=lambda _: None, request_screen=lambda _: None, states={},
+        inbox = SimpleNamespace(invalidate=lambda _, **kw: None, request_screen=lambda _: None, states={},
                                 worker=worker, changed=asyncio.Event())
         session = Session(inbox, dict(terminal_id=T.terminal_id, kind="agy"))
         self.fake.status = RUN

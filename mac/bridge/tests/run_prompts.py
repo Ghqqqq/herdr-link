@@ -4240,11 +4240,11 @@ class CommandScreens(unittest.TestCase):
 
     def test_a_clipped_interrupt_hint(self):
         claude = ComposerTests().claude
-        for end in range(4, 20):
+        for end in range(11, 19):
             hint = " · esc to interrupt"[:end] + "…"
             view = claude("⏵⏵ bypass permissions on" + hint)
             self.assertEqual(composer("claude", view), "", hint)
-        for hint in (" · esc to cancel", " · esc to c…", " · enter to…"):
+        for hint in (" · esc to cancel", " · esc to c…", " · esc to…", " · esc to …", " · enter to…"):
             self.assertIsNone(composer("claude", claude("⏵⏵ bypass permissions on" + hint)), hint)
 
     def report_page(self, agent, text):

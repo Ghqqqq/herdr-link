@@ -3755,8 +3755,8 @@ def _claude_roster(rows):
         r"(?:❯ )?◯ (?!main\b).+|[↑↓] \d+ more", s.strip())]
 
 
-# Beside the mode a narrow window has no room for all of "esc to interrupt".
-_CUT_INTERRUPT = re.compile(r" · e(?:s(?:c(?: (?:t(?:o(?: (?:i(?:n(?:t(?:e(?:r(?:r(?:u(?:p)?)?)?)?)?)?)?)?)?)?)?)?)?)?…$")
+# Beside the mode a narrow window has no room for all of "esc to interrupt". Cut any earlier it could be another key.
+_CUT_INTERRUPT = re.compile(r" · esc to i(?:n(?:t(?:e(?:r(?:r(?:u(?:p)?)?)?)?)?)?)?…$")
 
 
 def _takes_keys(agent, rows):
