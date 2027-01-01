@@ -652,6 +652,9 @@ struct FeedItem: Codable, Equatable, Identifiable {
     /// Said by the user, and not only written for later.
     var isSaid: Bool { kind == .user && !waits }
 
+    /// The time at which a message without a record stands. For a command the same as in `follows`.
+    var place: Int64? { isCommand ? at ?? sentAt : sentAt ?? at }
+
     /// A sent command that this row came after.
     func follows(_ other: Self) -> Bool { other.isCommand && other.delivery == .delivered && (at ?? 0) >= (other.at ?? 0) }
 

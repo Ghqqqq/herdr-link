@@ -78,6 +78,53 @@ import XCTest
         XCTAssertEqual(FeedDeck(chat.items).turns, ["r": TurnEnd(files: 2, isWhole: true)])
     }
 
+    /// `/usage` is in no record. It stays where it was sent, however the rows around it come back.
+    func testACommandWithoutARecordKeepsItsPlace() throws {
+        let (rig, chat) = try start(["commands"])
+        func rows(_ names: ClosedRange<Int>, later: Int64 = 0) -> [FeedItem] { names.map { at(rig, Make.run("s\($0)"), later: later + Int64($0)) } }
+        func place(_ note: String, line: UInt = #line) {
+            let all = chat.items, commands = all.indices.filter { all[$0].isCommand }
+            XCTAssertEqual(commands.map { all[$0].text }, ["/usage", "/status"], note, line: line)
+            XCTAssertEqual(commands.last.map { $0 - (commands.first ?? 0) }, 1, note, line: line)
+            let sent = commands.compactMap { all[$0].at }
+            XCTAssertTrue(all[..<(commands.first ?? 0)].allSatisfy { $0.at.map { $0 < sent[0] } ?? true }, note, line: line)
+            XCTAssertTrue(all[((commands.last ?? 0) + 1)...].allSatisfy { $0.at.map { $0 >= sent[1] } ?? true }, note, line: line)
+        }
+        let before = rows(1...40)
+        rig.current.snapshot(rig.id, items: before)
+        rig.clock.advance(1_000)
+        for text in ["/usage", "/status"] {
+            let item = OutgoingItem(id: rig.id, text: text, mode: .submit, madeAt: rig.clock.now.linkMilliseconds, agent: .codex, isCommand: true)
+            store.enqueue(item)
+            rig.current.result(try XCTUnwrap(rig.current.sent("send").last))
+        }
+        XCTAssertEqual(chat.items.suffix(2).map(\.text), ["/usage", "/status"])
+        // The work goes on below them, also with a step that has no time.
+        var untimed = Make.run("none")
+        untimed.at = nil
+        let after = rows(41...120, later: 1_000)
+        delta(rig, [untimed])
+        delta(rig, Array(after.prefix(30)))
+        place("news")
+        delta(rig, Array(after.dropFirst(30)))
+        // Away and back: only the last rows were kept, and the commands come from what was sent.
+        delta(rig, rows(121...320, later: 1_000))
+        chat.close()
+        XCTAssertEqual(chat.items.count, 200)
+        chat.open()
+        place("back")
+        // A new look at the Mac, with rows from before and after.
+        rig.current.snapshot(rig.id, items: before.suffix(5) + [untimed] + after)
+        place("snapshot")
+        // The next start of the app.
+        store = try rig.online()
+        let next = store.conversation(rig.id)
+        next.open()
+        rig.current.snapshot(rig.id, items: before.suffix(5) + after + [untimed])
+        XCTAssertEqual(next.items.filter(\.isCommand).count, 2)
+        XCTAssertFalse(next.items.suffix(20).contains(where: \.isCommand), "They are not at the end")
+    }
+
     /// The same without a record, but the assistant was at rest: this one does begin a turn, also when it is over.
     func testAMessageFromRestBeginsATurn() throws {
         let (rig, chat) = try start()

@@ -49,7 +49,7 @@ import Observation
                     let message = row.nonce != nil && row.nonce == waiting?.item.nonce ? "正在读取照片…" : row.nonce == firstSend ? nil : Self.behind
                     if row.deliveryMessage != message { content[index].deliveryMessage = message }
                 }
-                if row.isLocal, row.delivery == .delivered, !row.isCommand { delivered.append(row) }
+                if row.isLocal, row.delivery == .delivered { delivered.append(row) }
             }
             settled = nil
             stamps.removeAll(keepingCapacity: true)
@@ -450,9 +450,11 @@ import Observation
         guard let time = stamps.last, let newest = time.newest else { return }
         let asked = time.asked ?? 0
         let late = delivered.filter { row in
-            guard let at = row.sentAt ?? row.at else { return false }
+            guard let at = row.place else { return false }
             // It waits for the end of the turn, however long that takes. Only a later message that was read ends that.
-            if row.into == .queue { return turn == .idle && asked >= at + Self.patience }
+            if row.into == .queue { return !row.isCommand && turn == .idle && asked >= at + Self.patience }
+            // No record ever names a command. It can have lost its place to a page that came, or to a trimmed history.
+            if row.isCommand { return newest >= at }
             // While Claude works a message can wait to be read. A later one that was read ends that,
             // and so does time: a turn can go on for hours without a word of the user in sight.
             return (turn == .idle ? newest : asked) >= at + Self.patience || newest >= at + Self.longest
@@ -469,12 +471,12 @@ import Observation
             // It went by without the record naming it.
             if row.into == .queue { row.into = .terminal }
             let place = rows.lastIndex { other in
-                names.contains(other.id) || !other.isLocal && other.at.map { $0 <= row.sentAt ?? row.at ?? 0 } == true
+                names.contains(other.id) || !other.isLocal && !other.follows(row) && other.at.map { $0 <= row.place ?? 0 } == true
             }
             rows.insert(row, at: (place ?? -1) + 1)
         }
         if rows != items { items = rows }
-        if let through = late.compactMap({ $0.sentAt ?? $0.at }).max() { settled = (names, through) }
+        if let through = late.compactMap(\.place).max() { settled = (names, through) }
     }
 
     /// The end of a turn, for `opens`. When it goes on although nobody has written, it was none.
