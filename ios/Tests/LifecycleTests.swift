@@ -194,6 +194,6 @@ import XCTest
         let crew = CrewState(run: nil, workers: workers, confirmedAt: rig.clock.now)
         store.clear(crew, in: rig.id)
         XCTAssertTrue(store.listed(crew, in: rig.id)?.workers.isEmpty == true)
-        XCTAssertEqual(store.withoutCleared(card).crew?.done, 1, "No evidence that the unseen worker was cleared")
+        XCTAssertEqual(store.withoutCleared(card).crew?.done, 0, "The one that is only counted has ended as well")
     }
 }

@@ -3065,15 +3065,20 @@ extension AppStore {
         cleared[crewKey(card)] ?? card.was.flatMap { cleared[$0] }
     }
 
+    private func keep(_ next: ClearedCrew?, of card: SessionCard) {
+        if let was = card.was { cleared[was] = nil }
+        cleared[crewKey(card)] = next?.isEmpty == false ? next : nil
+    }
+
     /// A new round also restores the worker in the inbox, even if there
     /// was no intervening snapshot that showed it running.
     private func reconcileCleared(_ crew: CrewState, in id: SessionID) {
-        guard let card = card(id), var next = clearedCrew(card) else { return }
-        let before = next.workers.count
+        guard let card = card(id), let before = clearedCrew(card) else { return }
+        var next = before
         next.reconcile(crew)
-        guard next.workers.count != before else { return }
-        if let was = card.was { cleared[was] = nil }
-        cleared[crewKey(card)] = next.workers.isEmpty ? nil : next
+        next.count(card.crew, in: crew)
+        guard next != before else { return }
+        keep(next, of: card)
         record.cleared = cleared
         persist()
     }
@@ -3083,9 +3088,12 @@ extension AppStore {
     private func followCleared() {
         var changed = false
         for card in sessions {
-            guard let counts = card.crew, var one = clearedCrew(card), one.hiddenFailures > counts.failed else { continue }
-            one.failed = counts.failed
-            cleared[cleared[crewKey(card)] != nil ? crewKey(card) : card.was ?? crewKey(card)] = one
+            guard let counts = card.crew, let before = clearedCrew(card) else { continue }
+            var one = before
+            if one.hiddenFailures > counts.failed { one.failed = counts.failed }
+            if let feed, feed.id == card.id, subscribed(feed), !feed.isStale, let crew = feed.crew { one.count(counts, in: crew) }
+            guard one != before else { continue }
+            keep(one, of: card)
             changed = true
         }
         if changed { record.cleared = cleared; persist() }
@@ -3099,6 +3107,12 @@ extension AppStore {
         return crew
     }
 
+    /// What is hidden in this conversation, in words. Nil: nothing.
+    func hiddenCrew(_ crew: CrewState?, in id: SessionID) -> String? {
+        guard let crew, let listed = listed(crew, in: id), let cleared = card(id).flatMap(clearedCrew) else { return nil }
+        return CrewWords.hidden(crew, listed: listed, earlier: crew.isCut && cleared.through != nil ? cleared.hiddenFailures : nil)
+    }
+
     /// `crew`: everybody, with those that are hidden already. `only`: a single
     /// worker. Never one that is running or waits.
     func clear(_ crew: CrewState, in id: SessionID, only worker: Worker.ID? = nil) {
@@ -3107,9 +3121,8 @@ extension AppStore {
         guard !settled.isEmpty else { return }
         let now = clock.now.linkMilliseconds
         var next = clearedCrew(card) ?? ClearedCrew(at: now)
-        next.add(settled, of: crew, at: now)
-        if let was = card.was { cleared[was] = nil }
-        cleared[crewKey(card)] = next
+        next.add(settled, of: crew, all: worker == nil, counts: card.crew, at: now)
+        keep(next, of: card)
         while cleared.count > ClearedCrew.most, let oldest = cleared.min(by: { $0.value.at < $1.value.at })?.key { cleared[oldest] = nil }
         record.cleared = cleared
         persist()
@@ -3117,8 +3130,7 @@ extension AppStore {
 
     func restoreCrew(in id: SessionID) {
         guard let card = card(id), clearedCrew(card) != nil else { return }
-        if let was = card.was { cleared[was] = nil }
-        cleared[crewKey(card)] = nil
+        keep(nil, of: card)
         record.cleared = cleared
         persist()
     }
@@ -3128,15 +3140,8 @@ extension AppStore {
     func withoutCleared(_ card: SessionCard) -> SessionCard {
         guard let counts = card.crew, let cleared = clearedCrew(card) else { return card }
         var card = card
-        card.crew?.done = max(0, counts.done - cleared.workers.values.filter { $0.outcome == .done }.count)
+        card.crew?.done = max(0, counts.done - cleared.hiddenDone)
         card.crew?.failed = max(0, counts.failed - cleared.hiddenFailures)
-        // The roster of the open conversation knows it exactly.
-        if counts.failed > 0, hasConfirmedInbox, let feed, feed.id == card.id, subscribed(feed), !feed.isStale,
-           let crew = feed.crew, crew.running.count == counts.running, crew.waiting.count == counts.waiting,
-           crew.workers.filter({ $0.state == .done }).count == counts.done {
-            let failed = crew.workers.filter { $0.state == .failed }
-            if failed.count == counts.failed { card.crew?.failed = failed.filter { !cleared.hides($0) }.count }
-        }
         return card
     }
 }

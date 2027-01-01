@@ -368,6 +368,7 @@ import SwiftUI
     func noteEngine(_ engine: SessionEngine?, of id: SessionID) { of(id).noteEngine(engine, of: id) }
     func commands(in id: SessionID) -> [Command]? { of(id).commands(in: id) }
     func listed(_ crew: CrewState?, in id: SessionID) -> CrewState? { of(id).listed(crew, in: id) }
+    func hiddenCrew(_ crew: CrewState?, in id: SessionID) -> String? { of(id).hiddenCrew(crew, in: id) }
     func clear(_ crew: CrewState, in id: SessionID, only worker: Worker.ID? = nil) { of(id).clear(crew, in: id, only: worker) }
     func withoutCleared(_ card: SessionCard) -> SessionCard { of(card.id).withoutCleared(card) }
     func draftRequest(in id: SessionID) -> Prompt.ID? { of(id).draftRequest(in: id) }

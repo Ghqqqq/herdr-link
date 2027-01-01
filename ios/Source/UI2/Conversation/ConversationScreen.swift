@@ -100,7 +100,7 @@ struct ConversationScreen: View {
                             if memory.crewOpen { Color.clear.frame(height: 58) } else { CrewBar(crew: crew, memory: memory) }
                         }
                             .onGeometryChange(for: CGFloat.self) { $0.frame(in: .named("session")).minY } action: { crewTop = $0 }
-                    } else if let all = chat.crew, let crew, let hidden = CrewWords.hidden(all, listed: crew) {
+                    } else if memory.crewCleared, let hidden = app.store.hiddenCrew(chat.crew, in: id) {
                         CrewUndo(id: id, label: hidden)
                     }
                 }
@@ -142,6 +142,7 @@ struct ConversationScreen: View {
                     CrewBar(crew: crew, memory: memory, room: proxy.size.height - lead - memory.barHeight - Space.m) { worker in
                         // Everybody, also those that are hidden already.
                         if let all = chat.crew { app.store.clear(all, in: id, only: worker) }
+                        memory.crewCleared = true
                         // With the last one the strip goes. It comes back closed.
                         if app.store.listed(chat.crew, in: id)?.workers.isEmpty != false { memory.crewOpen = false }
                     }
@@ -222,6 +223,9 @@ struct ConversationScreen: View {
             }
             if chat.unavailable == nil {
                 Button("在对话里找", systemImage: "magnifyingglass") { memory.focus.commit(); memory.focus.dismiss(); memory.find.isOpen = true }
+            }
+            if !memory.crewCleared, app.store.listed(chat.crew, in: id)?.workers.isEmpty == true, app.store.hiddenCrew(chat.crew, in: id) != nil {
+                Button("显示已隐藏的 worker", systemImage: "eye") { Motion.expand.run { app.store.of(id).restoreCrew(in: id) } }
             }
             if app.store.isDemo { Button("模拟断线", systemImage: "wifi.slash") { app.store.simulateDemoDisconnect() } }
             if let card, app.actions.canClose(card) {

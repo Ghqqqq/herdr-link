@@ -46,6 +46,8 @@ struct ReadingPlace: Equatable {
         set { selection = newValue.map { WorkerSelection(id: $0) } }
     }
     var crewOpen = false
+    /// Workers were hidden just now. The way back stands in their place until this screen goes, then in the menu.
+    var crewCleared = false
     /// The last item of the turn whose changed files are listed.
     var changes: String?
     /// The search in this conversation. It stays while the screen lives, so that the way back leads to the same list.

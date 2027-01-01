@@ -312,11 +312,7 @@ final class ClearCrewUITests: WalkCase {
         tap("crewBar")
         settle()
         capture("crew-before-\(look)")
-        // In groups the key stands in the line of the finished ones.
-        for _ in 0..<4 {
-            if item("crewClear").exists && item("crewClear").isHittable { break }
-            item("worker-ito").swipeUp()
-        }
+        // In groups the key stands at the first of those that it hides.
         reachable("crewClear")
         XCTAssertTrue(item("crewClear").label.contains("含 1 个没做完"))
         capture("crew-key-\(look)")
@@ -362,7 +358,9 @@ final class ClearCrewUITests: WalkCase {
         wait("draft", 12)
         settle(2)
         XCTAssertFalse(item("crewBar").exists, "Also after a new start")
-        tap("crewUndo")
+        XCTAssertFalse(item("crewUndo").exists, "Nothing is left of them but a line in the menu")
+        tap("sessionMore")
+        app.buttons["显示已隐藏的 worker"].firstMatch.tap()
         tap("crewBar")
         wait("worker-ada")
         XCTAssertFalse(item("crewUndo").exists)

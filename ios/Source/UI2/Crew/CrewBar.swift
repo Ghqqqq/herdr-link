@@ -38,7 +38,7 @@ struct CrewBar: View {
         .motion(.expand, value: memory.keeper.isReading)
     }
 
-    private var hidden: String? { chat.crew.flatMap { CrewWords.hidden($0, listed: crew) } }
+    private var hidden: String? { app.store.hiddenCrew(chat.crew, in: chat.id) }
 
     @ViewBuilder private var overview: some View {
         let usage = CrewWords.usage(crew)
@@ -65,7 +65,8 @@ struct CrewBar: View {
                 }
             }
         } else {
-            let last = groups.last { $0.workers.first?.isSettled == true }?.id
+            // At the first of those that it clears, so that nobody has to look for it at the end.
+            let first = groups.first { $0.workers.first?.isSettled == true }?.id
             LazyVStack(spacing: 0, pinnedViews: .sectionHeaders) {
                 overview
                 ForEach(groups) { group in
@@ -77,7 +78,7 @@ struct CrewBar: View {
                                 .role(.liveStrong).foregroundStyle(Tone.ink).frame(maxWidth: .infinity, minHeight: Size.touch + 4)
                                 .hairline(.top).buttonStyle(.fade).accessibilityIdentifier("crewAll")
                         }
-                    } header: { header(group, clears: group.id == last && !crew.settled.isEmpty) }
+                    } header: { header(group, clears: group.id == first) }
                 }
             }
         }
@@ -99,7 +100,9 @@ struct CrewBar: View {
 
     /// Quiet, and without a question: nothing is deleted, the list gets shorter.
     private var clearKey: some View {
-        let failed = crew.workers.filter { $0.state == .failed }.count
+        // It also hides the earlier ones, which the Mac only counts.
+        let counted = chat.crew?.isCut == true ? app.store.card(chat.id).map(app.store.withoutCleared)?.crew?.failed ?? 0 : 0
+        let failed = max(counted, crew.workers.filter { $0.state == .failed }.count)
         return Button(failed > 0 ? "隐藏已结束（含 \(failed) 个没做完）" : "隐藏已结束") { Motion.expand.run { clear(nil) } }
             .role(.note).fontWeight(.semibold).foregroundStyle(Tone.dim).buttonStyle(.link)
             .accessibilityIdentifier("crewClear")

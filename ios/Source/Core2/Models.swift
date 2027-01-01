@@ -778,6 +778,8 @@ struct Worker: Codable, Equatable, Identifiable {
     var tokens: Int?
 
     var isSettled: Bool { state == .done || state == .failed || state == .stopped }
+    /// The Mac sorts settled ones by it, the latest first.
+    var settledAt: Int64 { endedAt ?? roundAt }
     var movement: Int64? { movedAt.map { $0 * 1000 } }
 }
 
@@ -800,9 +802,15 @@ struct CrewRun: Codable, Equatable {
 }
 
 struct CrewState: Codable, Equatable {
+    /// The Mac lists so many at most: those at work first, then the latest.
+    static let most = 60
+
     var run: CrewRun?
     var workers: [Worker]
     var confirmedAt: Date
+
+    /// There may be earlier ones that the Mac only counts.
+    var isCut: Bool { workers.count >= Self.most }
 
     var running: [Worker] { workers.filter { $0.state == .running } }
     var waiting: [Worker] { workers.filter { $0.state == .waiting } }
@@ -818,7 +826,7 @@ struct CrewState: Codable, Equatable {
         init(from decoder: Decoder) throws {
             var rows = try decoder.unkeyedContainer()
             var seen = Set<String>()
-            while !rows.isAtEnd, workers.count < 60 {
+            while !rows.isAtEnd, workers.count < CrewState.most {
                 let row = try rows.superDecoder()
                 guard let worker = try? Worker(from: row), !worker.id.isEmpty, !worker.name.isEmpty,
                       worker.round > 0, seen.insert(worker.id).inserted else { continue }

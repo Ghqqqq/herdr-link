@@ -262,29 +262,86 @@ struct ClearedCrew: Codable, Equatable {
     /// Conversations that are remembered, the latest ones.
     static let most = 40
     var workers: [String: Mark] = [:]
-    /// How many of the failures that the Mac counts are hidden ones. Fewer than there are marks once one of them works again.
+    /// Everybody was hidden who had ended by then (time of the Mac), also the earlier ones that the Mac
+    /// only counts. They move up into its list when later ones are removed there.
+    var through: Int64?
+    /// At work when everybody was hidden, or again since. Their end is news, whatever time it carries.
+    var later: Set<String>?
+    /// How many of those that the Mac counts are hidden ones. Without a number: as many as there are marks.
+    var done: Int?
     var failed: Int?
     var at: Int64
 
-    var hiddenFailures: Int { min(failed ?? .max, workers.values.filter { $0.outcome == .failed }.count) }
+    var hiddenDone: Int { done ?? marks(.done) }
+    var hiddenFailures: Int { failed ?? marks(.failed) }
+    var isEmpty: Bool { workers.isEmpty && through == nil }
+
+    private func marks(_ outcome: Worker.State) -> Int { workers.values.filter { $0.outcome == outcome }.count }
 
     func hides(_ worker: Worker) -> Bool {
-        guard worker.isSettled, let mark = workers[worker.id] else { return false }
-        return mark.round == worker.round && mark.endedAt == worker.endedAt && mark.outcome == worker.state
-    }
-
-    mutating func reconcile(_ crew: CrewState) {
-        workers = workers.filter { id, _ in crew.workers.contains { $0.id == id && hides($0) } }
+        guard worker.isSettled else { return false }
+        if let mark = workers[worker.id] { return mark.round == worker.round && mark.endedAt == worker.endedAt && mark.outcome == worker.state }
+        guard let through, later?.contains(worker.id) != true else { return false }
+        return worker.settledAt <= through
     }
 
     /// Marks of workers that are gone or work again are not kept.
-    mutating func add(_ settled: [Worker], of crew: CrewState, at now: Int64) {
+    mutating func reconcile(_ crew: CrewState) {
+        // Until 3.6.3 only the listed ones were hidden. With nothing left to hide there was no key for the earlier ones.
+        if through == nil, crew.isCut, !crew.settled.isEmpty, crew.settled.allSatisfy(hides) { hideAll(crew) }
+        let present = Dictionary(crew.workers.map { ($0.id, $0) }) { first, _ in first }
+        for (id, mark) in workers {
+            if let worker = present[id], hides(worker) { continue }
+            workers[id] = nil
+            if present[id] != nil, through != nil { later = (later ?? []).union([id]) }
+            // Out of the list, but still hidden by its time.
+            else if let through, let end = mark.endedAt, end <= through { continue }
+            if mark.outcome == .done { done = done.map { max(0, $0 - 1) } }
+            if mark.outcome == .failed { failed = failed.map { max(0, $0 - 1) } }
+        }
+        later = later?.filter { present[$0] != nil }
+        if later?.isEmpty == true { later = nil }
+    }
+
+    private mutating func hideAll(_ crew: CrewState) {
+        guard let last = crew.settled.map(\.settledAt).max() else { return }
+        through = max(through ?? last, last)
+        let open = crew.workers.filter { !$0.isSettled }.map(\.id)
+        later = open.isEmpty ? nil : Set(open)
+    }
+
+    /// `all`: everybody who has ended. Otherwise only `settled`.
+    mutating func add(_ settled: [Worker], of crew: CrewState, all: Bool, counts: CrewCounts?, at now: Int64) {
         reconcile(crew)
+        let fresh = settled.filter { $0.isSettled && !hides($0) }
+        let before = (done: hiddenDone, failed: hiddenFailures)
         for worker in settled where worker.isSettled {
             workers[worker.id] = Mark(round: worker.round, endedAt: worker.endedAt, isDone: worker.state == .done, state: worker.state)
         }
-        failed = nil
+        if all { hideAll(crew) }
+        if all, crew.isCut, let counts { (done, failed) = (counts.done, counts.failed) }
+        else {
+            done = before.done + fresh.filter { $0.state == .done }.count
+            failed = before.failed + fresh.filter { $0.state == .failed }.count
+        }
+        count(counts, in: crew)
         at = now
+    }
+
+    /// With the list of the open conversation the numbers are exact: what it doesn't show is hidden.
+    mutating func count(_ counts: CrewCounts?, in crew: CrewState) {
+        guard let counts, crew.running.count == counts.running, crew.waiting.count == counts.waiting else { return }
+        let listed = (done: crew.workers.filter { $0.state == .done }.count, failed: crew.workers.filter { $0.state == .failed }.count)
+        if crew.isCut {
+            // Of the earlier ones it is only known that they are hidden when everybody was hidden up to a time.
+            guard listed.done <= counts.done, listed.failed <= counts.failed, let through, let last = crew.settled.last,
+                  last.settledAt <= through else { return }
+        } else {
+            guard listed.done == counts.done, listed.failed == counts.failed else { return }
+        }
+        let shown = crew.workers.filter { !hides($0) }
+        done = counts.done - shown.filter { $0.state == .done }.count
+        failed = counts.failed - shown.filter { $0.state == .failed }.count
     }
 }
 

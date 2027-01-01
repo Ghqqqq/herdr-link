@@ -99,11 +99,12 @@ enum CrewWords {
         return value.formatted(.number.precision(.fractionLength(0...(value < 10 ? 1 : 0))).grouping(.never).locale(Locale(identifier: "zh_CN"))) + " " + unit
     }
 
-    static func hidden(_ all: CrewState, listed: CrewState) -> String? {
+    /// `earlier`: those that the Mac only counts are hidden too, and so many of all hidden ones have failed.
+    static func hidden(_ all: CrewState, listed: CrewState, earlier: Int? = nil) -> String? {
         let count = all.workers.count - listed.workers.count
         guard count > 0 else { return nil }
-        let failed = all.workers.filter { $0.state == .failed }.count - listed.workers.filter { $0.state == .failed }.count
-        return "已隐藏 \(count) 个" + (failed > 0 ? "，含 \(failed) 个没做完" : "")
+        let failed = earlier ?? all.workers.filter { $0.state == .failed }.count - listed.workers.filter { $0.state == .failed }.count
+        return "已隐藏 \(count) 个" + (earlier == nil ? "" : "和更早的") + (failed > 0 ? "，含 \(failed) 个没做完" : "")
     }
 
     // MARK: Lists
