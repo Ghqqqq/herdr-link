@@ -308,7 +308,7 @@ class Renewal(unittest.TestCase):
             folder.mkdir(parents=True)
         self.profile = self.dirs[0] / "original.mobileprovision"
         self.root = self.home / "source"
-        for name in ("Source", "Resources", "Tests", "UITests", "NodeBridge", "_build/Node"):
+        for name in ("Source", "Vendor", "Resources", "Tests", "UITests", "NodeBridge", "_build/Node"):
             (self.root / "ios" / name).mkdir(parents=True)
         (self.root / "assets").mkdir()
         (self.root / "ios/project.yml").touch()

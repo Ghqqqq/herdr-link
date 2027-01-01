@@ -165,6 +165,7 @@ enum MarkdownPages {
         case code(CodeText)
         case table(TableText)
         case draft(Markdown.Draft, [Block])
+        case formula(Formula)
         case rule
     }
 
@@ -214,7 +215,24 @@ enum MarkdownPages {
     private actor Reader {
         func read(_ text: String, since epoch: Int, exact: Bool) -> Page? {
             guard !Task.isCancelled, epoch == Purge.epoch else { return nil }
-            return page(text, since: epoch, exact: exact)
+            if let hit = cached(text, exact: exact) { return hit }
+            let page = page(text, since: epoch, exact: exact)
+            if text.contains("$") || text.contains("\\") { draw(page.blocks, since: epoch) }
+            return page
+        }
+
+        /// Formulas are drawn here as well, so that none of it is left for the moment when they are seen.
+        private func draw(_ blocks: [Block], since epoch: Int) {
+            for block in blocks {
+                guard !Task.isCancelled else { return }
+                switch block.kind {
+                case .paragraph(let text): FormulaPicture.prepare(text, since: epoch)
+                case .list(let items): items.forEach { FormulaPicture.prepare($0.text, since: epoch) }
+                case .formula(let formula): _ = FormulaPicture.of(formula, size: FormulaPicture.lastSize, since: epoch)
+                case .quote(let inside), .draft(_, let inside): draw(inside, since: epoch)
+                case .heading, .table, .code, .rule: break
+                }
+            }
         }
     }
     private static let reader = Reader()
@@ -257,7 +275,7 @@ enum MarkdownPages {
             case .list(let items): items.forEach { look($0.text) }
             case .quote(let inside), .draft(_, let inside): pictures(inside, in: &page)
             case .table(let table): table.original.forEach { $0.forEach(look) }
-            case .code, .rule: break
+            case .code, .formula, .rule: break
             }
         }
     }
@@ -277,7 +295,7 @@ enum MarkdownPages {
             case .list(let items): return items.contains { leads($0.text) }
             case .quote(let inside), .draft(_, let inside): return linksMac(inside)
             case .table(let table): return table.original.contains { $0.contains(where: leads) }
-            case .code, .rule: return false
+            case .code, .formula, .rule: return false
             }
         }
     }
@@ -287,7 +305,7 @@ enum MarkdownPages {
 
     private static func parse(_ text: String, depth: Int, _ budget: inout Budget, _ exact: Bool) -> [Block] {
         var result: [Block] = []
-        for block in Markdown.parse(text, limit: budget.left) {
+        for block in Markdown.parse(text, limit: budget.left, formulas: !exact) {
             guard budget.take(1) == 1 else { break }
             switch block.kind {
             case .quote(let words):
@@ -344,6 +362,7 @@ enum MarkdownPages {
         case .table(let header, let rows): kind = table(header, rows, exact)
         case .code(let language, let text): kind = .code(CodeText(text, language: language))
         case .draft(let draft): kind = .draft(draft, []) // `parse` has it as well
+        case .formula(let formula): kind = .formula(formula)
         case .rule: kind = .rule
         }
         return Block(id: block.id, kind: kind)
@@ -365,7 +384,7 @@ enum MarkdownPages {
                 // Works on the page, on panels and on the warm card of a request.
                 part.backgroundColor = Tone.ink.opacity(0.07)
                 part.font = code
-            } else if !exact {
+            } else if !exact, run[FormulaAttribute.self] == nil {
                 let words = String(part.characters)
                 var short = PathWords.home(words)
                 if short.contains("<br") { for mark in ["<br>", "<br/>", "<br />"] { short = short.replacingOccurrences(of: mark, with: "\n") } }

@@ -212,7 +212,7 @@ def node(base):
 
 
 def source_hash(base):
-    parts = ("ios/project.yml", "ios/Source", "ios/Resources", "ios/NodeBridge", NODE, "assets")
+    parts = ("ios/project.yml", "ios/Source", "ios/Vendor", "ios/Resources", "ios/NodeBridge", NODE, "assets")
     return sha("".join(digest(base / part) for part in parts).encode())
 
 
@@ -312,7 +312,7 @@ def signed_build(target, source, *, updates, minimum=None, keep_failed=False):
 def sign_in(work, target, source, updates, minimum):
     project = work / "ios"
     project.mkdir()
-    for name in ("Source", "Resources", "Tests", "UITests", "NodeBridge", "_build/Node"):
+    for name in ("Source", "Vendor", "Resources", "Tests", "UITests", "NodeBridge", "_build/Node"):
         (project / name).parent.mkdir(exist_ok=True)
         copy(ROOT / "ios" / name, project / name)
     copy(ROOT / "assets", work / "assets")

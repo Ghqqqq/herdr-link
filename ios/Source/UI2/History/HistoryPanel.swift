@@ -125,7 +125,7 @@ private struct HistoryRow: View, Equatable {
     var body: some View {
         // One that is open in a session can be reached without its folder.
         let gone = chat.gone == true && chat.open == nil
-        let last = RowText.flat(chat.preview)
+        let last = RowText.answer(chat.preview)
         let title = RowText.saysNothing(chat.title, chat.agent) ? Words.agent(chat.agent) : chat.title
         Button(action: open) {
             HStack(alignment: .top, spacing: Space.m) {

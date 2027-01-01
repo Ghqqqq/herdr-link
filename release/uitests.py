@@ -149,7 +149,7 @@ def run(folder, name, sim, todo, plan):
 
 def fingerprint(root):
     root = Path(root)
-    parts = ["ios/project.yml", "ios/Source", "ios/Resources", "ios/Tests", "ios/UITests", "ios/NodeBridge", "assets"]
+    parts = ["ios/project.yml", "ios/Source", "ios/Vendor", "ios/Resources", "ios/Tests", "ios/UITests", "ios/NodeBridge", "assets"]
     if (root / "ios/_build/Node").is_dir():
         parts.append("ios/_build/Node")
     return hashlib.sha256("".join(digest(root / part) for part in parts).encode()).hexdigest()

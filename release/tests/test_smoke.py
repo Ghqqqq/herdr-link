@@ -21,7 +21,7 @@ class Smoke(unittest.TestCase):
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.ios, self.built, self.tree = root / "ios", root / "built", root / "tree"
         (root / "assets").mkdir()
-        for name in ("Source", "Tests", "UITests", "Resources", "NodeBridge"):
+        for name in ("Source", "Vendor", "Tests", "UITests", "Resources", "NodeBridge"):
             (self.ios / name).mkdir(parents=True)
         (self.ios / "project.yml").touch()
         for name in SMOKE + ["MacsUITests/testEachMessageGoesToItsMac"]:
@@ -73,7 +73,7 @@ class Smoke(unittest.TestCase):
     def test_duo_smoke_and_changed_source(self):
         self.invoke("--build", "--smoke")
         self.invoke("--smoke")
-        for name in ("Source/test.swift", "UITests/MacsUITests.swift", "Tests/shared.swift", "project.yml",
+        for name in ("Source/test.swift", "Vendor/SwiftMath/part.swift", "UITests/MacsUITests.swift", "Tests/shared.swift", "project.yml",
                      "Resources/scene.json", "NodeBridge/node.go", "_build/Node/Node.xcconfig", "../assets/scene.json"):
             with self.subTest(name=name):
                 file = self.ios / name

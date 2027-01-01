@@ -502,7 +502,7 @@ extension NoticeBoard {
             var text = card.outcome != nil ? Words.state(card) : card.hasRemainingWork ? "本轮已回复" : "做完了"
             if let count = card.background, count > 0 { text += "，" + Words.background(count) }
             if let crew = card.crew, crew.running > 0 || crew.waiting > 0 { text += "，" + Words.crew(crew) }
-            if card.outcome == nil, let preview = card.preview { text += "：" + String(RowText.flat(preview).prefix(160)) }
+            if card.outcome == nil, let preview = card.preview { text += "：" + String(RowText.answer(preview).prefix(160)) }
             let isTrouble = card.outcome == .failed || card.outcome == .limit
             return Notice(id: card.id, title: title, place: place, text: text, isEnd: true, voice: isTrouble || choice == .all ? .sound : .quiet,
                           isRoutine: card.outcome == nil).offered(on: card, before: before)

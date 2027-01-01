@@ -37,6 +37,7 @@ enum PlanPage {
             case .code(let code): return code.source
             case .table(let table):
                 return table.source ?? ([table.header] + table.rows).map { $0.map { String($0.characters) }.joined(separator: " ") }.joined(separator: "\n")
+            case .formula(let formula): return formula.source // Not in these pages, every sign stays.
             case .rule: return ""
             }
         }.joined(separator: "\n")

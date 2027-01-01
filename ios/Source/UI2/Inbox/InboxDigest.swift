@@ -236,7 +236,7 @@ struct RowText: Equatable {
                 line = Words.activity(card)
             }
             if unread, card.outcome == nil, isDraft || card.background != nil, let result = card.preview {
-                let text = Self.flat(result)
+                let text = Self.answer(result)
                 if !text.isEmpty { preview = text }
             }
         }
@@ -261,6 +261,9 @@ struct RowText: Equatable {
         }
         return name.isEmpty || names.contains(name)
     }
+
+    /// The same for what an assistant wrote: formulas are in letters.
+    static func answer(_ text: String) -> String { flat(Markdown.spoken(text)) }
 
     /// One line without the marks of Markdown that make no sense in a list.
     static func flat(_ text: String) -> String {

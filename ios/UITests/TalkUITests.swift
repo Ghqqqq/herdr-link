@@ -423,6 +423,33 @@ final class TalkUITests: XCTestCase {
         XCTAssertLessThan(ends.allElementsBoundByIndex.last?.frame.maxX ?? .infinity, app.frame.width + 1)
     }
 
+    /// The answer in which formulas were only signs. Now they can be read, also aloud, and copied.
+    func testFormulasInAnAnswer() {
+        host.add(session, title: "PPO", items: [TalkHost.item("u", "user", ["text": "讲讲 PPO"]), TalkHost.item("a", "assistant", ["text": #"""
+        在 PPO 或 GRPO 里，每个 Token $t$ 都有一个新旧策略的概率比（重要性采样比）：
+        $$r_t(\theta) = \frac{\pi_\theta(o_t \mid q, o_{<t})}{\pi_{\text{old}}(o_t \mid q, o_{<t})}$$
+
+        传统 PPO/GRPO 的损失函数是把 $r_t(\theta)$ 放进 `min-clip` 里直接对整体求导：
+        $$L_{\text{PPO/GRPO}} = -\min\Big(r_t(\theta)A_t,\ \text{clip}(r_t(\theta), 1-\epsilon, 1+\epsilon)A_t\Big)$$
+
+        - **致命缺陷（梯度直接归零）**：一旦某个 Token 的概率比 $r_t(\theta)$ 飘出了 $[1-\epsilon, 1+\epsilon]$ 边界，`clip` 分支对模型参数 $\theta$ 的导数直接变成 **0**。
+        """#])])
+        open(session)
+        let formulas = app.descendants(matching: .any).matching(identifier: "formula")
+        XCTAssertTrue(formulas.firstMatch.appears(within: 5))
+        XCTAssertEqual(formulas.count, 2)
+        for formula in formulas.allElementsBoundByIndex {
+            XCTAssertGreaterThan(formula.frame.height, 20)
+            XCTAssertLessThanOrEqual(formula.frame.maxX, app.frame.width)
+        }
+        XCTAssertTrue(formulas.element(boundBy: 0).label.hasPrefix("rₜ(θ) = "))
+        XCTAssertFalse(saying("\\theta").exists || saying("$").exists, "Signs are left")
+        see("飘出了")
+        XCTAssertTrue(saying("飘出了").label.contains("rₜ(θ)"), saying("飘出了").label)
+        formulas.element(boundBy: 0).press(forDuration: 1)
+        XCTAssertTrue(saying("复制公式").appears(within: 3))
+    }
+
     /// A tap on a link in a wide table is for the link.
     func testALinkInAWideTableOpens() {
         host.add(session, title: "Wide", items: [TalkHost.item("u", "user", ["text": "Go"]), TalkHost.item("a", "assistant", ["text":

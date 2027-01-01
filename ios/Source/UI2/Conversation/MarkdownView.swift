@@ -32,6 +32,7 @@ struct MarkdownView: View {
         switch kind {
         case .heading(let level, _): return level <= 2 ? 24 : 20
         case .rule: return 18
+        case .formula: return 14
         default: return 12
         }
     }
@@ -63,8 +64,8 @@ private struct MarkdownBlock: View {
         switch block.kind {
         case .heading(let level, let text):
             let role = level <= 2 && !isPart ? TextRole.section : .name
-            Text(text).role(role).fixedSize(horizontal: false, vertical: true).marksWords(text, role).accessibilityAddTraits(.isHeader)
-        case .paragraph(let text): Text(text).role(.body).fixedSize(horizontal: false, vertical: true).marksWords(text, .body)
+            ProseText(text, role).fixedSize(horizontal: false, vertical: true).marksWords(text, role).accessibilityAddTraits(.isHeader)
+        case .paragraph(let text): ProseText(text, .body).fixedSize(horizontal: false, vertical: true).marksWords(text, .body)
         case .list(let items):
             VStack(alignment: .leading, spacing: 6) { ForEach(items) { MarkdownItem(item: $0) } }
         case .code(let code): CodeBlock(code: code, read: read)
@@ -73,6 +74,7 @@ private struct MarkdownBlock: View {
                 .overlay(alignment: .leading) { Capsule().fill(Tone.raised).frame(width: 3) }
         case .table(let table): MarkdownTable(table: table, ground: ground, read: read)
         case .draft(let draft, let blocks): DraftCard(draft: draft, blocks: blocks, read: read)
+        case .formula(let formula): FormulaBlock(formula: formula, ground: ground).marksWords(formula.text, .body)
         case .rule: Rectangle().fill(Tone.line).frame(height: 0.5).padding(.bottom, 6)
         }
     }
@@ -141,7 +143,7 @@ private struct MarkdownItem: View {
                 else { Text(item.depth == 0 ? "•" : "◦").role(.body) }
             }
             .foregroundStyle(Tone.quiet).fixedSize().frame(minWidth: item.number == nil ? 12 : 20, alignment: .trailing)
-            Text(item.text).role(.body).fixedSize(horizontal: false, vertical: true).marksWords(item.text, .body)
+            ProseText(item.text, .body).fixedSize(horizontal: false, vertical: true).marksWords(item.text, .body)
         }
         .padding(.leading, CGFloat(min(4, item.depth)) * 20)
         .accessibilityElement(children: .combine)
@@ -300,12 +302,12 @@ private struct MarkdownTable: View {
     private func grid(_ rows: [[AttributedString]], floor: CGFloat) -> some View {
         ColumnsLayout(columns: table.header.count, spacing: 14, floor: floor) {
             ForEach(Array(table.header.enumerated()), id: \.offset) {
-                Text($1).role(.note).foregroundStyle(Tone.quiet).marksWords($1, .note).padding(.bottom, 6)
+                ProseText($1, .note).foregroundStyle(Tone.quiet).marksWords($1, .note).padding(.bottom, 6)
             }
             ForEach(Array(rows.enumerated()), id: \.offset) { index, row in
                 Rectangle().fill(Tone.line)
                 ForEach(Array(row.enumerated()), id: \.offset) {
-                    Text($1).role(.live).monospacedDigit().marksWords($1, .live).padding(.vertical, 9)
+                    ProseText($1, .live).monospacedDigit().marksWords($1, .live).padding(.vertical, 9)
                 }
             }
         }

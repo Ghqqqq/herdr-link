@@ -30,6 +30,8 @@ enum Markdown {
         case code(language: String?, text: String)
         case table(header: [AttributedString], rows: [[AttributedString]])
         case draft(Draft)
+        /// A formula on lines of its own.
+        case formula(Formula)
         case rule
     }
 
@@ -66,7 +68,9 @@ enum Markdown {
         let text: AttributedString
     }
 
-    static func parse(_ source: String, limit: Int = .max) -> [Block] {
+    /// `formulas`: false where every sign has to stay, see `PlanPage`.
+    static func parse(_ source: String, limit: Int = .max, formulas: Bool = true) -> [Block] {
+        func inline(_ bytes: Bytes) -> AttributedString { Self.inline(bytes, formulas: formulas) }
         #if DEBUG
         parses.record()
         #endif
@@ -76,6 +80,8 @@ enum Markdown {
         // One unit past the screen budget tells the reader that more follows.
         var left = limit
         var i = 0
+        /// Signs that have no end in the rest of the text. Each is looked for once.
+        var endless: Set<UInt8> = []
         while i < lines.count, left >= 0 {
             let line = lines[i]
             i += 1
@@ -85,7 +91,19 @@ enum Markdown {
             var prefix = line.prefix
             // Half of such a line is one only while it is the last, and still being written.
             if case .draft(_, isWhole: false) = prefix, i < lines.count { prefix = .plain }
+            var formula: (formula: Formula, next: Int)?
+            if case .formula(let mark) = prefix {
+                prefix = .plain
+                if formulas, !endless.contains(mark) {
+                    formula = Self.formula(bytes, lines, at: i - 1, mark, &endless)
+                    if formula != nil { prefix = .formula(mark) }
+                }
+            }
             switch prefix {
+            case .formula:
+                guard let formula else { continue }
+                kind = .formula(formula.formula)
+                i = formula.next
             case .draft(let info, _):
                 let end = draftEnd(lines, from: i)
                 var last = end
@@ -151,7 +169,13 @@ enum Markdown {
                     kind = .heading(level: level, text: inline(line.content))
                     i += 1
                 } else {
-                    while i < lines.count, !lines[i].content.isEmpty, case .plain = lines[i].prefix {
+                    gathering: while i < lines.count, !lines[i].content.isEmpty {
+                        switch lines[i].prefix {
+                        case .plain: break
+                        // One that has no end is only a sign.
+                        case .formula(let mark) where !formulas || endless.contains(mark) || Self.formula(bytes, lines, at: i, mark, &endless) == nil: break
+                        default: break gathering
+                        }
                         if i + 1 < lines.count, lines[i].content.contains(124), lines[i + 1].isDivider { break }
                         i += 1
                     }
@@ -161,6 +185,45 @@ enum Markdown {
             blocks.append(Block(id: line.id, kind: kind))
         }
         return blocks
+    }
+
+    /// The formula that begins with this line, and the line behind it. Something else on its last line makes
+    /// it a part of a paragraph, which shows it as well. An empty line ends it, unless its signs stand alone.
+    private static func formula(_ bytes: [UInt8], _ lines: [Line], at start: Int, _ mark: UInt8, _ endless: inout Set<UInt8>) -> (formula: Formula, next: Int)? {
+        let first = lines[start].content
+        let name = mark == 98 ? Formula.environment(first) : nil
+        let open = mark == 98 ? 0 : 2
+        let close = mark == 36 ? Array("$$".utf8) : mark == 91 ? Array(#"\]"#.utf8) : Array("\\end{\(name ?? "")}".utf8)
+        let isAlone = mark != 98 && first.count == 2
+        var i = start
+        while i < lines.count, i - start <= 120 {
+            let content = lines[i].content
+            if content.isEmpty, !isAlone { return nil }
+            let searched = i == start ? content.dropFirst(open) : content
+            if let end = range(of: close, in: searched) {
+                // A full stop or a comma behind it belongs to the sentence around it.
+                let rest = Formula.trimmed(content[end.upperBound...])
+                let stop = String(decoding: rest, as: UTF8.self)
+                guard stop.isEmpty || stop.count == 1 && ".,;。，；".contains(stop) else { return nil }
+                let last = mark == 98 ? end.upperBound : end.lowerBound
+                guard last - first.startIndex <= Formula.longest + 400 else { return nil }
+                return Formula.made(bytes[(first.startIndex + open)..<last], isDisplay: true, isSure: mark != 91 || isAlone, needsSign: mark == 91).map { ($0, i + 1) }
+            }
+            i += 1
+        }
+        if i == lines.count { endless.insert(mark) }
+        return nil
+    }
+
+    private static func range(of mark: [UInt8], in bytes: Bytes) -> Range<Int>? {
+        guard bytes.count >= mark.count else { return nil }
+        var i = bytes.startIndex
+        while i + mark.count <= bytes.endIndex {
+            if bytes[i] == mark[0], bytes[i..<(i + mark.count)].elementsEqual(mark) { return i..<(i + mark.count) }
+            // “\\]” is a new line and a bracket.
+            i += bytes[i] == 92 ? 2 : 1
+        }
+        return nil
     }
 
     /// The line that ends a draft, or the number of lines. The same signs in code belong to the code.
@@ -216,6 +279,21 @@ enum Markdown {
         return result.joined(separator: "\n")
     }
 
+    /// The beginning of an answer with its formulas in letters, for lists and notices.
+    static func spoken(_ source: String) -> String {
+        guard source.contains("$") || source.contains("\\") else { return source }
+        let bytes = Array(source.utf8.prefix(8_000))[...], ticks = backticks(bytes)
+        var result: [UInt8] = [], i = bytes.startIndex
+        while i < bytes.endIndex {
+            if bytes[i] == 96, let end = ticks[i] { result += bytes[i..<end]; i = end; continue }
+            if bytes[i] == 36 || bytes[i] == 92, let found = Formula.found(in: bytes, at: i) { result += Array(found.formula.words.utf8); i = found.end; continue }
+            let next = bytes[i] == 92 ? min(i + 2, bytes.endIndex) : i + 1
+            result += bytes[i..<next]
+            i = next
+        }
+        return string(result[...])
+    }
+
     /// What such a line stands for in a list, where only the first line of an answer is known. It may be cut.
     static func draftName(_ line: String) -> String? {
         guard line.contains(":::writing"), case .draft(let info, _) = Line(Array(line.utf8)[...]).prefix else { return nil }
@@ -239,6 +317,8 @@ enum Markdown {
         case fence(UInt8, Int, String?)
         case item(Int?, Bool?, Bytes)
         case draft(Bytes, isWhole: Bool)
+        /// The sign: “$$”, “\[”, or 98 for “\begin{…}”.
+        case formula(UInt8)
     }
 
     private struct Line {
@@ -265,6 +345,11 @@ enum Markdown {
                 guard info.first == 123 else { return .plain }
                 if info.last == 125 { return .draft(info.dropFirst().dropLast(), isWhole: true) }
                 return info.contains(125) ? .plain : .draft(info.dropFirst(), isWhole: false)
+            case 36:
+                return content.count > 1 && content[i + 1] == 36 ? .formula(36) : .plain
+            case 92:
+                guard content.count > 1 else { return .plain }
+                return content[i + 1] == 91 ? .formula(91) : Formula.environment(content) != nil ? .formula(98) : .plain
             case 35:
                 while i < end && content[i] == 35 { i += 1 }
                 let level = i - content.startIndex
@@ -339,6 +424,8 @@ enum Markdown {
         if line.first == 124 { i += 1 }
         var start = i
         while i < line.endIndex {
+            // “P(A|B)” in a formula does not end the cell.
+            if line[i] == 36 || line[i] == 92, let found = Formula.found(in: line, at: i), !found.formula.source.contains(" | ") { i = found.end; continue }
             if line[i] == 92 { i += 2; continue }
             if line[i] == 96, let end = ticks[i] { i = end; continue }
             if line[i] == 124 {
@@ -376,9 +463,11 @@ private extension Markdown {
         var intent: InlinePresentationIntent = []
         var link: URL?
         var active = true
+        /// Stands for all of the range.
+        var formula: Formula?
     }
 
-    static func inline(_ bytes: Bytes) -> AttributedString {
+    static func inline(_ bytes: Bytes, formulas: Bool) -> AttributedString {
         let ticks = backticks(bytes)
         var marks: [Marker] = []
         var open: [Int: Int] = [:]
@@ -390,8 +479,16 @@ private extension Markdown {
             let byte = bytes[i]
             i += 1
             switch byte {
+            case 36:
+                if formulas, let found = Formula.found(in: bytes, at: start) {
+                    marks.append(Marker(range: start..<found.end, formula: found.formula))
+                    i = found.end
+                }
             case 92: // escaped punctuation
-                if i < end, isPunctuation(bytes[i]) {
+                if formulas, i < end, bytes[i] == 40 || bytes[i] == 91, let found = Formula.found(in: bytes, at: start) {
+                    marks.append(Marker(range: start..<found.end, formula: found.formula))
+                    i = found.end
+                } else if i < end, isPunctuation(bytes[i]) {
                     marks.append(Marker(range: start..<i))
                     i += 1
                 }
@@ -624,6 +721,7 @@ private extension Markdown {
         var plain = ""
         plain.reserveCapacity(bytes.count)
         var spans: [Span] = []
+        var formulas: [(range: NSRange, formula: Formula)] = []
         var intent: InlinePresentationIntent = []
         var link: URL?
         var start = bytes.startIndex
@@ -639,11 +737,20 @@ private extension Markdown {
                 length += size
             }
             start = mark.range.upperBound
+            if let formula = mark.formula {
+                let words = formula.words, size = words.utf16.count
+                guard size > 0 else { continue }
+                if !intent.isEmpty || link != nil { spans.append(Span(range: NSRange(location: length, length: size), intent: intent, link: link)) }
+                formulas.append((NSRange(location: length, length: size), formula))
+                plain += words
+                length += size
+                continue
+            }
             intent.formSymmetricDifference(mark.intent)
             if let url = mark.link { link = link == nil ? url : nil }
         }
         plain += string(bytes[start...])
-        if spans.isEmpty { return AttributedString(plain) }
+        if spans.isEmpty, formulas.isEmpty { return AttributedString(plain) }
 
         typealias FoundationKeys = AttributeScopes.FoundationAttributes
         let styleKey = NSAttributedString.Key(FoundationKeys.InlinePresentationIntentAttribute.name)
@@ -653,7 +760,9 @@ private extension Markdown {
             if !span.intent.isEmpty { text.addAttribute(styleKey, value: span.intent.rawValue, range: span.range) }
             if let url = span.link { text.addAttribute(linkKey, value: url, range: span.range) }
         }
-        return (try? AttributedString(text, including: \.foundation)) ?? AttributedString(plain)
+        var result = (try? AttributedString(text, including: \.foundation)) ?? AttributedString(plain)
+        for (range, formula) in formulas { if let range = Range(range, in: result) { result[range][FormulaAttribute.self] = formula } }
+        return result
     }
 
     // MARK: Text that is not Markdown

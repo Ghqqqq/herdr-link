@@ -8,8 +8,8 @@ settings:
   base:
     SWIFT_VERSION: '5.0'
     IPHONEOS_DEPLOYMENT_TARGET: '17.0'
-    MARKETING_VERSION: '3.6.2'
-    CURRENT_PROJECT_VERSION: "23"
+    MARKETING_VERSION: '3.6.3'
+    CURRENT_PROJECT_VERSION: "24"
     ENABLE_USER_SCRIPT_SANDBOXING: YES
     TARGETED_DEVICE_FAMILY: '1,2'
     SUPPORTS_MACCATALYST: NO
@@ -22,6 +22,26 @@ settings:
     Debug:
       SWIFT_ACTIVE_COMPILATION_CONDITIONS: DEBUG
 targets:
+  # Lays out formulas. Not ours, see its README, so its warnings are not ours either.
+  SwiftMath:
+    type: library.static
+    platform: iOS
+    sources:
+      - path: Vendor/SwiftMath
+        excludes: [LICENSE, README.md]
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: local.herdr.handheld.swiftmath
+        PRODUCT_MODULE_NAME: SwiftMath
+        SWIFT_TREAT_WARNINGS_AS_ERRORS: NO
+        SWIFT_SUPPRESS_WARNINGS: YES
+        SWIFT_STRICT_CONCURRENCY: minimal
+        # Only Swift uses it, so there is no header to copy.
+        SWIFT_OBJC_INTERFACE_HEADER_NAME: ''
+      configs:
+        # Formulas are laid out while somebody reads, also in a build for trying things.
+        Debug:
+          SWIFT_OPTIMIZATION_LEVEL: '-O'
   HerdrLink:
     type: application
     configFiles:
@@ -44,6 +64,12 @@ targets:
         buildPhase: resources
       - path: Resources/Icons-LICENSE.txt
         buildPhase: resources
+      - path: Resources/mathFonts.bundle
+        buildPhase: resources
+      - path: Resources/SwiftMath-LICENSE.txt
+        buildPhase: resources
+    dependencies:
+      - target: SwiftMath
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: local.herdr.handheld

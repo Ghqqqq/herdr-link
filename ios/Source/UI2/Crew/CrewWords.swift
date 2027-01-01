@@ -157,7 +157,7 @@ enum CrewWords {
     /// The first words of a text, without the signs of Markdown.
     static func firstLine(_ text: String?) -> String? {
         guard let text else { return nil }
-        for line in text.split(separator: "\n") {
+        for line in Markdown.spoken(text).split(separator: "\n") {
             let words = line.drop { "#>*-+ \t".contains($0) }.replacingOccurrences(of: "**", with: "").replacingOccurrences(of: "`", with: "")
             if words.contains(where: { $0.isLetter || $0.isNumber }) { return PathWords.home(words.trimmingCharacters(in: .whitespaces)) }
         }

@@ -16,6 +16,10 @@ enum FoundWords {
         let shown = String(text.characters)
         if let range = first(words, in: shown) { return Place(letter: range.location) }
         for run in text.runs {
+            // “\theta” was looked for, and “θ” is what stands there.
+            if let formula = run[FormulaAttribute.self], first(words, in: formula.source) != nil {
+                return Place(letter: String(text.characters[..<run.range.lowerBound]).utf16.count, isBehind: true)
+            }
             guard let link = run.link?.absoluteString, first(words, in: link.removingPercentEncoding ?? link) != nil else { continue }
             return Place(letter: String(text.characters[..<run.range.lowerBound]).utf16.count, isBehind: true)
         }
@@ -31,7 +35,9 @@ enum FoundWords {
         var found: Reading?
         /// True: they can be seen.
         func look(_ blocks: [MarkdownPages.Block]) -> Bool {
-            func has(_ text: AttributedString) -> Bool { first(words, in: String(text.characters)) != nil }
+            func has(_ text: AttributedString) -> Bool {
+                first(words, in: String(text.characters)) != nil || text.runs.contains { $0[FormulaAttribute.self].map { first(words, in: $0.source) != nil } == true }
+            }
             return blocks.contains { block in
                 switch block.kind {
                 case .paragraph(let text), .heading(_, let text): return has(text)
@@ -44,6 +50,7 @@ enum FoundWords {
                 case .table(let table):
                     if table.header.contains(where: has) || table.rows.contains(where: { $0.contains(where: has) }) { return true }
                     if found == nil, first(words, in: table.full.text) != nil { found = table.whole }
+                case .formula(let formula): return has(formula.text)
                 case .rule: break
                 }
                 return false

@@ -4,6 +4,8 @@ Copyright 2026 Ghqqqq
 Parts of other projects that are in this repository:
 
 - xterm.js, MIT License (mac/phone/source/web/LICENSE)
+- SwiftMath, MIT License (ios/Vendor/SwiftMath/LICENSE)
+- Latin Modern Math, GUST Font License (ios/Resources/mathFonts.bundle/GUST-FONT-LICENSE.txt)
 - Symbols of Maple Mono NF CN and Nerd Fonts, SIL Open Font License 1.1 (ios/Resources/Icons-LICENSE.txt)
 
 The host is built with these, among the modules listed in mac/phone/source/go.mod:
