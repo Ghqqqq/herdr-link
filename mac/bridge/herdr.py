@@ -503,6 +503,14 @@ def screen_lines(view):
     return lines[-14:]
 
 
+def page_lines(kind, view):
+    """The same for a page that only tells something. It is read from its beginning."""
+    rows = display(view.ansi or view.text).splitlines()
+    if kind == "agy":  # the line below the editor names the account
+        rows = rows[:-1]
+    return [row[:512] for row in prompts.page_lines(kind, rows)][:14]
+
+
 def project_labels(p):
     folder = display(p["project"], path=True)
     return dict(folder=Path(folder).name[:58], path=folder if len(folder) <= 200 else "…" + folder[-199:])
@@ -941,7 +949,9 @@ def _inspect_dialog(p, record, refresh, command, passive=False, working=None):
             raise ReadChanged(exc.field, "bottom") from None
         raise Reject("bottom")
     page = None
-    if not parsed and (pending or command):
+    # The same page is the same appearance, whether its command is known or not.
+    own = not parsed and not clear and prompts.own_page(p["kind"], view)
+    if not parsed and (pending or command or own):
         page = prompts.navigation(p["kind"], None, view, command=command)
         pending |= bool(page)
     # A passive worker may recognize the same panel by different rules.

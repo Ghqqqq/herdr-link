@@ -274,7 +274,7 @@ class Driver:
                 op.check_time()
                 if op.data.get("when"):
                     require(not self.session.locked and not self.session.pending and not self.session.unshown
-                            and (op.tid not in op.inbox.dialogs or op.data.get("close")
+                            and (op.tid not in op.inbox.dialogs or op.closes()
                                  or self.session.browsing(self.session.pane)), "prompt_pending")
             if self.target.kind == "codex":
                 # This runs after the last await, just before writer.write.
@@ -698,7 +698,7 @@ class Session:
             return SCREEN
         if op.kind == "send":
             data = op.data
-            if (data.get("mode") == "fill" or data.get("mac") or data.get("close") or data.get("sure")
+            if (data.get("mode") == "fill" or data.get("mac") or op.closes() or data.get("sure")
                     or self.pane["kind"] == "codex" and not self.driver.target.argv
                     or data.get("files") and not (self.has("files") or self.soon("files"))
                     or not data.get("files") and op.message.startswith(("/", "!", "$"))

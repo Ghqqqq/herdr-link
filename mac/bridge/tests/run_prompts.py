@@ -3406,6 +3406,8 @@ class Safety(unittest.TestCase):
                            "❯ my private draft\nwrapped composer\n────────────\n? for shortcuts")
             self.assertEqual(live_lines(agent, screen), ["Read main.py", "Updating tests", "All green"])
             self.assertEqual(live_lines(agent, replace(screen, scrolled=True)), [])
+            step = frame("⏺ Waiting for 100 seconds · 22s\n  ⎿  $ sleep 100 (24s)\n     (ctrl+b to run in background)\n─────\n› ")
+            self.assertEqual(live_lines(agent, step)[-1], "$ sleep 100 (24s)")
             self.assertEqual(live_lines(agent, frame("Password: test\n› ")), [])
             self.assertEqual(live_lines(agent, frame("⠴ Working…\n⠿ Thinking…\n──────")), [])
             self.assertEqual(live_lines(agent, frame("A\nB\nC\nD\nE")), ["C", "D", "E"])
@@ -4238,6 +4240,54 @@ class CommandScreens(unittest.TestCase):
         self.assertTrue(nav("agy", *page))
         self.assertEqual(nav("agy", *page), nav("agy", *later))
 
+    def test_the_card_of_a_page_begins_with_what_matters(self):
+        rail, tabs = "▔"*44, ["  Settings  Status   Config   Usage", "            Stats"]
+        def card(agent, *rows):
+            return herdr.page_lines(agent, frame("\n".join(rows), 44))
+        narrow = ["", "  Current session · Resets 2:50pm", "  (Europe/Berlin)", "", "  0% used", "",
+                  "  Current week (all models) · Resets Jan 5", "  at 5pm (Europe/Berlin)", "  ████▊", "  42% used", "",
+                  "  Current week (Fable)", "  7% used", "", "  What's contributing to your usage?"]
+        limits = ["5 小时 已用 0%，14:50 重置", "一周 已用 42%，1月5日 17:00 重置", "一周 Fable 已用 7%"]
+        self.assertEqual(card("claude", "  Older words", rail, *tabs, *narrow, *["  more"]*30),
+                         [*limits, "What's contributing to your usage?", *["more"]*10])
+        wide = ["▔"*80, "  Settings  Status   Config   Usage   Stats", "", "  Current session · Resets 12:05am (Europe/Berlin)",
+                "  ██▌                12% used", "", "  Esc to cancel"]
+        self.assertEqual(card("claude", *wide), ["5 小时 已用 12%，0:05 重置"])
+        wide = ["▔"*80, "  Settings  Status   Config   Usage   Stats", "", "  Current session", "  ▌           1% used",
+                "  Resets 2:50pm (Europe/Berlin)", "", "  Current week (all models)", "  ██████      42% used",
+                "  Resets Jan 5 at 5pm (Europe/Berlin)", "", "  What's contributing to your usage?"]
+        self.assertEqual(card("claude", *wide), ["5 小时 已用 1%，14:50 重置", "一周 已用 42%，1月5日 17:00 重置",
+                                                 "What's contributing to your usage?"])
+        self.assertEqual(card("codex", "  >_ OpenAI Codex", "", "• Older words", "  >_ Session status", "   Overview   Session", "",
+                              "  Server:  garden", "", "  ←/→ tabs · c copy all · esc close", "", ""),
+                         [">_ Session status", "Overview   Session", "Server:  garden"])
+        # Another page, and words that this version does not know, stay as they are.
+        self.assertEqual(card("claude", rail, *tabs, "", "  Current session", "  Loading usage…", "", "  esc to close"),
+                         ["Current session", "Loading usage…"])
+        self.assertEqual(prompts._when("in 3 hours"), "in 3 hours")
+        group = ["  Models within this group: Apple, Pear,", "  Plum", "", "  Weekly Limit Remaining", "    [███░] 80.00%",
+                 "    Refreshes in 2d", "", "  Five Hour Limit Remaining", "    [████] 100.00%", "    Quota available", ""]
+        rows = card("agy", "─"*44, ">", "─"*44, "└ Models & Quota", "  Account: a@example.org", "", "GARDEN MODELS", *group,
+                    "FIELD MODELS", *group, "  ↑/↓ scroll · esc close", "Gemini Neon · high")
+        self.assertEqual((len(rows), rows[0], rows[7], rows[-1]), (14, "GARDEN MODELS", "FIELD MODELS", "Quota available"))
+        self.assertEqual(card("codex", "• Older words", "  Usage", "  Account usage and resets.", "", "› 1. View", "",
+                              "  enter open · esc back")[0], "Usage")
+
+    def test_a_question_is_never_a_page_of_its_own(self):
+        rail, tabs = "▔"*72, "  Settings  Status   Config   Usage   Stats"
+        for rows in (["  " + rail, "  " + tabs, "", "  12% used"],                       # quoted in the conversation
+                     [rail, tabs, "", "  12% used", "─"*72, "❯ ", "─"*72, "  ? for shortcuts"],  # above an editor
+                     [rail, "  Garden  Trees   Pears", "", "  12% used"]):
+            self.assertFalse(prompts.own_page("claude", frame("\n".join(rows), 72)), rows)
+        for danger in ("Sign in", "Do you trust this?", "❯ 1. Yes", "1. Allow once", "enter to confirm"):
+            view = frame("\n".join([rail, tabs, "", "  12% used", "  " + danger, "  more"]), 72)
+            self.assertIsNone(prompts.navigation("claude", None, view), danger)
+        for path in (HERE / "prompt_screens/ghostty").glob("*.ansi"):
+            raw = path.read_text()
+            for agent in ("claude", "codex", "agy"):
+                if path.name != "codex-status.ansi":
+                    self.assertFalse(prompts.own_page(agent, Screen(herdr.parser_text(raw), raw, 148, 43, False)), path.name)
+
     def test_a_clipped_interrupt_hint(self):
         claude = ComposerTests().claude
         for end in range(11, 19):
@@ -4428,8 +4478,10 @@ class CommandScreens(unittest.TestCase):
                 inbox.live.set()
                 p = dict(terminal_id="term_page", kind=agent, pane_id="page", agent_status="idle",
                          unsupported=False, launch_pending=False, completion_seq=None)
+                # Opened at the Mac, or forgotten: what it is can be seen, and it asks for nothing.
                 inbox.observe(p, None, True, ("before", 1, False), view)
-                self.assertFalse(inbox.pages)
+                self.assertTrue(inbox.pages)
+                self.assertEqual(inbox.state(p), "idle")
                 inbox.command(p, "/status")
                 owned = prompts.navigation(agent, None, view, command=True)
                 seen = set()

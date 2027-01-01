@@ -3241,6 +3241,98 @@ def _joined_tabs(lines):
     return lines
 
 
+_AGY_READING = re.compile(r"↑/↓ scroll(?: · [^·]+)* · esc close")
+
+
+def _page_start(agent, lines):
+    """Where the words of such a page begin, below its tabs. None without one."""
+    if agent == "claude":
+        lines = _joined_tabs(lines)
+        top = max((i for i, row in enumerate(lines[:-1]) if re.fullmatch("▔{10,}", row)), default=None)
+        return top + 2 if top is not None and _TABS.fullmatch(lines[top+1].strip()) else None
+    if agent == "codex" and lines and _CODEX_TABS.fullmatch(lines[-1].strip()):
+        return max((i for i, row in enumerate(lines) if row.strip().startswith(">_ ")), default=None)
+    if agent == "codex":
+        return max((i for i, row in enumerate(lines) if row.strip() in ("Usage", "Configuration")), default=None)
+    return None
+
+
+def own_page(agent, screen):
+    """A page of the assistant that only tells or sets something: Settings and Help of Claude, the pages with tabs,
+    Usage and Configuration of Codex, and what can only be scrolled in Antigravity. Whoever has opened it, nothing in it
+    waits for an answer. What stands in it is still checked by navigation()."""
+    mark = {"claude": "▔▔▔", "codex": "esc", "agy": "↑/↓"}.get(agent)
+    if not mark or not screen or mark not in screen.text:
+        return False
+    try:
+        rows = _lines(screen, dialog=True)
+        if agent == "claude":
+            return _page_start(agent, _claude_layout(screen, rows)) is not None and claude_modal(screen)
+        if agent == "agy":
+            body, footer = _agy_page(rows)
+            return bool(_AGY_READING.fullmatch(footer.strip()) or body[0].strip().startswith("Antigravity CLI  ")
+                        and footer.strip() == "keyboard: ↑/↓ navigate  ←/→ switch view  esc close")
+        if screen.panel or _page_start(agent, rows) is None:
+            return False
+        return bool(_CODEX_TABS.fullmatch(rows[-1].strip())) or _command_controls(agent, screen, rows)[0][0].strip() in (
+            "Usage", "Configuration")
+    except (_Unsafe, ValueError, IndexError):
+        return False
+
+
+_LIMIT = re.compile(r"Current (session|week)(?: \(([^)]+)\))?(?: · Resets ([^()%]+?)(?: \([\w/+ -]+\))?)? (?:[▀-▟]+ )*(\d+)% used")
+_MONTHS = "Jan Feb Mar Apr May Jun Jul Aug Sep Oct Nov Dec".split()
+
+
+def _when(text):
+    """“Jan 5 at 5pm” as it is said here. Anything else stays as it is."""
+    found = re.fullmatch(r"(?:([A-Z][a-z]{2}) (\d{1,2})(?:,? (?:at )?|$))?(?:(\d{1,2})(?::(\d\d))? ?([ap])m)?", text)
+    if not found or not text or found[1] and found[1] not in _MONTHS:
+        return text
+    day = f"{_MONTHS.index(found[1]) + 1}月{int(found[2])}日" if found[1] else ""
+    hour = f"{int(found[3]) % 12 + 12 * (found[5] == 'p')}:{found[4] or '00'}" if found[3] else ""
+    return " ".join(filter(None, (day, hour)))
+
+
+def page_lines(agent, rows):
+    """What of such a page is worth a small card: its beginning, not its end. The limits of a plan come first."""
+    rows = [row.rstrip() for row in rows]
+    while rows and not rows[-1]:
+        rows.pop()
+    start = _page_start(agent, rows)
+    if agent == "claude":
+        rows = _joined_tabs(rows)
+    rows = [" ".join(row.split()) if "% used" in row else row.strip() for row in rows[start or 0:] if row.strip()]
+    if rows and (_CODEX_TABS.fullmatch(rows[-1]) or re.search(r"(?:^| · )esc (?:to )?(?:go back|back|close|cancel)$", rows[-1], re.I)):
+        rows.pop()
+    if agent == "agy":
+        top = max((i + 1 for i, row in enumerate(rows) if row == ">"), default=0)
+        kept, skips = [], False
+        for row in rows[top:]:
+            # The names of the models take the place of the second limit.
+            skips = row.startswith(("Models within this group:", "Account:", "└ ")) or skips and not re.match(r"[A-Z]{3}|Weekly|Five|\[", row)
+            if not skips and not _RULE.fullmatch(row) and "esc close" not in row:
+                kept.append(row)
+        return kept
+    if agent != "claude":
+        return rows
+    limits, end = [], 0
+    for i, row in enumerate(rows):
+        if not row.startswith("Current "):
+            continue
+        for stop in range(i + 1, min(i + 6, len(rows)) + 1):
+            if found := _LIMIT.fullmatch(_words(rows[i:stop])):
+                # A wide window has the time on a line of its own, below the meter.
+                later = re.fullmatch(r"Resets ([^()%]+?)(?: \([\w/+ -]+\))?", rows[stop]) if stop < len(rows) else None
+                when = found[3] or later and later[1]
+                name = "5 小时" if found[1] == "session" else "一周" + (
+                    "" if found[2] in (None, "all models") else " " + found[2])
+                limits.append(f"{name} 已用 {found[4]}%" + (f"，{_when(when)} 重置" if when else ""))
+                end = stop + bool(later)
+                break
+    return limits + rows[end:]
+
+
 def page(agent, screen):
     """An overlay with navigation controls, including those without safe rows."""
     lines = screen.text.rstrip().splitlines()
@@ -3381,6 +3473,7 @@ def navigation(agent, parsed, screen, *, command=False):
         return parsed.base if parsed.prompt["kind"] == "menu" else None
     if not screen:
         return None
+    command = command or own_page(agent, screen)
     try:
         known = page(agent, screen)
         _require(known or command)
@@ -4750,6 +4843,10 @@ def looks_open(agent: str, screen: Screen, *, cleared=None) -> bool:
     return False
 
 
+# Below a running step stands only which key does what.
+_KEY_ROW = re.compile(r"\((?:(?:ctrl|alt|shift)\+\w+|esc|tab)(?: (?:ctrl|alt)\+\w)? to [\w ]+\)")
+
+
 def live_lines(agent: str, screen: Screen) -> list[str]:
     if agent not in ("codex", "claude", "agy"):
         return []
@@ -4765,8 +4862,8 @@ def live_lines(agent: str, screen: Screen) -> list[str]:
                 break
         result = []
         for line in lines:
-            s = line.strip(" │┃║")
-            if not s or _RAIL.fullmatch(s) or re.match(r"^[─━═╭┌╔╰└╚├┤┼]", s):
+            s = line.strip(" │┃║").removeprefix("⎿").strip()
+            if not s or _RAIL.fullmatch(s) or re.match(r"^[─━═╭┌╔╰└╚├┤┼]", s) or _KEY_ROW.fullmatch(s):
                 continue
             if _SPINNER.search(s) or _COMPOSER.search(s):
                 continue

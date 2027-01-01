@@ -380,8 +380,9 @@ def drawer_page():
         server.change(status="idle", text=editor("agy"))
         phone.wait_card(state="idle", prompt=None)
         server.change(status="idle", text=page)
-        card = phone.wait_card(state="needs_you")
-        assert "prompt" not in card and "menu" not in card and "page" not in card and len(card["screen"]) == 14
+        # Somebody at the Mac has opened it. It asks for nothing either.
+        card = phone.wait_card(state="idle", menu=True)
+        assert "prompt" not in card and card["page"] and len(card["screen"]) == 14
 
 
 def answer_pages():
@@ -417,6 +418,44 @@ def settings_page():
         phone.act("answer", prompt=token, fp=token, option="esc")
         assert effects[1:] == [["enter"], ["esc"], ["esc"]], effects
         phone.wait_card(menu=None, page=None, state="idle")
+
+
+def page_of_its_own():
+    """Opened at the Mac, or by a command that is forgotten: it asks for nothing, closes, and no message waits for it."""
+    usage = ("▔"*80 + "\n  Settings  Status   Config   Usage   Stats\n\n  Current session · Resets 2:50pm (Europe/Berlin)\n"
+             "  0% used\n\n  What's contributing to your usage?\n  No attribution data yet\n  Usage:   0 input, 0 output")
+    sent = "\x1b[200~next\x1b[201~", ["enter"]
+    with scripted("claude") as (phone, server, effects, frames):
+        for status in ("idle", "blocked", "working"):
+            below = "working" if status == "working" else "idle"
+            server.change(status=below, text=editor("claude"))
+            phone.wait_card(state=below, menu=None)
+            server.change(status=status, text=usage)
+            card = phone.wait_card(menu=True, state=below)
+            assert card["page"] and card["screen"][:2] == ["5 小时 已用 0%，14:50 重置", "What's contributing to your usage?"], card
+            frames.append((below, editor("claude")))
+            phone.act("answer", prompt=card["page"], fp=card["page"], option="esc")
+            phone.wait_card(menu=None, page=None, state=below)
+            assert effects == [["esc"]], effects
+            effects.clear()
+            for sure in ({}, {"sure": True}):
+                server.change(status=status, text=usage)
+                phone.wait_card(menu=True)
+                # Its rows take the first Esc.
+                frames.extend([(status, usage), (below, editor("claude")), (below, editor("claude", "next")), (below, editor("claude"))])
+                phone.act("send", text="next", **sure)
+                assert effects == [["esc"], ["esc"], *sent], (status, sure, effects)
+                effects.clear()
+                phone.wait_card(menu=None, state=below)
+        # What somebody has written below the page stays theirs.
+        server.change(status="idle", text=usage)
+        phone.wait_card(menu=True)
+        frames.append(("idle", editor("claude", "my own words")))
+        assert phone.act("send", "rejected", "draft", text="next")["draft"] == "my own words"
+        assert effects == [["esc"]]
+        # A question in its place is one.
+        server.change(status="blocked", text=ask("claude", "long-narrow-1"))
+        assert phone.wait_card(state="needs_you", menu=None)["prompt"]
 
 
 def page_replaced():
@@ -997,10 +1036,10 @@ def open_panel(phone, effects, frames, agent, command, panel):
 def close_navigation():
     for agent, pages in (
             ("claude", ["▔"*80 + "\n  Rewind\n\n  enter to continue · esc to cancel"]),
-            ("agy", [captured("agy", "usage-open")]),
+            ("agy", [captured("agy", "skills-open")]),
             ("codex", [captured("codex", name+"-open") for name in ("model2", "model")])):
         with scripted(agent) as (phone, server, effects, frames):
-            command = {"claude": "/rewind", "agy": "/usage", "codex": "/model"}[agent]
+            command = {"claude": "/rewind", "agy": "/skills", "codex": "/model"}[agent]
             open_panel(phone, effects, frames, agent, command, pages[0])
             refused = phone.act("send", "rejected", "prompt_pending", text="next")
             assert refused["canClose"] and 0 < len(refused["screen"]) <= 14
@@ -1073,8 +1112,9 @@ def close_replaced():
             server.change(text=captured("claude", "model-open"), notify=transition != "unseen")
             if transition != "unseen":
                 assert phone.wait_card(state="needs_you")["prompt"]["kind"] == "menu"
-            refused = phone.act("send", "rejected", "prompt_pending", close=True, text="next")
-            assert "canClose" not in refused and not effects
+            for asked in ({"close": True}, {}):
+                refused = phone.act("send", "rejected", "prompt_pending", text="next", **asked)
+                assert "canClose" not in refused and not effects, (transition, asked)
 
 
 def close_redraw():
@@ -1102,5 +1142,5 @@ def close_redraw():
 cases = [timed_queue, queue_quiet, queue_disconnected, more_command_pages, unknown_command, agy_questions, agy_write_in,
          long_questions, answer_inbox, queued_questions, queued_other, queued_guards, paste_repaints, paste_changes,
          plan_and_transcript, narrow_plan, command_pages, unfamiliar_pages,
-         menu_answers, drawer_page, answer_pages, settings_page, page_replaced, scrolling_menu, send_drafts, send_sure, child_menus,
+         menu_answers, drawer_page, answer_pages, settings_page, page_of_its_own, page_replaced, scrolling_menu, send_drafts, send_sure, child_menus,
          delayed_menu, close_navigation, close_limits, close_questions, close_replaced, close_redraw]

@@ -28,6 +28,7 @@ class Menu:
     navigation: str | tuple
     appearance: str
     cut: bool = False
+    own: bool = False  # prompts.own_page(): what stands there is proof enough
 
     def matches(self, stamp, navigation):
         return not self.cut and self.appearance == stamp[0] and self.navigation == navigation
@@ -63,6 +64,14 @@ class ScreenInbox:
         return bool(command and same_command(command[0], command_binding(p))
                     and (not shown or same_command(command[0], command_binding(shown)))
                     and (tid in self.menus or time.monotonic() - command[3] <= 8))
+
+    def below(self, p):
+        """What the assistant does while a page covers it. Herdr may take the page for a question."""
+        state = herdr.state(p)
+        if state in ("working", "idle", "done"):
+            return state
+        known = self.states.get(p["terminal_id"], (None,))[0]
+        return "working" if turn(p) else known if known in ("idle", "done") else "idle"
 
     def starting(self, tid):
         """A command that has just been sent and hasn't opened anything yet.
@@ -109,6 +118,12 @@ class ScreenInbox:
         tid = p["terminal_id"]
         if view:
             self.screen_engine(p, view)
+        own = bool(view and not parsed and prompts.own_page(p["kind"], view) and prompts.navigation(p["kind"], None, view))
+        if own and not p.get("launch_pending") and not self.command_active(p):
+            # Nobody here knows who has opened it, or that is forgotten. It asks for nothing all the same.
+            self.commands[tid] = command_binding(p), self.below(p), "", time.monotonic(), 0
+            if turn(p):
+                self.turned.add(tid)
         command = self.commands.get(tid)
         navigation = None
         if not pending and not parsed and self.unknown_panel(p, view):
@@ -128,7 +143,7 @@ class ScreenInbox:
                 if not (parsed and tid in self.turned) or during:
                     navigation = prompts.navigation(p["kind"], parsed, view, command=True)
                 previous = self.menus.get(tid)
-                if navigation and previous and not previous.matches(stamp, navigation) and not any(
+                if navigation and previous and not own and not previous.matches(stamp, navigation) and not any(
                         op.tid == tid and (op.follows_escape(p, parsed, stamp, view, navigation)
                                            or op.kind == "answer" and not op.page and op.issued)
                         for op in (self.worker.acting if self.worker else ())):
@@ -137,7 +152,7 @@ class ScreenInbox:
                 if navigation:
                     pending = True
                     if not previous or not previous.matches(stamp, navigation):
-                        self.menus[tid] = Menu(state, navigation, stamp[0])
+                        self.menus[tid] = Menu(state, navigation, stamp[0], own=own)
                         self.changed.set()
                 elif parsed or tid in self.menus:
                     self.commands.pop(tid, None)
@@ -164,7 +179,7 @@ class ScreenInbox:
         preview = None
         if view and (pending or herdr.state(p) == "needs_you") and (
                 not parsed or stamp[2] or getattr(parsed, "preview", False)):
-            preview = herdr.screen_lines(view)
+            preview = herdr.page_lines(p["kind"], view) if own else herdr.screen_lines(view)
         if self.previews.get(tid) != preview:
             if preview is None:
                 self.previews.pop(tid, None)
@@ -213,7 +228,9 @@ class ScreenInbox:
         tid = p["terminal_id"]
         if tid in self.dialogs:
             if tid in self.menus:
-                return self.menus[tid].state
+                menu, state = self.menus[tid], herdr.state(p)
+                # The turn below a page can end while it is open.
+                return state if menu.state == "working" and state in ("idle", "done") else menu.state
             # What a command has begun to paint is not known to ask for anything yet.
             if tid not in self.browsed and not self.starting(tid):
                 return "needs_you"

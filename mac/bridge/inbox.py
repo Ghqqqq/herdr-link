@@ -553,12 +553,15 @@ class Inbox(ScreenInbox):
                         self.footers[tid] = seen, recorded, (source, True, held[2])
                 command = self.commands.get(tid)
                 counted = command and not same_command(command[0], command_binding(new))
-                if (started or counted) and (self.starting(tid) or tid in self.menus and (
-                        not started or time.monotonic() - command[3] < 3)):
+                menu = self.menus.get(tid)
+                if (started or counted) and (self.starting(tid) or menu and (
+                        menu.own or not started or time.monotonic() - command[3] < 3)):
                     # A short turn of the command itself can begin and end below its page, as with
                     # Claude's /usage. What stands there then is still compared with that page.
                     self.turned.add(tid)
                     self.commands[tid] = command_binding(new), *command[1:]
+                    if menu and menu.own and started and time.monotonic() - command[3] >= 3:
+                        menu.state = "working"  # a turn of its own, below a page that stays
                 elif started or counted:
                     self.commands.pop(tid, None)
                     self.menus.pop(tid, None)

@@ -183,6 +183,7 @@ class ScreenAction:
         self.before_paste = None
         self.erase_until = None
         self.first = self.kind == "launch" and "text" in data
+        self.own_page = False
         self.page = (self.kind == "answer" and data.get("option") == "esc"
                      and data["prompt"] == data["fp"])
         self.switches = []
@@ -202,6 +203,12 @@ class ScreenAction:
             self.run_at = observed.get("run_at", 0)
         self.start_group = None
         self.bound_session = None
+
+    def closes(self):
+        """A message may close the page in its way: when the user says so, or when it is one that asks for nothing."""
+        page = self.inbox and self.kind == "send" and self.inbox.menus.get(self.tid)
+        self.own_page = self.own_page or bool(page and page.own)
+        return bool(self.data.get("close") or self.own_page)
 
     def connected(self):
         # Shutdown cancels even a queued executor write. Leave the reservation
@@ -284,7 +291,7 @@ class ScreenAction:
                     submitted = herdr.note_enter(self.last_target, key, self.last_stamp, self.message, self.unpadded,
                                                  prompts.draft(self.last_target["kind"], self.last_view))
                 self.worker.loop.call_soon_threadsafe(mark, self.pasted_at)
-            if (self.data.get("close") or self.page) and params.get("keys") == ["esc"]:
+            if (self.closes() or self.page) and params.get("keys") == ["esc"]:
                 navigation = self.navigation if self.page else self.navigation[1]
                 self.dismissing = self.last_stamp[0], navigation, self.last_view
             if self.kind == "engine.set" and self.agent == "claude" and commits:
@@ -522,7 +529,10 @@ class ScreenAction:
             elif token := self.inbox.page_token(tid, stamp, navigation):
                 menu = self.inbox.menus.get(tid)
                 matches = menu and menu.matches(stamp, navigation)
-                if self.data.get("close"):
+                if menu and self.closes() and not parsed and prompts.own_page(p["kind"], view):
+                    # What stands there now, not what stood there when the message came.
+                    matches = not self.dismissing or self.follows_escape(p, parsed, stamp, view, navigation)
+                elif self.data.get("close"):
                     owner = self.inbox.commands.get(tid)
                     matches = (owner and owner == self.closing_command and owner[4] <= self.data["madeAt"]
                                and (self.follows_escape(p, parsed, stamp, view, navigation) if self.dismissing
@@ -598,7 +608,7 @@ class ScreenAction:
                 self.verify_paste(p, view)
             elif self.check_editor:
                 self.check_editor(p, view)
-            elif not self.data.get("sure") or self.data.get("close"):
+            elif not self.data.get("sure") or self.closes():
                 self.last_draft = prompts.draft(p["kind"], view)
                 require(self.last_draft is not None, "bottom")
                 require(self.last_draft == "", "draft")
@@ -619,7 +629,8 @@ class ScreenAction:
             if any(latest[k] != p[k] for k in ("agent_status", "sequence", "completion_seq")):
                 raise Redraw("stale" if self.page else "prompt_pending")
             if self.kind == "send" and (not self.inbox.command_active(latest)
-                    or self.inbox.commands.get(tid) != self.closing_command or tid not in self.inbox.menus):
+                    or not self.own_page and self.inbox.commands.get(tid) != self.closing_command
+                    or tid not in self.inbox.menus):
                 self.navigation = None
                 raise Reject("prompt_pending")
         elif not self.page and latest["agent_status"] == "blocked" and not (
@@ -644,7 +655,7 @@ class ScreenAction:
 
     async def guarded_write(self, p, method, *, dismiss=None, early=None, **params):
         prepare = self.group is None or self.kind == "send" and self.untouched()
-        closing = prepare and (self.page or self.data.get("close"))
+        closing = prepare and (self.page or self.closes())
         dismissed, count, retry = None, 0, 0
         normal, proof = early or (time.monotonic(), None)
         deadline = normal + 2
@@ -975,7 +986,7 @@ class ScreenAction:
             if p["kind"] == "shell":
                 await asyncio.sleep(.046)
             else:
-                quick = (self.kind == "send" and not mac and not self.data.get("sure") and not self.data.get("close")
+                quick = (self.kind == "send" and not mac and not self.data.get("sure") and not self.closes()
                          and len(text.encode()) <= 800 and text.isprintable() and not text.lstrip().startswith(("/", "!"))
                          and "@" not in text and "[Image #" not in text and not prompts.placeholder(text)
                          and not self.inbox.command_active(self.last_target))

@@ -391,6 +391,44 @@ class Sessions(unittest.IsolatedAsyncioTestCase):
                 self.assertNotIn("page", self.card(w))
                 look(editor, "main")
 
+    async def test_a_page_nobody_remembers(self):
+        """Its command is forgotten: a turn that began late, a new connection, a window of another size."""
+        w, b = await self.claude()
+        box = w.inbox
+        view = prompts.Screen("▔" * 80 + "\n  Settings  Status   Config   Usage   Stats\n\n  12% used\n"
+                              "  What's contributing to your usage?\n  Usage:   0 input, 0 output", "", 80, 40, False)
+
+        def look(appearance="page"):
+            box.observe(box.panes[TID], None, True, (appearance, 1, False), view)
+
+        def mine(state):
+            card = self.card(w)
+            self.assertEqual((card["state"], card.get("menu"), bool(card.get("page"))), (state, True, True))
+
+        def change(status, sequence, done):
+            self.p.update(agent_status=status, sequence=sequence, completion_seq=done)
+            box.apply({TID: self.p.copy()}, set())
+            b.state, b.turn = "working" if status == "working" else "idle", "t" if status == "working" else None
+            w.inbox.sessions.providers["claude"].changed(TID)
+
+        self.p = pane("claude", "idle")
+        change("done", 1, 5)
+        look()
+        mine("done")
+        box.commands[TID] = *box.commands[TID][:3], 0, 0  # long ago
+        change("working", 2, 5)
+        self.assertNotEqual(self.card(w)["state"], "needs_you")
+        look()
+        mine("working")
+        change("done", 3, 6)
+        look()
+        mine("done")
+        box.invalidate(TID)
+        self.assertNotEqual(self.card(w)["state"], "needs_you")
+        look("another width")
+        look("and another")
+        mine("done")
+
     async def test_a_stop_at_the_mac_during_a_send_does_not_wait(self):
         w, b = await self.claude()
         op = self.op("send", w)

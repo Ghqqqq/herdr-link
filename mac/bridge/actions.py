@@ -331,7 +331,7 @@ class Action(ScreenAction):
         self.check_meant(p)
         require(p["agent_status"] != "blocked" and not (backend and (backend.requests or backend.state == "needs_you"))
                 and not (session and (session.pending or session.locked or session.unshown))
-                and (self.tid not in self.inbox.dialogs or self.data.get("close")
+                and (self.tid not in self.inbox.dialogs or self.closes()
                      or self.driver is not SCREEN and session and session.browsing(p)), "prompt_pending")
 
     async def send_next(self):
