@@ -52,6 +52,8 @@ class Near(unittest.TestCase):
                 return {"devices": [device]}
             if args[1:3] == ("info", "lockState") and self.state == "locked":
                 return dict(passcodeRequired=True, unlockedSinceBoot=True)
+            if args[1:3] == ("info", "lockState") and self.state == "dropped":
+                raise phone.Failure(phone.UNCLEAR)    # the radio link went in the middle of it
             if args[1:3] == ("info", "processes") and self.state == "open":
                 return {"runningProcesses": [dict(executable="/test/HerdrLink.app/HerdrLink")]}
             if args[1:3] == ("info", "apps") and self.state == "newer":
@@ -68,11 +70,11 @@ class Near(unittest.TestCase):
         return self.states[min(self.reads, len(self.states)) - 1]
 
     def test_arrival_locked_open_and_loss_during_recheck(self):
-        self.visits("away", "away", "locked", "locked", "open", "open", "ready", "away", "timeout", "ready", "ready")
+        self.visits("away", "away", "locked", "locked", "open", "open", "dropped", "ready", "away", "timeout", "ready", "ready")
         phone.main(["--when-near"])
         self.lab.installed(self.lab.offer)
         self.assertEqual(len(self.lab.builds), 1)
-        self.assertEqual(self.reads, 11)
+        self.assertEqual(self.reads, 12)
         for word in ("Wi-Fi", "解锁", "完全退出"):
             self.assertEqual(sum(word in line for line in self.lab.messages), 1, self.lab.messages)
         self.assertGreaterEqual(self.seconds, 9 * 3)

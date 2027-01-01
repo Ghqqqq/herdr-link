@@ -35,6 +35,7 @@ REACHED = ("wired", "localNetwork")       # a cable, or the same Wi-Fi as this M
 LOGIN = "Xcode 未确认原个人账户。请打开 Xcode → Settings → Apple Accounts，登录原账户后重试。"
 CONNECT = "请让原 iPhone 和这台 Mac 连同一个 Wi-Fi，或用数据线连接。"
 UNLOCK = "请解锁 iPhone 并保持亮屏。"
+UNCLEAR = "Xcode 无法完成手机操作。请检查数据线、解锁状态和开发者信任。"
 CLOSE = "请先保存草稿，从多任务界面划掉 Herdr Link，完全退出应用。"
 MODE = "请在 iPhone 的「设置 → 隐私与安全性 → 开发者模式」中开启开发者模式，按提示重新启动。"
 PROFILE_DIRS = ("Library/Developer/Xcode/UserData/Provisioning Profiles", "Library/MobileDevice/Provisioning Profiles")
@@ -367,7 +368,7 @@ def device_result(*args, timeout=20):
                           (b"device is not connected", CONNECT), (b"unable to find a device", CONNECT)]:
             if word in text:
                 raise Failure(msg)
-        raise Failure("Xcode 无法完成手机操作。请检查数据线、解锁状态和开发者信任。")
+        raise Failure(UNCLEAR)
     data = json.loads(result.stdout)
     require(data.get("info", {}).get("outcome") == "success" and isinstance(data.get("result"), dict),
             "未取得 Xcode 的成功回执。")
@@ -578,6 +579,8 @@ def wait_ready(target, renewal, hours, keep_failed):
                 message = CONNECT
             except Failure as exc:
                 message = str(exc)
+                if message == UNCLEAR:
+                    message = CONNECT    # a radio link can drop for a moment, and nothing has been installed yet
                 if message not in (CONNECT, UNLOCK, CLOSE):
                     raise
             if message not in seen:
