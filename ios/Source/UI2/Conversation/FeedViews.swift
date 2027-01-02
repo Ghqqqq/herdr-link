@@ -42,7 +42,8 @@ struct FeedRowView: View, Equatable {
         case .work(let work): WorkRow(id: row.id, work: work, isPart: isPart, chat: chat, memory: memory)
         case .question(let item): QuestionRow(item: item)
         case .plan(let item):
-            if let page { PlanRow(item: item, page: page, memory: memory) }
+            if let steps = item.steps { PlanListRow(id: row.id, steps: steps, memory: memory) }
+            else if let page { PlanRow(item: item, page: page, memory: memory) }
             else { reserved }
         case .notice(let item): NoticeRow(item: item, chat: chat, memory: memory)
         case .dispatch(let items): DispatchRow(items: items, memory: memory)
@@ -73,7 +74,8 @@ private extension FeedRow {
     var isLine: Bool {
         switch self {
         case .activity, .edit, .edits, .work, .dispatch, .worker, .reports: return true
-        case .user, .assistant, .question, .plan, .notice: return false
+        case .plan(let item): return item.steps != nil
+        case .user, .assistant, .question, .notice: return false
         }
     }
 }

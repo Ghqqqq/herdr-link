@@ -206,6 +206,12 @@ def background_calls(handle, batch):
     return result
 
 
+def step_line(steps):
+    """“2/4 生成批次” of a step list that is being worked on."""
+    now = next((n for n, step in enumerate(steps or [], 1) if step["state"] == "running"), None)
+    return f"{now}/{len(steps)} {herdr.display(steps[now-1]['title'])}"[:120] if now else None
+
+
 def _serve(jobs):
     while True:
         try:
@@ -252,6 +258,8 @@ class Reader:
         self.sizes = {}
         self.active = {}
         self.background = set()
+        self.output = ""
+        self.steps = []
 
     def update(self, p, request, foreground):
         thread = threading.current_thread()
@@ -259,6 +267,10 @@ class Reader:
         if thread.name != role:
             thread.name = role
         data = self.read(p, request)
+        written = self.handle.output() if foreground and hasattr(self.handle, "output") else ""
+        self.output = herdr.display(written)[:200] if isinstance(written, str) else ""
+        steps = getattr(self.handle, "steps", None)
+        self.steps = [dict(s, title=herdr.display(s["title"])) for s in steps] if isinstance(steps, list) else []
         if foreground:
             source = getattr(self.handle, "changes", None)
             if source is not self.changes[0]:
@@ -431,6 +443,10 @@ class Reader:
                 self.active.clear()
             elif self.active:
                 card["activity"] = next(reversed(self.active.values()))
+            if line := step_line(getattr(self.handle, "steps", None)):
+                card["_step"] = line
+            else:
+                card.pop("_step", None)
             if self.background:
                 card["background"] = len(self.background)
             else:

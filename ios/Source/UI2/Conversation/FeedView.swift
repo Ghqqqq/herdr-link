@@ -180,7 +180,7 @@ struct FeedView: View {
             let text: String
             switch row {
             case .assistant(let item): text = item.text ?? ""
-            case .plan(let item): text = FeedWords.plan(item.text ?? "").body
+            case .plan(let item) where item.steps == nil: text = FeedWords.plan(item.text ?? "").body
             default: return line
             }
             let source = Source(id: row.id, text: text, epoch: epoch, gen: gen)
@@ -215,6 +215,7 @@ struct FeedView: View {
             if case .user(let item, _) = line.row, item.isLocal { return true }
             guard memory.keeper.hasRows else { return false }
             switch line.row {
+            case .plan(let item) where item.steps != nil: return true
             case .assistant, .plan: return line.page != nil || memory.keeper.height(of: line.id) > 0
             default: return true
             }
@@ -669,9 +670,12 @@ private struct FeedTail: View {
                     .onGeometryChange(for: CGRect.self) { $0.frame(in: .named("feed")) } action: { keeper.request = $0 }
                     .onDisappear { keeper.request = nil }
                     .padding(.horizontal, -Space.s).padding(.top, 18).id("prompt")
-            } else if FeedWords.turn(chat.turn, card, hasRecord: chat.unavailable == nil) == .working, let card {
+            } else if let card, card.waitsForTask || FeedWords.turn(chat.turn, card, hasRecord: chat.unavailable == nil) == .working {
                 // Without a record the inbox still knows what is going on.
-                LiveRow(lines: chat.unavailable == nil ? chat.live : [], activity: card.activity, since: card.stateAt, frozen: app.frozenAt).padding(.top, Space.m)
+                let steps = chat.unavailable == nil ? chat.liveSteps : []
+                if steps.contains(where: \.isOpen) { LivePlan(steps: steps, memory: memory, frozen: app.frozenAt != nil).padding(.top, 18) }
+                LiveRow(lines: chat.unavailable == nil ? FeedWords.live(chat.live, waits: card.waitsForTask, activity: card.activity) : [],
+                        activity: steps.isEmpty ? card.activity : nil, since: card.stateAt, frozen: app.frozenAt).padding(.top, Space.m)
             } else if let last, !last.isAsk, card?.isPage != true {
                 FeedFooter(at: last.items.last?.at, changed: memory.dealer.latest(chat).map { TurnChanges.key($0, hasMore: chat.hasMore) },
                            showChanges: { memory.changes = last.items.last?.id }, toStart: toStart).padding(.top, Space.m)

@@ -4847,6 +4847,32 @@ def looks_open(agent: str, screen: Screen, *, cleared=None) -> bool:
 _KEY_ROW = re.compile(r"\((?:(?:ctrl|alt|shift)\+\w+|esc|tab)(?: (?:ctrl|alt)\+\w)? to [\w ]+\)")
 
 
+# Antigravity's own progress line: “⣷ 1/4 steps · Running command... 9s”. Its list follows below.
+_AGY_AT_WORK = re.compile(r"[⠁-⣿] (?:✓ )?(?:\d+/\d+ steps? · )?(\S.*)")
+_AGY_WORDS = {"generating": "正在生成", "working": "正在处理", "thinking": "正在思考", "loading": "正在载入",
+              "running command": "正在运行命令", "managing tasks": "正在查看后台任务", "scheduling": "正在等定时器"}
+
+
+_AGY_BELOW = re.compile(r"\s*(?:⎿\s*)?[✓●○◌◐✗✘⊘–-] |\s*[└⎿] Tip: |\s*[↑↓…] *\d+ more")
+
+
+def _agy_time(text):
+    return " ".join(n + {"h": " 小时", "m": " 分", "s": " 秒"}[unit] for n, unit in re.findall(r"(\d+)([hms])", text))
+
+
+def _agy_at_work(lines):
+    for line in reversed(lines):
+        # Below it stand only the list and a tip.
+        if not line.strip() or _RAIL.fullmatch(line.strip()) or _AGY_BELOW.match(line):
+            continue
+        if not (found := _AGY_AT_WORK.fullmatch(line.strip())):
+            return None
+        words, dots, since = re.fullmatch(r"(.*?)(\.\.\.|…)?(?: ((?:\d+[hms] ?)+))?", found[1]).groups()
+        # Anything else is the headline of what it is thinking about.
+        words = _AGY_WORDS.get(words.lower()) or words + ("…" if dots else "")
+        return " ".join(filter(None, (words, since and _agy_time(since))))
+
+
 def live_lines(agent: str, screen: Screen) -> list[str]:
     if agent not in ("codex", "claude", "agy"):
         return []
@@ -4860,6 +4886,8 @@ def live_lines(agent: str, screen: Screen) -> list[str]:
                         lines[i].strip(" │┃║"), re.I):
                 lines = lines[:i]
                 break
+        if agent == "agy" and (now := _agy_at_work(lines[-24:])):
+            return _public(now).splitlines()[-1:]
         result = []
         for line in lines:
             s = line.strip(" │┃║").removeprefix("⎿").strip()

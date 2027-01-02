@@ -257,6 +257,8 @@ struct SessionCard: Codable, Equatable, Identifiable {
     var takesEveryTick: Bool { agent == .agy && prompt?.assurance != .bound }
 
     var hasOptionalQuestion: Bool { state == .needsYou && (blocking == false || blocking == nil && prompt?.optional == true) }
+    /// Its run is over, and it goes on by itself when the command is, for which it waits.
+    var waitsForTask: Bool { state == .working && turn == .idle && (background ?? 0) > 0 }
     var mainTrouble: Bool { state == .working && turn == .idle && end != nil && (outcome == .failed || outcome == .limit) }
     /// It asks, and it does not wait for the answer.
     var worksMeanwhile: Bool { hasOptionalQuestion && turn == .working }
@@ -578,6 +580,16 @@ struct FeedItem: Codable, Equatable, Identifiable {
         var answer: String?
     }
 
+    /// One line of the assistant's own list.
+    struct Step: Codable, Equatable {
+        enum State: String, WireValue {
+            case pending, running, done, skipped, failed
+            static let fallback = Self.pending
+        }
+        var title: String
+        var state: State
+    }
+
     /// A picture in the assistant's own record: something the person has shown it, or that a tool gave
     /// back. Only its size in pixels, so that there is room before it comes. The bytes are asked for.
     struct Picture: Codable, Equatable {
@@ -616,6 +628,8 @@ struct FeedItem: Codable, Equatable, Identifiable {
     var nonce: String?
     var worker: WorkerEvent?
     var pictures: [Picture]?
+    /// Of a plan: a list that is ticked off while the work goes on. `text` says the same in Markdown.
+    var steps: [Step]?
     var delivery: Delivery?
     // Local only. A manual retry of an uncertain send can produce a duplicate.
     var mayDuplicate = false
@@ -672,7 +686,7 @@ struct FeedItem: Codable, Equatable, Identifiable {
 
     // Delivery is exclusively managed by the phone, never decoded from the Mac.
     enum CodingKeys: String, CodingKey {
-        case id, kind, at, turn, state, text, clipped, label, sub, command, tool, files, questions, notice, reason, more, nonce, worker, pictures
+        case id, kind, at, turn, state, text, clipped, label, sub, command, tool, files, questions, notice, reason, more, nonce, worker, pictures, steps
     }
 }
 
@@ -710,6 +724,7 @@ extension FeedItem {
         // They are asked for by their number, so either all of them count or none.
         if let all = try? c.decode([Picture].self, forKey: .pictures), (1...12).contains(all.count),
            all.allSatisfy({ (1...100_000).contains($0.w) && (1...100_000).contains($0.h) }) { pictures = all }
+        if let list = try? c.decode([Step].self, forKey: .steps), !list.isEmpty { steps = list }
     }
 }
 

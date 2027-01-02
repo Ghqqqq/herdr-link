@@ -2,10 +2,12 @@
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
 import json
+import os
 from pathlib import Path
 import re
 from secrets import token_hex
 import sqlite3
+import stat
 import time
 from zlib import crc32
 
@@ -22,9 +24,12 @@ USER, PLANNER, ERROR, CHECKPOINT, SYSTEM, GENERIC = 14, 15, 17, 23, 101, 132
 _BODY = {USER: 19, PLANNER: 20, ERROR: 24, CHECKPOINT: 30, SYSTEM: 114, GENERIC: 140}
 _ACTIVE = {1, 2, 8, 9, 11}  # pending, running, generating, waiting, queued
 _TYPES = {"run_command": "RunCommand", "edit_file": "FileEdit", "write_file": "FileEdit",
-          "ask_question": "AskQuestion", "manage_task": "ManageTask", "read_file": "ReadFile"}
+          "ask_question": "AskQuestion", "read_file": "ReadFile"}
 # Herdr 0.9.5 reports its integration's name, not the short agent name.
 _SOURCES = ("herdr:agy", "herdr:antigravity_cli", "herdr:antigravity-cli", "herdr:antigravity")
+# The words agy gives its own list, and what the phone calls them.
+_MARKS = {"done": "done", "in_progress": "running", "pending": "pending", "skipped": "skipped", "failed": "failed"}
+_TASKS = {"status": "查看后台任务", "kill": "停止后台任务", "list": "列出后台任务"}
 _TAIL = 24
 _STALE = 120
 _CHUNK = 256 * 1024
@@ -131,7 +136,56 @@ def _answered(display, payload):
     return dict(kind="question", questions=result), skipped
 
 
-def _call(display, call, turn, state, result, detail, large):
+def _listed(display, args):
+    """The step list of update_steps. Each call carries the whole list."""
+    rows = []
+    for entry in args.get("steps") if isinstance(args.get("steps"), list) else []:
+        if title := display.short(obj(entry).get("title"), 200).strip():
+            rows.append({"title": " ".join(title.split()), "state": _MARKS.get(obj(entry).get("status"), "pending")})
+    return rows[:64]
+
+
+def _markdown(rows):
+    # What a phone shows that does not know the list yet.
+    return "\n".join(f"- [{'x' if r['state'] in ('done', 'skipped') else ' '}] "
+                     + ("**" + r["title"] + "**" if r["state"] == "running" else r["title"]) for r in rows)
+
+
+def _lasting(seconds):
+    if type(seconds) is not int or not 0 < seconds < 10**6:
+        return ""
+    minutes, rest = divmod(seconds, 60)
+    hours, minutes = divmod(minutes, 60)
+    return " ".join(f"{n} {unit}" for n, unit in ((hours, "小时"), (minutes, "分"), (rest, "秒")) if n)
+
+
+def _output(task, limit):
+    """taskDetails.output: what a command had written when its step was last saved."""
+    for start, end in task._ranges(3, 1):
+        raw = bytes(task._buf[max(start, end - limit):end])
+        return raw.decode("utf-8", "ignore")
+    return ""
+
+
+def _log(task):
+    """The file that it goes on writing to. Only the name counts, see Antigravity._written."""
+    name = task.text(2, 4096).rpartition("/")[2]
+    return name if re.fullmatch(r"task-\d{1,9}\.log", name) else ""
+
+
+def _written(display, text):
+    """As it stands in a terminal: a progress line that was written again counts once."""
+    if "\r" in text:
+        text = "\n".join(line.rstrip("\r").rpartition("\r")[2] for line in text.split("\n"))
+    return display.clean(text)
+
+
+def _last_line(display, text):
+    line = next((line for line in reversed(_written(display, text).splitlines()) if line.strip()), "")
+    return " ".join(line.split())[:200]
+
+
+def _call(display, call, turn, state, result, detail, large, task):
     # ChatToolCall. Never display arguments_json, thinking signatures, or an
     # untyped result. Only command output and structured edits have details.
     key, name = call.text(1), call.text(2)
@@ -183,7 +237,12 @@ def _call(display, call, turn, state, result, detail, large):
             if output:
                 item["more"] = True
                 if detail:
-                    body = display.clean(output)
+                    body = _written(display, output)
+        elif name == "run_command" and state == "running" and (3 in task or _log(task)):
+            # It runs beside the answer. What it has written by now can be read.
+            item["more"] = True
+            if detail:
+                body = _written(display, _output(task, _CHUNK))
     elif name in ("edit_file", "write_file"):
         if large:
             target = payload.text(2, 4096) if payload is not None and 2 in payload else ""
@@ -210,9 +269,21 @@ def _call(display, call, turn, state, result, detail, large):
             for q, entry in zip(item["questions"], entries):
                 q["multi"] |= bool(obj(entry).get("is_multi_select"))
     elif name == "manage_task":
-        plan = payload.text(3) if payload is not None else ""
-        plan = plan or string(args.get("Input")) or string(args.get("toolSummary")) or "更新任务"
-        item = tool(display, "plan", {"plan": plan})
+        # What goes on in the background. The record of its own says which command that was.
+        item = tool(display, "other", {})
+        item["label"] = _TASKS.get(args.get("Action"), "管理后台任务")
+        about = result.child(3).child(9).text(1, 4096) if args.get("Action") != "list" else ""
+        if about := display.short(" ".join(about.split())):
+            item["sub"] = about
+        if 1 in result:
+            item["more"] = True
+            if detail:
+                body = display.clean(result.text(1, 2 * _CHUNK if large else None))
+    elif name == "schedule":
+        item = tool(display, "other", {})
+        item["label"] = "定时等待 " + (_lasting(args.get("DurationSeconds")) or "一会儿")
+        if about := display.short(" ".join(string(args.get("Prompt")).split())):
+            item["sub"] = about
     elif name == "read_file" and omitted:
         item = dict(kind="tool", tool="read", label="读取参数过长，已省略详情")
     elif name in ("read_file", "list_dir") or (path and name.endswith(("_read", "_list"))):
@@ -226,8 +297,27 @@ def _call(display, call, turn, state, result, detail, large):
         item = tool(display, "agent", {"description": args.get("toolSummary")})
     else:
         item = tool(display, "other", {})
+        if purpose := display.short(" ".join(string(args.get("toolSummary")).split()), 80):
+            item["label"] = purpose
+        item["sub"] = display.short(name, 80)
     item.update(id=f"call:{turn}:{key}", state=state)
     return item, body, args.get("Blocking") is False
+
+
+def _foreign_tool(display, call):
+    """A tool of an MCP server. Its name and its server, never what went in or came out."""
+    item = tool(display, "other", {})
+    try:
+        args = obj(json.loads(call.text(3, _CHUNK) or "{}"))
+    except (ValueError, RecursionError):
+        return item
+    name, server = (" ".join(display.short(string(args.get(key)), 80).split()) for key in ("ToolName", "ServerName"))
+    if name:
+        item["label"] = "调用 " + name
+        # Programs that start a server for one run put a number behind its name.
+        if server := re.sub(r"_[0-9a-f]{12}$", "", server):
+            item["sub"] = "Fugato" if server == "duet_parent" else server
+    return item
 
 
 @dataclass(slots=True)
@@ -242,6 +332,11 @@ class _Step:
     pictures: tuple = ()
     end: tuple | None = None
     foreground: set | None = None
+    log: str = ""                 # where a command beside the answer writes
+    steps: list | None = None     # the whole list of update_steps
+    said: bool = False
+    turn: str = ""
+    at: int = 0
     broken: Exception | None = None
 
 
@@ -282,7 +377,7 @@ def _media(step, item, buf, message, field):
         item["pictures"] = sizes
 
 
-def _add_call(step, display, call, turn, state, result, detail, size, executes=False):
+def _add_call(step, display, call, turn, state, result, detail, size, executes=False, task=Message(), planned=False):
     name = call.text(2)
     key = f"call:{turn}:{call.text(1)}"
     require(key not in step.calls)
@@ -296,18 +391,31 @@ def _add_call(step, display, call, turn, state, result, detail, size, executes=F
                     step.receipt = receipt
                 step.items.extend(p.data for p in receipt.parts)
                 return next((p.body for p in receipt.parts if p.body), "")
-        # Unknown servers and malformed receipts remain opaque tools.
-        item, body = dict(tool(display, "other", {}), state=state, id=key), ""
+        # Of unknown servers and malformed receipts only the name is shown.
+        item, body = dict(_foreign_tool(display, call) if size <= _LARGE else tool(display, "other", {}),
+                          state=state, id=key), ""
+    elif name == "update_steps" and size <= _LARGE:
+        # One list for the conversation, not a row for every mark. See _project_steps.
+        if not planned and state in ("ok", "running"):
+            try:
+                rows = _listed(display, obj(json.loads(call.text(3) or "{}")))
+            except (ValueError, RecursionError):
+                rows = []
+            if rows:
+                step.steps = rows
+        return ""
     elif size > _LARGE and name not in ("run_command", "edit_file", "write_file", "read_file"):
         require(valid_id(call.text(1)) and name)
         item, body = dict(kind="tool", tool="other", label="内容过长，已省略详情", state=state, id=key), ""
     else:
-        item, body, background = _call(display, call, turn, state, result, detail, size > _LARGE)
+        item, body, background = _call(display, call, turn, state, result, detail, size > _LARGE, task)
         # A step that executes beside the answer is in the background, whatever the call asked for.
         if item.get("tool") == "run" and state == "running" and not background and not executes:
             if step.foreground is None:
                 step.foreground = set()
             step.foreground.add(key)
+        if item.get("tool") == "run" and state == "running":
+            step.log = _log(task)
     step.items.append(item)
     return body
 
@@ -343,6 +451,7 @@ def _decode(display, idx, kind, status, buf, checksum, detail=False):
     meta, data = envelope.child(5), envelope.child(_BODY[kind])
     source = meta.number(3)
     if kind == USER:
+        step.said = source == 4
         require(source in (3, 4, 5, 6))
         if source != 4:
             return step, ""
@@ -392,7 +501,7 @@ def _decode(display, idx, kind, status, buf, checksum, detail=False):
         step.calls = {}
         for call in data.many(7, 256):
             state = "running" if status == 3 else _state(status)
-            _add_call(step, display, call, turn, state, Message(), detail, len(buf))
+            _add_call(step, display, call, turn, state, Message(), detail, len(buf), planned=True)
             step.active |= state == "running"
         if status == 3 and not step.calls and step.items:
             step.end = turn, "failed"
@@ -406,7 +515,8 @@ def _decode(display, idx, kind, status, buf, checksum, detail=False):
             if call.text(2) != "call_mcp_tool":
                 raise
             result = Message()
-        body = _add_call(step, display, call, turn, state, result, detail, len(buf), executes=status == 2)
+        body = _add_call(step, display, call, turn, state, result, detail, len(buf), executes=status == 2,
+                         task=envelope.child(148))
         if step.items and step.items[-1]["kind"] == "tool":
             _media(step, step.items[-1], buf, result, 4)
     elif kind == CHECKPOINT:
@@ -424,6 +534,7 @@ def _decode(display, idx, kind, status, buf, checksum, detail=False):
             except FeedUnavailable:
                 pass  # An unfamiliar reason cannot hide the notice.
         step.items.append(notice("error", error))
+    step.turn, step.at = turn, at
     for item in step.items:
         item.setdefault("id", f"{idx}:{item['kind']}")
         if turn:
@@ -696,12 +807,26 @@ class Antigravity(Feed):
         self._receipts = {}
         pending = {}
         self._settled = {}
+        self._lists = {}
+        listed = None  # where the list began that is being worked on
+        logs = {}
         rounds, names = {}, {}
         latest = first = None
         self._expires = 0
         lost = False
         for idx, step in steps.items():
             latest = step.title or latest
+            if step.said:
+                listed = None
+            if step.steps:
+                if listed is None:
+                    listed = f"{idx}:steps"
+                    items[listed] = {"id": listed, "kind": "plan", "state": "ok"}
+                    for name, value in (("turn", step.turn), ("at", step.at)):
+                        if value:
+                            items[listed][name] = value
+                items[listed] = dict(items[listed], steps=step.steps, text=_markdown(step.steps))
+                self._lists[listed] = idx
             receipt = step.receipt
             if receipt and receipt.count:
                 rounds[receipt.job] = receipt.count
@@ -731,6 +856,10 @@ class Antigravity(Feed):
                 if key in items and "at" in items[key]:
                     item = dict(item, at=items[key]["at"])
                 items[key] = item
+                if item.get("state") != "running":
+                    logs.pop(key, None)
+                elif step.log:
+                    logs[key] = step.log
                 if item.get("tool") == "run":
                     turn = item.get("turn", "")
                     if step.foreground and key in step.foreground:
@@ -755,6 +884,9 @@ class Antigravity(Feed):
                     self._settled[key] = idx
         self._pending = pending
         self._title = latest or first
+        # What the card and the live line say about the work at hand.
+        self.steps = items[listed]["steps"] if listed else []
+        self._tasklogs = logs
         rewritten = any(pictures.get(key) != idx or self._steps[idx].checksum != steps[idx].checksum
                         for key, idx in getattr(self, "_pictures", {}).items())
         self._pictures = pictures
@@ -801,6 +933,7 @@ class Antigravity(Feed):
         ids = {item["id"] for idx in changed for item in self._steps[idx].items if item["kind"] != "worker"}
         ids.update(key for key, idx in self._receipts.items() if idx in changed)
         ids.update(key for key, idx in self._settled.items() if idx in changed)
+        ids.update(key for key, idx in self._lists.items() if idx in changed)
         if rewritten:
             ids.update(key for keys in self._pending.values() for key in keys)
         return visible, ids
@@ -902,6 +1035,29 @@ class Antigravity(Feed):
                 raw = blob[start:end]
                 return decode(raw) if encoded else raw
 
+    def _written(self, key, limit):
+        """What the command has written by now. The place follows from the conversation, whatever the record says."""
+        if not (name := self._tasklogs.get(key)):
+            return ""
+        place = Path("brain", self._path.stem, ".system_generated/tasks")
+        try:
+            base = self._path.parent.parent.resolve()
+            if (base / place).resolve() != base / place:
+                return ""
+            with open(os.open(base / place / name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as file:
+                info = os.fstat(file.fileno())
+                if not stat.S_ISREG(info.st_mode):
+                    return ""
+                file.seek(max(0, info.st_size - limit))
+                return file.read(limit).decode("utf-8", "ignore")
+        except OSError:
+            return ""
+
+    def output(self):
+        """The last line of the command that runs."""
+        key = next(reversed(self._tasklogs), None) if self._last else None
+        return _last_line(self._display, self._written(key, 4096)) if key else ""
+
     def _step_checksum(self, idx):
         with _reading():
             row = self._db.execute(
@@ -922,6 +1078,8 @@ class Antigravity(Feed):
 
     def _page_origin(self, item_id, body):
         idx = self._details.get(item_id)
+        if self._items.get(item_id, {}).get("state") == "running":
+            return None  # read again each time, the next page of it is already another text
         return (idx, self._steps[idx].checksum) if idx is not None and idx in self._steps else None
 
     def _page_unchanged(self, item_id, origin, stamp):
@@ -971,13 +1129,17 @@ class Antigravity(Feed):
                                 return LargeBody(idx, self._steps[idx].checksum, diff)
                             return Detail("改动过长，已省略详情", False, True)
                     step, body = self._read(idx, *row, detail=True)
-                    if step.checksum == self._steps[idx].checksum:
+                    # A command that runs writes on. What it has written by now is the answer.
+                    growing = self._items.get(item_id, {}).get("state") == "running"
+                    if step.checksum == self._steps[idx].checksum or growing:
                         if item_id.startswith("@command/"):
                             key = item_id.removeprefix("@command/")
                             body = next((i.get("command", "") for i in step.items if i["id"] == key), "")
                             diff = False
                         else:
                             diff = self._items[item_id]["kind"] == "edit"
+                        if growing and (written := self._written(item_id, _CHUNK)):
+                            body = _written(self._display, written)
                         if page:
                             return Detail(body, diff, False)
                         return Detail(clip(body, _CHUNK), diff, len(body.encode()) > _CHUNK)

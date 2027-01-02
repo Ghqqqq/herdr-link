@@ -182,7 +182,18 @@ class Feeds:
 
     def turn(self, tid, reader, fallback):
         session = self.session(tid, reader)
-        return session.feed_turn(fallback) if session else fallback
+        if not session:
+            return fallback
+        pane = self.worker.inbox.panes[tid]
+        if fallback == "idle" and pane["kind"] == "agy" and not session.has("turn") and herdr.state(pane) == "working":
+            # Antigravity records a step when it is there. Between two of them
+            # its record looks finished while the assistant is still thinking.
+            return "working"
+        return session.feed_turn(fallback)
+
+    def waits(self, tid, reader):
+        session = self.session(tid, reader)
+        return session is not None and session.waits() is not None
 
     def backend_changed(self, session):
         # Unchanged questions are rebound even on another pane's snapshot.
@@ -659,7 +670,7 @@ class Feeds:
                 return
             if reader.urls != previous_urls or (opening and reader.urls):
                 self.worker.send(dict(type="links", id=tid, urls=reader.urls), owner=active)
-            if reader.turn != "working":
+            if reader.turn != "working" and not self.waits(tid, reader):
                 self.clear_live()
             if self.send_batch(active, batch, items, snapshot, reader.turn, reader.revision):
                 self.published(reader, items, batch.cursor, snapshot)
@@ -681,7 +692,7 @@ class Feeds:
             return
         reader.turn = reader.recent["turn"] = turn
         if online:
-            if turn != "working":
+            if turn != "working" and not self.waits(tid, reader):
                 self.clear_live()
             self.bump(tid)
             cursor = reader.user_cursor or reader.recent["cursor"]
@@ -910,7 +921,7 @@ class Feeds:
         if self.clear_timer:
             self.clear_timer.cancel()
             self.clear_timer = None
-        if self.lines and self.active:
+        if self.lines and any(self.lines) and self.active:
             self.worker.send(dict(type="live", id=self.active["id"], lines=[], at=now()), owner=self.active)
         self.lines = None
 
@@ -919,18 +930,31 @@ class Feeds:
         tid = p["terminal_id"]
         reader = self.cache.get(tid)
         if (not active or active["id"] != tid or not self.opened.is_set() or not reader
-                or reader.turn != "working" or reader.source != source(p)):
+                or reader.source != source(p)):
             return
-        lines = self.worker.inbox.sessions.for_pane(p).live(p, view)
+        session = self.worker.inbox.sessions.for_pane(p)
+        waits = self.waits(tid, reader)
+        if reader.turn != "working" and not waits:
+            return
+        # Between two runs the screen has nothing to say. The command still writes.
+        lines = [] if waits else session.live(p, view)
         if lines is None:
             return
+        if reader.output:
+            lines = [*lines[-2:], reader.output]
         if self.clear_timer:
             self.clear_timer.cancel()
         self.clear_timer = self.worker.loop.call_later(5, self.clear_live)
-        if self.lines != lines and (self.lines is None or time.monotonic() >= self.live_at + .7):
+        shown = lines, reader.steps, waits
+        if self.lines != shown and (self.lines is None or time.monotonic() >= self.live_at + .7):
             self.live_at = time.monotonic()
-            self.worker.send(dict(type="live", id=tid, lines=lines, at=now()), owner=active)
-            self.lines = lines
+            message = dict(type="live", id=tid, lines=lines, at=now())
+            if reader.steps:
+                message["steps"] = reader.steps
+            if waits:
+                message["waits"] = True
+            self.worker.send(message, owner=active)
+            self.lines = shown
 
     async def shutdown(self):
         self.stop_find()

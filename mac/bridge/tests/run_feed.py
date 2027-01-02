@@ -2680,8 +2680,8 @@ class AntigravityTests(unittest.TestCase):
         q1 = pb((1, "颜色？"), (2, blue), (2, gold), (3, 1), (4, "g"), (4, "b"))
         q2 = pb((1, "其他？"), (2, blue), (5, "绿"))
         self.step(11, 132, agy_result("AskQuestion", pb((1, q1), (1, q2))), call=ask)
-        plan = agy_call("p", "manage_task", Action="update")
-        self.step(12, 132, agy_result("ManageTask", pb((1, "update"), (3, "1. 浇水"))), call=plan)
+        plan = agy_call("p", "update_steps", steps=[dict(title="浇水", status="in_progress"), dict(title="收种子", status="pending")])
+        self.step(12, 132, pb((2, pb((1, "OK")))), call=plan)
         self.step(13, 15, pb((3, "hidden")), status=12)
         self.step(14, 17, pb((3, pb((3, "hidden-error")))))
         self.step(15, 23, pb((5, "hidden-summary"), (10, "  新花园\nignored")))
@@ -2702,7 +2702,8 @@ class AntigravityTests(unittest.TestCase):
             dict(id="call:spring:q", kind="question", state="ok", questions=[
                 dict(title="颜色？", options=["蓝", "金"], multi=True, answer="金、蓝"),
                 dict(title="其他？", options=["蓝"], multi=False, answer="绿")]),
-            dict(id="call:spring:p", kind="plan", state="ok", text="1. 浇水"),
+            dict(id="12:steps", kind="plan", state="ok", text="- [ ] **浇水**\n- [ ] 收种子",
+                 steps=[dict(title="浇水", state="running"), dict(title="收种子", state="pending")]),
             dict(id="13:notice", kind="notice", notice="interrupted", text="已中断"),
             dict(id="14:notice", kind="notice", notice="error", text="执行出错，请在终端里查看"),
             dict(id="15:notice", kind="notice", notice="compacted", text="上下文已压缩"),
@@ -3276,6 +3277,129 @@ class AntigravityTests(unittest.TestCase):
         self.assertEqual(self.reader().snapshot(10).items[0]["state"], "running")
         self.step(1, 132, agy_result("RunCommand", b"", "bye"), call=call)
         self.assertEqual(self.reader().snapshot(10).items[0]["state"], "ok")
+
+    def steps(self, idx, *states, status=3, turn="spring"):
+        rows = [dict(title=f"Bed {n}", status=s) for n, s in enumerate(states, 1)]
+        self.step(idx, 132, pb((2, pb((1, "OK")))) if status == 3 else b"", status=status, turn=turn,
+                  call=agy_call(f"s{idx}", "update_steps", steps=rows))
+
+    def test_step_list_is_one_row_that_changes(self):
+        self.writer.execute("pragma journal_mode=wal")
+        self.step(0, 14, pb((2, "plant")))
+        self.step(1, 15, pb((1, "starting"), (7, agy_call("s2", "update_steps", steps=[dict(title="Bed 1", status="done")]))))
+        self.steps(2, "in_progress", "pending", "skipped")
+        self.step(3, 15, pb((1, "digging")))
+        f = self.reader()
+        old = f.snapshot(20)
+        self.assertEqual([i["id"] for i in old.items], ["0:user", "1:assistant", "2:steps", "3:assistant"])
+        self.assertEqual([(s["title"], s["state"]) for s in old.items[2]["steps"]],
+                         [("Bed 1", "running"), ("Bed 2", "pending"), ("Bed 3", "skipped")])
+        self.assertEqual(old.items[2]["text"], "- [ ] **Bed 1**\n- [ ] Bed 2\n- [x] Bed 3")
+        # The next run goes on with the same list. The row keeps its place and its time.
+        self.steps(4, "done", "in_progress", "skipped", turn="summer")
+        delta = f.poll()
+        self.assertEqual([i["id"] for i in delta.items], ["2:steps"])
+        self.assertEqual([s["state"] for s in delta.items[0]["steps"]], ["done", "running", "skipped"])
+        self.assertEqual({k: delta.items[0][k] for k in ("at", "turn")}, {k: old.items[2][k] for k in ("at", "turn")})
+        self.assertEqual(self.reader().since(old.gen, old.cursor), delta)
+        self.assertEqual(f.steps, delta.items[0]["steps"])
+        # One that did not go through changes nothing. A new request has a list of its own.
+        self.steps(5, "done", "done", "done", status=7)
+        self.assertEqual(f.poll().items, [])
+        self.step(6, 14, pb((2, "and water")))
+        self.assertEqual((f.poll().items[0]["id"], f.steps), ("6:user", []))
+        self.steps(7, "in_progress")
+        self.assertEqual([i["id"] for i in f.poll().items], ["7:steps"])
+        self.assertEqual([i["id"] for i in self.reader().snapshot(20).items if i["kind"] == "plan"], ["2:steps", "7:steps"])
+
+    def test_step_list_of_another_make(self):
+        for n, args in enumerate((dict(steps="all"), dict(steps=[1, dict(name="x")]), dict(), dict(steps=[dict(title=" ")]))):
+            self.step(n, 132, pb((2, pb((1, "OK")))), call=agy_call(f"s{n}", "update_steps", **args))
+        self.step(9, 132, pb((2, pb((1, "OK")))), call=agy_call("s9", "update_steps", steps=[
+            dict(title="a\nb" + "x"*400, status="soon")]))
+        row, = self.reader().snapshot(20).items
+        self.assertEqual((len(row["steps"]), row["steps"][0]["state"]), (1, "pending"))
+        self.assertTrue(row["steps"][0]["title"].startswith("a bxx") and len(row["steps"][0]["title"]) <= 200)
+
+    def test_every_tool_says_what_it_does(self):
+        def shown(about):
+            return pb((5, "Checked task"), (9, pb((1, about))))
+        calls = [("manage_task", dict(Action="status", TaskId="a/task-1"), pb((2, pb((1, "Status: RUNNING"), (3, shown("Typecheck")))))),
+                 ("manage_task", dict(Action="kill", TaskId="a/task-1"), pb((2, pb((1, "cancelled"), (3, shown("Typecheck")))))),
+                 ("manage_task", dict(Action="list"), pb((2, pb((1, "none"), (3, shown("0 tasks")))))),
+                 ("schedule", dict(DurationSeconds=110, Prompt="look\nagain"), pb((2, pb((1, "over"))))),
+                 ("call_mcp_tool", dict(ServerName="pi_3caddd0d72a4", ToolName="read", Arguments=dict(key="hidden")), pb((2, pb((1, "hidden"))))),
+                 ("call_mcp_tool", dict(ServerName="duet_parent_3734dc319aa6", ToolName="workspace_git_read"), pb((2, pb((1, "hidden"))))),
+                 ("call_mcp_tool", dict(Arguments="hidden"), pb((2, pb((1, "hidden"))))),
+                 ("browser_open", dict(toolSummary="Open the garden", Url="hidden"), pb((2, pb((1, "hidden"))))),
+                 ("new_tool", dict(Secret="hidden"), pb((2, pb((1, "hidden")))))]
+        for n, (name, args, result) in enumerate(calls):
+            self.step(n, 132, result, call=agy_call(f"c{n}", name, **args))
+        f = self.reader()
+        rows = f.snapshot(20).items
+        self.assertEqual([(i["label"], i.get("sub"), i.get("more")) for i in rows], [
+            ("查看后台任务", "Typecheck", True), ("停止后台任务", "Typecheck", True), ("列出后台任务", None, True),
+            ("定时等待 1 分 50 秒", "look again", None), ("调用 read", "pi", None),
+            ("调用 workspace_git_read", "Fugato", None), ("调用工具", None, None),
+            ("Open the garden", "browser_open", None), ("调用工具", "new_tool", None)])
+        self.assertNotIn("hidden", json.dumps(rows))
+        self.assertEqual(f.detail(rows[0]["id"]).body, "Status: RUNNING")
+
+    def running(self, idx, written="", name="task-3.log", status=2, **kw):
+        """A command that went on beside the answer. Field 148 is its TaskDetails."""
+        call = agy_call("run", "run_command", CommandLine="water", WaitMsBeforeAsync=5000)
+        self.step(idx, 132, b"", status=status, call=call, **kw)
+        payload = self.writer.execute("select step_payload from steps where idx=?", (idx,)).fetchone()[0]
+        task = pb((1, "garden/task-3"), (2, "file:///elsewhere/" + name), (3, written), (4, "water"))
+        self.writer.execute("update steps set step_payload=? where idx=?", (payload + pb((148, task)), idx))
+
+    def test_output_of_a_command_that_runs(self):
+        self.writer.execute("pragma journal_mode=wal")
+        self.running(0, "one\r\n")
+        f = self.reader()
+        row, = f.snapshot(5).items
+        self.assertEqual((row["state"], row["more"]), ("running", True))
+        # Without the file the record has to do.
+        self.assertEqual((f.detail(row["id"]).body.strip(), f.output()), ("one", ""))
+        logs = self.roots.agy[1] / "brain/garden/.system_generated/tasks"
+        logs.mkdir(parents=True)
+        (logs / "task-3.log").write_bytes(b"one\r\ntwo\r\n\x1b[32mthree\x1b[0m\r\n\r\n")
+        self.assertEqual((f.detail(row["id"]).body.split(), f.output()), (["one", "two", "three"], "three"))
+        # It writes on without a change in the record, and the record changes without a loss of the row.
+        with (logs / "task-3.log").open("ab") as file:
+            file.write("浇水 40%\r浇水 60%".encode())
+        self.assertEqual(f.output(), "浇水 60%")
+        self.running(0, "one\r\ntwo\r\n")
+        self.assertIn("浇水 60%", f.detail(row["id"]).body)
+        self.step(0, 132, agy_result("RunCommand", b"", "all"), call=agy_call("run", "run_command", CommandLine="water"))
+        self.assertEqual(f.poll().items[0]["state"], "ok")
+        self.assertEqual((f.detail(row["id"]).body, f.output()), ("all", ""))
+
+    def test_output_only_from_the_place_of_this_conversation(self):
+        secret = self.home / "secret"
+        secret.write_text("hidden")
+        brain = self.roots.agy[1] / "brain"
+        logs = brain / "garden/.system_generated/tasks"
+        for name in ("../../../../../secret", "task-3.log", "notes.txt"):
+            self.running(0, "", name=name)
+            f = self.reader()
+            f.snapshot(5)
+            self.assertEqual(f.output(), "", name)
+        logs.mkdir(parents=True)
+        (logs / "task-3.log").symlink_to(secret)
+        self.running(0)
+        f = self.reader()
+        f.snapshot(5)
+        self.assertEqual(f.output(), "")
+        (self.home / "elsewhere").mkdir()
+        (self.home / "elsewhere/task-4.log").write_text("hidden")
+        (brain / "garden/.system_generated").rename(brain / "garden/old")
+        (brain / "garden/.system_generated").mkdir()
+        logs.symlink_to(self.home / "elsewhere")
+        self.running(0, name="task-4.log")
+        f = self.reader()
+        f.snapshot(5)
+        self.assertEqual(f.output(), "")
 
     def test_end_rewritten_with_background_job(self):
         fg = agy_call("fg", "run_command", CommandLine="date")

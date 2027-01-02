@@ -1,5 +1,6 @@
 """Cards from invented records and backend events. No live assistants or sockets."""
 import asyncio
+import json
 from pathlib import Path
 import sqlite3
 import sys
@@ -546,6 +547,114 @@ class Cards(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(card.get("outcome"), expected)
             ends.add(card["end"])
         self.assertEqual(len(ends), 4)
+
+    def agy(self):
+        """A live Antigravity connection whose updates have the form of 1.6.7."""
+        self.window("agy", seq=None)
+        link = SimpleNamespace(_receipts={}, _attach=Mock(), changed=lambda tid: self.s.bind(driver))
+        driver = agy_link._Conversation(link, target(self.p), "server", "trajectory")
+        rows = []
+
+        def update(status, *steps, **kw):
+            first = len(rows)
+            for step in steps:
+                at = step.pop("at", len(rows))
+                rows[at:at+1] = [step]
+                first = min(first, at)
+            delta = dict(totalLength=len(rows), indices=list(range(first, len(rows))), steps=rows[first:])
+            driver.apply(dict(status="CASCADE_RUN_STATUS_"+status, conversationId="garden", trajectoryId="trajectory",
+                              mainTrajectoryUpdate=dict(stepsUpdate=delta), **kw))
+            card = self.card()
+            return card["state"], card["turn"], card.get("activity"), card.get("background"), card.get("end") is not None
+
+        def step(kind, status="DONE", turn="a", said=None, call=None, args=None, **kw):
+            meta = dict(executionId=turn)
+            if call:
+                meta["toolCall"] = dict(id="1", name=call, argumentsJson=json.dumps(args))
+            return dict(type="CORTEX_STEP_TYPE_"+kind, status="CORTEX_STEP_STATUS_"+status, metadata=meta,
+                        **(dict(plannerResponse=dict(response=said)) if said else {}), **kw)
+        return update, step
+
+    @staticmethod
+    def tasks(*rows):
+        return dict(totalLength=len(rows), indices=list(range(len(rows))), backgroundTasks=[
+            dict(taskSnapshot=dict(taskId=f"garden/task-{i}", toolName=name, toolSummary=words, stepIndex=i))
+            for i, name, words in rows])
+
+    NEWS = dict(totalLength=1, indices=[0], pendingAgentMessages=[
+        dict(id="news", recipient="garden", sender="garden/task-1", content="Task finished with result: …")])
+
+    def test_agy_waits_for_a_command_and_goes_on(self):
+        update, step = self.agy()
+        water = dict(CommandLine="water", WaitMsBeforeAsync=5000)
+        self.assertEqual(update("RUNNING", step("PLANNER_RESPONSE", said="I water."),
+                                step("GENERIC", "RUNNING", call="run_command", args=water))[:2], ("working", "working"))
+        update("RUNNING", backgroundTasksUpdate=self.tasks((1, "run_command", "Water the beds")))
+        since = self.b.states[TID] = ("working", self.card()["stateAt"] - 60_000, None)
+        # It has ended its run. That is not the end of what it was asked for.
+        waiting = ("working", "idle", "在等：Water the beds", 1, False)
+        self.p["agent_status"] = "done"
+        self.assertEqual(update("IDLE", step("PLANNER_RESPONSE", said="Waiting for the water.")), waiting)
+        # The end of the command, its message and the next run come one after the other.
+        self.assertEqual(update("IDLE", dict(step("RUN_COMMAND"), at=1)), waiting)
+        self.assertEqual(update("IDLE", pendingAgentMessagesUpdate=self.NEWS), waiting)
+        self.assertEqual(update("IDLE", backgroundTasksUpdate={}, pendingAgentMessagesUpdate=self.NEWS), waiting)
+        self.assertEqual(self.s.queued, ())  # nobody has written that message
+        self.assertEqual(update("RUNNING", pendingAgentMessagesUpdate=self.NEWS)[:2], ("working", "working"))
+        self.assertEqual(update("RUNNING", step("PLANNER_RESPONSE", "GENERATING", turn="b"), pendingAgentMessagesUpdate={})[:2],
+                         ("working", "working"))
+        self.assertEqual(self.card()["stateAt"], since[1], "All of it is one piece of work")
+        self.assertEqual(update("IDLE", step("PLANNER_RESPONSE", turn="b", said="Done."))[:4], ("done", "idle", None, None))
+
+    def test_agy_counts_as_done_beside_a_server(self):
+        serve = dict(CommandLine="serve", WaitMsBeforeAsync=500)
+        for plan, said, expected in ((None, "It runs.", "done"), (["done", "done"], "It runs.", "done"),
+                                     (["done", "in_progress"], "I look at it.", "working"),
+                                     (["done", "pending"], "Shall I go on?", "done"), (["pending"], "**继续吗？**", "done")):
+            with self.subTest(plan=plan, said=said):
+                update, step = self.agy()
+                if plan:
+                    update("RUNNING", step("GENERIC", call="update_steps", args=dict(
+                        steps=[dict(title="Bed", status=s) for s in plan])))
+                update("RUNNING", step("GENERIC", "RUNNING", call="run_command", args=serve))
+                self.p["agent_status"] = "done"
+                card = update("IDLE", step("PLANNER_RESPONSE", said=said),
+                              backgroundTasksUpdate=self.tasks((bool(plan), "run_command", "Serve")))
+                self.assertEqual(card[:2], (expected, "idle"))
+
+    def test_agy_record_alone_does_not_end_a_turn(self):
+        # Without the connection: a finished step is the newest one while it thinks about the next.
+        for kind, status, turn in (("agy", "working", "working"), ("agy", "done", "idle"), ("claude", "working", "idle")):
+            with self.subTest(kind=kind, status=status):
+                self.window(kind, status)
+                self.assertEqual(self.w.feeds.turn(TID, self.r, "idle"), turn)
+                self.assertEqual(self.w.feeds.turn(TID, self.r, "working"), "working")
+                self.assertFalse(self.w.feeds.waits(TID, self.r))
+
+    def test_agy_card_says_where_the_list_is(self):
+        self.window("agy", "working")
+        steps = [dict(title="Dig", state="done"), dict(title="Plant the beds", state="running"), dict(title="Rest", state="pending")]
+        self.r.handle = SimpleNamespace(steps=steps, close=Mock())
+        row = dict(id="r", kind="tool", tool="run", label="Count", state="running", turn="a")
+        self.assertEqual(self.sample([row], "working")["activity"], "2/3 Plant the beds")
+        # Between two steps the record is quiet. The list still says where it is.
+        self.assertEqual(self.sample([dict(row, state="ok")], "idle")["activity"], "2/3 Plant the beds")
+        self.p["agent_status"] = "done"
+        self.assertNotIn("activity", self.sample([dict(id="e", kind="assistant", text="ok", turn="a")], "idle"))
+        self.r.handle.steps = []
+        self.p["agent_status"] = "working"
+        self.assertEqual(self.sample([row], "working")["activity"], "Count")
+
+    def test_agy_timer_and_unknown_task_lists(self):
+        update, step = self.agy()
+        update("RUNNING", step("GENERIC", "RUNNING", call="schedule", args=dict(DurationSeconds=10)))
+        self.p["agent_status"] = "done"
+        rows = self.tasks((0, "schedule", "10s timer"))
+        self.assertEqual(update("IDLE", backgroundTasksUpdate=rows)[:3], ("working", "idle", "在等：10s timer"))
+        # A list in another form must not hold the card, nor break the connection.
+        for other in (dict(rows, backgroundTasks=[{}]), dict(rows, backgroundTasks=["?"]), dict(rows, totalLength=-1)):
+            self.assertEqual(update("IDLE", backgroundTasksUpdate=rows)[0], "working")
+            self.assertEqual(update("IDLE", backgroundTasksUpdate=other)[0], "done", other)
 
     async def test_terminal_only_question_stays_needs_you_while_browsing(self):
         # Finding 1: a provider-reported terminal-only question stays needs_you

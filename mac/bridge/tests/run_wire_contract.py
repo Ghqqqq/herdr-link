@@ -102,6 +102,14 @@ class WireContract(unittest.IsolatedAsyncioTestCase):
         self.feeds.cache[self.tid].turn = "working"
         w.inbox.sessions.for_pane.return_value.live.return_value = ["Reading"]
         self.feeds.live_view(self.p, None)
+        # Between two runs, with a list and a command that writes.
+        reader = self.feeds.cache[self.tid]
+        reader.turn, reader.output = "idle", "40 of 90"
+        reader.steps = [dict(title="Count trees", state="done"), dict(title="Water", state="running"), dict(title="Rest", state="pending")]
+        self.feeds.live_at = 0
+        with patch.object(self.feeds, "waits", return_value=True):
+            self.feeds.live_view(self.p, None)
+        reader.turn, reader.output, reader.steps = "working", "", []
         pics = pictures.Pictures()
         pics.open = AsyncMock(side_effect=[b"image", pictures.NoFile("missing")])
         with patch("pictures.render", return_value=(b"image", dict(w=1, h=1))):

@@ -152,6 +152,9 @@ struct HostMessage: Decodable {
     var code: String?
     var message: String?
     var lines: [String]?
+    /// With the live line: the list that is being worked on, and that the next run comes by itself.
+    var steps: [FeedItem.Step]?
+    var waits: Bool?
     var cols: Int?
     var rows: Int?
     var full: Bool?

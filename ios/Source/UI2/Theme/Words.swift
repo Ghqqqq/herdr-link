@@ -55,6 +55,7 @@ enum Words {
 
     /// What a session is doing right now, in one line.
     static func activity(_ card: SessionCard) -> String? {
+        if card.waitsForTask, let activity = card.activity { return activity }
         if let count = card.background { return background(count) }
         if card.state == .working, let crew = card.crew, crew.running + crew.waiting > 0 { return self.crew(crew) }
         if card.outcome != nil { return nil }

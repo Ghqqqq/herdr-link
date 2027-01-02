@@ -71,7 +71,7 @@ SessionCard {
   outcome?: "failed"|"limit"|"stopped" // assistant or service error, request or usage limit, or interrupted turn
   end?: string          // short opaque identity of the latest completed main turn
   background?: int      // confirmed shells or tasks still running after the main turn, excluding crew
-  activity?: string     // one line, ≤ 120: running tool or crew activity
+  activity?: string     // one line, ≤ 120: running tool, place in the assistant's own list (“2/4 Generate batches”) or crew activity
   preview?: string      // ≤ 160: first line of the latest assistant message in this turn, plain text; for a draft (`:::writing{…}`) its title
   lastItem?: string     // id of the newest feed item, for unread marks
   lastAt?: int
@@ -101,6 +101,8 @@ Usage {
 For `needs_you`, `stateAt` dates the current question. The next question gets its own time even when the state stays the same. Moving the selection or toggling a checkbox keeps the time. The bridge uses the request time when available, otherwise the first observation.
 
 `outcome` is absent after success and as soon as another turn starts. An unsuccessful end still has the usual `done` or `idle` state. A result from an earlier turn cannot supply its preview. A tool's label ends with that tool. Background work alone leaves `turn` idle and does not enable Stop. Crew activity still follows section 11.
+
+**Waiting for a command.** Antigravity ends its run while a command goes on and begins the next one by itself when that is over. In between the card has `state: "working"`, `turn: "idle"`, `background` and an `activity` such as “在等：Run the tests”. `stateAt` stays that of the whole work, there is no `end`, and Stop is not offered. A command that was meant for the background from the start, such as a server, leaves the card `done` unless the assistant's own list still has open steps and its last words are no question.
 
 When a completion is identifiable, `end` stays the same across bridge restarts and changes with the next completion, even if the client missed all intermediate states. Use the conversation `key` and `end` together to recognize a result already announced. Neither the bridge epoch nor `stateAt` identifies a result. A late tool update does not create a new end. For unread marks, compare `lastItem` within one `key` and treat an unavailable tail separately from an empty ready feed.
 
@@ -155,6 +157,7 @@ Item {
   nonce?: string        // user item that came from this phone
   worker?: {id: string, name: string, event: "started"|"message"|"finished"}   // kind worker, section 11
   pictures?: [{w: int, h: int}]   // user and tool: what the person has shown, what a tool gave back. In order, ≤ 12
+  steps?: [{title: string, state: "pending"|"running"|"done"|"skipped"|"failed"}]   // plan: a list that is ticked off, ≤ 64, titles ≤ 200
 }
 ```
 
@@ -206,7 +209,12 @@ Live strip, sent only while a feed is open and `turn` is `working`, at most ever
 ← {"type":"live","id":"term_a","lines":["…","…"],"at":1790000000000}
 ```
 
-`lines` holds 0 to 3 lines of plain text from the visible screen, with borders, spinners and the input box removed. It is read passively.
+`lines` holds 0 to 3 lines of plain text from the visible screen, with borders, spinners and the input box removed. It is read passively. For Antigravity the first line says what its own progress line says, and the last one is what the running command has just written.
+
+Two optional fields come with the line. `steps` is the list that the assistant is working on, in the form of the item field. It stands here as well because a long turn leaves the row of the list far outside the loaded part. `waits: true` keeps the line coming while the card waits for a command and the feed's `turn` is idle. An empty `lines` ends both.
+
+- **A list that is ticked off.** Antigravity sends its whole list with every mark. All of them are one `plan` item at the place of the first, with `steps` and the same as Markdown in `text` for an older phone. A new message of the person begins a new item. A call that failed changes nothing.
+- **Output while it runs.** A command that goes on beside the answer has `more: true` while its `state` is `running`. `feed.detail` then returns what it has written by now. The phone asks again every two seconds as long as the output is open, without pages.
 
 ## 6. Prompt
 

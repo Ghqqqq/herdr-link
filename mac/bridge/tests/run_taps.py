@@ -183,7 +183,7 @@ class Wakes(unittest.IsolatedAsyncioTestCase):
         feeds = sim.worker.feeds = Feeds(sim.worker)
         sim.apply()
         tid = "term_0"
-        session = SimpleNamespace(echoes={"u1": "nonce_from_before"}, pane=dict(kind="codex"), feed_turn=lambda turn: turn,
+        session = SimpleNamespace(echoes={"u1": "nonce_from_before"}, pane=dict(kind="codex"), feed_turn=lambda turn: turn, waits=lambda: None,
                                   present=lambda *a: None, queued=(), record_read=lambda *a, **kw: None, dropped=(), echo=lambda item: "nonce_from_before")
         batch = SimpleNamespace(gen="g1", cursor="1", turn="idle", has_more=False, reset=False,
                                 items=[dict(id="u1", kind="user", text="hi", _client="nonce_from_before")])

@@ -52,7 +52,10 @@ final class WireContractTests: XCTestCase {
                 if let reason = raw["reason"] as? String { XCTAssertEqual(message.fileReason, reason) }
                 else { XCTAssertNotNil(message.jpeg) }
             case "feed.none": XCTAssertEqual(message.reason, .ambiguous)
-            case "live": XCTAssertEqual(message.lines, raw["lines"] as? [String])
+            case "live":
+                XCTAssertEqual(message.lines, raw["lines"] as? [String])
+                XCTAssertEqual(message.waits, raw["waits"] as? Bool)
+                if raw["steps"] != nil { XCTAssertEqual(message.steps?.map(\.state), [.done, .running, .pending]) }
             case "crew":
                 XCTAssertEqual(message.run?.criteria, 1)
                 XCTAssertEqual(message.workers?.first?.movedAt, 1_767_225_600)

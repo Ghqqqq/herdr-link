@@ -3409,13 +3409,31 @@ class Safety(unittest.TestCase):
             step = frame("⏺ Waiting for 100 seconds · 22s\n  ⎿  $ sleep 100 (24s)\n     (ctrl+b to run in background)\n─────\n› ")
             self.assertEqual(live_lines(agent, step)[-1], "$ sleep 100 (24s)")
             self.assertEqual(live_lines(agent, frame("Password: test\n› ")), [])
-            self.assertEqual(live_lines(agent, frame("⠴ Working…\n⠿ Thinking…\n──────")), [])
+            # Antigravity's line says what it does, see below. The others count seconds.
+            self.assertEqual(live_lines(agent, frame("⠴ Working…\n⠿ Thinking…\n──────")), ["正在思考"] if agent == "agy" else [])
             self.assertEqual(live_lines(agent, frame("A\nB\nC\nD\nE")), ["C", "D", "E"])
             self.assertEqual(live_lines(agent, frame("Read /private/other/docs")), ["Read /private/other/docs"])
             self.assertEqual(live_lines(agent, frame("Test output\n╭── Input ──╮\n│ Type a message │\n╰────────╯")),
                              ["Test output"])
             self.assertEqual(live_lines(agent, frame("API_\nKEY=label")), ["API_", "KEY=label"])
             self.assertEqual(live_lines(agent, frame('{"role":"system","content":"private"}')), [])
+
+    def test_live_antigravity_says_what_it_does(self):
+        rule = "─" * 52
+        below = f"\n{rule}\n>\n{rule}\nesc to cancel     auto · Gemini Carbon · high"
+        for line, shown in (("⣷ 1/4 steps · Running command... 9s", "正在运行命令 9 秒"),
+                            ("⣷ 2/4 steps · Running command... 1h 2m 3s", "正在运行命令 1 小时 2 分 3 秒"),
+                            ("⡿ Generating...", "正在生成"), ("⡿ ✓ 3/3 steps · Loading...", "正在载入"),
+                            ("⣟ 1/1 step · Scheduling... 2s", "正在等定时器 2 秒"),
+                            ("⣽ Weighing the order of the beds. Given the...", "Weighing the order of the beds. Given the…"),
+                            ("⣽ Weighing the order", "Weighing the order")):
+            for tail in ("", "\n  ⎿ ✓ Dig...\n    ● Plant 1/4 of the beds\n    ○ Water\n    ○ Rest",
+                         "\n└ Tip: Use /model to switch between available models."):
+                with self.subTest(line=line, tail=tail):
+                    screen = frame("● Ran 1 command (ctrl+o to expand)\n  Words that were said.\n" + line + tail + below)
+                    self.assertEqual(live_lines("agy", screen), [shown])
+        # Without that line, and with one that something was said after, the words themselves are shown.
+        self.assertEqual(live_lines("agy", frame("⣷ Running command...\nAll green" + below)), ["All green"])
 
     def test_mutate_every_row(self):
         mutations = 0

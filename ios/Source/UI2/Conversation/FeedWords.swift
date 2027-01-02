@@ -309,6 +309,11 @@ enum FeedWords {
         return ["正在处理"]
     }
 
+    /// While it waits for a command, what for stands first and what the command writes last.
+    static func live(_ lines: [String], waits: Bool, activity: String?) -> [String] {
+        waits ? ([activity].compactMap { $0 } + lines.suffix(2)) : lines
+    }
+
     static func failure(_ item: FeedItem) -> String {
         switch item.reason {
         case .limit: return "已达到使用限额"

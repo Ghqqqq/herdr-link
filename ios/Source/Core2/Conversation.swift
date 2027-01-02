@@ -60,6 +60,10 @@ import Observation
     }
     private(set) var turn: Turn = .idle
     private(set) var live: [String] = []
+    /// The list that the assistant is working on. Its row in the feed can lie far above, or not be here at all.
+    private(set) var liveSteps: [FeedItem.Step] = []
+    /// Between two runs, until a command is over. The live line goes on.
+    private(set) var liveWaits = false
     private(set) var isStale = true
     private(set) var isGone = false
     private var moreAvailable = false
@@ -186,7 +190,7 @@ import Observation
         finishRequests(.outdated)
         crew = nil
         receivedCrew = false
-        live = []
+        quiet()
         // The bridge can send the new snapshot before its updated inbox.
         let ahead = newGeneration && !isStale && card.feed == .ready && card.lastItem != previous()?.lastItem &&
             items.last(where: { !$0.isLocal }).map { $0.id == card.lastItem && (card.lastAt == nil || $0.at == card.lastAt) } == true
@@ -683,10 +687,16 @@ import Observation
         for question in open { question.resume.resume(throwing: issue) }
     }
 
+    private func quiet() {
+        live = []
+        liveSteps = []
+        liveWaits = false
+    }
+
     func suspend() {
         isStale = true
         receivedCrew = false
-        live = []
+        quiet()
         finishRequests(.disconnected)
     }
 
@@ -765,7 +775,7 @@ import Observation
                 newGeneration = event.type == "feed.snapshot" && gen != nil && nextGen != gen
                 finishRequests(.outdated)
                 moreAvailable = more
-                live = []
+                quiet()
             } else if needsPictures || cursor == nil || nextGen != gen { return }
             // A peek can bring the news before the next opening. Extra history
             // above a known row and updates to tools leave the reader in place.
@@ -800,7 +810,7 @@ import Observation
             gen = nextGen
             self.turn = turn
             settle()
-            if turn == .idle { live = [] }
+            if turn == .idle, !liveWaits { quiet() }
             noteRest()
             unavailable = nil
             isStale = awaitingReplay || event.type == "feed.peek"
@@ -852,7 +862,7 @@ import Observation
             unavailable = reason
             isStale = false
             turn = .idle
-            live = []
+            quiet()
             crew = nil
             receivedCrew = false
             store?.cache(self)
@@ -880,7 +890,10 @@ import Observation
             workerDetails[nonce] = nil
             request.resume.resume(returning: WorkerDetail(log: log, report: event.report, logRev: event.logRev))
         case "live":
-            if turn == .working, let lines = event.lines { live = Array(lines.prefix(3)) }
+            guard let lines = event.lines, turn == .working || event.waits == true || liveWaits else { return }
+            live = Array(lines.prefix(3))
+            liveSteps = event.steps ?? []
+            liveWaits = event.waits == true
         default: break
         }
     }

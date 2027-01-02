@@ -374,6 +374,7 @@ class Inbox(ScreenInbox):
         card.update(summary)
         card.update(session.labels[2])
         card.pop("_engine_source", None)
+        step = card.pop("_step", None)
         if p["kind"] != "shell":
             card["turn"] = turn
             session.result(card, p, state)
@@ -385,6 +386,11 @@ class Inbox(ScreenInbox):
             card["crew"] = counts
         if running:
             card["activity"] = running
+        elif state == "working" and turn == "idle" and (waits := session.waits()) is not None:
+            card["activity"] = ("在等：" + waits)[:120] if waits else "在等命令跑完"
+            card.setdefault("background", 1)
+        elif step and turn == "working":
+            card["activity"] = step  # where it is says more than which command that takes
         if self.online:
             session.present(card, shown)
             if (not stale and not card.get("menu") and (limit := getattr(session.backend, "inline_limit", None))
@@ -436,7 +442,8 @@ class Inbox(ScreenInbox):
         # the pane is quiet. Never cache the hold applied during an answer.
         session = self.sessions.for_pane(p)
         state = session.state(p)
-        inputs = (session, session.driver, state, session.turn(p, state), session.fallback(), session.warning(), p.get("previous_key"),
+        inputs = (session, session.driver, state, session.turn(p, state), session.waits(), session.fallback(), session.warning(),
+                  p.get("previous_key"),
                   (p["sequence"], p["completion_seq"]) if session.hint == "reopen" else None,
                   session.pending, session.view and session.view.prompt, session.finished, session.before, session.running,
                   self.prompts.get(tid), self.previews.get(tid), tid in self.menus,

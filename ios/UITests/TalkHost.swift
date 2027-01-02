@@ -304,8 +304,11 @@ final class TalkHost {
         }
     }
 
-    func live(_ id: String, _ lines: [String]) {
-        queue.sync { write(["type": "live", "id": id, "lines": lines, "at": Int(Date().timeIntervalSince1970 * 1000)]) }
+    func live(_ id: String, _ lines: [String], steps: [(String, String)] = [], waits: Bool = false) {
+        var message: Message = ["type": "live", "id": id, "lines": lines, "at": Int(Date().timeIntervalSince1970 * 1000)]
+        if !steps.isEmpty { message["steps"] = steps.map { ["title": $0.0, "state": $0.1] } }
+        if waits { message["waits"] = true }
+        queue.sync { write(message) }
     }
 
     /// The next message is refused with this status, code and sentence.

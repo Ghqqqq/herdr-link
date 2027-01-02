@@ -555,6 +555,7 @@ class Session:
         self.unshown = False  # one that only the screen can show
         self.covered = False  # something unrecognized lies over the editor
         self.running = None
+        self.waited = False
         self.background_turn = None
         self.unsettled = None
         self.started = 0
@@ -826,7 +827,9 @@ class Session:
                 self.unsettled = None
             self.ended = time.monotonic() if self.running and not active else None
             self.running, self.started = active, now()
-            if self.has("turn") or self.has("stop"):
+            # The time between two runs belongs to the work, and so does the next run.
+            waits = self.waits() is not None
+            if (self.has("turn") or self.has("stop")) and not waits and not self.waited:
                 self.inbox.states.pop(self.tid, None)
         elif (not active and end and self.unsettled == (backend, end[0])
               and old is not SCREEN and old.backend is backend):
@@ -834,6 +837,8 @@ class Session:
             self.unsettled = None
         elif self.unsettled and (self.unsettled[0] is not backend or active):
             self.unsettled = None
+        # The next run works for a moment before it has a name.
+        self.waited = self.waits() is not None or self.waited and not active and backend.state == "working"
         if self.has("turn") and not active and end:
             self.finished = end
         if getattr(backend, "finished", None) and backend.finished[1] == "stopped":
@@ -986,6 +991,8 @@ class Session:
         dialog = self.tid in self.inbox.dialogs
         if self.has("turn") and (not dialog or self.browsing(p)):
             state = self.driver.backend.state
+            if state == "idle" and self.waits() is not None:
+                return "working"  # it goes on by itself when the command is over
             if state == "idle":
                 # The backend knows no difference between idle and just done.
                 # Herdr does, a moment later.
@@ -995,6 +1002,10 @@ class Session:
                     return "done"
             return state
         return SCREEN.state(self, p)
+
+    def waits(self):
+        """What an assistant between two runs is waiting for, None without."""
+        return getattr(self.driver.backend, "waits", None) if self.has("turn") and not self.running else None
 
     def browsing(self, p):
         """Somebody at the Mac reads: scrolled up, searches, has a page open.
@@ -1028,7 +1039,8 @@ class Session:
             card.pop("outcome", None)
         if not done:
             card.pop("outcome", None)
-            card.pop("background", None)
+            if state != "working" or card["turn"] == "working":
+                card.pop("background", None)
             return
         # Conversely the next record can arrive before the screen changes.
         # Keep the first result we matched to this completion as the cutoff.

@@ -9,6 +9,7 @@
 {"id":"term_a","gen":"gen0","nonce":"request1","type":"feed.detail","item":"ckey:0","body":"second line\n","diff":false,"truncated":false,"from":{"line":2}}
 {"type":"feed.delta","id":"term_a","gen":"gen0","cursor":"cursor3","items":[{"kind":"assistant","text":"2","id":"a2:0"}],"turn":"working"}
 {"type":"live","id":"term_a","lines":["Reading"],"at":1767225600100}
+{"type":"live","id":"term_a","lines":["40 of 90"],"at":1767225600100,"steps":[{"title":"Count trees","state":"done"},{"title":"Water","state":"running"},{"title":"Rest","state":"pending"}],"waits":true}
 {"type":"feed.picture","id":"term_a","nonce":"image_ok","jpeg":"aW1hZ2U=","w":1,"h":1}
 {"type":"feed.picture","id":"term_a","nonce":"image_gone","reason":"missing"}
 {"type":"crew","id":"term_a","run":{"goal":"Check trees","startedAt":1767225600000,"criteria":1},"workers":[{"name":"Bud","backend":"codex","task":"","state":"waiting","startedAt":1767225600000,"roundAt":1767225600000,"speed":"normal","question":"Which?","asking":{"at":1767225600001,"expiresAt":1767225660000,"options":["Oak","Ash"]},"movedAt":1767225600,"id":"job-bud","round":1},{"name":"Leaf","backend":"codex","task":"","state":"done","startedAt":1767225600000,"roundAt":1767225600000,"speed":"normal","endedAt":1767225600002,"id":"job-leaf","round":1,"summary":"Checked"}]}

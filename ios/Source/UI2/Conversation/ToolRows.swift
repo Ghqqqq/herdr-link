@@ -191,6 +191,13 @@ struct DetailView: View {
 
     var body: some View {
         content.task(id: FeedMemory.key(item, in: chat)) { memory.load(item, from: chat) }
+            .task(id: item.state == .running) {
+                while item.state == .running {
+                    try? await Task.sleep(for: .seconds(2))
+                    if Task.isCancelled { return }
+                    await memory.refresh(item, from: chat)
+                }
+            }
     }
 
     @ViewBuilder private var content: some View {

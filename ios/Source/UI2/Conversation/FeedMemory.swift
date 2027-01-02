@@ -166,6 +166,17 @@ struct ReadingPlace: Equatable {
     }
 
     /// Fetches output or diff the first time. Shows the row open at once.
+    /// A command that runs writes on. What is shown stays until there is more.
+    func refresh(_ item: FeedItem, from chat: Conversation) async {
+        let key = Self.key(item, in: chat), epoch = Purge.epoch
+        guard let saved = details[item.id], saved.key == key, case .output(let before, _, _) = saved.value,
+              let detail = try? await chat.detail(item), !detail.diff else { return }
+        let text = await Task.detached(priority: .utility) { OutputText.clean(detail.body) }.value
+        guard text != before, epoch == Purge.epoch, Self.key(item, in: chat) == key, details[item.id]?.key == key else { return }
+        keeper.willMoveRows()
+        self[detail: item.id] = (key, .output(text, OutputText.Preview(text), isPart: detail.truncated))
+    }
+
     func load(_ item: FeedItem, from chat: Conversation) {
         guard item.more == true else { return }
         // Before anything is awaited: the answer can come after the Mac was forgotten.
@@ -178,7 +189,8 @@ struct ReadingPlace: Equatable {
         if saved?.value.isShown == true { renewed[item.id] = key } else { self[detail: item.id] = (key, .loading) }
         Task {
             do {
-                let first = chat.pagesBodies ? try await chat.page(of: item) : nil
+                // The pages of a text that still grows do not fit together.
+                let first = chat.pagesBodies && item.state != .running ? try await chat.page(of: item) : nil
                 let detail = if let first { ItemDetail(body: first.body, diff: first.diff, truncated: first.truncated) } else { try await chat.detail(item) }
                 // A quarter of a megabyte is not prepared while a finger moves.
                 let shown = await Task.detached(priority: .userInitiated) { () -> Detail in

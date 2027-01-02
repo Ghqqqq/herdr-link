@@ -42,7 +42,7 @@ SMOKE = ("InboxUITests/testPairingExplainsARefusalAndGoesOnByItself", "MacsUITes
 USUAL = ("InboxUITests", "AccessUITests", "CloseUITests", "ClearCrewUITests", "ShellUITests", "Shell2UITests", "Shell3UITests",
          "WalkUITests", "WebUITests", "MacsUITests", "AwakeUITests", "PictureUITests", "AskUITests", "DailyUITests",
          "DrawerUITests", "EngineUITests", "FileUITests", "HistoryUITests", "SettingsUITests", "TalkUITests", "TermUITests",
-         "RealDayUITests", "PolishUITests", "TaskUITests", "AfterTurnUITests", "ReadUITests", "TalkLook")
+         "RealDayUITests", "PolishUITests", "TaskUITests", "AfterTurnUITests", "ReadUITests", "PlanUITests", "TalkLook")
 ALONE = ("WalkUITests/", "WebUITests/testHowLongItTakes", "InboxUITests/testAnsweredCardWaitsForTheFinger", "InboxUITests/testShortOutageMovesNothing")
 DONE = re.compile(r"Test Case '-\[\w+\.(\w+) (\w+)\]' (passed|failed|skipped) \(([\d.]+)")
 WRONG = re.compile(r"error: -\[\w+\.(\w+) (\w+)\] : (.*)")

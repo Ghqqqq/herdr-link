@@ -35,6 +35,8 @@ _MAX = 64 << 20
 _STATUS = "CASCADE_RUN_STATUS_"
 _WAIT = "CORTEX_STEP_STATUS_WAITING"
 _SOURCE = "CORTEX_STEP_SOURCE_USER_EXPLICIT"
+# WaitMsBeforeAsync. A command that gets less was meant for the background from the start.
+PATIENCE = 1000
 _SCOPE = "PERMISSION_SCOPE_"
 _DISPLAY = Display("")
 _AGY = {"agy", "antigravity-cli"}
@@ -598,6 +600,12 @@ class _Conversation:
         self.finished = self._ending = None
         self._cancelling = False
         self._idle = True
+        # What goes on beside the conversation, and which of it the assistant waits for.
+        self.waits = None
+        self._tasks = {}
+        self._awaited = {}
+        self._news = set()
+        self._unfinished = self._asks = False
         self.doubt, self.stands = 0, None
         self.born = time.monotonic()
         self._lock = asyncio.Lock()
@@ -627,6 +635,7 @@ class _Conversation:
             elif kind == "ERROR" or kind == "PLANNER_RESPONSE" and status in ("ERROR", "FAILED"):
                 outcome = failure(step.get("error"))
             self._ending = index, self._execution, outcome
+        self._follow(index, kind, step, meta)
         self._waiting.pop(index, None)
         self._seen.pop(index, None)
         if step["status"] == _WAIT:
@@ -653,6 +662,45 @@ class _Conversation:
                 self._seen[index] = token(key)
                 if len(self._seen) > 64:
                     del self._seen[min(self._seen)]
+
+    def _follow(self, index, kind, step, meta):
+        """What says later whether a quiet assistant is done or waits for a command."""
+        if kind == "USER_INPUT" and meta.get("source") == _SOURCE:
+            self._unfinished = False
+        elif kind == "PLANNER_RESPONSE":
+            said = step.get("plannerResponse", {})
+            text = said.get("modifiedResponse") or said.get("response") if isinstance(said, dict) else None
+            self._asks = isinstance(text, str) and text.rstrip(" \n*_").endswith(("?", "？"))
+        call = meta.get("toolCall")
+        if not isinstance(call, dict) or call.get("name") not in ("run_command", "update_steps"):
+            return
+        try:
+            args = json.loads(call.get("argumentsJson") or "{}")
+            if call["name"] == "run_command":
+                # The step is over a moment before its task leaves the list. The list decides.
+                if type(args.get("WaitMsBeforeAsync")) is int and args["WaitMsBeforeAsync"] > PATIENCE:
+                    self._awaited[index] = True
+                    if len(self._awaited) > 256:
+                        del self._awaited[next(iter(self._awaited))]
+            elif step["status"] in ("CORTEX_STEP_STATUS_DONE", "CORTEX_STEP_STATUS_RUNNING") and args.get("steps"):
+                self._unfinished = any(s.get("status") in ("pending", "in_progress") for s in args["steps"])
+        except (ValueError, TypeError, AttributeError, RecursionError):
+            pass  # Another make of these tools. The turn itself is known without them.
+
+    def _waits(self):
+        """Antigravity ends its run while a command goes on, and goes on by itself when that is over.
+        A timer it has set and a command it had expected to end are waited for. Of a command that was
+        meant for the background only the open step list tells, unless the last words are a question."""
+        if not self._idle:
+            return None
+        found = None
+        for index, (name, label) in self._tasks.items():
+            if name == "run_command" and (index in self._awaited or self._unfinished and not self._asks):
+                return label  # says more than a timer beside it
+            if name == "schedule":
+                found = found or label
+        # The end of a task arrives as a message, and the next run begins with it.
+        return found or (self.waits if self._news else None)
 
     def apply(self, update, streaming=True):
         if (not isinstance(update, dict) or update.get("conversationId") != self.conversation
@@ -683,12 +731,29 @@ class _Conversation:
         if "pendingAgentMessagesUpdate" in update:
             size, rows = _delta(update["pendingAgentMessagesUpdate"], "pendingAgentMessages")
             self._pending = {i: item for i, item in self._pending.items() if i < size}
+            self._news = {i for i in self._news if i < size}
             for i, item in rows:
+                self._pending.pop(i, None)
+                self._news.discard(i)
                 try:
+                    if "stepPayload" not in item and token(item["sender"]):
+                        self._news.add(i)  # A command reports its end to the assistant. Nobody wrote this.
+                        continue
                     self._pending[i] = _pending(item)
                 except (ValueError, KeyError, TypeError, FeedUnavailable, Reject):
                     raise _ShapeError("step_payload") from None
-            _check(len(self._pending) == size)
+            _check(len(self._pending) + len(self._news) == size)
+        if "backgroundTasksUpdate" in update:
+            try:
+                size, rows = _delta(update["backgroundTasksUpdate"], "backgroundTasks")
+                tasks = {i: item for i, item in enumerate(self._tasks.items()) if i < size}
+                for i, item in rows:
+                    item = item["taskSnapshot"]
+                    words = item.get("toolSummary") or item.get("description") or ""
+                    tasks[i] = item.get("stepIndex", 0), (item["toolName"], " ".join(_DISPLAY.clean(words).split())[:80])
+                self._tasks = dict(tasks[i] for i in sorted(tasks))
+            except (ValueError, KeyError, TypeError, AttributeError, FeedUnavailable, Reject):
+                self._tasks = {}  # Then a quiet assistant counts as done, as without this list.
         queued = tuple(item for _, (item, _) in sorted(self._pending.items()))
         requests = {r.id: r for _, r in sorted(self._waiting.items()) if isinstance(r, Request)}
         unknown_write = _UnknownWrite in self._waiting.values()
@@ -715,12 +780,15 @@ class _Conversation:
             can.add("queue")
         if turn and status in ("RUNNING", "BUSY"):
             can.add("stop")
-        new = (frozenset(can), state, turn, requests, queued, echoes, finished)
+        waits = self._waits()
+        new = (frozenset(can), state, turn, requests, queued, echoes, finished, waits)
         changed = (pending != self._pending or unknown_write != self.unknown_write or
-                   new != (self.can, self.state, self.turn, self.requests, self.queued, self.echoes, self.finished))
+                   new != (self.can, self.state, self.turn, self.requests, self.queued, self.echoes, self.finished,
+                           self.waits))
         if changed:
             self.unknown_write = unknown_write
-            self.can, self.state, self.turn, self.requests, self.queued, self.echoes, self.finished = new
+            (self.can, self.state, self.turn, self.requests, self.queued, self.echoes, self.finished,
+             self.waits) = new
             self.link._attach(self)
             if self._observe:
                 self._observe()
