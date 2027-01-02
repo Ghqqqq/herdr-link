@@ -7,9 +7,11 @@ from pathlib import Path
 import plistlib
 import pwd
 import re
+import secrets
 import shutil
 import subprocess
 import sys
+import tempfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from package import APP, EXCLUDE, HERE, PANEL, ROOT, RUNTIME, VERSION, build_stamp, copy, manifest, package_desk, stamp, validate
@@ -33,13 +35,71 @@ def own_home():
     return dict(os.environ, HOME=pwd.getpwuid(os.getuid()).pw_dir)
 
 
+LOCAL = "Herdr Link Local Signing"
+
+
+def identities(name, *valid):
+    found = subprocess.run(["/usr/bin/security", "find-identity", *valid, "-p", "codesigning"],
+                           capture_output=True, text=True, timeout=20, env=own_home())
+    return set(re.findall(rf'^ *\d+\) ([0-9A-F]{{40}}) "{name}', found.stdout, re.M))
+
+
 def signer():
     """With a certificate macOS knows the app again after an update, and what the person has allowed stays
     allowed: folders, the local network. A temporary signature is another app each time."""
-    found = subprocess.run(["/usr/bin/security", "find-identity", "-v", "-p", "codesigning"],
-                           capture_output=True, text=True, timeout=20, env=own_home())
-    names = re.findall(r'^ *\d+\) ([0-9A-F]{40}) "Apple Development: ', found.stdout, re.M)
-    return names[0] if len(names) == 1 else "-"
+    # The one made here comes first: an Apple certificate that arrives later must not make it another app.
+    # Nobody vouches for it, so it is never among the valid ones. Signing does not need that.
+    for names in (identities(LOCAL + '"'), identities("Apple Development: ", "-v")):
+        if len(names) == 1:
+            return names.pop()
+    return "-"
+
+
+def make_certificate():
+    """A certificate of this Mac alone, for a Mac without Xcode or an Apple account. The key goes into the
+    person's keychain and cannot be taken out again. The files on the way there are gone afterwards."""
+    with tempfile.TemporaryDirectory(prefix="herdr-link-") as folder:
+        work = Path(folder)
+        (work / "request").write_text(
+            "[req]\ndistinguished_name=name\nx509_extensions=use\nprompt=no\n"
+            f"[name]\nCN={LOCAL}\n"
+            "[use]\nbasicConstraints=critical,CA:false\nkeyUsage=critical,digitalSignature\n"
+            "extendedKeyUsage=critical,codeSigning\n")
+        env = dict(own_home(), HERDR_LINK_ONCE=secrets.token_hex(16))
+        for args in (["/usr/bin/openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "7300",
+                      "-config", "request", "-keyout", "key", "-out", "certificate"],
+                     ["/usr/bin/openssl", "pkcs12", "-export", "-inkey", "key", "-in", "certificate",
+                      "-name", LOCAL, "-out", "both", "-passout", "env:HERDR_LINK_ONCE"],
+                     ["/usr/bin/security", "import", "both", "-f", "pkcs12", "-x", "-P", env["HERDR_LINK_ONCE"],
+                      "-T", "/usr/bin/codesign"]):
+            done = subprocess.run(args, cwd=work, env=env, capture_output=True, timeout=120)
+            require(done.returncode == 0, "证书没有建成，钥匙串没有接受它。请解锁登录钥匙串后重试。"
+                    if args[1] == "import" else "证书没有建成。")
+
+
+def try_certificate(name):
+    """The keychain asks the first time. Here somebody is waiting for the question, in a build nobody is."""
+    with tempfile.TemporaryDirectory(prefix="herdr-link-") as folder:
+        file = Path(folder) / "trial"
+        file.write_text("trial")
+        try:
+            signed = not subprocess.run(["/usr/bin/codesign", "-s", name, "--timestamp=none", file],
+                                        env=own_home(), capture_output=True, timeout=300).returncode
+        except subprocess.TimeoutExpired:
+            signed = False
+    require(signed, "钥匙串没有允许签名。请再运行一次，输入登录密码，点「始终允许」。")
+
+
+def certificate():
+    name = signer()
+    if name == "-":
+        require(not identities(LOCAL + '"'), "钥匙串里有多张同名证书，请在「钥匙串访问」里只留一张。")
+        make_certificate()
+        name = signer()
+        require(name != "-", "证书没有建成。")
+    print("正在试签。如果弹出钥匙串窗口，请输入这台 Mac 的登录密码，点「始终允许」。", flush=True)
+    try_certificate(name)
+    print("这台 Mac 有固定的签名证书了。重新构建并安装一次，再重新打开文件夹权限，以后更新就不用再开。", flush=True)
 
 
 def desktop_suites(mac):
@@ -61,6 +121,8 @@ def build():
     keep = "--keep-failed" in args
     if keep:
         args.remove("--keep-failed")
+    if args == ["--certificate"]:
+        return certificate()
     desk_only = args == ["--desk-only"]
     # For another Mac: what was tested and pushed here only has to be built there.
     quick = args == ["--quick"]
@@ -167,9 +229,10 @@ def build_in(work, desk_only, quick):
     copy(panel / "build" / PANEL, output / PANEL)
     name = signer()
     for entry in (binaries / "HerdrPeer", app):
-        subprocess.run(["/usr/bin/codesign", "-s", name, "--force", "--timestamp=none", entry], check=True, timeout=60, env=own_home())
+        subprocess.run(["/usr/bin/codesign", "-s", name, "--force", "--timestamp=none", entry], check=True, timeout=300, env=own_home())
     if name == "-":
-        print("没有开发证书，用临时签名。每次更新后，macOS 会再问一次能不能读取桌面、文稿和下载文件夹。", flush=True)
+        print("没有固定的签名证书，用临时签名。每次更新后，macOS 会再问一次能不能读取桌面、文稿和下载文件夹。", flush=True)
+        print("运行 release/build-mac.zsh --certificate 建一张这台 Mac 自己的证书，再构建一次，就不会再问。", flush=True)
     run("/usr/bin/codesign", "--verify", "--strict", "--deep", "--verbose=1", app)
     if LAB_SOCKET.is_socket():
         run(PYTHON, "-I", "-B", HERE / "probe.py", resources / "Bridge/worker.py")

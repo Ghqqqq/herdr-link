@@ -170,7 +170,7 @@ release/install-mac.zsh --apply
 
 这项设置可选。**开启「完全磁盘访问权限」后，Herdr 里的每个助手都能读取磁盘上的所有文件，包括邮件和信息。** 如果你愿意，在 Mac 菜单栏点 Herdr Link →「文件夹权限…」，把访达中选中的 `Herdr Link` 和 `herdr` 都拖到系统设置里的列表，打开开关。手机要打开某个文件夹或以前的对话时，先去读它的是 Herdr Link。手机上提示「Mac 的屏幕上可能在等人点「允许」」，说的就是这一步。
 
-Herdr Link 的权限在退出并重新打开它后生效，正在跑的会话不受影响。如果这台 Mac 上没有 Apple 开发证书，每次更新后都要重新打开一次。`herdr` 的权限在下次启动 Herdr 服务时生效。「登录时打开」不能保证 Herdr Link 比终端先启动。想让它启动服务，先打开 Herdr Link，等菜单显示「Herdr 已由 Herdr Link 启动」再打开终端。若显示「Herdr 原本就在运行」，这次会沿用原服务。只重开终端不会重启服务。Homebrew 更新 Herdr 后，程序路径会变，需要重新添加新版 `herdr`。
+Herdr Link 的权限在退出并重新打开它后生效，正在跑的会话不受影响。如果这台 Mac 上没有固定的签名证书，每次更新后都要重新打开一次。运行 `release/build-mac.zsh --certificate` 可以建一张，不需要 Xcode 或 Apple 账号，见[发布说明](release/README.md#重新构建与验证)。`herdr` 的权限在下次启动 Herdr 服务时生效。「登录时打开」不能保证 Herdr Link 比终端先启动。想让它启动服务，先打开 Herdr Link，等菜单显示「Herdr 已由 Herdr Link 启动」再打开终端。若显示「Herdr 原本就在运行」，这次会沿用原服务。只重开终端不会重启服务。Homebrew 更新 Herdr 后，程序路径会变，需要重新添加新版 `herdr`。
 
 ### 接下来
 
